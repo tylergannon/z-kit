@@ -1,72 +1,58 @@
-# z-kit
+# Z-Kit
 
-A Zig backend for ordinary SvelteKit applications, building on SKGo's application model.
+**One Zig core. Real SvelteKit on the Web. Zero-JS Svelte-style reactivity on Native.**
 
-Create an empty application or choose SvelteKit's demo to get the z-kit examples.
-The real upstream Svelte CLI owns template, language and add-on choices; z-kit
-adds the Zig build/development host and integrates the frontend through `sv add`.
+Z-Kit is a unified Zig application ecosystem spanning **Web**, **Terminal (TUI)**, **Linux / Hyprland**, and **macOS** — built around a shared Zig domain core, uncompromising platform pragmatism, and sub-100 ms **"Vite for Native Apps"** hot module reloading.
 
-Use macOS, the current Zig development build, Node.js 24 and VitePlus **1.4.0**.
-Tested with Zig `0.18.0-dev.543+fa4f5b262`, Kit `3.1.0`, Svelte `5.57.2` and
-VitePlus's Vite core `1.4.0`. Creation and installation use its managed pnpm
-`12.14.0`; dependencies and resolved versions live in each app's lockfile.
+---
 
-Build the CLI from this checkout:
+## The Unified Vision
 
-```sh
-zig build install
-./zig-out/bin/zkit new myapp
-cd myapp
-zig build dev
-```
+### 1. Z-Kit Web — SvelteKit + Native Zig Server
+- **Real SvelteJS owns the browser DOM.** Z-Kit does not fight HTML/CSS, SSR, accessibility, IME, or the browser DOM from Zig or a WASM UI canvas.
+- **Zig owns the backend.** A native Zig HTTP server and dev host replace Node.js in production, powering typed **SvelteKit Remote Functions** via standalone [`tylergannon/devalue`](https://github.com/tylergannon/devalue) alongside the upcoming **Zig JSON Codec & Schema** foundation.
+- **Optional headless WASM only for shared domain logic.** Pure-Zig validators, parsers, and sync/CRDT engines can compile to `wasm32-freestanding` for reuse inside SvelteKit clients while SvelteJS renders the UI.
 
-Open [localhost:5173](http://127.0.0.1:5173). The path is
-**browser → Zig listener → Unix socket → Vite/SvelteKit**. Ctrl-C stops the
-session and removes its socket. Use `zig build dev -- --port 5180` for another
-port. The host binds loopback and reports readiness after the application renders.
+### 2. Z-Kit Native ("Zvelte") — Svelte 5 Reactivity in Zero-JS Zig
+- **Push-pull, glitch-free signals without a GC or JS runtime.** `$state`, `$derived`, and `$effect` compile into idiomatic Zig backed by a host-owned generational `SignalStore` and deterministic hierarchical `EffectScope` teardown — zero Virtual DOM, zero GC pauses.
+- **`<1 ms` `.zvelte -> .zig` build-step compiler.** Driven directly by `zig build --watch` (`Step.Run` + `addOutputFileArg`), emitting nominal `State` structs separately from stateless `mount()` / `effect()` functions to align with Zig's per-declaration incremental `Zcu` hashing.
+- **Batched 2-Tier C-ABI Renderer SDK (`zvelte_sdk.h`).**
+  - **Tier 1 (`ZvOp`)**: Optional semantic retained-node stream for native widget hosts.
+  - **Tier 2 (Shared Pure-Zig Flexbox + `ZvDrawCmd` + `mount_native_slot`)**: One pure-Zig layout engine (integer cells for TUI, `f32` points for GPU) flushing one batched draw buffer per frame into thin (~500–1,500 LOC) platform hosts:
+    - **Terminal (TUI)** — Pure Zig cell-grid diffing, ANSI/truecolor, Kitty keyboard protocol.
+    - **Linux / Hyprland** — Zig/C Wayland (`xdg-shell` + `zwlr-layer-shell`), Vulkan/GL, HarfBuzz.
+    - **macOS** — Idiomatic Swift + Metal + CoreText (zero raw `objc_msgSend` in Zig).
 
-Forward explicit upstream choices after `--`:
+### 3. "Vite for Native Apps" & Companion Compiler HMR
+Z-Kit uses a **two-phase hybrid HMR** architecture so native development feels like Vite without sacrificing native tooling or Apple Silicon fidelity:
+- **Phase 1 (100% Stock Zig):** Immortal platform host + monotonically unique `app_N.dylib` guest reload (no `dlclose`) + `comptime @typeInfo` automatic state migration and HMR component error boundaries.
+- **Phase 2 (Companion Zig Compiler Fork):** On Apple Silicon (`aarch64-macos`), pairs with a thin companion Zig compiler mode (`--hmr-host` 12-byte `__TEXT` stubs jumping through writable `__DATA` slots + throwaway `-O0` FastISel `patch_N.dylib` delta emission) for **~30–75 ms** edit-to-live-frame HMR with full native LLDB DWARF symbols and automatic Phase 1 fallback on struct layout changes.
 
-```sh
-./zig-out/bin/zkit new empty-app -- --template minimal --types ts --no-add-ons
-./zig-out/bin/zkit new examples-app -- --template demo --types jsdoc --add tailwindcss=plugins:none
-```
+> **Repository Scope Notice:** This repository defines and integrates with the companion Zig compiler HMR contract (`--hmr-host`, `$ZKIT_HMR_SOCK`, and Delta Patch `.dylib` loading), **but does NOT contain a Zig compiler fork or any Zig compiler source code.**
 
-Creation installs dependencies, checks Svelte/configured frontend tools, builds
-the frontend and Zig host, and sets up upstream Vitest/Storybook. Existing
-unit-only Vitest selections stay unit-only. A nonempty destination is refused;
-without a terminal, omitted choices use minimal TypeScript.
+---
 
-In a generated application's root:
+## Documentation
 
-```sh
-zig build install-web  # fresh clone: install the locked dependencies
-zig build check
-zig build              # frontend and Zig host
-zig build dev
-```
+| Document | Contents |
+|---|---|
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Unified ecosystem diagram, Shared Zig Core, Z-Kit Web, Zvelte `.zvelte -> .zig` compiler & non-GC signals, and the batched 2-tier `zvelte_sdk.h` C-ABI. |
+| [`docs/COMPILER_AND_HMR.md`](docs/COMPILER_AND_HMR.md) | 2-Phase "Vite for Native Apps" HMR flow, Darwin `dyld`/AMFI rules, companion `--hmr-host` Delta Patch contract, `$ZKIT_HMR_SOCK` IPC, and why Rosetta 2 / premature `MachO2` were rejected. |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Phase 0–3 execution plan and contract-first multi-model engineering delegation matrix. |
 
-Generated apps declare a local z-kit source dependency in `build.zig.zon`.
-Keep or update that path when moving/cloning an app; `--zkit-path PATH` selects
-an explicit checkout at creation. Published distribution is later work.
+---
 
-For the repository example and framework checks:
+## Repository Status
+
+Z-Kit is currently at its **clean-slate architecture reset (Phase 0)**:
+- The early rough-draft scaffold (preserved in git history at commit `b66ae37`) was intentionally cleared to make room for the unified architecture above and the upcoming **Zig JSON Codec & Schema** library.
+- The standalone SvelteKit `devalue` wire codec already lives in [`tylergannon/devalue`](https://github.com/tylergannon/devalue) and will be consumed as a Zig package dependency rather than duplicated here.
+- Minimum Zig version is **`0.17.1`**. Verify the clean baseline with:
 
 ```sh
-vp install --frozen-lockfile
-zig build dev
 zig build test
-vp run check
 ```
 
-The maintained examples page is [here](example/src/routes/+page.svelte).
-After changing it or the installer, run `vp run build:addon` to rebuild the
-tracked [sv add-on bundle](tooling/sv/README.md).
+## License
 
-[Application-creation evidence](ephemeral/proof/application-creation/README.md)
-records fresh empty/examples builds, browser interaction/HMR, independent
-reinstallation and lifecycle checks. This foundation uses Vite for rendering;
-Zig remotes, loads, native reloads and standalone production serving remain
-future [features](ephemeral/plans/first-application-spec.md). The
-[internal projector](modules/projector/README.md) currently supplies projection
-configuration. For its full diagnostic runner, see that module's README.
+MIT — see [`LICENSE`](LICENSE).

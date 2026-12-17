@@ -1,6 +1,4 @@
 /.zig-cache/
 /zig-out/
 /node_modules/
-/example/node_modules/
-/example/.svelte-kit/
-/example/build/
+.DS_Store
