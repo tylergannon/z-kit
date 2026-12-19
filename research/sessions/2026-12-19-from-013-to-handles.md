@@ -12,6 +12,8 @@ is disposable.
 
 ## How to read this
 
+- **Corrections after review**, just before section 1, lists what a later
+  review overturned. Read it first.
 - **Sections 1 and 2** are the short version and the bar Tyler set.
 - **Section 3** tells the session in order, with his words quoted.
 - **Section 4** gives each experiment's result with its numbers.
@@ -31,6 +33,55 @@ Three kinds of statement appear, and they are marked:
 Some of Tyler's words are paraphrased where the original was stronger than
 suits a public repository. Quoted text is verbatim, except that quotes from
 the voice call come from a speech recognizer and may contain misheard words.
+
+## Corrections after review
+
+Added later on 2026-12-19. This record was the brief for a review by other
+models. [Five reports came back](../reviews/016-critics/README.md) and all five say to change direction.
+The record below is left as it was written, so it still shows what was
+believed when the review began. Each passage the review overturned carries a
+note marked "Corrected". The corrections, most serious first:
+
+1. **016 does not pass on correctness.** Section 4.3 reports the traces
+   agreeing with plain Zig. The reviewers found four ways to leave a view
+   showing old data, and ways to read freed memory. The charter fails the
+   trial for any stale view. Claude reran every one on a clean copy.
+2. **"What remains is tuning" was wrong.** Section 6.2 gave that answer for
+   the reactive core. The store covers one flat list of simple values and
+   text. It has no computed values, no views that mount other views, no
+   decimals or tagged unions, and no rule for the order views run in.
+3. **A handle to a removed item is checked only for writes.** A read
+   returns whatever item now sits in that slot.
+4. **The unenforced rules number at least ten, not four.** They are listed
+   in [016's write-up](../proofs/016-handles/README.md#rules-the-author-must-follow-that-nothing-enforces).
+5. **The tests could pass a wrong screen.** Views show 16-bit numbers. A
+   title is shown as a hash with 65,535 possible values, and the count view
+   squeezes the list length into 16 bits.
+6. **The four parts marked "ours" each have a precedent.** MobX keeps a
+   tracker for a key that is not there yet, read in the cache. LLVM, Rust's
+   futures-signals and GLib are cited for the other three and not yet
+   opened. lazily-zig, a Zig library in the cache with a keyed map and
+   computed values, got half a sentence in section 3.3 and deserved a
+   comparison.
+7. **Two things marked unchecked or unconfirmed were sitting in the cache.**
+   The cached Taffy is version 0.17.0 and does mark nodes dirty. Ghostty's
+   Mac app is 201 Swift files and its Linux app is a separate 26,590 lines
+   of Zig over GTK. It uses the Zig-to-Mac bridge for drawing and system
+   calls, never for widgets.
+8. **Capy was under-weighed.** It is a Zig library with the same goal:
+   each platform's own widgets with reactive values. Its README says it is
+   not ready for production, its Mac side has a button, a label and a
+   window, and it is pinned to Zig 0.14.1. Section 3.3 cited it for one
+   function's return type.
+9. **Svelte's renderer interface fits native widgets less well than section
+   6.6 suggests.** It has 19 operations, including comment nodes and "next
+   sibling". Its documentation says two-way binding on elements does not
+   work with a custom renderer.
+10. **The pass line for "cost follows writes" was argued after the number
+    was in.** Section 4.3 proposes counting work instead of time. The line
+    failed as written, and that is how it should be read.
+
+The review also lists eighteen assumptions that section 7 does not.
 
 ## 1. The short version
 
@@ -482,7 +533,7 @@ state and a draft through one branch inside the handle.
 | Idle cost | 0.002 to 0.005 µs from 1,000 to 1,000,000 items. The line was 0.1 µs |
 | Cost follows writes | **Fails as worded.** See below |
 | Strings | Setting one item's text costs about 1.5 times a number edit at each size. An edit elsewhere costs the same with and without text present |
-| Correctness | Equal to plain Zig and to both compare-after builds after every command on three traces of 4,096 batches |
+| Correctness | Equal to plain Zig and to both compare-after builds after every command on three traces of 4,096 batches. **Corrected:** this fails. Reviewers found stale views the traces never exercise. See correction 1 |
 | Precision | The same view updates. 109 extra view runs on 013's trace and 31 on 015's, all from values written and written back. On 013's trace the count equals 013's own, 5,572 |
 | Author cost | 42 of 83 handler lines differ for 013's handlers, and 71 of 104 for the list and text commands. No helper had to be written twice |
 
@@ -528,6 +579,9 @@ these to be named and counted. There are four.
 4. Do not move the store in memory once it holds items.
 
 A handle to a removed item is checked: the write is refused and counted.
+**Corrected:** a read through such a handle is only counted and returns the
+slot's next occupant. The four rules above are at least ten. See corrections
+3 and 4.
 
 **Where each part comes from.**
 
@@ -544,7 +598,8 @@ A handle to a removed item is checked: the write is refused and counted.
 | The store copies text it is given and frees what it replaces | Ours |
 
 By Tyler's bar, the four "ours" rows each still owe a search for an existing
-answer and a written account of their costs.
+answer and a written account of their costs. **Corrected:** the review found
+a precedent for each. See correction 6.
 
 ## 5. Decisions and positions
 
@@ -612,7 +667,8 @@ He asked whether the project is near the point where it could settle the
 rules and the API, accept this level of performance, and push further only
 after building and using the product. The answer: close, for the reactive
 core. What remains there is tuning. The pushback was that nothing is drawn
-and that the API has not been used on a real application.
+and that the API has not been used on a real application. **Corrected:**
+that answer was wrong. See correction 2.
 
 The gotchas named on the call:
 
@@ -751,8 +807,8 @@ Claude fetched three public pages on 2026-12-19.
 | The renderer is a small object with operations to create and update nodes | **Confirmed** for `createFragment`, `createElement`, `createText`, `createComment`, `getNodeType`, `getText`, `setText`, the four attribute operations and `getFirstChild` and `getLastChild`. The page also says event attributes such as `onclick` are passed to the renderer's `addEventListener`. Operations for insert, remove, parent and sibling were reported from a machine summary of the page and not read directly |
 | zig-objc lets Zig call Objective-C, and its author uses it in shipping code | **Confirmed** (read). [The README](https://github.com/mitchellh/zig-objc) says so in those words. It also says the library "does not currently have 100% coverage over the Objective-C runtime" |
 | Taffy implements flexbox, grid and block layout | **Confirmed** (read) from [its README](https://github.com/DioxusLabs/taffy) |
-| Taffy skips clean subtrees through `mark_dirty`, had a bug that laid out clean subtrees again, and version 0.14 fixes it | **Not confirmed.** The README says nothing about caching, dirty marking or versions |
-| Ghostty's macOS app is Swift over a C API to a Zig core, and its Linux app is Zig over GTK | **Unchecked.** It matches Claude's recollection |
+| Taffy skips clean subtrees through `mark_dirty`, had a bug that laid out clean subtrees again, and version 0.14 fixes it | **Not confirmed.** The README says nothing about caching, dirty marking or versions. **Corrected:** the cached source is version 0.17.0 and has `mark_dirty`. The bug and the 0.14 fix remain unconfirmed |
+| Ghostty's macOS app is Swift over a C API to a Zig core, and its Linux app is Zig over GTK | **Unchecked.** It matches Claude's recollection. **Corrected:** confirmed from the cached source. See correction 7 |
 
 One thing in the Svelte interface deserves the debate's attention. It is
 shaped like a document tree: text nodes, comment nodes used as anchors, and
@@ -780,7 +836,8 @@ what would test it.
 3. **The handle API has been used only by its author.** Half the handler
    lines change. Field names are strings. Root values need a verbose call.
    *Test:* have someone else port a small real program.
-4. **Four rules are unenforced**, and one of them can crash. Is that
+4. **Four rules are unenforced** (**corrected:** at least ten), and one of
+   them can crash. Is that
    acceptable, and can debug builds catch any of them? Rule 3 would not
    exist if text were returned by copy or by a guarded borrow. *Test:* try
    each alternative and measure it.

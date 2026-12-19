@@ -1,11 +1,19 @@
 # Q016 · Can a helper edit live state through a handle and compile once?
 
-**Demonstrated, with one pre-set line failing as it was worded.** A helper
-that edits state takes a `Handle(T)` and calls `set` on it. The handle
-carries where it points as data, so every helper compiles to one body. An
-event that changes nothing costs 0.003 µs at any size. Text in state is
-cheap. Editing a random item slows down as the list outgrows the processor's
-cache, which fails the charter's "within two times" line.
+**Partly demonstrated. The trial fails its own charter.** A helper that
+edits state takes a `Handle(T)` and calls `set` on it. The handle carries
+where it points as data, so every helper compiles to one body. An event that
+changes nothing costs 0.003 µs at any size. Those two results stand.
+
+Two things fail. A [review by other models](../../reviews/016-critics/README.md) found ways to leave a view
+showing old data and ways to read freed memory, and the charter fails the
+trial for any stale view. Editing a random item also slows down as the list
+outgrows the processor's cache, which fails the charter's "within two times"
+line.
+
+This page first said "demonstrated" and "correctness: pass". It was
+corrected on 2026-12-19 after that review. The code is unchanged: none of
+the defects is fixed yet.
 
 The charter, written before any code, is [TRIAL.md](TRIAL.md). The
 [session record](../../sessions/2026-12-19-from-013-to-handles.md) tells how
@@ -43,10 +51,12 @@ draft, through one branch inside the handle.
 - **Reading a whole struct** subscribes to every leaf under it. **Writing a
   whole struct** wakes only the leaves whose values differ.
 - **List items live in pooled slots** found by the author's key. A handle to
-  a removed item fails its generation check. The write is refused and
-  counted.
+  a removed item fails its generation check. A write is refused and
+  counted. A read is only counted: it still returns whatever item now sits
+  in that slot. That is a defect.
 - **A key that a view still waits for** keeps its slot until that view stops
-  waiting, so an item that returns is found again.
+  waiting, so an item that returns is found again. If the last such view is
+  unmounted the slot is never released. That is a defect too.
 - **The store owns text.** Setting a string copies the bytes and frees the
   old ones. Moving or swapping items copies no text.
 - **The store announces which single change was made** to the list, so the
@@ -62,7 +72,7 @@ draft, through one branch inside the handle.
 | Idle cost | **Pass.** 0.002 to 0.005 µs from 1,000 to 1,000,000 items. The line was 0.1 µs |
 | Cost follows writes | **Fails as worded.** See below |
 | Strings | **Fails as worded, for the same reason.** Setting a title costs about 1.5 times a number edit at each size. An edit elsewhere costs the same with and without titles |
-| Correctness | **Pass.** Equal to plain Zig and to both compare-after builds after every command, on three traces of 4,096 batches |
+| Correctness | **Fails.** The three traces of 4,096 batches agree with plain Zig and with both compare-after builds after every command. The [review](../../reviews/016-critics/README.md#what-the-critics-broke-and-what-i-reran) then found four ways to leave a view showing old data, none of which the traces exercise. The charter fails the trial for any stale view |
 | Precision | **Pass as reworded before the first run.** The same view updates. 109 extra view runs on 013's trace and 31 on 015's, all from values written and written back. On 013's trace the count equals 013's own, 5,572 |
 | List changes | Reported below |
 | Author cost | 42 of 83 lines differ for 013's handlers, and 71 of 104 for the list and text commands. No helper had to be written twice |
@@ -112,9 +122,25 @@ That was not tried.
 - **Inserting at the front** shifts an array, as plain Zig does, at about
   2.5 times the plain cost.
 
+The review added these, each rerun on a clean copy:
+
+- **Two list changes in one event** take the same full walk as a reverse.
+  At 100,000 items one append costs 0.5 µs and two appends cost 133 µs.
+- **Removing an item by its key** searches the list: 22 to 26 µs at 100,000
+  items.
+- **Every event re-checks every key some view is waiting for.**
+- **Writes multiply by readers.** 128 writes to one value with 64 readers
+  visit 8,192 links to run 64 views.
+- **Any list change wakes every reader of the length or of any position**,
+  including a swap elsewhere in the list.
+- **Memory.** 100,000 items of 24 bytes with three views each take 76.5 MB,
+  which is 32 times the data. After shrinking to 10 items, 54.9 MB is still
+  held.
+
 ## Rules the author must follow that nothing enforces
 
-The charter requires these to be named and counted. There are four.
+The charter requires these to be named and counted. This page first counted
+four. The review found six more, so there are at least ten.
 
 1. **Do not write through a raw address taken out of a handle.** Zig has no
    private fields. The write lands unseen. [A test records the miss](tests_mixed.zig).
@@ -124,21 +150,46 @@ The charter requires these to be named and counted. There are four.
    same string.** The old copy is freed. This one can crash.
 4. **Do not move the store in memory once it holds items.**
 
+Rule 3 is wider than it reads. It also covers a whole item read with `get`
+and kept across a rename, and a single `set` that swaps an item's two text
+fields. Both read freed memory.
+
+Found by the review:
+
+5. **Do not write from inside a running view.** A debug build stops on
+   `set`. An optimized build leaves the screen wrong for good. `swap` and
+   `borrow` have no check at all. GTK calls the app back while a value is
+   being set, so a two-way binding would break this rule by itself.
+6. **Do not read through a handle once its item may have been removed.**
+   The read returns the next item to take that slot.
+7. **Do not ask `has` inside a view.** The view is not told when the answer
+   changes.
+8. **Do not change an item's `id` through a handle.** The key and the value
+   then disagree.
+9. **Do not swap text between a live item and a draft, or between two
+   stores.** A store ends up holding bytes it does not own.
+10. **Do not remove an item from inside code that `borrow` lent a pointer to
+    it.** The write lands on the next item to take the slot.
+
 ## Borrowed and ours
 
 | Part | Source |
 | --- | --- |
 | A handle that carries its position as data, and list operations as store methods | Dioxus stores |
 | Lists of readers hanging off each value | Preact, Vue, Svelte |
-| Who re-runs when a list changes | Floem's store, rules 5 to 7 |
-| Refusing a handle to a removed item by generation | mach, zpool, [proof 004](../004-list-identity/README.md) |
+| Who re-runs when a list changes | Floem's store, rules 5 and 6, without its re-keying when a key field is written. Rule 7 is not followed: Floem wakes only the positions whose value changed, and this store wakes every position reader |
+| Refusing a write through a handle to a removed item by generation | mach, zpool, [proof 004](../004-list-identity/README.md) |
 | Matching rows by key after a reorder | Svelte's keyed each block |
-| The position as one number instead of an array of steps | Ours. It is [011](../011-observed-writes/README.md)'s field numbering used while running |
-| Telling the row block which single change happened | Ours. Dioxus announces a different extent per list method, which is the nearest relative in the cache |
-| Keeping a removed key's slot while a view still waits for it | Ours |
-| The store copies text it is given and frees what it replaces | Ours |
+| The position as one number instead of an array of steps | First marked ours. It is [011](../011-observed-writes/README.md)'s field numbering used while running. A reviewer cites LLVM's `ComputeLinearIndex` for the numbering. Not opened here |
+| Telling the row block which single change happened | First marked ours. A reviewer cites the `VecDiff` type in Rust's futures-signals. Not opened here. Native list controls take the same kind of description. Dioxus announces a different extent per list method |
+| Keeping a removed key's slot while a view still waits for it | First marked ours. MobX's observable map does this and also drops the tracker when nobody watches, which this store does not. Read in the cache |
+| The store copies text it is given and frees what it replaces | First marked ours. A reviewer cites GLib's `g_set_str`. Not opened here |
 
-The four "ours" rows have not yet had a search for an existing answer.
+The review found a precedent for each of the four rows first marked "ours".
+One was read in the cache and three are cited and not yet opened. The search
+that should have come before building also skipped lazily-zig, a Zig library
+in the cache with a keyed map that has separate readers for value,
+membership and order.
 
 ## How it was checked
 
@@ -152,6 +203,13 @@ The four "ours" rows have not yet had a search for an existing answer.
 - **The stress cases** give the right views for all 256 inputs.
 - **Running out of memory** while setting text leaves the old text in place.
 
+None of this caught what the review found. The tests and the planted faults
+followed the paths the author had in mind. The checks are also weaker than
+they look. Every view shows a 16-bit number. A title is shown as a hash with
+65,535 possible values, so two different titles can look equal. The count
+view squeezes the list length into 16 bits. The timing run compares rows
+only after the timed rounds and never checks the three whole-screen views.
+
 ## Limits
 
 - **Views are hand-written.** There is no compiler step for reads, and
@@ -159,7 +217,15 @@ The four "ours" rows have not yet had a search for an existing answer.
 - **One list per store.** No lists inside items. Text only inside list items.
 - **Code that needs the whole list as a plain slice cannot have one.** Items
   do not sit side by side in memory.
-- **No computed values**, and no views that mount and retire by scrolling.
+- **No computed values**, no views that mount other views, and no views
+  that mount and retire by scrolling. Views run in the order they were
+  queued, which is safe only while no view depends on another.
+- **Simple values only.** Decimal numbers, tagged unions, fixed arrays and
+  optional text do not compile.
+- **One thread.**
+- **Running out of memory** while a row mounts loses that row from the
+  screen and leaks a view. Inside `borrow` it leaves a later number edit
+  unannounced.
 - **A whole-item write that runs out of memory part way** can leave the
   earlier fields written. `put` in [store.zig](store.zig) writes field by
   field. Only a single text write is tested for this.
@@ -177,3 +243,5 @@ python3 growth.py
 python3 author_cost.py
 zig build time
 ```
+
+The reviewers' tests are in [the review's tests folder](../../reviews/016-critics/tests).
