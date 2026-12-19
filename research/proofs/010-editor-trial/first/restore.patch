@@ -1,0 +1,163 @@
+--- engine.zig
++++ engine.zig
+@@ -30,13 +30,9 @@
+ }
+ 
+ pub fn Engine(comptime D: type, comptime V: type, comptime mode: Mode) type {
+-    return WithReads(D, V, mode, shape.Observer(D.Issue, D.Context));
+-}
+-
+-pub fn WithReads(comptime D: type, comptime V: type, comptime mode: Mode, comptime Reads: type) type {
+     const Issue = D.Issue;
+     const Context = D.Context;
+-
++    const Reads = shape.Observer(Issue, Context);
+     const columns = comptime names(V);
+     const N = columns.len;
+     const selective = mode != .plain;
+@@ -142,13 +138,6 @@
+                 for (u.ops) |op| op.cancel(a);
+                 if (selective) if (u.snapshot) |s| s.deinit();
+                 if (u.fresh) a.destroy(u.target);
+-            }
+-
+-            fn changed(u: Update) bool {
+-                if (u.fresh) return true;
+-                if (selective and (u.snapshot != null or !std.mem.eql(Mask, &u.reads, &u.target.reads))) return true;
+-                for (u.ops) |op| if (op != .keep) return true;
+-                return false;
+             }
+ 
+             fn publish(u: Update, host: *Self, stats: *Stats) void {
+@@ -201,24 +190,6 @@
+             return u;
+         }
+ 
+-        // Optional writer analysis. The caller promises this is the only
+-        // issue that may differ, and that context and structure are stable.
+-        // The application still pays for its own lookup by id.
+-        pub fn updateOne(self: *Self, item: *const Issue, ctx: *const Context) !bool {
+-            if (self.pending) return false;
+-            const on_screen = self.table.contains(item.id);
+-            if (D.visible(item, ctx) != on_screen) return false;
+-            self.pending = true;
+-            var stats = Stats{ .visited = 1 };
+-            if (on_screen) {
+-                const update = try self.prepare(item, ctx, 0, &stats);
+-                update.publish(self, &stats);
+-            }
+-            self.stats = stats;
+-            self.pending = false;
+-            return true;
+-        }
+-
+         // A failed allocation leaves the previous host intact. Retry with
+         // sync() over the already changed model, never replay the command.
+         pub fn sync(self: *Self, items: []const Issue, ctx: *const Context) !void {
+@@ -235,45 +206,27 @@
+             var todo: std.ArrayList(Update) = .empty;
+             defer todo.deinit(self.a);
+             errdefer for (todo.items) |u| u.cancel(self.a);
+-            var visible: usize = 0;
+             for (items) |*item| {
+                 stats.visited += 1;
+                 if (!D.visible(item, ctx)) continue;
+-                // A stable order does not require rebuilding either index.
+-                if (!stats.reordered and (visible >= self.count() or self.idAt(visible) != item.id)) {
+-                    stats.reordered = true;
+-                    try order.appendSlice(self.a, self.order.items[0..visible]);
+-                    for (order.items) |key| try next.put(self.a, key, self.table.get(key).?);
+-                }
++                const e = try next.getOrPut(self.a, item.id);
++                if (e.found_existing) return error.DuplicateKey;
++                try order.append(self.a, item.id);
++                try todo.ensureUnusedCapacity(self.a, 1);
+                 const u = try self.prepare(item, ctx, diff, &stats);
+-                errdefer u.cancel(self.a);
+-                if (stats.reordered) {
+-                    const e = try next.getOrPut(self.a, item.id);
+-                    if (e.found_existing) return error.DuplicateKey;
+-                    e.value_ptr.* = u.target;
+-                    try order.append(self.a, item.id);
+-                }
+-                if (u.changed()) try todo.append(self.a, u);
+-                visible += 1;
++                e.value_ptr.* = u.target;
++                todo.appendAssumeCapacity(u);
+             }
+             // From here on there are no fallible operations.
+-            if (stats.reordered) {
+-                for (self.order.items) |id| {
+-                    if (!next.contains(id)) stats.removed += self.table.get(id).?.destroy(self.a);
+-                }
+-                self.order.deinit(self.a);
+-                self.order = order;
+-                self.table.deinit(self.a);
+-                self.table = next;
+-            } else if (visible < self.count()) {
+-                stats.reordered = true;
+-                for (self.order.items[visible..]) |id| {
+-                    stats.removed += self.table.get(id).?.destroy(self.a);
+-                    _ = self.table.remove(id);
+-                }
+-                self.order.shrinkRetainingCapacity(visible);
++            stats.reordered = !std.mem.eql(u64, self.order.items, order.items);
++            for (self.order.items) |id| {
++                if (!next.contains(id)) stats.removed += self.table.get(id).?.destroy(self.a);
+             }
+             for (todo.items) |u| u.publish(self, &stats);
++            self.order.deinit(self.a);
++            self.order = order;
++            self.table.deinit(self.a);
++            self.table = next;
+             if (next_ctx) |c| {
+                 if (self.context) |old| old.deinit();
+                 self.context = c;
+--- shape.zig
++++ shape.zig
+@@ -86,11 +86,11 @@
+ 
+ fn checkSlice(comptime T: type) void {
+     const ptr = @typeInfo(T).pointer;
+-    if (ptr.size != .slice or ptr.sentinel() != null)
+-        @compileError("only non-sentinel slices are snapshotted");
++    if (ptr.size != .slice or ptr.child != u8 or ptr.sentinel() != null)
++        @compileError("only non-sentinel byte slices are snapshotted");
+ }
+ 
+-pub fn same(comptime T: type, a: T, b: T, stats: *Stats) bool {
++fn same(comptime T: type, a: T, b: T, stats: *Stats) bool {
+     switch (@typeInfo(T)) {
+         .void => return true,
+         .int, .bool, .@"enum" => return a == b,
+@@ -101,13 +101,8 @@
+         .pointer => {
+             comptime checkSlice(T);
+             if (a.len != b.len) return false;
+-            const F = @typeInfo(T).pointer.child;
+-            if (F == u8) {
+-                stats.compared_bytes += a.len;
+-                return std.mem.eql(u8, a, b);
+-            }
+-            for (a, b) |x, y| if (!same(F, x, y, stats)) return false;
+-            return true;
++            stats.compared_bytes += a.len;
++            return std.mem.eql(u8, a, b);
+         },
+         .optional => |o| {
+             const left = a orelse return b == null;
+@@ -139,12 +134,8 @@
+         .void, .int, .float, .bool, .@"enum" => return value,
+         .pointer => {
+             comptime checkSlice(T);
+-            const F = @typeInfo(T).pointer.child;
+-            stats.copied_bytes += value.len * @sizeOf(F);
+-            if (F == u8) return try a.dupe(u8, value);
+-            const owned = try a.alloc(F, value.len);
+-            for (value, owned) |orig, *dest| dest.* = try clone(F, a, orig, stats);
+-            return owned;
++            stats.copied_bytes += value.len;
++            return try a.dupe(u8, value);
+         },
+         .optional => |o| return if (value) |v| try clone(o.child, a, v, stats) else null,
+         .array => |arr| {

@@ -1,0 +1,26 @@
+// Both the form and the record being edited have a status flag.
+const Flags = struct { done: bool = false };
+const Model = struct {
+    flags: Flags = .{},
+    value: struct { flags: Flags = .{} } = .{},
+};
+
+pub const State = @state(Model);
+
+pub fn toggle(model: *State) void {
+    model.value.flags.done = !model.value.flags.done;
+}
+
+pub fn badge(model: *State) []const u8 {
+    return if (model.value.flags.done) "done" else "open";
+}
+
+pub const Badge = struct {
+    pub fn text(model: *State) []const u8 {
+        return if (model.value.flags.done) "done" else "open";
+    }
+};
+
+pub fn finishForm(model: *State) void {
+    model.flags.done = true;
+}

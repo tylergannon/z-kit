@@ -39,6 +39,7 @@ Z-Kit uses a **two-phase hybrid HMR** architecture so native development feels l
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Unified ecosystem diagram, Shared Zig Core, Z-Kit Web, Zvelte `.zvelte -> .zig` compiler & non-GC signals, and the batched 2-tier `zvelte_sdk.h` C-ABI. |
 | [`docs/COMPILER_AND_HMR.md`](docs/COMPILER_AND_HMR.md) | 2-Phase "Vite for Native Apps" HMR flow, Darwin `dyld`/AMFI rules, companion `--hmr-host` Delta Patch contract, `$ZKIT_HMR_SOCK` IPC, and why Rosetta 2 / premature `MachO2` were rejected. |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | Phase 0–3 execution plan and contract-first multi-model engineering delegation matrix. |
+| [Native UI research ledger](research/README.md) | Preliminary proposals, runnable Zig experiments, counterexamples and independent reviews. |
 
 ---
 
