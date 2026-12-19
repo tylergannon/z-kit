@@ -1,0 +1,9 @@
+// Expressions for two text bindings and two event handlers.
+const first = if (model.tasks[model.sel_pos].done) "done" else "open";
+const focused = if (model.tasks[model.sel_id].done) "done" else "open";
+const finishFirst = @edit(model.tasks[model.sel_pos], domain.finish);
+const finishFocused = @edit(model.tasks[model.sel_id], domain.finish);
+const rejectFirst = @edit(model.tasks[model.sel_pos], domain.reject);
+// These names also occur in the compiler's templates.
+const flag = if (model.tasks[model.sel_pos].done) "yes" else "no";
+const key = @edit(model.tasks[model.sel_id], domain.finish);

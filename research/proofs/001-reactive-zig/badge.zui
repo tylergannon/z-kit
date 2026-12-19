@@ -1,0 +1,23 @@
+//! Proof input. Only @state extends Zig syntax here.
+const Task = struct {
+    flags: struct { done: bool = false } = .{},
+};
+
+const Model = struct {
+    tasks: [2]Task = @splat(.{}),
+    selected: usize = 0,
+};
+
+pub const State = @state(Model);
+
+pub fn select(model: *State, index: usize) void {
+    model.selected = index;
+}
+
+pub fn toggle(model: *State, index: usize) void {
+    model.tasks[index].flags.done = !model.tasks[index].flags.done;
+}
+
+pub fn badge(model: *State) []const u8 {
+    return if (model.tasks[model.selected].flags.done) "done" else "open";
+}

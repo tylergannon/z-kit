@@ -1,0 +1,12 @@
+// Two repeating row cells. The list owner supplies the row index.
+const check = if (model.tasks[row].done) "1" else "0";
+const score = model.tasks[row].points;
+
+// Same expression, different selection semantics.
+const cursor = if (model.tasks[model.sel_pos].done) "Done" else "Open";
+const pin = if (model.tasks[model.sel_id].done) "Done" else "Open";
+
+// The checked domain source is compiled to replacement functions.
+const toggleCursor = @edit(model.tasks[model.sel_pos], domain.toggle);
+const togglePin = @edit(model.tasks[model.sel_id], domain.toggle);
+const increment = @edit(model.tasks[model.sel_pos], domain.increment);
