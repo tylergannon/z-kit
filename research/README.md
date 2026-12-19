@@ -9,7 +9,13 @@ Each proof has its own build. Keep experiments under `research/proofs/` and
 the product build independent of them. Read the [preliminary proposals](../docs/architecture/preliminary/README.md)
 for the motivation.
 
-**Start with [the current prototype and three independent reviews](reviews/013-independent/README.md).**
+**Start with [the session record of 2026-12-19](sessions/2026-12-19-from-013-to-handles.md).**
+It explains why the 013 approach below was set aside, what replaced it, and
+which assumptions are still untested. The replacement is
+[handles](proofs/016-handles/README.md): a helper edits state through a
+small handle, compiles once, and pays only for what it writes.
+
+**Then read [the 013 prototype and three independent reviews](reviews/013-independent/README.md).**
 Follow one assignment from Zig source to a UI update. Then compare the
 [mixed-call experiment](proofs/013-mixed-calls/README.md) with the
 [stress test](reviews/013-independent/growth.py) that exposes how many
@@ -29,7 +35,13 @@ that can change our conclusions.
 
 ## What to try next
 
-- **Edits.** Test a boundary where public handlers accept independent values
+- **Views.** Every view in [016](proofs/016-handles/README.md) is written by
+  hand and returns a number. Drive a renderer that only records its
+  operations from the handle store, and repeat the traces. The
+  [session record](sessions/2026-12-19-from-013-to-handles.md#7-assumptions-to-attack)
+  lists what else to attack first.
+- **Edits.** This note predates 014 to 016 and is kept for its
+  counterexample. Test a boundary where public handlers accept independent values
   and private helpers keep ordinary pointer syntax. [Q013](proofs/013-mixed-calls/README.md)
   shows why the distinction matters. A host can pass live storage as a draft
   and leave a badge stale. The earlier [compiler test](proofs/006-compiled-list/README.md)
@@ -69,6 +81,11 @@ that can change our conclusions.
 | Q012b | Will a persistent inspector following a keyed row learn when it disappears? | **Counterexample** for a row-only memo on a Leptos parent patch. [Rust comparison](proofs/012-leptos/trace.rs#L155) and [separate membership in Zig](proofs/012-leptos/tests.zig#L8) |
 | Q013 | Can one helper edit a live row and a plain draft in the same handler without runtime dispatch? | **Demonstrated** with concrete and generic Zig. [Compiled call targets](proofs/013-mixed-calls/README.md#what-was-compiled) and [host alias counterexample](proofs/013-mixed-calls/README.md#where-the-contract-breaks) |
 | Q013a | Does one branch per function bound the number of compiled helpers across a call chain? | **Counterexample.** Eight independent choices produced 256 debug definitions for two field paths and one for two rows of the same path. [Review and measurements](reviews/013-independent/README.md#my-independent-stress-test) |
+| Q014 | Does comparing state with a kept copy after each event deliver what 013's rewrite delivers? | **Demonstrated** as a control. The same view updates on 013's trace, one compiled body, and nine constructs 013 refuses. Cost grows with the state: 10 to 48 µs per event at 10,000 rows. [Control and timings](proofs/014-snapshot-control/README.md) |
+| Q015 | Can that control follow items by key through add, remove and reorder? | **Demonstrated** against plain Zig on 4,096 batches. Every event still pays for the whole list. [Keyed list](proofs/015-keyed-list/README.md) |
+| Q015b | Does Zig's standard hash table stay fast as subscriptions come and go? | **Counterexample.** Marks left by removed entries made a front insert ten times slower until the tables were rebuilt. [Measurement](proofs/015-keyed-list/README.md#a-finding-about-zigs-hash-table) |
+| Q016 | Can a helper edit live state through a handle that carries its position as data, compile once, and pay only for what it writes? | **Demonstrated** for one keyed list with text. One body per helper, 0.003 µs for an idle event, 25 tests and 20 planted faults. A random edit slows from 0.04 µs to 0.7 µs between 1,000 and 100,000 items, which fails one pre-set line as worded. [Charter, results and four unenforced rules](proofs/016-handles/README.md) |
+| Q013b | Can two paths of the same field type share one type? | **Demonstrated** by Q016. A handle call costs 3.8 ns against 1.8 ns for a plain pointer. [Handles](proofs/016-handles/README.md#results-against-the-charter) |
 
 ## Open questions
 
@@ -78,7 +95,10 @@ that can change our conclusions.
 | Q006c | Can a generator recognize safe scalar extractions? | Check the [visibility trace](proofs/005-declaration-reuse/conditional.zig) on generated code and measure analysis of the resulting callers and callees. |
 | Q008b | Would keyed rows justify their lifetime cost? | Repeat [Relay's](proofs/008-relay/README.md) first-row deletion with row-local state and compare mounts, evaluations, memory and paint work. The positional version re-evaluates 17 of 18 text cells. |
 | Q011b | Can direct writes cover the editor's owned title and identity changes? | Keep [the editor oracle](proofs/010-editor-trial/oracle.zig) unchanged. Require an in-place rename, reorder, deletion and undo to update only the right consumers. Check that old callbacks fail and external mutable access is diagnosed. |
-| Q013b | Can two paths of the same field type share one proxy type? | Repeat [the mixed calls](proofs/013-mixed-calls/mixed.ui.zig) with a runtime field identifier. Count compiled helpers, check distinct notifications and measure the added access cost. |
+| Q016b | What must an author write for a view to read through handles? | Write the read side of one real component by hand against [the store](proofs/016-handles/store.zig). Count what the author must know, then decide whether a compiler step is needed. |
+| Q016c | Can the random-edit slowdown be reduced by keeping an item's views and links together in memory? | Count cache misses per edit in [016's bench](proofs/016-handles/bench.zig), change one layout, and compare at 100,000 and 1,000,000 items. |
+| Q017 | Can the handle store drive a small renderer interface that creates, inserts, removes and updates nodes? | Build a renderer that only records its operations. Drive a counter and a keyed list by hand and compare the logs. [Traced on a call, not decided](sessions/2026-12-19-from-013-to-handles.md#6-the-voice-call--where-the-work-goes-next) |
+| Q018 | Can Zig create and update real platform widgets with no Swift layer? | A window with a button and a two-way text field through the Objective-C runtime, and the same in one Linux toolkit. Record the lines and the surprises. [Open assumptions 12 to 18](sessions/2026-12-19-from-013-to-handles.md#7-assumptions-to-attack) |
 
 ## Reproduce the research pass
 
