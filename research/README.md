@@ -15,6 +15,11 @@ which assumptions are still untested. The replacement is
 [handles](proofs/016-handles/README.md): a helper edits state through a
 small handle, compiles once, and pays only for what it writes.
 
+**Then read [the critics' review of 016](reviews/016-critics/README.md).**
+Five reports from other models all say to change direction. They found
+views left showing old data and reads of freed memory in the handle store,
+and they agree the untested risk is in real platform widgets.
+
 **Then read [the 013 prototype and three independent reviews](reviews/013-independent/README.md).**
 Follow one assignment from Zig source to a UI update. Then compare the
 [mixed-call experiment](proofs/013-mixed-calls/README.md) with the
@@ -84,7 +89,7 @@ that can change our conclusions.
 | Q014 | Does comparing state with a kept copy after each event deliver what 013's rewrite delivers? | **Demonstrated** as a control. The same view updates on 013's trace, one compiled body, and nine constructs 013 refuses. Cost grows with the state: 10 to 48 µs per event at 10,000 rows. [Control and timings](proofs/014-snapshot-control/README.md) |
 | Q015 | Can that control follow items by key through add, remove and reorder? | **Demonstrated** against plain Zig on 4,096 batches. Every event still pays for the whole list. [Keyed list](proofs/015-keyed-list/README.md) |
 | Q015b | Does Zig's standard hash table stay fast as subscriptions come and go? | **Counterexample.** Marks left by removed entries made a front insert ten times slower until the tables were rebuilt. [Measurement](proofs/015-keyed-list/README.md#a-finding-about-zigs-hash-table) |
-| Q016 | Can a helper edit live state through a handle that carries its position as data, compile once, and pay only for what it writes? | **Demonstrated** for one keyed list with text. One body per helper, 0.003 µs for an idle event, 25 tests and 20 planted faults. A random edit slows from 0.04 µs to 0.7 µs between 1,000 and 100,000 items, which fails one pre-set line as worded. [Charter, results and four unenforced rules](proofs/016-handles/README.md) |
+| Q016 | Can a helper edit live state through a handle that carries its position as data, compile once, and pay only for what it writes? | **Partly demonstrated. Fails its charter.** One body per helper and 0.003 µs for an idle event stand, for one keyed list with text. A [review](reviews/016-critics/README.md) found views left showing old data and reads of freed memory, which 25 tests and 20 planted faults had missed. A random edit slows from 0.04 µs to 0.7 µs between 1,000 and 100,000 items, which fails a second pre-set line. [Charter, results and ten unenforced rules](proofs/016-handles/README.md) |
 | Q013b | Can two paths of the same field type share one type? | **Demonstrated** by Q016. A handle call costs 3.8 ns against 1.8 ns for a plain pointer. [Handles](proofs/016-handles/README.md#results-against-the-charter) |
 
 ## Open questions
@@ -98,7 +103,7 @@ that can change our conclusions.
 | Q016b | What must an author write for a view to read through handles? | Write the read side of one real component by hand against [the store](proofs/016-handles/store.zig). Count what the author must know, then decide whether a compiler step is needed. |
 | Q016c | Can the random-edit slowdown be reduced by keeping an item's views and links together in memory? | Count cache misses per edit in [016's bench](proofs/016-handles/bench.zig), change one layout, and compare at 100,000 and 1,000,000 items. |
 | Q017 | Can the handle store drive a small renderer interface that creates, inserts, removes and updates nodes? | Build a renderer that only records its operations. Drive a counter and a keyed list by hand and compare the logs. [Traced on a call, not decided](sessions/2026-12-19-from-013-to-handles.md#6-the-voice-call--where-the-work-goes-next) |
-| Q018 | Can Zig create and update real platform widgets with no Swift layer? | A window with a button and a two-way text field through the Objective-C runtime, and the same in one Linux toolkit. Record the lines and the surprises. [Open assumptions 12 to 18](sessions/2026-12-19-from-013-to-handles.md#7-assumptions-to-attack) |
+| Q018 | Can Zig create and update real platform widgets with no Swift layer? | A window with a button, a two-way text field and a 10,000-row list that creates only its visible rows, through the Objective-C runtime, and the same in one Linux toolkit. All five reviewers of 016 ask for this before any more work on the store. Record the lines and the surprises. [Open assumptions 12 to 18](sessions/2026-12-19-from-013-to-handles.md#7-assumptions-to-attack) |
 
 ## Reproduce the research pass
 
