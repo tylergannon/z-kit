@@ -1,0 +1,58 @@
+--- a/main.zig
++++ b/main.zig
+@@ -4,6 +4,20 @@
+ const model = @import("state.zig");
+ const handlers = @import("handlers.zig");
+
++var mode: []const u8 = "";
++fn is(name: []const u8) bool {return std.mem.eql(u8, mode, name);}
++fn show(_: c.gpointer) callconv(.c) c.gboolean {
++    report("hidden");
++    c.gtk_window_present(window);
++    _ = c.gtk_widget_grab_focus(@ptrCast(@alignCast(draft)));
++    c.gtk_editable_set_position(draft, initial.cursor);
++    return 0;
++}
++fn reveal(_: c.gpointer) callconv(.c) c.gboolean {
++    c.gtk_widget_set_opacity(@ptrCast(window), 1);
++    report("revealed");
++    return 0;
++}
+ var initial: model.State = undefined;
+ var window: *c.GtkWindow = undefined;
+ var draft: *c.GtkEditable = undefined;
+@@ -160,12 +174,23 @@
+             break;
+         }
+     }
+-    c.gtk_window_present(window);
++    if (is("hidden") or is("allocate")) {
++        c.gtk_widget_realize(w);
++        if (is("allocate")) c.gtk_widget_allocate(w, 1000, 700, -1, null);
++        c.gtk_adjustment_set_value(adjustment, @floatFromInt(initial.scroll));
++        _ = c.g_timeout_add(400, &show, null);
++    } else {
++        if (is("transparent")) {
++            c.gtk_widget_set_opacity(w, 0);
++            c.gtk_window_set_default_size(window, 1000, 700);
++        }
++        c.gtk_window_present(window);
++    }
+     _ = c.gtk_widget_grab_focus(@ptrCast(@alignCast(draft)));
+     c.gtk_editable_set_position(draft, initial.cursor);
+     connect(c.gtk_widget_get_frame_clock(w), "after-paint", &afterPaint);
+     _ = c.g_unix_signal_add(c.SIGUSR1, &snapshot, null);
+-    _ = c.g_unix_signal_add(c.SIGUSR2, &sample, null);
++    _ = c.g_unix_signal_add(c.SIGUSR2, &reveal, null);
+ }
+
+ pub fn main(init: std.process.Init) !void {
+@@ -174,7 +199,7 @@
+         write("{d}", .{handlers.revision()});
+         return;
+     }
+-    initial = try model.State.read(args[1..]);
++    mode = args[6]; initial = try model.State.read(args[1..6]);
+     const app = c.gtk_application_new("dev.zkit.Restart", c.G_APPLICATION_NON_UNIQUE);
+     defer c.g_object_unref(app);
+     connect(app, "activate", &activate);

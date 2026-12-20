@@ -1,0 +1,10 @@
+# How a derived value switches subscriptions when inputs change and the result stays equal
+
+A reaction records an ordered list of dependencies and the versions it observed. The notification graph can temporarily include more edges than this list. Start with `documentation/internals/reactivity-overview.md:L21-L29`.
+
+1. **Observe.** A derived starts dirty and unevaluated. During a tracked run, `get` deduplicates reads and reuses the matching prefix from the previous run. Late reads after a restored await can add edges immediately. See `packages/svelte/src/internal/client/reactivity/deriveds.js:L76-L107` and `packages/svelte/src/internal/client/runtime.js:L1444-L1495`.
+2. **Push.** Capture marks direct consumers dirty on change. `Batch.mark` propagates `MAYBE_DIRTY` through deriveds and schedules effects without downgrading an already dirty reaction. See `packages/svelte/src/internal/client/reactivity/batch.js:L1231-L1237` and `packages/svelte/src/internal/client/reactivity/batch.js:L1628-L1655`.
+3. **Pull.** `is_dirty` can require a run immediately or check versions. `is_current` validates in read order, stopping at the first mismatch. A changed branch selector can therefore spare an obsolete branch. `update_derived` can adopt a valid batch record or recompute. See `packages/svelte/src/internal/client/runtime.js:L412-L453`, `packages/svelte/src/internal/client/runtime.js:L259-L301` and `packages/svelte/src/internal/client/reactivity/deriveds.js:L502-L519`.
+4. **Publish.** Equal successful results retain their version. Dependencies can still change. `prune_edges` waits while another batch retains a run. See `packages/svelte/src/internal/client/runtime.js:L917-L945` and `packages/svelte/src/internal/client/runtime.js:L1224-L1236`.
+
+**Zig comparison.** Switch between two equal titles, then edit each independently. Check subscriptions as well as displayed values. Borrow the edge bound test in `packages/svelte/tests/signals/test.ts:L2925-L2957` and measure recomputation and validation separately when reconnecting a diamond graph in `packages/svelte/tests/signals/test.ts:L1606-L1653`.

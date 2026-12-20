@@ -1,0 +1,9 @@
+# Component props, binding and snippet composition
+
+Start here for two decisions at a parent–child boundary. Which assignments flow back to the parent? When is a child’s render argument evaluated?
+
+- **Inputs.** The `prop` helper interprets flags for runes, bindability and lazy defaults. A lazy runes fallback can create a derived value. A bindable prop looks for a setter and rejects an initially undefined bound value with a supplied fallback in runes mode. `packages/svelte/src/internal/client/reactivity/props.js:L269-L282` and `packages/svelte/src/internal/client/reactivity/props.js:L298-L325`.
+- **Writes.** A read-only prop can use a getter. A writable one calls the parent's setter when available, otherwise it can override a derived value locally. Some nested mutations rely on proxy notifications to avoid duplicate updates. `packages/svelte/src/internal/client/reactivity/props.js:L353-L385`.
+- **Composition.** For `{@render}`, the compiler wraps arguments in thunks and can memoize expressions. A static snippet can be called directly. The dynamic runtime keys a branch by the snippet function and passes an anchor and those arguments. `packages/svelte/src/compiler/phases/3-transform/client/visitors/RenderTag.js:L19-L36`, `packages/svelte/src/compiler/phases/3-transform/client/visitors/RenderTag.js:L52-L85` and `packages/svelte/src/internal/client/dom/blocks/snippet.js:L33-L45`.
+
+**Binding fixture.** Four children declare `$bindable`. All increment locally but only the two bound via `bind:count` update their parent. Compare `packages/svelte/tests/runtime-runes/samples/props-bound/Counter.svelte:L1-L5`, `packages/svelte/tests/runtime-runes/samples/props-bound/main.svelte:L10-L15` and `packages/svelte/tests/runtime-runes/samples/props-bound/_config.js:L13-L31`. Keep this separate from native element bindings.

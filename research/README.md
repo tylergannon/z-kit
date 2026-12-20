@@ -9,6 +9,10 @@ Each proof has its own build. Keep experiments under `research/proofs/` and
 the product build independent of them. Read the [preliminary proposals](../docs/architecture/preliminary/README.md)
 for the motivation.
 
+For Svelte implementation context, see the [architecture brief](SVELTE-ARCHITECTURE.md)
+and [source index](svelte-index/routes.md). The proofs below are independent
+research. Their results and reproduction commands are recorded in each proof.
+
 **Start with [the session record of 2026-12-19](sessions/2026-12-19-from-013-to-handles.md).**
 It explains why the 013 approach below was set aside, what replaced it, and
 which assumptions are still untested. The replacement is
@@ -91,6 +95,15 @@ that can change our conclusions.
 | Q015b | Does Zig's standard hash table stay fast as subscriptions come and go? | **Counterexample.** Marks left by removed entries made a front insert ten times slower until the tables were rebuilt. [Measurement](proofs/015-keyed-list/README.md#a-finding-about-zigs-hash-table) |
 | Q016 | Can a helper edit live state through a handle that carries its position as data, compile once, and pay only for what it writes? | **Partly demonstrated. Fails its charter.** One body per helper and 0.003 µs for an idle event stand, for one keyed list with text. A [review](reviews/016-critics/README.md) found views left showing old data and reads of freed memory, which 25 tests and 20 planted faults had missed. A random edit slows from 0.04 µs to 0.7 µs between 1,000 and 100,000 items, which fails a second pre-set line. [Charter, results and ten unenforced rules](proofs/016-handles/README.md) |
 | Q013b | Can two paths of the same field type share one type? | **Demonstrated** by Q016. A handle call costs 3.8 ns against 1.8 ns for a plain pointer. [Handles](proofs/016-handles/README.md#results-against-the-charter) |
+| Q020 | Can the same Svelte-style renderer operations drive a Zig reference tree and GTK? | **Demonstrated for five examples.** [Renderer, native tests and differences from Svelte](proofs/020-renderer/README.md). In-place row moves kept editor focus and text selection. Removing and reinserting the same widget lost focus. |
+| Q021 | Can an author keep ordinary Zig helper bodies for both tracked and untracked tasks? | **Demonstrated for a restricted grammar and one contiguous pool.** [Generated handles and instrumented addresses](proofs/021-reactive-helpers/README.md) passed the same 13 cases, including 4,096 batches, with one compiled copy per helper in the growth probe. The host checks retained callback lifetimes. |
+| Q022 | Can stock Zig restart a GTK process and restore a filtered editing session within 500 ms? | **Demonstrated for one window on headless Sway.** [Restart trial and timings](proofs/022-restart/README.md) measured 127 ms median to the final paint over 100 tiled restarts. Both windows briefly shared the workspace, and the first paint preceded scroll restoration. |
+| Q023 | Can ordinary helpers keep owned text alive across edits? | **Demonstrated within one synchronous event.** [Text, rollback and delayed edits](proofs/023-owned-text/README.md) passed for both compilers. A raw pointer used later edited the replacement task in both versions. The host must capture identity before queuing the event. |
+| Q023b | Can one edit leave the UI wrong or take longer than a frame? | **Counterexample.** [Scenario review](reviews/023-scenarios/README.md) reproduced an older autosave undoing Enter on both paths. A badge using copied tasks and one formula over 016 subscriptions took 27–28 ms per unrelated title edit at 500,000 rows before drawing. |
+| Q023c | Does the 27 ms result survive incremental recalculation? | **No for this badge.** [17 rounds](reviews/023-scenarios/latency/INCREMENTAL.md) reduced a copied-row rename to one predicate and zero subtotal changes on both compilers. Scattered completions took under a microsecond per edit. Expressing the graph automatically remains open. |
+| Q024 | Can one Zig struct restore a useful screen after real source edits? | **Demonstrated for one GTK fixture with full builds.** [Save and restore](proofs/024-save-state/README.md) kept the screen through 50 compatible edits in 368 ms median. Incremental builds failed on field reordering. Reusing IDs on another board required an explicit reset to avoid attaching the draft to the wrong task. |
+| Q025 | Can a compiler derive incremental updates from a plain Zig loop? | **Demonstrated for independent additive rows.** [Two compilers and five withheld programs](proofs/025-compiled-reductions/README.md) selected incremental updates or a safe scan. Both met the hand-written speed target and missed the scattered-edit scaling target. |
+| Q026 | Can compiled behavior change while the same native window and reactive values stay live? | **Demonstrated for two fixed scalars and one binding.** [Ten live swaps](proofs/026-live-host/README.md) kept Q016's store and GTK controls, changed the tracked input and rejected all 15 delayed events from retired generations. |
 
 ## Open questions
 

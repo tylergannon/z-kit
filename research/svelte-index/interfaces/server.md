@@ -1,0 +1,9 @@
+# How does server generation become HTML?
+
+Follow the server transform into the server renderer. This path has a different output contract from a client custom renderer.
+
+- **Generation.** `server_component` emits an empty function for components using a custom renderer. Ordinary server output imports `svelte/internal/server`, combines instance and template statements, and can wrap them in a component context. Generated functions receive a renderer and optionally props. See `packages/svelte/src/compiler/phases/3-transform/server/transform-server.js:L99-L120`, `packages/svelte/src/compiler/phases/3-transform/server/transform-server.js:L274-L301` and `packages/svelte/src/compiler/phases/3-transform/server/transform-server.js:L351-L355`.
+- **Execution.** Public `render` delegates to `Renderer.render`, which constructs a result with synchronous and asynchronous paths. The root component runs between block markers inside a render context. Finalization combines title, CSS and head output. See `packages/svelte/src/server/index.js:L1-L1`, `packages/svelte/src/internal/server/index.js:L63-L76`, `packages/svelte/src/internal/server/renderer.js:L584-L596` and `packages/svelte/src/internal/server/renderer.js:L836-L873`.
+- **Ordering.** Child renderers reserve their positions before asynchronous completion. Collection walks output in order and isolates partial boundary output. Failure can require settling outstanding work before cleanup. See `packages/svelte/src/internal/server/renderer.js:L276-L305`, `packages/svelte/src/internal/server/renderer.js:L701-L733` and `packages/svelte/src/internal/server/renderer.js:L759-L783`.
+
+**Port question.** Which context restoration rules generalize to another backend? Inspect the test that throws after an await and checks that a later callback cannot access that context in `packages/svelte/tests/server-side-rendering/async-context-isolation.test.ts:L61-L82`.

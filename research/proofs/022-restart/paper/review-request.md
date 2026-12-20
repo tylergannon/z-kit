@@ -1,0 +1,3 @@
+Please act as an independent academic reviewer of this 1,000-word empirical systems paper. Review only the manuscript below. Do not assume you have seen the data or rerun the experiments.
+
+Give exactly three ranked ways the work succeeds at achieving its stated research goal and exactly three ranked ways it fails, is incorrect, or leaves a consequential claim unsupported. For each, point to specific evidence or wording in the paper and explain why it matters. For each criticism, distinguish a demonstrated error from an uncertainty and propose the most decisive correction or test. Evaluate the methods, interpretation, and scope of the conclusions. Finish with a short publication recommendation. Write in plain English and use Markdown. No tools or file changes.

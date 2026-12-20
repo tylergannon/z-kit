@@ -1,0 +1,11 @@
+# Scope, rune recognition and diagnostics
+
+To explain why a name becomes reactive, trace the declaration and its uses across the whole component. A spelling alone can be ambiguous.
+
+- **Visibility.** `analyze_component` nests instance scope under module scope and template scope under instance scope. It moves synthetic store subscriptions into instance scope before inferring runes mode from unresolved names or awaits, subject to the explicit option. `packages/svelte/src/compiler/phases/2-analyze/index.js:L350-L374` and `packages/svelte/src/compiler/phases/2-analyze/index.js:L473-L490`.
+- **Writes.** `create_scopes` resolves references after collecting declarations. Updating the identifier marks it reassigned. Updating a member marks its owner mutated. The binding's `touches` entries support dependency analysis and can include entire destructured initializers. `packages/svelte/src/compiler/phases/scope.js:L1433-L1453` and `packages/svelte/src/compiler/phases/scope.js:L115-L124`.
+- **Classification.** `get_rune` checks a call's global path. Computed members and locally bound roots fail that test. `packages/svelte/src/compiler/phases/scope.js:L1477-L1485` and `packages/svelte/src/compiler/phases/scope.js:L1503-L1525`. The declaration visitor assigns state, raw state, derived and prop kinds to destructured names. It records aliases and unwraps bindable defaults. `packages/svelte/src/compiler/phases/2-analyze/visitors/VariableDeclarator.js:L19-L48` and `packages/svelte/src/compiler/phases/2-analyze/visitors/VariableDeclarator.js:L112-L132`.
+
+**Diagnostic to reproduce in Zig.** An ordinary reassigned variable read by the template can trigger `non_reactive_update`. A reference inside a handler alone does not count as that read. Check `packages/svelte/src/compiler/phases/2-analyze/index.js:L769-L779` and `packages/svelte/src/compiler/phases/2-analyze/index.js:L1035-L1047`. Compare `b`, `c` and handler-only `d` in `packages/svelte/tests/validator/samples/runes-referenced-nonstate/input.svelte:L1-L12` with the two warning spans in `packages/svelte/tests/validator/samples/runes-referenced-nonstate/warnings.json:L1-L26`.
+
+The binding's `updated` getter combines mutation and reassignment into one Boolean at `packages/svelte/src/compiler/phases/scope.js:L183-L185`.

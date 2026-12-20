@@ -1,0 +1,9 @@
+# Await blocks, pending boundaries and error recovery
+
+Trace an individual promise through `await_block`. For coordinated reveal of an entire subtree, follow `<svelte:boundary>` through its runtime class `Boundary`. Both mechanisms can display pending content.
+
+- **Superseded work.** Each run has identity, including separate choices in speculative forks. Resolution checks both the owning effect's lifetime and whether the run is still current. Outside hydration the pending branch waits a microtask, allowing fast results to skip it. `packages/svelte/src/internal/client/dom/blocks/await.js:L61-L101`, `packages/svelte/src/internal/client/dom/blocks/await.js:L152-L166` and `packages/svelte/src/internal/client/dom/blocks/await.js:L234-L267`.
+- **Visibility.** With async support and a pending snippet, an unready main effect moves into a fragment. Reveal pauses the pending effect and inserts that fragment under the boundary's renderer. `packages/svelte/src/internal/client/dom/blocks/boundary.js:L340-L365` and `packages/svelte/src/internal/client/dom/blocks/boundary.js:L407-L431`.
+- **Failure.** Error dispatch climbs effect parents, skipping destroyed or closing boundaries. A handling boundary tears down old content before showing its failure snippet. Reset is single-use and forbidden during the error callback. `packages/svelte/src/internal/client/error-handling.js:L46-L78`, `packages/svelte/src/internal/client/dom/blocks/boundary.js:L495-L551` and `packages/svelte/src/internal/client/dom/blocks/boundary.js:L254-L293`.
+
+**Zig probes.** Resolve a promise after removing its owner and verify that the continuation stays silent. Then exercise explicit retry after failure. See `packages/svelte/tests/runtime-runes/samples/await-pending-destroy/_config.js:L54-L71` and `packages/svelte/tests/runtime-runes/samples/async-boundary-reset/_config.js:L5-L18`.

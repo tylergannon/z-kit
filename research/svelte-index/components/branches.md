@@ -1,0 +1,9 @@
+# Reusing and destroying branches in if blocks, key blocks and dynamic components
+
+A `BranchManager` selects which branch is reused or destroyed at an anchor. Selection, visibility and destruction can happen at different times. Use this path for branch replacement and a separate keyed list trace for row reordering.
+
+- **Choice of identity.** An `{#if}` supplies a branch number or an empty fallback. A `{#key}` reads a value and normalizes repeated NaN keys. A dynamic component uses the component itself as the key. `packages/svelte/src/internal/client/dom/blocks/if.js:L57-L71`, `packages/svelte/src/internal/client/dom/blocks/key.js:L21-L39` and `packages/svelte/src/internal/client/dom/blocks/svelte-component.js:L33-L37`, `packages/svelte/src/internal/client/dom/blocks/svelte-component.js:L59-L60`.
+- **Preparation.** `ensure` reuses existing effects by key or renders a fresh branch, possibly into a detached fragment with a temporary anchor. It records the choice per batch. `packages/svelte/src/internal/client/dom/blocks/branches.js:L218-L245`.
+- **Commit.** A skipped ancestor can invalidate a selection. Otherwise the manager can reverse an outro or insert the prepared fragment under the captured renderer. A departing branch needed by another batch can survive offscreen. `packages/svelte/src/internal/client/dom/blocks/branches.js:L104-L148` and `packages/svelte/src/internal/client/dom/blocks/branches.js:L152-L190`.
+
+**Lifetime fixture.** Hide a nested conditional during a fade. The outgoing node still displays its earlier text after the state has cleared. Check `packages/svelte/tests/runtime-runes/samples/if-transition-inert/main.svelte:L4-L15` and `packages/svelte/tests/runtime-runes/samples/if-transition-inert/_config.js:L7-L15`. A Zig host must distinguish suspending updates from freeing the branch.

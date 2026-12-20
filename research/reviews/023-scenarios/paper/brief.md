@@ -1,0 +1,5 @@
+Please provide an independent academic peer review of this manuscript about our own Z-Kit research. Our goal is correct, responsive native UI software whose authors can use ordinary Zig assignments. Assess how well the evidence supports that goal.
+
+Give exactly three ranked ways the work succeeds at achieving the goal, and exactly three ranked ways it fails, is incorrect, or leaves a consequential claim unsupported. Anchor each point to a specific passage, method or number. Explain its consequence for a developer or user. For each weakness, give the most discriminating correction, experiment or regression test and the expected correct behavior. Separate evidence in the manuscript from your inferences. Label the former Read and the latter Unchecked. You have only the paper, so do not imply you ran the code or inspected linked files.
+
+End with a brief academic recommendation and rationale. Return the review in Markdown. Do not execute commands, access files, or delegate. Use only the supplied paper.

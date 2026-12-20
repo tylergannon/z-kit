@@ -1,0 +1,11 @@
+# How the compiler rewrites reactive assignments into setter calls
+
+Trace two independent decisions when porting a state declaration. Does the variable itself need a signal? Does the value need a proxy for nested writes?
+
+- **Declaration.** `is_state_source` checks kind, immutability, reassignment and accessors. `create_state_declarator` may emit a proxy, a state cell, both or neither. Raw state skips this automatic proxy wrapping. `packages/svelte/src/compiler/phases/3-transform/client/utils.js:L23-L28` and `packages/svelte/src/compiler/phases/3-transform/client/visitors/VariableDeclaration.js:L111-L150`. The synchronous derived path wraps an expression in a thunk while `$derived.by` supplies the function. `packages/svelte/src/compiler/phases/3-transform/client/visitors/VariableDeclaration.js:L188-L219`.
+- **Use sites.** `add_state_transformers` installs per-binding read, assign, mutate and update handlers. `build_getter` excludes the declaration itself. Prefix and postfix updates have distinct runtime calls. `packages/svelte/src/compiler/phases/3-transform/client/visitors/shared/declarations.js:L18-L50` and `packages/svelte/src/compiler/phases/3-transform/client/utils.js:L35-L46`.
+- **Aliasing trap.** A direct assignment can request proxying of the replacement value. Member assignment takes the mutation path. In runes mode the state mutation handler returns that expression unchanged. An ordinary helper receiving an object can therefore rely on runtime interception. A Zig pointer write needs an explicit explanation of how observers learn of it. `packages/svelte/src/compiler/phases/3-transform/client/visitors/AssignmentExpression.js:L120-L145` and `packages/svelte/src/compiler/phases/3-transform/client/visitors/AssignmentExpression.js:L167-L184`.
+
+**Fixture.** Follow the local `reset` helper from `packages/svelte/tests/snapshot/samples/state-proxy-literal/index.svelte:L1-L17` to its four generated setters in `packages/svelte/tests/snapshot/samples/state-proxy-literal/_expected/client/index.svelte.js:L7-L16`. This exercises direct assignments to captured strings. Add a separate probe for an aliased record field.
+
+For literal and identifier exceptions to proxying, inspect `should_proxy` at `packages/svelte/src/compiler/phases/scope.js:L1532-L1565`.

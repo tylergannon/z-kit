@@ -1,0 +1,28 @@
+{"id":"q001","query":"Where does preprocess fit relative to parse and compileModule?","expected_routes":["routes.md"],"expected_citations":["compiler/pipeline.md"]}
+{"id":"q002","query":"How does scope analysis distinguish a rune from a shadowed name?","expected_routes":["routes.md"],"expected_citations":["compiler/analysis.md"]}
+{"id":"q003","query":"When does the compiler rewrite an assignment into a setter?","expected_routes":["routes.md"],"expected_citations":["compiler/lowering.md"]}
+{"id":"q004","query":"Where do static template factories and dynamic text updates separate?","expected_routes":["routes.md"],"expected_citations":["compiler/templates.md"]}
+{"id":"q005","query":"Who observes a helper mutating a field through an alias?","expected_routes":["routes.md"],"expected_citations":["reactivity/writes.md"]}
+{"id":"q006","query":"How does a derived value switch dependencies when its output stays equal?","expected_routes":["routes.md"],"expected_citations":["reactivity/graph.md"]}
+{"id":"q007","query":"Who destroys child effects and invokes cleanup on rerun?","expected_routes":["routes.md"],"expected_citations":["reactivity/effects.md"]}
+{"id":"q008","query":"When does a batch flush render effects relative to user effects?","expected_routes":["routes.md"],"expected_citations":["reactivity/batches.md"]}
+{"id":"q009","query":"What known bugs involve paused rows and pending batches?","expected_routes":["routes.md"],"expected_citations":["reactivity/decisions.md"]}
+{"id":"q010","query":"What operations must a custom renderer implement for fragments and comments?","expected_routes":["routes.md"],"expected_citations":["renderer/contract.md"]}
+{"id":"q011","query":"How does from_tree dispatch to the active renderer?","expected_routes":["routes.md"],"expected_citations":["renderer/dispatch.md"]}
+{"id":"q012","query":"Which sibling moves during keyed each reconciliation?","expected_routes":["routes.md"],"expected_citations":["renderer/keyed.md"]}
+{"id":"q013","query":"Which test harness runs compiled custom renderer fixtures?","expected_routes":["routes.md"],"expected_citations":["renderer/conformance.md"]}
+{"id":"q014","query":"Where does component context live between mount and unmount?","expected_routes":["routes.md"],"expected_citations":["components/mount.md"]}
+{"id":"q015","query":"How do bindable props and snippets cross a component boundary?","expected_routes":["routes.md"],"expected_citations":["components/props.md"]}
+{"id":"q016","query":"When is an if branch reused or destroyed?","expected_routes":["routes.md"],"expected_citations":["components/branches.md"]}
+{"id":"q017","query":"What renders while an await boundary is pending or failed?","expected_routes":["routes.md"],"expected_citations":["components/boundaries.md"]}
+{"id":"q018","query":"What survives hot module replacement?","expected_routes":["routes.md"],"expected_citations":["components/hmr.md"]}
+{"id":"q019","query":"How is the input selection restored after a transformed value?","expected_routes":["routes.md"],"expected_citations":["platform/input.md"]}
+{"id":"q020","query":"How does event delegation handle propagation and listener cleanup?","expected_routes":["routes.md"],"expected_citations":["platform/events.md"]}
+{"id":"q021","query":"Who chooses between a property and an attribute on a custom element?","expected_routes":["routes.md"],"expected_citations":["platform/attributes.md"]}
+{"id":"q022","query":"How does FLIP animation interact with transitions?","expected_routes":["routes.md"],"expected_citations":["platform/motion.md"]}
+{"id":"q023","query":"Where are unused CSS selectors pruned and styles scoped?","expected_routes":["routes.md"],"expected_citations":["platform/styles.md"]}
+{"id":"q024","query":"How does a writable store manage subscribers?","expected_routes":["routes.md"],"expected_citations":["interfaces/stores.md"]}
+{"id":"q025","query":"How does a reactive Map track a missing key?","expected_routes":["routes.md"],"expected_citations":["interfaces/collections.md"]}
+{"id":"q026","query":"How does server rendering build HTML from a component?","expected_routes":["routes.md"],"expected_citations":["interfaces/server.md"]}
+{"id":"q027","query":"How does hydration recover from a marker mismatch?","expected_routes":["routes.md"],"expected_citations":["interfaces/hydration.md"]}
+{"id":"q028","query":"Which package export conditions select the client runtime in Node?","expected_routes":["routes.md"],"expected_citations":["interfaces/exports.md"]}
