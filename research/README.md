@@ -104,6 +104,7 @@ that can change our conclusions.
 | Q024 | Can one Zig struct restore a useful screen after real source edits? | **Demonstrated for one GTK fixture with full builds.** [Save and restore](proofs/024-save-state/README.md) kept the screen through 50 compatible edits in 368 ms median. Incremental builds failed on field reordering. Reusing IDs on another board required an explicit reset to avoid attaching the draft to the wrong task. |
 | Q025 | Can a compiler derive incremental updates from a plain Zig loop? | **Demonstrated for independent additive rows.** [Two compilers and five withheld programs](proofs/025-compiled-reductions/README.md) selected incremental updates or a safe scan. Both met the hand-written speed target and missed the scattered-edit scaling target. |
 | Q026 | Can compiled behavior change while the same native window and reactive values stay live? | **Demonstrated for two fixed scalars and one binding.** [Ten live swaps](proofs/026-live-host/README.md) kept Q016's store and GTK controls, changed the tracked input and rejected all 15 delayed events from retired generations. |
+| Q027 | Does a native keyed editor follow the current record through a reorder and same-key replacement? | **Demonstrated for one synchronous component.** The [Zig port](proofs/027-keyed-editor/README.md) matched Svelte 5.62.0 on 131 list updates. GTK keystrokes updated the model and label. Deletion retired the old event target. |
 
 ## Open questions
 

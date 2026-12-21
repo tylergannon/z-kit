@@ -13,6 +13,11 @@ and [full response](../../reviews/020-renderer/fable.md). The reviewed text is p
 The main open question is whether a compiled Svelte keyed block emits the
 same sequence of operations as the handwritten example.
 
+[Q027](../027-keyed-editor/README.md) subsequently ported the keyed block,
+compared its moves to Svelte and tested the next keystroke. It extends this
+private renderer with a label container and explicit subtree destruction.
+The original five examples below still use detachable nodes.
+
 ## Try it
 
 From this directory with Zig 0.17.1, run `zig build test --summary all` for the

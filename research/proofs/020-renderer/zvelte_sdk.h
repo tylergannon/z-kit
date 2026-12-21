@@ -6,7 +6,8 @@
 
 enum {
     ZV_ELEMENT = 1, ZV_TEXT, ZV_SET_TEXT, ZV_STRING, ZV_BOOLEAN, ZV_INTEGER,
-    ZV_NULL, ZV_REMOVE_ATTRIBUTE, ZV_INSERT, ZV_REMOVE
+    ZV_NULL, ZV_REMOVE_ATTRIBUTE, ZV_INSERT, ZV_REMOVE,
+    ZV_DESTROY /* Q027 only. Drop the host reference permanently. */
 };
 
 typedef struct {
