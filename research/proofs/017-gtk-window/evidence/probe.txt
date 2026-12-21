@@ -1,0 +1,409 @@
+
+== 1. The window as it opens
+  10000 items: 1.71 ms to make their GTK stand-in objects, 0.75 ms to hand them to the store in one splice
+  building the window's widgets, the 10,000 items included: 10.40 ms
+  row widgets made: 205, each 22 pixels tall, in a list area that shows about 24
+  making one row widget took 13.8 us on average, pointing one at an item 0.9 us
+  the filter was asked about 10000 rows
+  afterwards, before the next step:
+      from GTK's own loop > filter: asked whether one row matches x10000
+      from GTK's own loop > list: make a row widget ("setup") x205
+      from GTK's own loop > list: point a row widget at an item ("bind") x205
+      frames drawn: 0, longest 0.00 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=0 "red pear 0" gtk-selected=0 "red pear 0" at=0 scroll=0 keyboard=field
+
+== 2. Text: the program changes the string, four ways of writing it to the field
+  Each case starts from "red pear" with the letters "pe" selected by gtk_editable_select_region(4, 6).
+  text added before the cursor: "dark red pear". Following the edit would put the cursor at 9 and the other end of the selection at 11.
+    naive: cursor 0, other end 0, 40.1 us
+        gtk_editable_set_text > field: "changed" x2   saw '(empty)', then 'dark red pear'
+        gtk_editable_set_text > field: cursor or selection moved x2
+    restore: cursor 4, other end 6, 38.9 us
+        gtk_editable_set_text > field: "changed" x2   saw '(empty)', then 'dark red pear'
+        gtk_editable_set_text > field: cursor or selection moved x2
+        gtk_editable_select_region > field: cursor or selection moved x2
+    diff: cursor 9, other end 11, 23.9 us
+        gtk_editable_insert_text > field: cursor or selection moved x2
+        gtk_editable_insert_text > field: "changed" x1   saw 'dark red pear'
+    follow: cursor 9, other end 11, 24.5 us
+        gtk_editable_insert_text > field: cursor or selection moved x2
+        gtk_editable_insert_text > field: "changed" x1   saw 'dark red pear'
+  text added after the cursor: "red pear tree". Following the edit would put the cursor at 4 and the other end of the selection at 6.
+    naive: cursor 0, other end 0, 25.7 us
+        gtk_editable_set_text > field: "changed" x2   saw '(empty)', then 'red pear tree'
+        gtk_editable_set_text > field: cursor or selection moved x2
+    restore: cursor 4, other end 6, 35.9 us
+        gtk_editable_set_text > field: "changed" x2   saw '(empty)', then 'red pear tree'
+        gtk_editable_set_text > field: cursor or selection moved x2
+        gtk_editable_select_region > field: cursor or selection moved x2
+    diff: cursor 4, other end 6, 12.6 us
+        gtk_editable_insert_text > field: "changed" x1   saw 'red pear tree'
+    follow: cursor 4, other end 6, 12.5 us
+        gtk_editable_insert_text > field: "changed" x1   saw 'red pear tree'
+  text replaced across the selection: "red plum". Following the edit would put the cursor at 4 and the other end of the selection at 8.
+    naive: cursor 0, other end 0, 23.6 us
+        gtk_editable_set_text > field: "changed" x2   saw '(empty)', then 'red plum'
+        gtk_editable_set_text > field: cursor or selection moved x2
+    restore: cursor 4, other end 6, 35.7 us
+        gtk_editable_set_text > field: "changed" x2   saw '(empty)', then 'red plum'
+        gtk_editable_set_text > field: cursor or selection moved x2
+        gtk_editable_select_region > field: cursor or selection moved x2
+    diff: cursor 4, other end 5, 27.8 us
+        gtk_editable_delete_text > field: cursor or selection moved x1
+        gtk_editable_delete_text > field: "changed" x1   saw 'red p'
+        gtk_editable_insert_text > field: "changed" x1   saw 'red plum'
+    follow: cursor 4, other end 8, 48.8 us
+        gtk_editable_delete_text > field: cursor or selection moved x1
+        gtk_editable_delete_text > field: "changed" x1   saw 'red p'
+        gtk_editable_insert_text > field: "changed" x1   saw 'red plum'
+        gtk_editable_select_region > field: cursor or selection moved x2
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 2, longest 0.56 ms
+  state: zig="red plum" field="red plum" cursor=4 bound=8 shown=10000 of 10000 zig-selected=0 "red pear 0" gtk-selected=0 "red pear 0" at=0 scroll=0 keyboard=field
+
+== 3. Text: no guard, so the field's "changed" signal is believed during the program's own write
+  the filter was asked about 29909 rows
+  GTK called back before the program's call returned:
+      gtk_editable_set_text > field: "changed" x2   saw '(empty)', then 'green'
+      gtk_editable_set_text > [field: "changed"] > gtk_filter_changed > filter: asked whether one row matches x19909
+      gtk_editable_set_text > [field: "changed"] > gtk_filter_changed > list as shown: "items-changed" x2   saw 'at 1, 90 out, 9999 in', then 'at 0, 10000 out, 1000 in'
+      gtk_editable_set_text > [field: "changed"] > gtk_filter_changed > list: make a row widget ("setup") x387
+      gtk_editable_set_text > [field: "changed"] > gtk_filter_changed > list: point a row widget at an item ("bind") x387
+      gtk_editable_set_text > [field: "changed"] > gtk_filter_changed > list: take a row widget off its item ("unbind") x273
+      gtk_editable_set_text > [field: "changed"] > gtk_filter_changed > list: discard a row widget ("teardown") x273
+      gtk_editable_set_text > [field: "changed"] > gtk_filter_changed > selection: the "selected-item" property changed x1   saw 'now item 1'
+      gtk_filter_changed > filter: asked whether one row matches x10000
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 2, longest 7.15 ms
+  state: zig="green" field="green" cursor=0 bound=0 shown=1000 of 10000 zig-selected=0 "red pear 0" gtk-selected=1 "green plum 1" at=0 scroll=0 keyboard=field
+
+== 4. Text: the program writes the string the field already shows
+  GTK called back before the program's call returned:
+      (GTK made no calls back)
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 45, longest 2.69 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=0 "red pear 0" gtk-selected=0 "red pear 0" at=0 scroll=22 keyboard=field
+
+== 5. Text: a change arrives while Zig upper-cases every change, so the handler writes back
+  The field holds "RED" with the cursor at the end. The program inserts "a" there, as code and not as a key.
+  field "REDA", Zig string "REDA", cursor 3
+  GTK called back before the program's call returned:
+      gtk_editable_insert_text > field: "changed" x1   saw 'REDa'
+      gtk_editable_insert_text > [field: "changed"] > gtk_editable_delete_text > field: "changed" x1   saw 'RED'
+      gtk_editable_insert_text > [field: "changed"] > gtk_editable_insert_text > field: "changed" x1   saw 'REDA'
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 23, longest 1.17 ms
+  state: zig="REDA" field="REDA" cursor=3 bound=3 shown=10000 of 10000 zig-selected=0 "red pear 0" gtk-selected=0 "red pear 0" at=0 scroll=22 keyboard=field
+
+== 6. Text: which end of a selection the cursor is put at
+  gtk_editable_select_region(4, 6) leaves the cursor at 4 and the other end at 6
+  gtk_editable_select_region(6, 4) leaves the cursor at 4 and the other end at 6
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 9, longest 0.49 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=0 "red pear 0" gtk-selected=0 "red pear 0" at=0 scroll=22 keyboard=field
+
+== 7. Text: the field has a length limit the Zig string does not know about
+  guard on: field "dark red", Zig string "dark red plum"
+  GTK called back before the program's call returned:
+      gtk_editable_insert_text > field: "changed" x1   saw 'dark red'
+  guard off: field "dark red", Zig string "dark red"
+  GTK called back before the program's call returned:
+      gtk_editable_insert_text > field: "changed" x1   saw 'dark red'
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 44, longest 0.55 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=0 "red pear 0" gtk-selected=0 "red pear 0" at=0 scroll=22 keyboard=field
+
+== 8. List: filter to "pear", then "pear 1", then nothing
+  "pear": 910 rows shown, the filter was asked about 10000 rows, 9.76 ms until the call returned, scrolled to 22
+      gtk_editable_insert_text > field: "changed" x1   saw 'pear'
+      gtk_filter_changed > filter: asked whether one row matches x10000
+      gtk_filter_changed > list as shown: "items-changed" x1   saw 'at 1, 9998 out, 908 in'
+      gtk_filter_changed > list: make a row widget ("setup") x186
+      gtk_filter_changed > list: point a row widget at an item ("bind") x186
+      gtk_filter_changed > list: take a row widget off its item ("unbind") x186
+      gtk_filter_changed > list: discard a row widget ("teardown") x186
+  "pear 1": 101 rows shown, the filter was asked about 910 rows, 1.76 ms until the call returned, scrolled to 22
+      gtk_editable_insert_text > field: "changed" x1   saw 'pear 1'
+      gtk_filter_changed > filter: asked whether one row matches x910
+      gtk_filter_changed > list as shown: "items-changed" x1   saw 'at 0, 910 out, 101 in'
+      gtk_filter_changed > list: take a row widget off its item ("unbind") x104
+      gtk_filter_changed > list: discard a row widget ("teardown") x104
+      gtk_filter_changed > selection: the "selected-item" property changed x1   saw 'now item 11'
+  "": 10000 rows shown, the filter was asked about 9899 rows, 5.70 ms until the call returned, scrolled to 22
+      gtk_editable_delete_text > field: "changed" x1   saw '(empty)'
+      gtk_filter_changed > filter: asked whether one row matches x9899
+      gtk_filter_changed > list as shown: "items-changed" x1   saw 'at 0, 101 out, 10000 in'
+      gtk_filter_changed > list: take a row widget off its item ("unbind") x91
+      gtk_filter_changed > list: point a row widget at an item ("bind") x195
+      gtk_filter_changed > list: make a row widget ("setup") x104
+      gtk_single_selection_set_selected > selection: "selection-changed" x1   saw 'now item 0'
+      gtk_single_selection_set_selected > selection: the "selected-item" property changed x1   saw 'now item 0'
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 82, longest 6.70 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=0 "red pear 0" gtk-selected=0 "red pear 0" at=0 scroll=242 keyboard=field
+
+== 9. List: the same three filters without telling GTK narrower or wider
+  "pear": 910 rows shown, the filter was asked about 10000 rows, 10.18 ms until the call returned, scrolled to 242
+      gtk_editable_insert_text > field: "changed" x1   saw 'pear'
+      gtk_filter_changed > filter: asked whether one row matches x10000
+      gtk_filter_changed > list as shown: "items-changed" x1   saw 'at 1, 9998 out, 908 in'
+      gtk_filter_changed > list: make a row widget ("setup") x186
+      gtk_filter_changed > list: point a row widget at an item ("bind") x186
+      gtk_filter_changed > list: take a row widget off its item ("unbind") x186
+      gtk_filter_changed > list: discard a row widget ("teardown") x186
+  "pear 1": 101 rows shown, the filter was asked about 10000 rows, 2.51 ms until the call returned, scrolled to 242
+      gtk_editable_insert_text > field: "changed" x1   saw 'pear 1'
+      gtk_filter_changed > filter: asked whether one row matches x10000
+      gtk_filter_changed > list as shown: "items-changed" x1   saw 'at 0, 910 out, 101 in'
+      gtk_filter_changed > list: take a row widget off its item ("unbind") x104
+      gtk_filter_changed > list: discard a row widget ("teardown") x104
+      gtk_filter_changed > selection: the "selected-item" property changed x1   saw 'now item 11'
+  "": 10000 rows shown, the filter was asked about 10000 rows, 5.73 ms until the call returned, scrolled to 242
+      gtk_editable_delete_text > field: "changed" x1   saw '(empty)'
+      gtk_filter_changed > filter: asked whether one row matches x10000
+      gtk_filter_changed > list as shown: "items-changed" x1   saw 'at 0, 101 out, 10000 in'
+      gtk_filter_changed > list: take a row widget off its item ("unbind") x91
+      gtk_filter_changed > list: point a row widget at an item ("bind") x195
+      gtk_filter_changed > list: make a row widget ("setup") x104
+      gtk_single_selection_set_selected > selection: "selection-changed" x1   saw 'now item 0'
+      gtk_single_selection_set_selected > selection: the "selected-item" property changed x1   saw 'now item 0'
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 27, longest 6.36 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=0 "red pear 0" gtk-selected=0 "red pear 0" at=0 scroll=242 keyboard=field
+
+== 10. List: the selected item is filtered out and comes back
+  the program does not put the selection back
+    filtered to "pear": Zig says item 5 is selected, GTK highlights item 11
+    filter cleared: Zig says item 5 is selected, GTK highlights item 11
+  the program puts the selection back
+    filtered to "pear": Zig says item 5 is selected, GTK highlights item 11
+    filter cleared: Zig says item 5 is selected, GTK highlights item 5
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 2, longest 6.89 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=5 "grey fig 5" gtk-selected=5 "grey fig 5" at=5 scroll=242 keyboard=field
+
+== 11. List: move the selected item down 3 as one splice
+  before: item 5 is selected at position 5, scrolled to 242
+  after: Zig says item 5 is selected at position 8, GTK highlights item 5, 85.3 us
+  GTK called back before the program's call returned:
+      g_list_store_splice > filter: asked whether one row matches x4
+      g_list_store_splice > list as shown: "items-changed" x1   saw 'at 5, 4 out, 4 in'
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 38, longest 1.84 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=5 "grey fig 5" gtk-selected=5 "grey fig 5" at=8 scroll=242 keyboard=field
+
+== 12. List: move the selected item down 3 as a remove, then an insert
+  before: item 5 is selected at position 8, scrolled to 242
+  after: Zig says item 5 is selected at position 11, GTK highlights item 9, 385.2 us
+  GTK called back before the program's call returned:
+      g_list_store_remove > list as shown: "items-changed" x1   saw 'at 8, 2 out, 1 in'
+      g_list_store_remove > selection: the "selected-item" property changed x1   saw 'now item 9'
+      g_list_store_insert > filter: asked whether one row matches x1
+      g_list_store_insert > list as shown: "items-changed" x1   saw 'at 11, 0 out, 1 in'
+      g_list_store_insert > list: take a row widget off its item ("unbind") x1
+      g_list_store_insert > list: point a row widget at an item ("bind") x1
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 55, longest 1.01 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=5 "grey fig 5" gtk-selected=9 "quiet olive 9" at=8 scroll=220 keyboard=field
+
+== 13. List: the same remove and insert, with the program putting the selection back
+  before: item 5 is selected at position 11, scrolled to 220
+  after: Zig says item 5 is selected at position 14, GTK highlights item 5, 401.1 us
+  GTK called back before the program's call returned:
+      g_list_store_remove > list as shown: "items-changed" x1   saw 'at 11, 2 out, 1 in'
+      g_list_store_remove > list: make a row widget ("setup") x1
+      g_list_store_remove > list: point a row widget at an item ("bind") x1
+      g_list_store_remove > list: take a row widget off its item ("unbind") x1
+      g_list_store_remove > list: discard a row widget ("teardown") x1
+      g_list_store_remove > selection: the "selected-item" property changed x1   saw 'now item 12'
+      g_list_store_insert > filter: asked whether one row matches x1
+      g_list_store_insert > list as shown: "items-changed" x1   saw 'at 14, 0 out, 1 in'
+      g_list_store_insert > list: take a row widget off its item ("unbind") x1
+      g_list_store_insert > list: point a row widget at an item ("bind") x1
+      gtk_single_selection_set_selected > selection: "selection-changed" x1   saw 'now item 5'
+      gtk_single_selection_set_selected > selection: the "selected-item" property changed x1   saw 'now item 5'
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 25, longest 3.46 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=5 "grey fig 5" gtk-selected=5 "grey fig 5" at=14 scroll=220 keyboard=field
+
+== 14. List: scroll down 1,000 rows
+  afterwards, before the next step:
+      from GTK's own loop > list: take a row widget off its item ("unbind") x205
+      from GTK's own loop > list: point a row widget at an item ("bind") x205
+      frames drawn: 21, longest 2.95 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=5 "grey fig 5" gtk-selected=5 "grey fig 5" at=14 scroll=22000 keyboard=field
+
+== 15. List: reverse all 10,000 rows in one splice
+  before: scrolled to 22000; the top visible row is position 1000, which is item 1000; item 5 is selected
+  when the call returned, 7.99 ms later: scrolled to 22000; the top visible row is position 1000, which is item 8999; item 5 is selected
+  GTK called back before the program's call returned:
+      g_list_store_splice > filter: asked whether one row matches x10000
+      g_list_store_splice > list as shown: "items-changed" x1   saw 'at 0, 10000 out, 10000 in'
+      g_list_store_splice > list: take a row widget off its item ("unbind") x184
+      g_list_store_splice > list: point a row widget at an item ("bind") x184
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 2, longest 2.47 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=5 "grey fig 5" gtk-selected=5 "grey fig 5" at=9985 scroll=197978 keyboard=field
+
+== 16. List: what the reverse looks like once frames have been drawn
+  scrolled to 197978; the top visible row is position 8999, which is item 1000
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 0, longest 0.00 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=5 "grey fig 5" gtk-selected=5 "grey fig 5" at=9985 scroll=197978 keyboard=field
+
+== 17. List: reverse back and ask to scroll to the top in the same event
+  when the calls returned: scrolled to 0
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 2, longest 2.62 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=5 "grey fig 5" gtk-selected=5 "grey fig 5" at=14 scroll=219476 keyboard=field
+
+== 18. List: ask to scroll to the top again
+  found scrolled to 219476
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 21, longest 2.63 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=5 "grey fig 5" gtk-selected=5 "grey fig 5" at=14 scroll=0 keyboard=field
+
+== 19. Edit: change one visible row by writing to its label
+  scrolled to 0
+  item 5 is now "grey fig 5 (edit 1)" in Zig; 10000 rows shown; GTK highlights item 5; 60.0 us
+  its row widget reads "grey fig 5 (edit 1)"
+  GTK called back before the program's call returned:
+      (GTK made no calls back)
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 1, longest 1.09 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=5 "grey fig 5 (edit 1)" gtk-selected=5 "grey fig 5 (edit 1)" at=14 scroll=0 keyboard=field
+
+== 20. Edit: change one visible row by telling GTK the row was replaced
+  item 5 is now "grey fig 5 (edit 2)" in Zig; 10000 rows shown; GTK highlights item 5; 99.6 us
+  its row widget reads "grey fig 5 (edit 1)"
+  GTK called back before the program's call returned:
+      g_list_model_items_changed > filter: asked whether one row matches x1
+      g_list_model_items_changed > list as shown: "items-changed" x1   saw 'at 14, 1 out, 1 in'
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 1, longest 0.72 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=5 "grey fig 5 (edit 2)" gtk-selected=5 "grey fig 5 (edit 2)" at=14 scroll=0 keyboard=field
+
+== 21. Edit: a row that is not on screen
+  item 7000 is now "red quince 7000 (edit 3)" in Zig; 10000 rows shown; GTK highlights item 5; 9.8 us
+  no row widget is showing it
+  GTK called back before the program's call returned:
+      (GTK made no calls back)
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 37, longest 0.48 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=5 "grey fig 5 (edit 2)" gtk-selected=5 "grey fig 5 (edit 2)" at=14 scroll=0 keyboard=field
+
+== 22. Edit: a change that should bring a row into the filter
+  filtered to "edit": 2 rows shown
+  writing only to the label:
+  item 3 is now "amber cherry 3 (edit 4)" in Zig; 2 rows shown; GTK highlights item 5; 1.9 us
+  no row widget is showing it
+  GTK called back before the program's call returned:
+      (GTK made no calls back)
+  also telling GTK the row was replaced by itself:
+  item 4 is now "violet quince 4 (edit 5)" in Zig; 3 rows shown; GTK highlights item 5; 60.4 us
+  its row widget reads "violet quince 4 (edit 5)"
+  GTK called back before the program's call returned:
+      g_list_model_items_changed > filter: asked whether one row matches x1
+      g_list_model_items_changed > list as shown: "items-changed" x1   saw 'at 0, 0 out, 1 in'
+      g_list_model_items_changed > list: make a row widget ("setup") x1
+      g_list_model_items_changed > list: point a row widget at an item ("bind") x1
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 82, longest 6.43 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10000 of 10000 zig-selected=5 "grey fig 5 (edit 2)" gtk-selected=5 "grey fig 5 (edit 2)" at=14 scroll=308 keyboard=field
+
+== 23. Append: two rows as one splice
+  10002 items, 10002 shown, 197.2 us
+  GTK called back before the program's call returned:
+      g_list_store_splice > filter: asked whether one row matches x2
+      g_list_store_splice > list as shown: "items-changed" x1   saw 'at 10000, 0 out, 2 in'
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 28, longest 0.94 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10002 of 10002 zig-selected=5 "grey fig 5 (edit 2)" gtk-selected=5 "grey fig 5 (edit 2)" at=14 scroll=308 keyboard=field
+
+== 24. Append: two rows as two appends
+  10004 items, 10004 shown, 235.0 us
+  GTK called back before the program's call returned:
+      g_list_store_append > filter: asked whether one row matches x2
+      g_list_store_append > list as shown: "items-changed" x2   saw 'at 10002, 0 out, 1 in', then 'at 10003, 0 out, 1 in'
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 2, longest 0.63 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10004 of 10004 zig-selected=5 "grey fig 5 (edit 2)" gtk-selected=5 "grey fig 5 (edit 2)" at=14 scroll=308 keyboard=field
+
+== 25. Append: two rows while scrolled to the bottom
+  before: 0 pixels from the bottom
+  10006 items, 10006 shown, 223.9 us
+  GTK called back before the program's call returned:
+      g_list_store_splice > filter: asked whether one row matches x2
+      g_list_store_splice > list as shown: "items-changed" x1   saw 'at 10004, 0 out, 2 in'
+      g_list_store_splice > list: take a row widget off its item ("unbind") x2
+      g_list_store_splice > list: point a row widget at an item ("bind") x2
+  when the call returned: 0 pixels from the bottom
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 21, longest 2.74 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10006 of 10006 zig-selected=5 "grey fig 5 (edit 2)" gtk-selected=5 "grey fig 5 (edit 2)" at=14 scroll=219564 keyboard=field
+
+== 26. Append: where the list is once frames have been drawn
+  44 pixels from the bottom
+  afterwards, before the next step:
+      from GTK's own loop > list: take a row widget off its item ("unbind") x205
+      from GTK's own loop > list: point a row widget at an item ("bind") x205
+      frames drawn: 21, longest 2.70 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10006 of 10006 zig-selected=5 "grey fig 5 (edit 2)" gtk-selected=5 "grey fig 5 (edit 2)" at=14 scroll=0 keyboard=field
+
+== 27. Timings: calls into GTK from Zig
+  Median of seven rounds. No frame is drawn inside a round.
+         4 ns  ask GTK whether a widget is visible: the cost of any call
+       117 ns  make and free one stand-in object for an item
+      5072 ns  make and free one label
+     13948 ns  make and free one row as this window builds it: a box and two labels
+      5879 ns  make one label and add it to a box that is not on screen
+      1887 ns  free each of those 70,000 labels with their box
+         7 ns  decide in Zig whether one row matches "pear"
+       271 ns  set a new text on a label that is not on screen
+        34 ns  set the text a label already has
+       276 ns  set a new text on the status line, which is on screen
+       275 ns  set a new text on a visible list row's label
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 0, longest 0.00 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10006 of 10006 zig-selected=5 "grey fig 5 (edit 2)" gtk-selected=5 "grey fig 5 (edit 2)" at=14 scroll=0 keyboard=field
+
+== 28. Timings: whole frames
+  Median of 60 frames, from the start of the frame to the end of its drawing.
+      0.25 ms  a frame where nothing changed but a redraw was asked for
+      0.48 ms  a frame after one visible row's label changed
+      0.26 ms  a frame after the status line changed
+     16.81 ms  a frame that changes the filter between "pear" and "plum" and draws the result
+  afterwards, before the next step:
+      (GTK made no calls back)
+      frames drawn: 261, longest 19.98 ms
+  state: zig="" field="" cursor=0 bound=0 shown=10006 of 10006 zig-selected=5 "grey fig 5 (edit 2)" gtk-selected=5 "grey fig 5 (edit 2)" at=14 scroll=220 keyboard=field
+
+== Totals
+  row widgets made 14119, discarded 13914, pointed at an item 16441 times
+  deepest nesting of calls and callbacks 4
+  times the field showed something other than what was written 2
+  times the program put the selection back 6

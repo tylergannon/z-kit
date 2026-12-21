@@ -1,0 +1,10 @@
+
+== B. Real typing into the two-way note field: store
+  ok   1. stored in upper case: field='RED XPEAR' cursor=5 echo='Note: "RED XPEAR" (9 characters)'
+  ok   2. one key every 25 ms: field='the quick brown fox jumps over the lazy dog' echo='Note: "the quick brown fox jumps over the lazy dog" (43 characters)'
+
+== B. Real typing into the two-way note field: control
+  ok   1. stored in upper case: field='RED XPEAR' cursor=5 echo='Note: "RED XPEAR" (9 characters)'
+  ok   2. one key every 25 ms: field='the quick brown fox jumps over the lazy dog' echo='Note: "the quick brown fox jumps over the lazy dog" (43 characters)'
+
+B: passed in both versions

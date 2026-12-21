@@ -3,7 +3,7 @@
 Z-Kit is a unified, Zig-powered application ecosystem built around one shared Zig core and two first-class application targets:
 
 1. **Z-Kit Web** — Ordinary SvelteKit applications backed by a native Zig server. Real SvelteJS owns the browser DOM; Zig owns the server, wire protocols, and optional headless domain logic.
-2. **Z-Kit Native ("Zvelte")** — Svelte 5's fine-grained reactive paradigm (push-pull glitch-free `$state`/`$derived`/`$effect` signals and static-slot, zero-VDOM updates) compiled into idiomatic Zig with **zero JavaScript runtime**, targeting **Terminal (TUI)**, **Linux / Hyprland**, and **macOS**.
+2. **Z-Kit Native** — Svelte 5's fine-grained reactive paradigm (push-pull glitch-free `$state`/`$derived`/`$effect` signals and static-slot, zero-VDOM updates) compiled into idiomatic Zig with **zero JavaScript runtime**, targeting **Terminal (TUI)**, **Linux / Hyprland**, and **macOS**.
 3. **Shared Zig Core** — Domain models, validation, the JSON Codec & Schema library, and state machines compiled natively into Web servers, Native apps, and (optionally) headless `wasm32-freestanding` modules.
 
 > **Companion Compiler Boundary:** Z-Kit defines the runtime, C-ABI, and HMR contracts for native hot-reloading, and references a separate companion Zig compiler effort for sub-100 ms Apple Silicon delta patching. **This repository does not contain a Zig compiler fork or compiler source code.** See [COMPILER_AND_HMR.md](./COMPILER_AND_HMR.md).
@@ -20,10 +20,10 @@ flowchart TD
     Core -.->|"Optional headless wasm32-freestanding<br/>(parsers, validation, CRDTs — NOT DOM)"| Browser["Browser<br/>(Real SvelteKit + SvelteJS owns the DOM)"]
     WebServer <-->|"HTTP / devalue / JSON"| Browser
 
-    Core --> Zvelte["Z-Kit Native: Zvelte<br/>(.zvelte -> .zig compiler + Non-GC Signals + Static Slots)"]
+    Core --> Native["Z-Kit Native<br/>(.zui -> .zig compiler + Non-GC Signals + Static Slots)"]
 
-    Zvelte --> Tier1["Tier 1: Batched ZvOp Buffer<br/>(Optional seam for native widget hosts)"]
-    Zvelte --> Layout["Shared Pure-Zig Retained Tree + Flexbox Engine<br/>(Integer cells for TUI, f32 points for GPU)"]
+    Native --> Tier1["Tier 1: Batched ZvOp Buffer<br/>(Optional seam for native widget hosts)"]
+    Native --> Layout["Shared Pure-Zig Retained Tree + Flexbox Engine<br/>(Integer cells for TUI, f32 points for GPU)"]
 
     Layout --> Tier2["Tier 2: Batched ZvDrawCmd C-ABI (~5 fns + mount_native_slot)"]
     Tier2 --> TUI["Terminal Host<br/>(Pure Zig cell-grid diff + Kitty kbd + ANSI/truecolor)"]
@@ -56,16 +56,18 @@ Z-Kit Web takes an explicit position: **real SvelteJS owns the browser DOM.** We
 
 ---
 
-## 3. Z-Kit Native ("Zvelte")
+## 3. Z-Kit Native
 
-Zvelte brings Svelte 5's architecture—not JavaScript—into idiomatic Zig. There is no JS engine, no garbage collector, and no Virtual DOM diffing.
+Z-Kit Native applies Svelte 5’s reactive model to Zig. There is no JS engine, no garbage collector, and no Virtual DOM diffing.
 
-### 3.1 Build-Step `.zvelte -> .zig` Compiler
+### 3.1 Build-Step `.zui -> .zig` Compiler
 
-Templates are authored in `.zvelte` files (Svelte 5 runes `$state`, `$derived`, `$effect`, `$props` plus `{#if}` / `{#each}` blocks with **native Zig expressions** inside `{...}`) and compiled by a small, pure-Zig build-step compiler wired directly into `build.zig` via `Step.Run` and `addOutputFileArg`, driven by `zig build --watch`.
+Components use `.zui` files with Zig script and template expressions. The proposed `.zui.zig` suffix opts a standalone Zig module into the same reactive analysis without a template. Ordinary `.zig` files go directly to Zig. The [headless proof](../research/proofs/028-binding-baseline/README.md) routes explicit build inputs by suffix. Combining both paths in one reactive component remains open.
 
-- **Speed**: `<1 ms` per edited `.zvelte` file (native compiled Zig tool).
-- **Exact diagnostics & debugging**: Compiler diagnostics report `.zvelte:line:col`, and emitted plain `.zig` gives LLDB real source lines and readable stack traces.
+The native Zig tool runs through `Step.Run` and `addOutputFileArg` under `zig build --watch`. Svelte's state, derived values, effects, props and conditional and repeated blocks guide the semantics. The author-facing syntax is provisional.
+
+- **Speed**: `<1 ms` per edited `.zui` file (native compiled Zig tool).
+- **Exact diagnostics & debugging**: Compiler diagnostics report `.zui:line:col`, and emitted plain `.zig` gives LLDB real source lines and readable stack traces.
 - **Incremental `Zcu` alignment**: The compiler emits plain nominal `State` structs **separately** from stateless `mount()` and `effect()` functions:
   ```zig
   // Emitted structure (conceptual)
@@ -95,7 +97,7 @@ We audited Zig's compiler internals (`HEAD a9e3188c`) and explicitly rejected pa
 
 ### 3.3 Non-GC Push-Pull Signals Runtime
 
-Svelte 5's reactive core translates cleanly to deterministic, non-GC Zig using two data structures:
+The [signal runtime proposal](architecture/signal-runtime.md) defines the behavior to test for two shared structures.
 
 1. **Generational Slot-Map `SignalStore`** (host-owned):
    - Stores `$state` sources and `$derived` computations in dense, cache-friendly generational arrays addressed by lightweight typed `SignalId(T)` / `DerivedId(T)` handles rather than heap pointers.
@@ -123,7 +125,7 @@ A naive question is whether the renderer boundary should be a pure-Zig `comptime
 
 ```mermaid
 flowchart LR
-    Signals["Zvelte Signals & Compiled Templates<br/>(Zig comptime + SignalStore)"]
+    Signals["Native Signals & Compiled Templates<br/>(Zig comptime + SignalStore)"]
     Signals --> T1["Tier 1: ZvOp Stream<br/>CREATE_ELEMENT / INSERT / REMOVE / SET_TEXT / SET_PROP"]
     T1 -.->|"Optional direct consumer"| NativeWidgets["Native Widget Hosts<br/>(AppKit / GTK4 / etc.)"]
     T1 --> Retained["Pure-Zig Retained Node Tree<br/>+ Shared Flexbox Layout Engine"]
@@ -135,7 +137,7 @@ flowchart LR
 Mirrors Svelte 5's `createRenderer` semantics over dense `u32` `NodeId` handles:
 - `CREATE_ELEMENT`, `CREATE_TEXT`, `CREATE_COMMENT` (structural anchors for `{#if}`/`{#each}`), `INSERT`, `REMOVE`, `SET_TEXT`, `SET_PROP`, `SET_STYLE`.
 - Flushed in a single `apply_ops(ctx, const ZvOp* ops, usize len)` call per reactive commit.
-- Serves as the internal feed into Zvelte's retained tree and as an optional integration seam for hosts that prefer mapping semantic nodes directly to native OS widgets.
+- Serves as the internal feed into Z-Kit Native's retained tree and as an optional integration seam for hosts that prefer mapping semantic nodes directly to native OS widgets.
 
 #### Tier 2: Shared Zig Flexbox + Batched `ZvDrawCmd` (Primary Boundary)
 For **Terminal**, **Linux/Hyprland**, and **macOS**, wrapping disparate native widget toolkits (`AppKit`, `GTK4`, terminal cells) under one reactive abstraction causes severe layout and behavioral divergence. Following the proven GPUI / Ghostty / Clay architecture, Zig owns **both** the retained node tree **and** a shared pure-Zig Flexbox layout engine (integer cells for TUI, `f32` points for GPU).
@@ -168,9 +170,9 @@ void   mount_native_slot(void* host_ctx, uint32_t slot_id, ZvRect bounds, const 
 
 We design upfront for the places where a single UI abstraction genuinely leaks:
 
-1. **Integer Cells vs. Subpixel HiDPI**: Terminals have coarse `1ch x 1line` cells (no fractional padding, variable font sizes, or drop shadows). Zvelte uses shared structural primitives (`Box`, `Row`, `Col`, `Text`, `Scroll`, `Input`, `List`) with **capability-tiered styles** (e.g., `border: .rounded` draws Unicode `╭─╮` in Terminal and an SDF rounded rect on Metal/Vulkan).
+1. **Integer Cells vs. Subpixel HiDPI**: Terminals have coarse `1ch x 1line` cells (no fractional padding, variable font sizes, or drop shadows). Z-Kit Native uses shared structural primitives (`Box`, `Row`, `Col`, `Text`, `Scroll`, `Input`, `List`) with **capability-tiered styles** (e.g., `border: .rounded` draws Unicode `╭─╮` in Terminal and an SDF rounded rect on Metal/Vulkan).
 2. **Text Shaping & IME**: Terminals delegate shaping and IME to the terminal emulator; desktop hosts own CoreText / HarfBuzz shaping and OS IME composition state.
-3. **OS Chrome & Accessibility**: Window management, macOS menu bars/vibrancy/`NSAccessibility`, Hyprland tiling/layer-shell/AT-SPI, and terminal raw-mode/alt-screen stay inside each thin platform host rather than leaking into portable `.zvelte` components.
+3. **OS Chrome & Accessibility**: Window management, macOS menu bars/vibrancy/`NSAccessibility`, Hyprland tiling/layer-shell/AT-SPI, and terminal raw-mode/alt-screen stay inside each thin platform host rather than leaking into portable `.zui` components.
 
 ---
 

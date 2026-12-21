@@ -53,6 +53,7 @@ const Listener = struct {
 };
 
 const Node = struct {
+    retired: bool = false,
     kind: Kind,
     data: []const u8,
     parent: ?Id = null,
@@ -90,14 +91,19 @@ pub const Renderer = struct {
     }
 
     pub fn deinit(r: *Renderer) void {
-        for (r.nodes.items) |*n| n.deinit(r.a);
+        for (r.nodes.items) |*n| if (!n.retired) n.deinit(r.a);
         r.nodes.deinit(r.a);
         r.frame.deinit();
         r.* = undefined;
     }
 
     fn node(r: *const Renderer, id: Id) *Node {
+        std.debug.assert(r.isLive(id));
         return &r.nodes.items[id - 1];
+    }
+
+    pub fn isLive(r: *const Renderer, id: Id) bool {
+        return id != 0 and id <= r.nodes.items.len and !r.nodes.items[id - 1].retired;
     }
 
     // Copy transient values even when a second write replaces them in the same batch.
@@ -298,6 +304,25 @@ pub const Renderer = struct {
         r.unlink(id);
     }
 
+    /// Q027 branch teardown. remove alone leaves the subtree reusable.
+    pub fn destroyTree(r: *Renderer, id: Id) !void {
+        try r.remove(id);
+        try r.retire(id);
+    }
+
+    fn retire(r: *Renderer, id: Id) !void {
+        const n = r.node(id);
+        var child = n.first;
+        while (child) |c| {
+            child = r.getNextSibling(c);
+            try r.retire(c);
+        }
+        if (n.kind == .element or n.kind == .text)
+            try r.emit(.{ .kind = sdk.ZV_DESTROY, .node = id });
+        n.deinit(r.a);
+        n.* = .{ .retired = true, .kind = .comment, .data = "" };
+    }
+
     pub fn addEventListener(r: *Renderer, id: Id, name: []const u8, handler: Handler, options: Options) !void {
         if (options.capture or options.passive) return error.UnsupportedOptions;
         const n = r.node(id);
@@ -323,10 +348,10 @@ pub const Renderer = struct {
     /// Handlers may mutate listeners or create nodes. Reacquire the node after each call.
     pub fn dispatch(r: *Renderer, event: Event) !void {
         if (r.applying) return error.EventDuringCommit;
-        if (event.target == 0 or event.target > r.nodes.items.len) return error.UnknownTarget;
+        if (!r.isLive(event.target)) return error.UnknownTarget;
         const end = r.serial;
         var cursor: usize = 0;
-        while (true) {
+        while (r.isLive(event.target)) {
             const next = for (r.node(event.target).listeners.items) |l| {
                 if (l.serial > cursor and l.serial <= end and eq(u8, l.name, event.name)) break l;
             } else return;

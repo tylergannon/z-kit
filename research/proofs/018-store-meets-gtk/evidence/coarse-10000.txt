@@ -1,0 +1,20 @@
+
+== The coarse way: one view reads every title (10000 rows, store version, fast build)
+  type in the note field             n=24 work   0.714  state   0.003  glue   0.003  slowest   1.141  views    2  asks      0
+  type in the filter                 n=24 work  11.468  state   0.533  glue   1.597  slowest  17.709  views  100  asks   6182
+  Edit a visible row                 n=24 work   2.687  state   0.515  glue   0.504  slowest   4.595  views    3  asks  10000
+  Append                             n=24 work   2.746  state   0.508  glue   0.470  slowest   4.734  views    3  asks  10014
+  Remove a visible row               n=24 work   3.145  state   0.509  glue   0.477  slowest   5.126  views    4  asks   9988
+  Move a visible row                 n=24 work   3.550  state   0.688  glue   0.456  slowest   5.224  views    5  asks  10004
+  Several (edit, append two)         n=24 work   2.863  state   0.534  glue   0.466  slowest   4.842  views    4  asks  10027
+  Both ends (remove first, append)   n=24 work   7.945  state   0.368  glue   1.347  slowest  11.103  views    3  asks  20000
+
+== Reads made in GTK's callbacks left to subscribe the running view (10000 rows, store version, fast build)
+  type in the note field             n=24 work   0.755  state   0.002  glue   0.003  slowest   1.244  views    2  asks      0
+  type in the filter                 n=24 work  11.076  state   0.211  glue   1.873  slowest  12.825  views  100  asks   6182
+  Edit a visible row                 n=24 work   1.032  state   0.006  glue   0.003  slowest   1.382  views    2  asks      0
+  Append                             n=24 work   0.889  state   0.006  glue   0.004  slowest   1.482  views    2  asks      1
+  Remove a visible row               n=24 work   1.517  state   0.009  glue   0.051  slowest   2.247  views    3  asks      0
+  Move a visible row                 n=24 work   1.387  state   0.002  glue   0.040  slowest   2.350  views    4  asks      4
+  Several (edit, append two)         n=24 work   1.168  state   0.009  glue   0.036  slowest   1.569  views    3  asks      2
+  Both ends (remove first, append)   n=24 work   6.418  state   0.012  glue   0.871  slowest   7.826  views    2  asks  10000

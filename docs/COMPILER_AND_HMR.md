@@ -17,12 +17,12 @@ Z-Kit targets **true Vite-grade HMR for native Zig apps**:
 | **macOS (`aarch64`) — Phase 1** | **Zero compiler fork** (stock Zig) + Immortal Host / Guest `.dylib` | ~300–800 ms (small/medium guest) | ~300–800 ms (auto-migrated) |
 | **macOS (`aarch64`) — Phase 2** | **Companion thin (~1.5–2.5k LOC) Zig fork** (`--hmr-host` + Delta Patch `.dylib`) | **~30–75 ms** | ~150–400 ms (Phase 1 fallback + auto-migration) |
 
-### Why Zvelte Makes Native HMR Dramatically Easier
+### How Z-Kit Native separates state from replaceable code
 
-Generic native C++/Zig hot-reloaders fight one brutal problem: live state is scattered across stack frames, anonymous globals, and heap structs whose layouts change. Zvelte's architecture dissolves 95% of that problem:
+The host keeps live state across compatible edits. The build step separates that state from replaceable functions.
 
 1. **State is decoupled from view code**: Reactive `$state` lives in the host-owned **`SignalStore`** keyed by stable `(component_id, slot_name)` identifiers, not buried inside ad-hoc view structs.
-2. **Templates compile to stateless functions**: `.zvelte -> .zig` emits nominal `State` structs separately from `mount()` and `effect()` functions, matching Zig's per-declaration `Zcu.mapOldZirToNew` hashing.
+2. **Templates compile to stateless functions**: `.zui -> .zig` emits nominal `State` structs separately from `mount()` and `effect()` functions, matching Zig's per-declaration `Zcu.mapOldZirToNew` hashing.
 3. **Most edits never shift layouts**: Editing markup, styles, layout rules, event handlers, or `$derived` logic only dirties 1–5 functions. Even adding a new `$state` variable merely allocates a new `SignalId` entry in `SignalStore` without shifting existing signal layouts.
 
 ---
@@ -32,11 +32,11 @@ Generic native C++/Zig hot-reloaders fight one brutal problem: live state is sca
 ```mermaid
 sequenceDiagram
     participant Dev as Developer (Cmd+S)
-    participant Zc as .zvelte -> .zig (<1 ms)
+    participant Zc as .zui -> .zig (<1 ms)
     participant Zig as Zig Compiler (--watch / Zcu)
     participant Host as Immortal Native Host (Swift/Metal, Wayland, TUI)
 
-    Dev->>Zc: Edit .zvelte or .zig
+    Dev->>Zc: Edit .zui or .zui.zig
     Zc->>Zig: Updated .zig file (<1 ms)
     Zig->>Zig: Incremental Zcu AstGen + Sema (2–10 ms)
 
@@ -156,7 +156,7 @@ Z-Kit's dev host listens on a Unix domain socket (`$ZKIT_HMR_SOCK`) for newline-
 ```json
 {"type":"delta_patch","seq":42,"dylib":"/tmp/zkit-hmr/patch_42.dylib","dirty_components":["Counter"],"layout_changed":false}
 {"type":"guest_reload","seq":43,"dylib":"/tmp/zkit-hmr/app_43.dylib","layout_changed":true}
-{"type":"compile_error","seq":44,"diagnostics":[{"file":"src/Counter.zvelte","line":14,"col":9,"message":"..."}]}
+{"type":"compile_error","seq":44,"diagnostics":[{"file":"src/Counter.zui","line":14,"col":9,"message":"..."}]}
 ```
 
 Phase 1's stock-Zig watcher speaks the exact same protocol, emitting only `guest_reload` and `compile_error` events—so Z-Kit's native hosts require **zero architectural changes** when upgrading from Phase 1 to Phase 2.

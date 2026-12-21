@@ -1,0 +1,9 @@
+408c408,409
+<     if (hasText(Root)) @compileError("text outside the list is not built in this trial");
+---
+>     // 018: 016 refused text outside the list here. The window's note and
+>     // filter text are that. Such text starts empty and is freed in `deinit`.
+456a458
+>             blank(Root, &s.data); // 018
+462a465
+>             freeText(Root, a, &s.data); // 018

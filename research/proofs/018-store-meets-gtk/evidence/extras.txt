@@ -1,0 +1,13 @@
+
+== A keyboard press of a real GTK button (Alt and its letter), four presses of Append, fast build
+  30 ms between presses: 1 of 4 arrived. Latest key press to the click handled, ms: 145.0. '10001 of 10001 rows shown · selected: nothing'
+  200 ms between presses: 2 of 4 arrived. Latest key press to the click handled, ms: 45.5, 44.9. '10002 of 10002 rows shown · selected: nothing'
+  330 ms between presses: 4 of 4 arrived. Latest key press to the click handled, ms: 250.3, 251.1, 250.3, 250.8. '10004 of 10004 rows shown · selected: nothing'
+
+== Starting up with 10,000 rows, fast build, three runs each (ms)
+  store: fill the state 1.90, first trip to the screen 7.60
+  store: fill the state 1.85, first trip to the screen 7.47
+  store: fill the state 2.01, first trip to the screen 7.49
+  control: fill the state 1.44, first trip to the screen 7.44
+  control: fill the state 1.45, first trip to the screen 7.62
+  control: fill the state 1.47, first trip to the screen 7.72

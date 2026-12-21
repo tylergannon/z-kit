@@ -22,10 +22,9 @@ The [research ledger](../../../research/README.md) records which questions
 have runnable proofs and the limits of each result. These experiments provide
 inspiration for future design decisions.
 
-`zig-ui` is a working name. `uiml` is another candidate. The existing
-[architecture](../../ARCHITECTURE.md), [compiler and HMR design](../../COMPILER_AND_HMR.md),
-and [roadmap](../../ROADMAP.md) use *Zvelte*. We retain their file and ABI
-names when referring to those contracts.
+The [native compiler](../../ARCHITECTURE.md#31-build-step-zui---zig-compiler)
+uses `.zui` for components. The [signal runtime proposal](../signal-runtime.md)
+also covers opt-in `.zui.zig` modules.
 
 Two further proposals describe the application frameworks around the UI layer.
 

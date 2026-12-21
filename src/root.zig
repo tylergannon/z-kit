@@ -2,7 +2,7 @@
 //!
 //! This repository is at its clean-slate architecture reset (Phase 0).
 //! See README.md and docs/ARCHITECTURE.md for the unified Z-Kit Web and
-//! Z-Kit Native ("Zvelte") architecture and roadmap.
+//! Z-Kit Native architecture and roadmap.
 
 const std = @import("std");
 

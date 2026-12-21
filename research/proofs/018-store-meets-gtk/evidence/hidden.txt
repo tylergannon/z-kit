@@ -1,0 +1,12 @@
+
+== A row with no widget is edited so that it now passes the filter (store version, checked build)
+  ok   the glue tells the filter which row a command edited: before '0 of 10000 rows shown · selected: 0 "red pear 0"', after '1 of 10000 rows shown · selected: 0 "red pear 0 (edit 1)"', shown ids [0]
+         filter asked 1 rows, views run 3, live views 5
+  FAIL nobody tells the filter: before '0 of 10000 rows shown · selected: 0 "red pear 0"', after '0 of 10000 rows shown · selected: 0 "red pear 0 (edit 1)"', shown ids []
+         4 status line: got '0 of 10000 rows shown · selected: 0 "red pear 0 (edit 1)"', expected '1 of 10000 rows shown · selected: 0 "red pear 0 (edit 1)"'
+         6 shown rows in order: got [], expected [0]
+         7 selected position: got -1, expected 0
+         8 rows are shown but none is on screen
+         filter asked 0 rows, views run 1, live views 4
+  ok   the coarse way: the filter view reads every title: before '0 of 10000 rows shown · selected: 0 "red pear 0"', after '1 of 10000 rows shown · selected: 0 "red pear 0 (edit 1)"', shown ids [0]
+         filter asked 10000 rows, views run 4, live views 5

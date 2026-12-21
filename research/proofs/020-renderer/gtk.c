@@ -80,7 +80,8 @@ static int create(Host *h, const ZvOp *op) {
         gtk_label_set_ellipsize(GTK_LABEL(w), PANGO_ELLIPSIZE_END);
     } else if (!strcmp(op->name, "column")) {
         w = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    } else if (!strcmp(op->name, "row")) {
+    } else if (!strcmp(op->name, "row") || !strcmp(op->name, "label")) {
+        // Q027's label contains a text node, itself a GtkLabel.
         w = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     } else if (!strcmp(op->name, "textfield")) {
         w = gtk_entry_new();
@@ -157,6 +158,11 @@ static int apply(Host *h, const ZvOp *op) {
         return 1;
     }
     case ZV_REMOVE: return detach(w);
+    case ZV_DESTROY:
+        g_signal_handlers_disconnect_by_data(w, h);
+        g_ptr_array_index(h->widgets, op->node) = NULL;
+        g_object_unref(w);
+        return 1;
     case ZV_SET_TEXT:
         if (!GTK_IS_LABEL(w)) return 0;
         gtk_label_set_text(GTK_LABEL(w), op->text);

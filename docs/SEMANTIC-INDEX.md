@@ -1,6 +1,6 @@
 # Svelte source reference
 
-The [Zvelte research index](../research/svelte-index/README.md) links to
+The [Svelte source index for Z-Kit Native](../research/svelte-index/README.md) links to
 the [Svelte source at commit `5ae4b5933d31688bcd449c904ceaabd84404e865`](https://github.com/sveltejs/svelte/tree/5ae4b5933d31688bcd449c904ceaabd84404e865).
 Use a local checkout or the matching snapshot in the Z-Kit token cache.
 

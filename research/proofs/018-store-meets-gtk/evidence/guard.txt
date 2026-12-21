@@ -1,0 +1,13 @@
+
+== The guard switched off: typing one letter with the note stored in upper case
+  checked build: the program stopped. What it said:
+      thread 1767923 panic: reached unreachable code
+      /usr/lib/zig/std/debug.zig:442:14: 0x108eb4c in assert (window-checked)
+          if (!ok) unreachable; // assertion failure
+                   ^
+      state_store.zig:83:28: 0x108f3cf in setNote (window-checked)
+  fast build: still running. field='RED' echo='Note: "RED" (3 characters)' (expected 'RED' and 'Note: "RED" (3 characters)')
+
+== GTK's undo left on in the note field, note stored in upper case, type "red pear"
+  store: field='RED PEAR', GTK warnings: 28, saying: ['Cannot begin irreversible action while in user action', 'Cannot end irreversible action while in user action']
+  control: field='RED PEAR', GTK warnings: 28, saying: ['Cannot begin irreversible action while in user action', 'Cannot end irreversible action while in user action']

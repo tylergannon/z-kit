@@ -1,0 +1,41 @@
+
+== Real keys: type "pear" into the field
+  after: zig='pear', field='pear', cursor='4', shown='910'
+  the field's "changed" signal fired 4 times
+
+== Real keys while Zig upper-cases every change, for each way of writing the field
+   Types "red pear", moves the cursor left 4 times, types "x". A correct field reads "RED XPEAR" with the cursor at 5.
+  naive: zig='XRAE PDER', field='XRAE PDER', cursor='0'
+      before moving the cursor: field='RAE PDER' cursor=0
+  restore: zig='RED XPEAR', field='RED XPEAR', cursor='5'
+      before moving the cursor: field='RED PEAR' cursor=8
+  diff: zig='X RAEPDER', field='X RAEPDER', cursor='0'
+      before moving the cursor: field=' RAEPDER' cursor=1
+  follow: zig='RED XPEAR', field='RED XPEAR', cursor='5'
+      before moving the cursor: field='RED PEAR' cursor=8
+
+== Real keys while a timer upper-cases the Zig string from code every 40 ms
+   Types 'the quick brown fox jumps over the lazy dog', one key every 25 ms. A correct field holds the same letters in the same order.
+  naive: field='G DOZYALE HTR E OVSMPUJX O FNWRO BCKIU QETH' cursor=0 -> WRONG
+  restore: field='THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG' cursor=43 -> all letters in order
+  diff: field='   X  R E  OGDZYALHTEOVSMPUJOFNWROBCKIUQETH' cursor=11 -> WRONG
+  follow: field='THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG' cursor=43 -> all letters in order
+
+== Real keys: select the fifth row with the arrow keys, then move it down 3 with a button
+  one splice:
+      before: zig_selected='4 "violet quince 4"', gtk_selected='4 "violet quince 4"', at='4', scroll='0', keyboard='row-of-item-4'
+      after : zig_selected='4 "violet quince 4"', gtk_selected='4 "violet quince 4"', at='7', scroll='66', keyboard='row-of-item-4'
+      after pressing Down: gtk_selected='8 "bright peach 8"', at='8', keyboard='row-of-item-8'
+  remove then insert:
+      before: zig_selected='4 "violet quince 4"', gtk_selected='4 "violet quince 4"', at='4', scroll='0', keyboard='row-of-item-4'
+      after : zig_selected='4 "violet quince 4"', gtk_selected='5 "grey fig 5"', at='4', scroll='0', keyboard='field'
+      after pressing Down: gtk_selected='5 "grey fig 5"', at='4', keyboard='GtkCheckButton'
+  remove then insert, and the program puts the selection back:
+      before: zig_selected='4 "violet quince 4"', gtk_selected='4 "violet quince 4"', at='4', scroll='0', keyboard='row-of-item-4'
+      after : zig_selected='4 "violet quince 4"', gtk_selected='4 "violet quince 4"', at='7', scroll='0', keyboard='field'
+      after pressing Down: gtk_selected='4 "violet quince 4"', at='7', keyboard='GtkCheckButton'
+
+== Real keys: edit the selected row, then append two rows
+  after the edit: zig_selected='2 "blue apple 2 (edit 1)"', shown='10000', total='10000'
+  after the append: zig_selected='2 "blue apple 2 (edit 1)"', shown='10002', total='10002'
+  after typing "edit" in the field: field='edit', shown='1'
