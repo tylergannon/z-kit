@@ -1,0 +1,130 @@
+
+== A. The screen after every step: store, checked build, 10000 rows
+  ok    1. start: '10000 of 10000 rows shown · selected: nothing', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok    2. type "abc" in the note field: '10000 of 10000 rows shown · selected: nothing', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok    3. Select next, three times: '10000 of 10000 rows shown · selected: 2 "blue apple 2"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok    4. Edit: '10000 of 10000 rows shown · selected: 2 "blue apple 2 (edit 1)"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok    5. Append: '10001 of 10001 rows shown · selected: 2 "blue apple 2 (edit 1)"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok    6. Move: '10001 of 10001 rows shown · selected: 2 "blue apple 2 (edit 1)"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok    7. Remove: '10000 of 10000 rows shown · selected: 6 "pale lemon 6"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok    8. Several: '10002 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 2)"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok    9. Both ends: '10002 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 2)"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   10. type "pear" in the filter: '909 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 2)"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   11. Edit (the selected row is hidden): '909 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 3)"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   12. replace the filter with "edit": '1 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 3)"', 1 rows on screen, 1 row widgets tied, 5 live views
+  ok   13. Remove: '0 of 10001 rows shown · selected: nothing', 0 rows on screen, 0 row widgets tied, 4 live views
+  ok   14. clear the filter: '10001 of 10001 rows shown · selected: nothing', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   15. type "9999" in the filter: '1 of 10001 rows shown · selected: nothing', 1 rows on screen, 1 row widgets tied, 5 live views
+  ok   16. Select next: '1 of 10001 rows shown · selected: 9999 "quiet pear 9999"', 1 rows on screen, 1 row widgets tied, 5 live views
+  ok   17. Move: '1 of 10001 rows shown · selected: 9999 "quiet pear 9999"', 1 rows on screen, 1 row widgets tied, 5 live views
+  ok   18. Append: '1 of 10002 rows shown · selected: 9999 "quiet pear 9999"', 1 rows on screen, 1 row widgets tied, 5 live views
+  ok   19. Edit: '1 of 10002 rows shown · selected: 9999 "quiet pear 9999 (edit 4)"', 1 rows on screen, 1 row widgets tied, 5 live views
+  ok   20. clear the filter: '10002 of 10002 rows shown · selected: 9999 "quiet pear 9999 (edit 4)"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   21. keyboard into the list, Down three times: '10002 of 10002 rows shown · selected: 10004 "violet fig 10004"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   22. End: '10002 of 10002 rows shown · selected: 10004 "violet fig 10004"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   23. Remove: '10001 of 10001 rows shown · selected: 10003 "amber quince 10003"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   24. added: Up three times: '10001 of 10001 rows shown · selected: 10001 "green apple 10001"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   25. added: back to the note field, type "d", which replaces the selected text: '10001 of 10001 rows shown · selected: 10001 "green apple 10001"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   26. added: type "edit" in the filter: '1 of 10001 rows shown · selected: 10001 "green apple 10001"', 1 rows on screen, 1 row widgets tied, 5 live views
+  ok   27. added: Edit a hidden row, which must now appear: '2 of 10001 rows shown · selected: 10001 "green apple 10001 (edit 5)"', 2 rows on screen, 2 row widgets tied, 6 live views
+  ok   28. added: narrow the filter to "edit 5": '1 of 10001 rows shown · selected: 10001 "green apple 10001 (edit 5)"', 1 rows on screen, 1 row widgets tied, 5 live views
+  ok   29. added: Edit the shown row, which must now disappear: '0 of 10001 rows shown · selected: 10001 "green apple 10001 (edit 6)"', 0 rows on screen, 0 row widgets tied, 4 live views
+  counters: {'binds': 2408, 'unbinds': 2408, 'setups': 1854, 'teardowns': 1854, 'asks': 189778, 'walks': 5, 'splices': 10, 'repairs': 8, 'rounds': 34, 'announces': 2, 'put_off': 2403, 'frames': 1870, 'views_ran': 2511}
+
+== A. The screen after every step: control, checked build, 10000 rows
+  ok    1. start: '10000 of 10000 rows shown · selected: nothing', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok    2. type "abc" in the note field: '10000 of 10000 rows shown · selected: nothing', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok    3. Select next, three times: '10000 of 10000 rows shown · selected: 2 "blue apple 2"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok    4. Edit: '10000 of 10000 rows shown · selected: 2 "blue apple 2 (edit 1)"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok    5. Append: '10001 of 10001 rows shown · selected: 2 "blue apple 2 (edit 1)"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok    6. Move: '10001 of 10001 rows shown · selected: 2 "blue apple 2 (edit 1)"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok    7. Remove: '10000 of 10000 rows shown · selected: 6 "pale lemon 6"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok    8. Several: '10002 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 2)"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok    9. Both ends: '10002 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 2)"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   10. type "pear" in the filter: '909 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 2)"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   11. Edit (the selected row is hidden): '909 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 3)"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   12. replace the filter with "edit": '1 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 3)"', 1 rows on screen, 1 row widgets tied, 0 live views
+  ok   13. Remove: '0 of 10001 rows shown · selected: nothing', 0 rows on screen, 0 row widgets tied, 0 live views
+  ok   14. clear the filter: '10001 of 10001 rows shown · selected: nothing', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   15. type "9999" in the filter: '1 of 10001 rows shown · selected: nothing', 1 rows on screen, 1 row widgets tied, 0 live views
+  ok   16. Select next: '1 of 10001 rows shown · selected: 9999 "quiet pear 9999"', 1 rows on screen, 1 row widgets tied, 0 live views
+  ok   17. Move: '1 of 10001 rows shown · selected: 9999 "quiet pear 9999"', 1 rows on screen, 1 row widgets tied, 0 live views
+  ok   18. Append: '1 of 10002 rows shown · selected: 9999 "quiet pear 9999"', 1 rows on screen, 1 row widgets tied, 0 live views
+  ok   19. Edit: '1 of 10002 rows shown · selected: 9999 "quiet pear 9999 (edit 4)"', 1 rows on screen, 1 row widgets tied, 0 live views
+  ok   20. clear the filter: '10002 of 10002 rows shown · selected: 9999 "quiet pear 9999 (edit 4)"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   21. keyboard into the list, Down three times: '10002 of 10002 rows shown · selected: 10004 "violet fig 10004"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   22. End: '10002 of 10002 rows shown · selected: 10004 "violet fig 10004"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   23. Remove: '10001 of 10001 rows shown · selected: 10003 "amber quince 10003"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   24. added: Up three times: '10001 of 10001 rows shown · selected: 10001 "green apple 10001"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   25. added: back to the note field, type "d", which replaces the selected text: '10001 of 10001 rows shown · selected: 10001 "green apple 10001"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   26. added: type "edit" in the filter: '1 of 10001 rows shown · selected: 10001 "green apple 10001"', 1 rows on screen, 1 row widgets tied, 0 live views
+  ok   27. added: Edit a hidden row, which must now appear: '2 of 10001 rows shown · selected: 10001 "green apple 10001 (edit 5)"', 2 rows on screen, 2 row widgets tied, 0 live views
+  ok   28. added: narrow the filter to "edit 5": '1 of 10001 rows shown · selected: 10001 "green apple 10001 (edit 5)"', 1 rows on screen, 1 row widgets tied, 0 live views
+  ok   29. added: Edit the shown row, which must now disappear: '0 of 10001 rows shown · selected: 10001 "green apple 10001 (edit 6)"', 0 rows on screen, 0 row widgets tied, 0 live views
+  counters: {'binds': 2408, 'unbinds': 2408, 'setups': 1854, 'teardowns': 1854, 'asks': 189778, 'walks': 58, 'splices': 10, 'repairs': 8, 'rounds': 0, 'announces': 2, 'put_off': 0, 'frames': 1872, 'views_ran': 0}
+
+== A. The screen after every step: store, fast build, 10000 rows
+  ok    1. start: '10000 of 10000 rows shown · selected: nothing', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok    2. type "abc" in the note field: '10000 of 10000 rows shown · selected: nothing', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok    3. Select next, three times: '10000 of 10000 rows shown · selected: 2 "blue apple 2"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok    4. Edit: '10000 of 10000 rows shown · selected: 2 "blue apple 2 (edit 1)"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok    5. Append: '10001 of 10001 rows shown · selected: 2 "blue apple 2 (edit 1)"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok    6. Move: '10001 of 10001 rows shown · selected: 2 "blue apple 2 (edit 1)"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok    7. Remove: '10000 of 10000 rows shown · selected: 6 "pale lemon 6"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok    8. Several: '10002 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 2)"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok    9. Both ends: '10002 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 2)"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   10. type "pear" in the filter: '909 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 2)"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   11. Edit (the selected row is hidden): '909 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 3)"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   12. replace the filter with "edit": '1 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 3)"', 1 rows on screen, 1 row widgets tied, 5 live views
+  ok   13. Remove: '0 of 10001 rows shown · selected: nothing', 0 rows on screen, 0 row widgets tied, 4 live views
+  ok   14. clear the filter: '10001 of 10001 rows shown · selected: nothing', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   15. type "9999" in the filter: '1 of 10001 rows shown · selected: nothing', 1 rows on screen, 1 row widgets tied, 5 live views
+  ok   16. Select next: '1 of 10001 rows shown · selected: 9999 "quiet pear 9999"', 1 rows on screen, 1 row widgets tied, 5 live views
+  ok   17. Move: '1 of 10001 rows shown · selected: 9999 "quiet pear 9999"', 1 rows on screen, 1 row widgets tied, 5 live views
+  ok   18. Append: '1 of 10002 rows shown · selected: 9999 "quiet pear 9999"', 1 rows on screen, 1 row widgets tied, 5 live views
+  ok   19. Edit: '1 of 10002 rows shown · selected: 9999 "quiet pear 9999 (edit 4)"', 1 rows on screen, 1 row widgets tied, 5 live views
+  ok   20. clear the filter: '10002 of 10002 rows shown · selected: 9999 "quiet pear 9999 (edit 4)"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   21. keyboard into the list, Down three times: '10002 of 10002 rows shown · selected: 10004 "violet fig 10004"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   22. End: '10002 of 10002 rows shown · selected: 10004 "violet fig 10004"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   23. Remove: '10001 of 10001 rows shown · selected: 10003 "amber quince 10003"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   24. added: Up three times: '10001 of 10001 rows shown · selected: 10001 "green apple 10001"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   25. added: back to the note field, type "d", which replaces the selected text: '10001 of 10001 rows shown · selected: 10001 "green apple 10001"', 22 rows on screen, 205 row widgets tied, 209 live views
+  ok   26. added: type "edit" in the filter: '1 of 10001 rows shown · selected: 10001 "green apple 10001"', 1 rows on screen, 1 row widgets tied, 5 live views
+  ok   27. added: Edit a hidden row, which must now appear: '2 of 10001 rows shown · selected: 10001 "green apple 10001 (edit 5)"', 2 rows on screen, 2 row widgets tied, 6 live views
+  ok   28. added: narrow the filter to "edit 5": '1 of 10001 rows shown · selected: 10001 "green apple 10001 (edit 5)"', 1 rows on screen, 1 row widgets tied, 5 live views
+  ok   29. added: Edit the shown row, which must now disappear: '0 of 10001 rows shown · selected: 10001 "green apple 10001 (edit 6)"', 0 rows on screen, 0 row widgets tied, 4 live views
+  counters: {'binds': 2408, 'unbinds': 2408, 'setups': 1854, 'teardowns': 1854, 'asks': 189778, 'walks': 5, 'splices': 10, 'repairs': 8, 'rounds': 34, 'announces': 2, 'put_off': 2403, 'frames': 1855, 'views_ran': 2511}
+
+== A. The screen after every step: control, fast build, 10000 rows
+  ok    1. start: '10000 of 10000 rows shown · selected: nothing', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok    2. type "abc" in the note field: '10000 of 10000 rows shown · selected: nothing', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok    3. Select next, three times: '10000 of 10000 rows shown · selected: 2 "blue apple 2"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok    4. Edit: '10000 of 10000 rows shown · selected: 2 "blue apple 2 (edit 1)"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok    5. Append: '10001 of 10001 rows shown · selected: 2 "blue apple 2 (edit 1)"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok    6. Move: '10001 of 10001 rows shown · selected: 2 "blue apple 2 (edit 1)"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok    7. Remove: '10000 of 10000 rows shown · selected: 6 "pale lemon 6"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok    8. Several: '10002 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 2)"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok    9. Both ends: '10002 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 2)"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   10. type "pear" in the filter: '909 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 2)"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   11. Edit (the selected row is hidden): '909 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 3)"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   12. replace the filter with "edit": '1 of 10002 rows shown · selected: 6 "pale lemon 6 (edit 3)"', 1 rows on screen, 1 row widgets tied, 0 live views
+  ok   13. Remove: '0 of 10001 rows shown · selected: nothing', 0 rows on screen, 0 row widgets tied, 0 live views
+  ok   14. clear the filter: '10001 of 10001 rows shown · selected: nothing', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   15. type "9999" in the filter: '1 of 10001 rows shown · selected: nothing', 1 rows on screen, 1 row widgets tied, 0 live views
+  ok   16. Select next: '1 of 10001 rows shown · selected: 9999 "quiet pear 9999"', 1 rows on screen, 1 row widgets tied, 0 live views
+  ok   17. Move: '1 of 10001 rows shown · selected: 9999 "quiet pear 9999"', 1 rows on screen, 1 row widgets tied, 0 live views
+  ok   18. Append: '1 of 10002 rows shown · selected: 9999 "quiet pear 9999"', 1 rows on screen, 1 row widgets tied, 0 live views
+  ok   19. Edit: '1 of 10002 rows shown · selected: 9999 "quiet pear 9999 (edit 4)"', 1 rows on screen, 1 row widgets tied, 0 live views
+  ok   20. clear the filter: '10002 of 10002 rows shown · selected: 9999 "quiet pear 9999 (edit 4)"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   21. keyboard into the list, Down three times: '10002 of 10002 rows shown · selected: 10004 "violet fig 10004"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   22. End: '10002 of 10002 rows shown · selected: 10004 "violet fig 10004"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   23. Remove: '10001 of 10001 rows shown · selected: 10003 "amber quince 10003"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   24. added: Up three times: '10001 of 10001 rows shown · selected: 10001 "green apple 10001"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   25. added: back to the note field, type "d", which replaces the selected text: '10001 of 10001 rows shown · selected: 10001 "green apple 10001"', 22 rows on screen, 205 row widgets tied, 0 live views
+  ok   26. added: type "edit" in the filter: '1 of 10001 rows shown · selected: 10001 "green apple 10001"', 1 rows on screen, 1 row widgets tied, 0 live views
+  ok   27. added: Edit a hidden row, which must now appear: '2 of 10001 rows shown · selected: 10001 "green apple 10001 (edit 5)"', 2 rows on screen, 2 row widgets tied, 0 live views
+  ok   28. added: narrow the filter to "edit 5": '1 of 10001 rows shown · selected: 10001 "green apple 10001 (edit 5)"', 1 rows on screen, 1 row widgets tied, 0 live views
+  ok   29. added: Edit the shown row, which must now disappear: '0 of 10001 rows shown · selected: 10001 "green apple 10001 (edit 6)"', 0 rows on screen, 0 row widgets tied, 0 live views
+  counters: {'binds': 2408, 'unbinds': 2408, 'setups': 1854, 'teardowns': 1854, 'asks': 189778, 'walks': 58, 'splices': 10, 'repairs': 8, 'rounds': 0, 'announces': 2, 'put_off': 0, 'frames': 1883, 'views_ran': 0}
+
+A: every step matched the oracle in both versions and both builds

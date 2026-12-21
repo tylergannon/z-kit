@@ -1,0 +1,74 @@
+
+== C. From a key press reaching the program to the end of the paint, 10000 rows, fast build
+   Times in milliseconds. Median of the events, slowest in the last column.
+   work = everything but waiting for the display to ask for the next frame.
+
+  store
+  workload                             n    work   state    glue  GTK ev  GTK fr | waiting   total | slowest work  views binds asks
+  type in the note field              24   0.709   0.003   0.003   0.190   0.511 |   6.622   7.261 |        1.193      2     0     0
+  type in the filter                  24  12.541   0.022   2.049   4.862   5.010 |   3.008  16.051 |       16.162    100    98  6182
+  Edit a visible row                  24   1.001   0.005   0.003   0.145   0.830 |   9.378  10.295 |        1.557      2     0     0
+  Append                              24   1.045   0.006   0.005   0.232   0.764 |   7.417   8.441 |        1.557      2     0     1
+  Remove a visible row                24   1.862   0.011   0.055   0.462   1.097 |   7.471   9.100 |        3.330      3     1     0
+  Move a visible row                  24   1.814   0.003   0.064   0.313   1.447 |   8.858  10.611 |        2.418      4     3     4
+  Several (edit, append two)          24   1.138   0.008   0.043   0.251   0.807 |   8.672   9.704 |        1.943      3     0     2
+  Both ends (remove first, append)    24   6.444   0.011   0.867   4.728   0.910 |   3.327  10.147 |        7.714      2     1 10000
+  typing in the filter, by what the filter then reads:
+      p        work  11.074  state   0.021  glue   2.397  asks  10000  binds  101
+      pe       work  11.138  state   0.022  glue   1.903  asks   5091  binds   96
+      pea      work   8.817  state   0.020  glue   1.592  asks   2728  binds   68
+      pear     work  11.144  state   0.035  glue   1.781  asks   1819  binds  102
+      pea      work  12.989  state   0.021  glue   2.164  asks   9090  binds  102
+      pe       work  13.242  state   0.022  glue   1.623  asks   8181  binds   68
+      p        work  13.131  state   0.021  glue   2.250  asks   7272  binds   96
+      (empty)  work  12.964  state   0.024  glue   2.027  asks   4909  binds  101
+
+  control
+  workload                             n    work   state    glue  GTK ev  GTK fr | waiting   total | slowest work  views binds asks
+  type in the note field              24   1.125   0.002   0.125   0.272   0.686 |   7.068   8.123 |        1.513      0     0     0
+  type in the filter                  24  13.255   0.002   2.064   5.279   5.535 |   0.176  14.176 |       16.899      0    98  6182
+  Edit a visible row                  24   1.207   0.003   0.108   0.176   0.922 |   8.799  10.065 |        2.004      0     0     0
+  Append                              24   1.392   0.005   0.168   0.384   0.903 |   7.018   8.164 |        2.261      0     0     1
+  Remove a visible row                24   1.971   0.005   0.165   0.478   1.294 |   7.728   9.724 |        3.142      0     1     0
+  Move a visible row                  24   1.472   0.005   0.108   0.296   1.030 |   8.534   9.846 |        2.218      0     3     4
+  Several (edit, append two)          24   1.250   0.005   0.116   0.264   0.829 |   7.307   8.893 |        2.744      0     0     2
+  Both ends (remove first, append)    24   7.723   0.008   1.059   5.475   0.870 |   0.108   8.616 |        9.891      0     1 10000
+  typing in the filter, by what the filter then reads:
+      p        work  14.458  state   0.002  glue   2.948  asks  10000  binds  101
+      pe       work  12.543  state   0.002  glue   1.986  asks   5091  binds   96
+      pea      work  10.004  state   0.002  glue   1.730  asks   2728  binds   68
+      pear     work  13.098  state   0.002  glue   2.057  asks   1819  binds  102
+      pea      work  13.947  state   0.002  glue   2.604  asks   9090  binds  102
+      pe       work  12.644  state   0.002  glue   2.065  asks   8181  binds   68
+      p        work  13.789  state   0.002  glue   2.063  asks   7272  binds   96
+      (empty)  work  12.909  state   0.001  glue   1.851  asks   4909  binds  101
+
+  Readings fixed in PASS.md
+   type in the note field             store   0.709  control   1.125  control minus store  +0.416 (allowed 0.500) within; state code is  0.4% of the store version's work
+   type in the filter                 store  12.541  control  13.255  control minus store  +0.715 (allowed 2.508) within; state code is  0.2% of the store version's work
+   Edit a visible row                 store   1.001  control   1.207  control minus store  +0.206 (allowed 0.500) within; state code is  0.6% of the store version's work
+   Append                             store   1.045  control   1.392  control minus store  +0.346 (allowed 0.500) within; state code is  0.6% of the store version's work
+   Remove a visible row               store   1.862  control   1.971  control minus store  +0.109 (allowed 0.500) within; state code is  0.7% of the store version's work
+   Move a visible row                 store   1.814  control   1.472  control minus store  -0.342 (allowed 0.500) within; state code is  0.2% of the store version's work
+   Several (edit, append two)         store   1.138  control   1.250  control minus store  +0.112 (allowed 0.500) within; state code is  0.8% of the store version's work
+   Both ends (remove first, append)   store   6.444  control   7.723  control minus store  +1.279 (allowed 1.289) within; state code is  0.2% of the store version's work
+   1. Would a person feel it: OVER THE LINE: type in the filter (store): median 12.54 ms, slowest 16.16 ms; type in the filter (control): median 13.26 ms, slowest 16.90 ms
+   2. Tracking needed for speed at this size: no gap found on any workload
+
+  4. What the measuring costs: the same workloads with the split switched off (median total minus waiting)
+   store    type in the note field             with split   0.709  without   1.174  difference  -0.465
+   store    type in the filter                 with split  12.541  without  13.714  difference  -1.173
+   store    Edit a visible row                 with split   1.001  without   0.923  difference  +0.078
+   store    Append                             with split   1.045  without   1.135  difference  -0.089
+   store    Remove a visible row               with split   1.862  without   2.051  difference  -0.189
+   store    Move a visible row                 with split   1.814  without   1.285  difference  +0.529
+   store    Several (edit, append two)         with split   1.138  without   1.089  difference  +0.049
+   store    Both ends (remove first, append)   with split   6.444  without   6.305  difference  +0.139
+   control  type in the note field             with split   1.125  without   0.823  difference  +0.302
+   control  type in the filter                 with split  13.255  without  10.666  difference  +2.589
+   control  Edit a visible row                 with split   1.207  without   0.929  difference  +0.278
+   control  Append                             with split   1.392  without   1.013  difference  +0.378
+   control  Remove a visible row               with split   1.971  without   1.825  difference  +0.147
+   control  Move a visible row                 with split   1.472  without   1.253  difference  +0.218
+   control  Several (edit, append two)         with split   1.250  without   1.218  difference  +0.032
+   control  Both ends (remove first, append)   with split   7.723  without   6.166  difference  +1.557

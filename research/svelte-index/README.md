@@ -1,4 +1,4 @@
-# Svelte source index for Zvelte
+# Svelte source index for Z-Kit Native
 
 Start with the [architecture brief](../SVELTE-ARCHITECTURE.md) for one edit end to end, or [choose a question](routes.md) to go straight to source. Each note contains inclusive line ranges, an implementation detail worth preserving and a comparison to try. Proposed Zig experiments are distinct from observations about Svelte.
 

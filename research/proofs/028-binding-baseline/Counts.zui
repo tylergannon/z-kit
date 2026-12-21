@@ -1,0 +1,38 @@
+<script lang="zig">
+const Task = struct { done: bool = false, urgent: bool = false };
+
+pub const Model = struct {
+    tasks: [2]Task = .{ .{ .urgent = true }, .{} },
+};
+
+fn toggle(task: *Task) void {
+    task.done = !task.done;
+}
+
+pub fn click(model: *Model, index: usize) void {
+    toggle(&model.tasks[index]);
+}
+
+pub fn mark(model: *Model, index: usize, urgent: bool) void {
+    model.tasks[index].urgent = urgent;
+}
+
+fn completed(tasks: []const Task) usize {
+    var total: usize = 0;
+    for (tasks) |task| {
+        if (task.done) total += 1;
+    }
+    return total;
+}
+
+fn urgentCompleted(tasks: []const Task) usize {
+    var total: usize = 0;
+    for (tasks) |task| {
+        if (task.done and task.urgent) total += 1;
+    }
+    return total;
+}
+</script>
+
+{completed(&model.tasks)}
+{urgentCompleted(&model.tasks)}

@@ -13,9 +13,9 @@ Z-Kit is a unified Zig application ecosystem spanning **Web**, **Terminal (TUI)*
 - **Zig owns the backend.** A native Zig HTTP server and dev host replace Node.js in production, powering typed **SvelteKit Remote Functions** via standalone [`tylergannon/devalue`](https://github.com/tylergannon/devalue) alongside the upcoming **Zig JSON Codec & Schema** foundation.
 - **Optional headless WASM only for shared domain logic.** Pure-Zig validators, parsers, and sync/CRDT engines can compile to `wasm32-freestanding` for reuse inside SvelteKit clients while SvelteJS renders the UI.
 
-### 2. Z-Kit Native ("Zvelte") — Svelte 5 Reactivity in Zero-JS Zig
+### 2. Z-Kit Native — Svelte 5 Reactivity in Zero-JS Zig
 - **Push-pull, glitch-free signals without a GC or JS runtime.** `$state`, `$derived`, and `$effect` compile into idiomatic Zig backed by a host-owned generational `SignalStore` and deterministic hierarchical `EffectScope` teardown — zero Virtual DOM, zero GC pauses.
-- **`<1 ms` `.zvelte -> .zig` build-step compiler.** Driven directly by `zig build --watch` (`Step.Run` + `addOutputFileArg`), emitting nominal `State` structs separately from stateless `mount()` / `effect()` functions to align with Zig's per-declaration incremental `Zcu` hashing.
+- **Native build-step compiler.** Components use `.zui`. Standalone Zig modules can opt into transformation with `.zui.zig`. The [headless proof](research/proofs/028-binding-baseline/README.md) exercises both input paths separately.
 - **Batched 2-Tier C-ABI Renderer SDK (`zvelte_sdk.h`).**
   - **Tier 1 (`ZvOp`)**: Optional semantic retained-node stream for native widget hosts.
   - **Tier 2 (Shared Pure-Zig Flexbox + `ZvDrawCmd` + `mount_native_slot`)**: One pure-Zig layout engine (integer cells for TUI, `f32` points for GPU) flushing one batched draw buffer per frame into thin (~500–1,500 LOC) platform hosts:
@@ -36,7 +36,8 @@ Z-Kit uses a **two-phase hybrid HMR** architecture so native development feels l
 
 | Document | Contents |
 |---|---|
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Unified ecosystem diagram, Shared Zig Core, Z-Kit Web, Zvelte `.zvelte -> .zig` compiler & non-GC signals, and the batched 2-tier `zvelte_sdk.h` C-ABI. |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Unified ecosystem diagram, Shared Zig Core, Z-Kit Web, Native `.zui -> .zig` compiler & non-GC signals, and the batched 2-tier `zvelte_sdk.h` C-ABI. |
+| [Signal runtime proposal](docs/architecture/signal-runtime.md) | Shared behavior for generated Zig and the native UI, including batching, ownership and teardown. |
 | [`docs/COMPILER_AND_HMR.md`](docs/COMPILER_AND_HMR.md) | 2-Phase "Vite for Native Apps" HMR flow, Darwin `dyld`/AMFI rules, companion `--hmr-host` Delta Patch contract, `$ZKIT_HMR_SOCK` IPC, and why Rosetta 2 / premature `MachO2` were rejected. |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | Phase 0–3 execution plan and contract-first multi-model engineering delegation matrix. |
 | [Native UI research ledger](research/README.md) | Preliminary proposals, runnable Zig experiments, counterexamples and independent reviews. |

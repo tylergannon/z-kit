@@ -1,6 +1,6 @@
 # How Svelte gets an edit onto the screen
 
-A reading guide to [Svelte at 5ae4b59](svelte-index/README.md). The links lead to the source and test ranges behind each claim. The final section proposes comparisons for Zvelte. It leaves [Z-Kit's architecture](../docs/ARCHITECTURE.md) unchanged.
+A reading guide to [Svelte at 5ae4b59](svelte-index/README.md). The links lead to the source and test ranges behind each claim. The final section proposes comparisons for Z-Kit Native. It leaves [Z-Kit's architecture](../docs/ARCHITECTURE.md) unchanged.
 
 Consider a task editor with a filtered list, one field per task and a count of unfinished tasks. A user edits the second task while an update moves it to the top. What keeps the field attached to the right task?
 

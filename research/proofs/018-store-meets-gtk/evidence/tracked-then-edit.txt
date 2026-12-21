@@ -1,0 +1,9 @@
+== Select a row, type "re" in the filter, then Edit three times (store version, fast build, 10000 rows)
+  reads in callbacks hidden from the running view (as built): Edit ran 2 views, state code 0.004 ms, filter asked 0 rows
+  reads in callbacks hidden from the running view (as built): Edit ran 2 views, state code 0.008 ms, filter asked 0 rows
+  reads in callbacks hidden from the running view (as built): Edit ran 2 views, state code 0.008 ms, filter asked 0 rows
+      '3000 of 10000 rows shown · selected: 0 "red pear 0 (edit 3)"', live views 209
+  reads in callbacks left to subscribe it: Edit ran 3 views, state code 0.146 ms, filter asked 0 rows
+  reads in callbacks left to subscribe it: Edit ran 2 views, state code 0.005 ms, filter asked 0 rows
+  reads in callbacks left to subscribe it: Edit ran 2 views, state code 0.005 ms, filter asked 0 rows
+      '3000 of 10000 rows shown · selected: 0 "red pear 0 (edit 3)"', live views 209

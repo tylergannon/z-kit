@@ -1,6 +1,6 @@
 # Z-Kit Roadmap & Multi-Model Engineering Plan
 
-This roadmap tracks Z-Kit from its clean-slate repository reset through production-ready **Z-Kit Web**, **Z-Kit Native ("Zvelte")**, and **sub-100 ms Native HMR**, along with a practical delegation strategy for frontier models and high-throughput coding workers.
+This roadmap tracks Z-Kit from its clean-slate repository reset through production-ready **Z-Kit Web**, **Z-Kit Native**, and **sub-100 ms Native HMR**, along with a practical delegation strategy for frontier models and high-throughput coding workers.
 
 ---
 
@@ -9,7 +9,7 @@ This roadmap tracks Z-Kit from its clean-slate repository reset through producti
 ```mermaid
 flowchart LR
     P0["Phase 0<br/>Clean Slate & Contracts<br/>(SDK ABI, JSON Codec, devalue)"]
-    P1["Phase 1<br/>Web Rewrite + Zvelte Core<br/>(.zvelte, Signals, Flexbox, TUI, Phase 1 HMR)"]
+    P1["Phase 1<br/>Web Rewrite + Native Core<br/>(.zui, Signals, Flexbox, TUI, Phase 1 HMR)"]
     P2["Phase 2<br/>GPU Hosts + Delta HMR<br/>(Hyprland, macOS Swift/Metal, Companion Fork)"]
     P3["Phase 3<br/>Hardening & Upstream<br/>(A11y, Bundling, Upstream aarch64/MachO2)"]
 
@@ -26,7 +26,7 @@ The repository was cleanly reset from the early rough draft (`b66ae37`, preserve
 ### Phase 0 — Foundations & Contracts
 **Goal:** Lock down every cross-module interface and build-graph invariant before fanning out implementation work.
 
-- [ ] **Clean workspace `build.zig` & test harness**: Single `zig build test` entrypoint covering shared core, web server, Zvelte runtime, and compiler tests.
+- [ ] **Clean workspace `build.zig` & test harness**: Single `zig build test` entrypoint covering shared core, web server, native runtime, and compiler tests.
 - [ ] **External Codec Dependencies (`build.zig.zon`)**: Wire in **`tylergannon/devalue`** (standalone Zig package `0.1.0`, upstream `devalue 5.9.4`) and the new **Zig JSON Codec & Schema** library as clean external dependencies of Shared Zig Core and Z-Kit Web.
 - [ ] **Versioned C-ABI Renderer SDK (`include/zvelte_sdk.h`)**: Define exact `extern struct` layouts for Tier 1 (`ZvOp`), Tier 2 (`ZvDrawCmd`), `ZvEvent`, `ZvHostVTable`, `mount_native_slot`, and the per-frame bump-arena memory contract.
 - [ ] **HMR IPC & Guest ABI Spec**: Lock down the `$ZKIT_HMR_SOCK` NDJSON protocol (`guest_reload`, `delta_patch`, `compile_error`) and guest dylib export symbols (`zv_hmr_init`, `zv_hmr_schema`, `zv_hmr_migrate`).
@@ -35,29 +35,29 @@ The repository was cleanly reset from the early rough draft (`b66ae37`, preserve
 
 ---
 
-### Phase 1 — Z-Kit Web Rewrite + Zvelte Core + Terminal Host + Phase 1 HMR
-**Goal:** Ship a working end-to-end SvelteKit-on-Zig Web stack AND a working live-reloading Native Zvelte application in the Terminal on **100% stock Zig (zero compiler fork)**.
+### Phase 1 — Z-Kit Web Rewrite + Native Core + Terminal Host + Phase 1 HMR
+**Goal:** Ship a working end-to-end SvelteKit-on-Zig Web stack AND a working live-reloading native application in the Terminal on **100% stock Zig (zero compiler fork)**.
 
 #### 1A. Z-Kit Web
 - [ ] **Native Zig Web Server & Dev Host**: Clean HTTP server, Vite/SvelteKit dev proxy over Unix socket, and standalone production static + dynamic server.
 - [ ] **Typed Remote Functions**: Connect SvelteKit remote calls over `devalue` + the new Zig JSON Codec & Schema library to Shared Zig Core handlers.
 - [ ] **Headless WASM Core Example**: Demonstrate compiling a pure-Zig shared domain module (e.g., validation/parser) to `wasm32-freestanding` consumed by a real SvelteJS frontend (confirming SvelteJS stays in charge of the DOM).
 
-#### 1B. Z-Kit Native ("Zvelte") & Phase 1 HMR
+#### 1B. Z-Kit Native & Phase 1 HMR
 - [ ] **Non-GC Reactive Runtime**: Generational slot-map `SignalStore`, push-pull glitch-free `Signal(T)` / `Derived(T)` graph, and hierarchical `EffectScope` tree with deterministic teardown.
-- [ ] **`<1 ms` `.zvelte -> .zig` Build-Step Compiler**: Pure-Zig lexer, template/rune parser (`$state`, `$derived`, `$effect`, `$props`, `{#if}`, `{#each}`), and emitter producing nominal `State` structs separated from stateless `mount()` / `effect()` functions, wired via `Step.Run` + `addOutputFileArg`.
+- [ ] **Native build-step compiler** targeting under 1 ms per edited component. Share reactive analysis across `.zui` components and opt-in `.zui.zig` modules. Emit nominal `State` structs separately from stateless `mount()` / `effect()` functions via `Step.Run` and `addOutputFileArg`.
 - [ ] **Retained Node Tree & Pure-Zig Flexbox Engine**: Consumes `ZvOp`, computes integer-cell (TUI) and `f32`-point (GPU) layouts, emits batched `ZvDrawCmd`.
 - [ ] **Phase 1 Host/Guest `.dylib` HMR Runtime**: Unique-filename `app_N.dylib` loader (no `dlclose`), `comptime @typeInfo` recursive state migrator, and Vite-style HMR component boundary reset + error overlay.
 - [ ] **Terminal (TUI) Platform Host**: Pure-Zig Tier 2 host (~500–1,000 LOC) with 2D cell-grid diffing, ANSI/truecolor rendering, Kitty keyboard protocol, and grapheme/`wcwidth` text measurement.
 
 **Exit Gate:**
 - `zkit` runs a real SvelteKit app with native Zig remote functions end-to-end.
-- A multi-component `.zvelte` TUI app runs inside `zig build --watch`, preserving live `SignalStore` state across template and struct edits via Phase 1 HMR.
+- A multi-component `.zui` TUI app runs inside `zig build --watch`, preserving live `SignalStore` state across template and struct edits via Phase 1 HMR.
 
 ---
 
 ### Phase 2 — Desktop GPU Hosts + Companion Compiler Delta Patch HMR
-**Goal:** Bring native GPU-rendered Zvelte apps to **Linux/Hyprland** and **macOS**, and drop macOS edit-to-live-frame latency from ~300–800 ms down to **~30–75 ms**.
+**Goal:** Bring GPU-rendered native apps to **Linux/Hyprland** and **macOS**, and drop macOS edit-to-live-frame latency from ~300–800 ms down to **~30–75 ms**.
 
 #### 2A. Desktop Platform Hosts
 - [ ] **Linux / Hyprland Host (Zig/C)**: Wayland `xdg-shell` + `zwlr-layer-shell` (enabling native Wayland bars, launchers, and overlays), Vulkan/OpenGL 2D SDF-rounded-rect/quad/glyph-atlas renderer, HarfBuzz/FreeType text shaping, and `zwp_text_input_v3` IME. Pairs out of the box with Zig's fast `x86_64-linux` self-hosted incremental `Elf2`.
@@ -69,8 +69,8 @@ The repository was cleanly reset from the early rough draft (`b66ae37`, preserve
 - [ ] **Automatic structural fallback**: Emit `layout_changed: true` whenever `Zcu` detects a container or global layout change so the macOS host seamlessly triggers Phase 1's `comptime` state-migrating guest reload.
 
 **Exit Gate:**
-- The same `.zvelte` application + Shared Zig Core runs across Terminal, Hyprland, and macOS with identical Flexbox layout and state behavior.
-- Editing a `.zvelte` template or Zig function on Apple Silicon updates a live Metal window in **<75 ms** without losing GPU/app state or breaking LLDB symbols.
+- The same `.zui` application + Shared Zig Core runs across Terminal, Hyprland, and macOS with identical Flexbox layout and state behavior.
+- Editing a `.zui` template or Zig function on Apple Silicon updates a live Metal window in **<75 ms** without losing GPU/app state or breaking LLDB symbols.
 
 ---
 
@@ -93,7 +93,7 @@ Z-Kit is intentionally structured with crisp module boundaries and automated `zi
 | **Companion Zig compiler fork** (`llvm.zig`, `Compilation.zig`, Mach-O linking, ARM64 stubs, TLV/UAV rules) | **Frontier** | Deeply stateful compiler internals requiring exact reasoning over Zig `Zcu`, LLVM IR, and Darwin `dyld`/AMFI semantics. |
 | **`comptime @typeInfo` state migration & HMR boundary reset** | **Frontier** | Subtle Zig `comptime` reflection, alignment/padding math, and partial-failure safety invariants. |
 | **Signal graph core design & review** (glitch-free push-pull invariants, `EffectScope` ownership) | **Frontier** (design/review) + **DeepSeek** (unit/stress tests) | Core state-machine invariants must be airtight; exhaustive diamond/cycle/teardown test matrices are ideal for parallel workers. |
-| **`.zvelte -> .zig` compiler passes** (lexer, AST parser, `{#if}`/`{#each}` lowering, emitter + golden fixtures) | **DeepSeek** (against Frontier-written grammar & golden tests) | Pure data transformation with deterministic input -> output fixtures and fast `zig test` feedback. |
+| **`.zui -> .zig` compiler passes** (lexer, AST parser, `{#if}`/`{#each}` lowering, emitter + golden fixtures) | **DeepSeek** (against Frontier-written grammar & golden tests) | Pure data transformation with deterministic input -> output fixtures and fast `zig test` feedback. |
 | **Pure-Zig Flexbox layout engine** (algorithm + TUI integer-cell & GPU `f32` quantization + test fixtures) | **DeepSeek** | Well-specified CSS Flexbox math verifiable against reference layout test cases (e.g., Taffy/Yoga fixture suites). |
 | **Terminal (TUI) host** (cell-grid diffing, ANSI/truecolor encoding, Kitty keyboard parser, `wcwidth`) | **DeepSeek** | Self-contained protocol parsing and buffer diffing with 100% deterministic unit tests. |
 | **`devalue` & JSON Codec integration tests / fuzzers** | **DeepSeek** | High-volume round-trip, malformed-input, and remote-function wire integration coverage against external `tylergannon/devalue` and JSON Codec packages. |
