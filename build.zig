@@ -3,18 +3,100 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-
     const root_mod = b.addModule("z_kit", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
-
-    const unit_tests = b.addTest(.{
-        .root_module = root_mod,
+    const portable = b.step("test", "Run portable Z-Kit tests without GTK");
+    const document_tests = b.createModule(.{
+        .root_source_file = b.path("tests/native/document.zig"),
+        .target = target,
+        .optimize = optimize,
     });
+    const todo_app = b.createModule(.{
+        .root_source_file = b.path("examples/todo/app.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    todo_app.addImport("z_kit", root_mod);
+    document_tests.addImport("z_kit", root_mod);
+    document_tests.addImport("todo", todo_app);
+    portable.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = document_tests })).step);
 
-    const run_unit_tests = b.addRunArtifact(unit_tests);
-    const test_step = b.step("test", "Run Z-Kit unit tests");
-    test_step.dependOn(&run_unit_tests.step);
+    const wrong_type = b.createModule(.{
+        .root_source_file = b.path("tests/compile_errors/attribute_type.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    wrong_type.addImport("z_kit", root_mod);
+    const negative = b.addObject(.{ .name = "wrong-attribute-type", .root_module = wrong_type });
+    negative.expect_errors = .{ .contains = "expected type 'bool', found 'i32'" };
+    portable.dependOn(&negative.step);
+
+    const abi = b.createModule(.{ .target = target, .optimize = optimize });
+    abi.addIncludePath(b.path("include"));
+    abi.addCSourceFile(.{ .file = b.path("tests/native/abi.c"), .flags = &.{ "-std=c11", "-ffreestanding", "-Wall", "-Wextra", "-Werror" } });
+    portable.dependOn(&b.addObject(.{ .name = "zvelte-abi", .root_module = abi }).step);
+
+    const run = b.step("run-todo", "Open the interactive GTK 4 todo window");
+    const gtk_tests = b.step("test-gtk", "Inspect GTK widgets and storage on the current display");
+    const keys = b.step("test-gtk-keys", "Drive both GTK editor moves with real Wayland keys in private Sway");
+    if (target.result.os.tag != .linux or b.graph.host.result.os.tag != .linux) {
+        const missing = b.addFail("GTK targets require Linux and GTK 4 development files (pkg-config gtk4)");
+        run.dependOn(&missing.step);
+        keys.dependOn(&missing.step);
+        gtk_tests.dependOn(&missing.step);
+        return;
+    }
+
+    const native = b.createModule(.{
+        .root_source_file = b.path("examples/todo/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    native.addImport("z_kit", root_mod);
+    native.addImport("todo", todo_app);
+    native.addIncludePath(b.path("include"));
+    native.addCSourceFile(.{ .file = b.path("hosts/gtk/host.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
+    native.linkSystemLibrary("gtk4", .{ .use_pkg_config = .yes });
+    const pkg_config = b.graph.environ_map.get("PKG_CONFIG") orelse "pkg-config";
+    const require_gtk = b.addSystemCommand(&.{ pkg_config, "--exists", "--print-errors", "gtk4" });
+    const todo = b.addExecutable(.{ .name = "z-kit-todo", .root_module = native });
+    todo.step.dependOn(&require_gtk.step);
+    b.installArtifact(todo);
+    const execute = b.addRunArtifact(todo);
+    execute.has_side_effects = true;
+    run.dependOn(&execute.step);
+
+    const test_module = b.createModule(.{
+        .root_source_file = b.path("tests/gtk/native.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_module.addImport("desktop", native);
+    test_module.addImport("z_kit", root_mod);
+    const native_tests = b.addTest(.{ .root_module = test_module });
+    native_tests.step.dependOn(&require_gtk.step);
+    // Inherit the current display environment. The private Sway driver makes warnings fatal.
+    const inspect = b.addRunArtifact(native_tests);
+    inspect.has_side_effects = true;
+    gtk_tests.dependOn(&inspect.step);
+
+    const key_module = b.createModule(.{
+        .root_source_file = b.path("tests/gtk/keyboard.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    key_module.addImport("desktop", native);
+    key_module.addImport("z_kit", root_mod);
+    const key_probe = b.addExecutable(.{ .name = "z-kit-todo-keys", .root_module = key_module });
+    key_probe.step.dependOn(&require_gtk.step);
+    const keyboard = b.addSystemCommand(&.{"python3"});
+    keyboard.addFileArg(b.path("tests/gtk/keyboard.py"));
+    keyboard.addArtifactArg(key_probe);
+    if (b.option([]const u8, "keyboard-move", "Run only focused, neighbor, cross, or undo")) |mode| keyboard.addArg(mode);
+    keyboard.has_side_effects = true;
+    keys.dependOn(&keyboard.step);
 }

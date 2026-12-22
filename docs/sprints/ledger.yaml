@@ -1,0 +1,6 @@
+sprints:
+  - id: SPRINT-0001
+    title: A visible GTK todo list driven by a Zig document
+    status: in-progress
+    created: "2026-12-21T22:42:42+00:00"
+    updated: "2026-12-21T22:59:42+00:00"

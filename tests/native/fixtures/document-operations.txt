@@ -1,0 +1,21 @@
+commit
+create 0 column
+create 1 label "one"
+create 2 label "two"
+create 5 field
+place 1 in 0 after -
+place 2 in 0 after 1
+place 5 in 0 after 1
+place 2 in 0 after -
+text 1 "ONE"
+value 5 "typed"
+disabled 5 false
+disabled 5 false
+value 5 ""
+mount 0
+commit
+remove 5
+attachment 5 2
+place 5 in 0 after 1
+commit
+destroy 5
