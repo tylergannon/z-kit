@@ -65,6 +65,7 @@ pub const Fonts = struct {
     arterial: *c.PangoFontDescription,
     area: *c.PangoFontDescription,
     pin: *c.PangoFontDescription,
+    pin_small: *c.PangoFontDescription,
     pin_strong: *c.PangoFontDescription,
 
     const family = "Inter, SF Pro Text, Cantarell, Noto Sans, sans-serif";
@@ -75,6 +76,7 @@ pub const Fonts = struct {
             .arterial = make(family ++ " Semi-Bold", 11.5),
             .area = make(family ++ " Medium Italic", 11.5),
             .pin = make(family ++ " Semi-Bold", 11),
+            .pin_small = make(family ++ " Semi-Bold", 10),
             .pin_strong = make(family ++ " Bold", 12.5),
         };
     }
@@ -174,10 +176,13 @@ pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View) void {
             .balloon => taken.add(square(.{ .x = p.x, .y = p.y - pins.balloon_lift }, pins.balloon_radius + 2)),
         }
     }
+    // Room is handed out in order of importance: the selected and hovered cafés,
+    // main street names, the other cafés, then side streets and parks.
     var pin_labels: [mapdata.max_places]?Rect = @splat(null);
-    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels);
-
-    drawRoadLabels(cr, layout, fonts, view, map, &taken);
+    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, true);
+    drawRoadLabels(cr, layout, fonts, view, map, &taken, true);
+    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, false);
+    drawRoadLabels(cr, layout, fonts, view, map, &taken, false);
     drawAreaLabels(cr, layout, fonts, view, map, &taken);
     drawPins(cr, layout, fonts, scene, &pin_layout, &pin_labels);
 }
@@ -291,7 +296,7 @@ fn measure(layout: *c.PangoLayout, font: *const c.PangoFontDescription, text: []
     return .{ .w = @floatFromInt(w), .h = @floatFromInt(h) };
 }
 
-fn drawRoadLabels(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, view: View, map: *const Map, taken: *Taken) void {
+fn drawRoadLabels(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, view: View, map: *const Map, taken: *Taken, arterial_pass: bool) void {
     const zoom = view.cam.zoom;
     if (zoom < 0.42) return;
     // Labels repeat at a spacing fixed in metres per zoom band, so they hold still while panning.
@@ -310,6 +315,7 @@ fn drawRoadLabels(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, v
             .pedestrian, .service => if (zoom < 2.2) continue else false,
             else => continue,
         };
+        if (arterial != arterial_pass) continue;
         if (!arterial and zoom < 0.8) continue;
         const total = lengthOf(line.points);
         const text = measure(layout, if (arterial) fonts.arterial else fonts.road, line.name);
@@ -386,29 +392,38 @@ fn drawAreaLabels(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, v
     }
 }
 
-fn placePinLabels(layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, taken: *Taken, out: *[mapdata.max_places]?Rect) void {
-    // The selected and hovered cafés always get their name; the rest take what room is left.
-    for ([_]bool{ true, false }) |strong_pass| {
-        for (scene.map.places, 0..) |place, i| {
-            const kind = pin_layout.kind[i];
-            const strong = kind == .balloon or scene.hovered == @as(?u8, @intCast(i));
-            if (strong != strong_pass or kind == .hidden or kind == .dot) continue;
-            if (!strong and scene.cam.zoom < 0.9) continue;
-            const text = measure(layout, if (kind == .balloon) fonts.pin_strong else fonts.pin, place.name);
-            const p = pin_layout.at[i];
-            const candidates: [3]Point = if (kind == .balloon)
-                .{ .{ .x = p.x - text.w / 2, .y = p.y + 5 }, .{ .x = p.x + pins.balloon_radius + 5, .y = p.y - pins.balloon_lift - text.h / 2 }, .{ .x = p.x - text.w / 2, .y = p.y + 5 } }
-            else
-                .{ .{ .x = p.x + pins.badge_radius + 4, .y = p.y - text.h / 2 }, .{ .x = p.x - text.w / 2, .y = p.y + pins.badge_radius + 2 }, .{ .x = p.x - pins.badge_radius - 4 - text.w, .y = p.y - text.h / 2 } };
+fn placePinLabels(layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, taken: *Taken, out: *[mapdata.max_places]?Rect, strong_pass: bool) void {
+    const screen: Rect = .{ .x0 = 2, .y0 = 2, .x1 = scene.size.w - 2, .y1 = scene.size.h - 2 };
+    for (scene.map.places, 0..) |place, i| {
+        const kind = pin_layout.kind[i];
+        // The selected and hovered cafés always get their name; the rest take what room is left.
+        const strong = kind == .balloon or scene.hovered == @as(?u8, @intCast(i));
+        if (strong != strong_pass or kind == .hidden or kind == .dot) continue;
+        const text = measure(layout, pinFont(fonts, scene, kind), place.name);
+        const p = pin_layout.at[i];
+        const candidates: [3]Point = if (kind == .balloon)
+            .{ .{ .x = p.x - text.w / 2, .y = p.y + 5 }, .{ .x = p.x + pins.balloon_radius + 5, .y = p.y - pins.balloon_lift - text.h / 2 }, .{ .x = p.x - pins.balloon_radius - 5 - text.w, .y = p.y - pins.balloon_lift - text.h / 2 } }
+        else
+            .{ .{ .x = p.x + pins.badge_radius + 5, .y = p.y - text.h / 2 }, .{ .x = p.x - pins.badge_radius - 5 - text.w, .y = p.y - text.h / 2 }, .{ .x = p.x - text.w / 2, .y = p.y + pins.badge_radius + 4 } };
+        // Prefer a spot that is fully on screen; a strong label settles for any spot.
+        placed: for ([_]bool{ true, false }) |must_fit| {
+            if (!must_fit and !strong) break;
             for (candidates) |corner| {
-                const box: Rect = .{ .x0 = corner.x - 2, .y0 = corner.y, .x1 = corner.x + text.w + 2, .y1 = corner.y + text.h };
-                if (!strong and !taken.free(box)) continue;
+                const box: Rect = .{ .x0 = corner.x - 3, .y0 = corner.y - 1, .x1 = corner.x + text.w + 3, .y1 = corner.y + text.h + 1 };
+                if (must_fit and (box.x0 < screen.x0 or box.y0 < screen.y0 or box.x1 > screen.x1 or box.y1 > screen.y1)) continue;
+                if (must_fit and !taken.free(box)) continue;
                 taken.add(box);
                 out[i] = box;
-                break;
+                break :placed;
             }
         }
     }
+}
+
+/// Café names shrink a little when the map is zoomed out and crowded.
+fn pinFont(fonts: *const Fonts, scene: pins.View, kind: pins.Kind) *const c.PangoFontDescription {
+    if (kind == .balloon) return fonts.pin_strong;
+    return if (scene.cam.zoom < 1.0) fonts.pin_small else fonts.pin;
 }
 
 fn drawPins(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, labels: *const [mapdata.max_places]?Rect) void {
@@ -481,9 +496,8 @@ fn drawPin(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, scene: p
         },
     }
     if (labels[i]) |box| {
-        const strong = pin_layout.kind[i] == .balloon;
-        _ = measure(layout, if (strong) fonts.pin_strong else fonts.pin, scene.map.places[i].name);
-        haloText(cr, layout, box.x0 + 2, box.y0, if (saved) palette.pin_saved_edge else palette.pin_text, 3.4);
+        _ = measure(layout, pinFont(fonts, scene, pin_layout.kind[i]), scene.map.places[i].name);
+        haloText(cr, layout, box.x0 + 3, box.y0 + 1, if (saved) palette.pin_saved_edge else palette.pin_text, 3.4);
     }
 }
 

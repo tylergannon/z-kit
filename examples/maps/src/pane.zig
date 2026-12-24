@@ -34,7 +34,6 @@ pub const MapPane = struct {
 
     signals: ui.Connections = .{},
 
-    pointer: Point = .{},
     drag_from: Camera = .{},
     drag_last: Point = .{},
     drag_velocity: Point = .{},
@@ -64,6 +63,7 @@ pub const MapPane = struct {
         _ = c.g_object_ref_sink(self.root);
         errdefer c.g_object_unref(self.root);
         self.build(index);
+        errdefer self.signals.disconnectAll();
         try self.state.init(app, index, camera.clamped(app.map.bounds, .{}));
         errdefer self.state.deinit();
 
@@ -93,7 +93,8 @@ pub const MapPane = struct {
         c.gtk_widget_set_hexpand(area, 1);
         c.gtk_widget_set_vexpand(area, 1);
         c.gtk_widget_set_focusable(area, 1);
-        c.gtk_widget_set_size_request(area, 240, 200);
+        // The main map keeps room for the details card that floats over it.
+        c.gtk_widget_set_size_request(area, if (index == 0) 350 else 260, 220);
         ui.a11yName(area, if (index == 0) "Map" else "Comparison map");
         ui.addClass(self.root, "map-pane");
         c.gtk_drawing_area_set_draw_func(@ptrCast(area), onDraw, self, null);
@@ -206,7 +207,8 @@ pub const MapPane = struct {
         c.gtk_widget_set_visible(self.readout, @intFromBool(visible));
         if (!visible) return;
         const cam = try self.state.camera.get();
-        const at = try self.state.cursor.get() orelse Point{ .x = cam.x, .y = cam.y };
+        // Under the pointer when it is over this map, otherwise the map's centre.
+        const at = if (try self.state.pointer.get()) |p| cam.toWorld(try self.state.size.get(), p) else Point{ .x = cam.x, .y = cam.y };
         const ll = self.app.map.latLon(at);
         // Web-map zoom level for this ground resolution, the number map users know.
         const level = @log2(156543.03392 * @cos(std.math.degreesToRadians(self.app.map.lat0)) * cam.zoom);
@@ -223,7 +225,7 @@ pub const MapPane = struct {
 
     fn showCursor(self: *MapPane) anyerror!void {
         const dragging = try self.state.dragging.get();
-        const over_pin = try self.app.hovered.get() != null and try self.state.cursor.get() != null;
+        const over_pin = try self.state.pin_hover.get() != null;
         c.gtk_widget_set_cursor_from_name(self.area, if (dragging) "grabbing" else if (over_pin) "pointer" else "grab");
     }
 
@@ -239,11 +241,8 @@ pub const MapPane = struct {
         const cam = try self.state.camera.getUntracked();
         const size = try self.state.size.getUntracked();
         const target = self.app.map.places[place].at;
-        // Leave it alone when it is already comfortably visible beside any floating card.
+        // Centre it in the part of the map no floating card covers.
         const cover: f32 = if (size.w > self.covered_left + 360) self.covered_left else 0;
-        var comfortable = cam.viewport(size).grow(-70 / cam.zoom);
-        comfortable.x0 += cover / cam.zoom;
-        if (comfortable.contains(target) and cam.zoom >= 1.0) return;
         const zoom = @max(cam.zoom, 1.9);
         self.start(.{ .fly = .{ .x = target.x - cover / 2 / zoom, .y = target.y, .zoom = zoom } });
     }
@@ -402,23 +401,17 @@ pub const MapPane = struct {
     fn onScroll(_: ?*c.GtkEventControllerScroll, _: f64, dy: f64, data: ?*anyopaque) callconv(.c) c.gboolean {
         const self = of(data);
         ui.report(self.app.activate(self.state.index));
-        self.zoomBy(@exp(@as(f32, @floatCast(-dy)) * 0.32), self.pointer);
+        const anchor = (self.state.pointer.getUntracked() catch null) orelse self.centre();
+        self.zoomBy(@exp(@as(f32, @floatCast(-dy)) * 0.32), anchor);
         return 1;
     }
 
     fn onMotion(_: ?*c.GtkEventControllerMotion, x: f64, y: f64, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        self.pointer = .{ .x = @floatCast(x), .y = @floatCast(y) };
-        const view = self.scene() catch return;
-        ui.report(self.state.cursor.set(view.cam.toWorld(view.size, self.pointer)));
-        if (self.state.dragging.getUntracked() catch false) return;
-        ui.report(self.app.hover(pins.Layout.compute(view).hit(self.pointer)));
+        ui.report(of(data).state.pointer.set(.{ .x = @floatCast(x), .y = @floatCast(y) }));
     }
 
     fn onLeave(_: ?*c.GtkEventControllerMotion, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        ui.report(self.state.cursor.set(null));
-        ui.report(self.app.hover(null));
+        ui.report(of(data).state.pointer.set(null));
     }
 
     fn onKey(_: ?*c.GtkEventControllerKey, keyval: c.guint, _: c.guint, mods: c.GdkModifierType, data: ?*anyopaque) callconv(.c) c.gboolean {

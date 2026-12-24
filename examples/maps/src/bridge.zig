@@ -4,8 +4,10 @@
 //! the main context; work happens later in `dispatch`, never inside the signal
 //! write that scheduled it. Each dispatch runs one bounded turn (`drain`), then
 //! returns to the loop, so effects that reschedule themselves cannot starve input
-//! or paint. Priority sits between input events and the frame clock, so effects
-//! triggered by a drag finish before the frame that paints them.
+//! or paint. Priority normally sits between input events and the frame clock, so
+//! effects triggered by a drag finish before the frame that paints them. If a turn
+//! leaves work behind, the source steps just below the frame clock until the queue
+//! is empty, so a backlog can never hold back a repaint.
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
@@ -14,6 +16,11 @@ pub const Bridge = struct {
     rt: *g.Runtime,
     source: *c.GSource,
     dispatches: u64 = 0,
+
+    /// Ahead of GDK's frame clock (GDK_PRIORITY_REDRAW is G_PRIORITY_HIGH_IDLE + 20).
+    const eager = c.G_PRIORITY_HIGH_IDLE + 10;
+    /// Just behind the frame clock.
+    const yielding = c.G_PRIORITY_HIGH_IDLE + 21;
 
     const Source = extern struct { base: c.GSource, bridge: *Bridge };
 
@@ -33,7 +40,7 @@ pub const Bridge = struct {
         own.bridge = self;
         self.* = .{ .rt = rt, .source = source };
         c.g_source_set_name(source, "reactive executor");
-        c.g_source_set_priority(source, c.G_PRIORITY_HIGH_IDLE + 10);
+        c.g_source_set_priority(source, eager);
         c.g_source_set_can_recurse(source, 0);
         _ = c.g_source_attach(source, null);
         rt.executor.setWake(self, wake);
@@ -67,6 +74,8 @@ pub const Bridge = struct {
         const self = of(source);
         self.dispatches += 1;
         self.rt.executor.drain() catch |err| std.log.err("reactive effect failed: {t}", .{err});
+        const wanted: c.gint = if (self.rt.executor.hasWork()) yielding else eager;
+        if (c.g_source_get_priority(source) != wanted) c.g_source_set_priority(source, wanted);
         return 1;
     }
 };

@@ -42,6 +42,7 @@ pub const Shell = struct {
             .compare_switch = ui.widget(c.gtk_toggle_button_new_with_label("Compare")),
         };
         errdefer self.fonts.deinit();
+        errdefer c.gtk_window_destroy(@ptrCast(self.window));
         loadStyle();
 
         const window: *c.GtkWindow = @ptrCast(self.window);
@@ -62,9 +63,12 @@ pub const Shell = struct {
         const body = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0);
         c.gtk_window_set_child(window, body);
         try self.sidebar.build(self);
+        errdefer self.sidebar.deinit(gpa);
         ui.append(body, self.sidebar.root);
 
         self.main = try MapPane.create(gpa, app, 0, camera, &self.fonts);
+        // Also closes an overview or comparison that a show-effect below already opened.
+        errdefer self.closeViews();
         c.gtk_paned_set_start_child(@ptrCast(self.paned), self.main.root);
         c.gtk_paned_set_resize_start_child(@ptrCast(self.paned), 1);
         c.gtk_paned_set_shrink_start_child(@ptrCast(self.paned), 0);
@@ -197,8 +201,15 @@ pub const Shell = struct {
             _ = c.gtk_widget_grab_focus(self.sidebar.search);
             return 1;
         }
+        if (ctrl and keyval == c.GDK_KEY_q) {
+            c.gtk_window_close(@ptrCast(self.window));
+            return 1;
+        }
         if (keyval == c.GDK_KEY_Escape) {
-            ui.report(self.app.select(null));
+            // First Esc closes the details card; with none open it clears the search.
+            if ((self.app.selected.getUntracked() catch null) != null) {
+                ui.report(self.app.select(null));
+            } else c.gtk_editable_set_text(@ptrCast(self.sidebar.search), "");
             return 1;
         }
         return 0;
@@ -220,6 +231,9 @@ const Sidebar = struct {
     empty_title: *c.GtkWidget,
     empty_hint: *c.GtkWidget,
     rows: []Row,
+    /// Row waiting to be scrolled into view once GTK has laid the list out again.
+    reveal_row: ?*c.GtkWidget = null,
+    reveal_idle: c.guint = 0,
 
     const Row = struct { sidebar: *Sidebar, place: u8, row: *c.GtkWidget, star: *c.GtkWidget };
 
@@ -318,6 +332,7 @@ const Sidebar = struct {
     }
 
     fn deinit(self: *Sidebar, gpa: std.mem.Allocator) void {
+        if (self.reveal_idle != 0) _ = c.g_source_remove(self.reveal_idle);
         gpa.free(self.rows);
     }
 
@@ -372,11 +387,36 @@ const Sidebar = struct {
         if (try self.app.selected.get()) |place| {
             // Reading `listed` keeps the highlight right when the row scrolls back into the list.
             if ((try self.app.listed.get()).isSet(place)) {
-                c.gtk_list_box_select_row(list, @ptrCast(self.rows[place].row));
+                const row = self.rows[place].row;
+                c.gtk_list_box_select_row(list, @ptrCast(row));
+                self.reveal(row);
                 return;
             }
         }
         c.gtk_list_box_unselect_all(list);
+    }
+
+    /// Scrolls the list just far enough that `row` is fully visible. Rows may have
+    /// just been shown or hidden, so this waits for the next layout before measuring.
+    fn reveal(self: *Sidebar, row: *c.GtkWidget) void {
+        self.reveal_row = row;
+        if (self.reveal_idle == 0) self.reveal_idle = c.g_idle_add(onRevealIdle, self);
+    }
+
+    fn onRevealIdle(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = of(data);
+        self.reveal_idle = 0;
+        const row = self.reveal_row orelse return 0;
+        self.reveal_row = null;
+        var box: c.graphene_rect_t = undefined;
+        if (c.gtk_widget_get_mapped(row) == 0 or c.gtk_widget_compute_bounds(row, self.list, &box) == 0) return 0;
+        const scroll = c.gtk_scrolled_window_get_vadjustment(@ptrCast(self.scroller));
+        const top = c.gtk_adjustment_get_value(scroll);
+        const page = c.gtk_adjustment_get_page_size(scroll);
+        const row_top: f64 = box.origin.y;
+        const row_bottom: f64 = box.origin.y + box.size.height;
+        if (row_top < top) c.gtk_adjustment_set_value(scroll, row_top) else if (row_bottom > top + page) c.gtk_adjustment_set_value(scroll, row_bottom - page);
+        return 0;
     }
 
     fn showStars(self: *Sidebar) anyerror!void {
@@ -421,13 +461,13 @@ const Sidebar = struct {
 
     fn onRowEnter(_: ?*c.GtkEventControllerMotion, _: f64, _: f64, data: ?*anyopaque) callconv(.c) void {
         const row: *Row = @ptrCast(@alignCast(data.?));
-        ui.report(row.sidebar.app.hover(row.place));
+        ui.report(row.sidebar.app.hoverRow(row.place));
     }
 
     fn onRowLeave(_: ?*c.GtkEventControllerMotion, data: ?*anyopaque) callconv(.c) void {
         const row: *Row = @ptrCast(@alignCast(data.?));
         const app = row.sidebar.app;
-        if ((app.hovered.getUntracked() catch null) == row.place) ui.report(app.hover(null));
+        if ((app.row_hover.getUntracked() catch null) == row.place) ui.report(app.hoverRow(null));
     }
 };
 
@@ -617,9 +657,12 @@ const Details = struct {
             inline for (.{ "https://", "http://", "www." }) |prefix| {
                 if (std.mem.startsWith(u8, shown_uri, prefix)) shown_uri = shown_uri[prefix.len..];
             }
-            shown_uri = std.mem.trimEnd(u8, shown_uri[0..@min(shown_uri.len, 38)], "/");
-            const text = try std.mem.printSentinel(&buf, "{s}", .{shown_uri}, 0);
+            const text = try std.mem.printSentinel(&buf, "{s}", .{std.mem.trimEnd(u8, shown_uri, "/")}, 0);
             c.gtk_button_set_label(@ptrCast(self.website), text.ptr);
+            // A long address ends in an ellipsis instead of running out of the card.
+            const link_text = c.gtk_button_get_child(@ptrCast(self.website));
+            c.gtk_label_set_ellipsize(@ptrCast(link_text), c.PANGO_ELLIPSIZE_END);
+            c.gtk_label_set_max_width_chars(@ptrCast(link_text), 30);
         }
 
         c.gtk_button_set_label(@ptrCast(self.save), if (saved) "\u{2605} Saved" else "\u{2606} Save");
@@ -727,6 +770,7 @@ const Overview = struct {
         c.gtk_drawing_area_set_draw_func(@ptrCast(self.area), onDraw, self, null);
         c.gtk_overlay_set_child(@ptrCast(self.root), self.area);
 
+        errdefer self.signals.disconnectAll();
         const drag = c.gtk_gesture_drag_new();
         self.signals.connect(drag, "drag-begin", onDragBegin, self);
         self.signals.connect(drag, "drag-update", onDragUpdate, self);

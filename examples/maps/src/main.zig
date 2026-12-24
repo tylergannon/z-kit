@@ -34,6 +34,8 @@ pub fn main() !void {
 
     var app: state.App = undefined;
     try app.init(&rt, &map);
+    var app_open = true;
+    defer if (app_open) app.deinit();
     var session = Session.init(&app);
     const camera = try session.restore();
 
@@ -44,12 +46,15 @@ pub fn main() !void {
     defer c.g_main_loop_unref(loop);
     _ = c.g_signal_connect_data(shell.window, "close-request", @ptrCast(&onCloseRequest), loop, null, 0);
     c.gtk_window_present(@ptrCast(shell.window));
+    // Keys go to the map first, so + and the arrows work straight away.
+    _ = c.gtk_widget_grab_focus(shell.main.area);
     c.g_main_loop_run(loop);
 
     // Teardown order: save, stop every effect, then widgets, then the state they pointed at.
     session.deinit();
     shell.closeViews();
     app.deinit();
+    app_open = false;
     shell.destroy();
     try rt.executor.runUntilIdle();
     if (c.g_getenv("ZKIT_MAPS_STATS") != null) {

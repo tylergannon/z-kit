@@ -21,6 +21,7 @@ pub const Connections = struct {
     const Item = struct { instance: *c.GObject, id: c.gulong };
 
     pub fn connect(self: *Connections, instance: anytype, signal: [*:0]const u8, handler: anytype, data: ?*anyopaque) void {
+        if (self.len == self.items.len) @panic("ui.Connections is full; raise its capacity");
         const object: *c.GObject = @ptrCast(@alignCast(instance));
         const id = c.g_signal_connect_data(object, signal, @ptrCast(&handler), data, null, 0);
         self.items[self.len] = .{ .instance = @ptrCast(@alignCast(c.g_object_ref(object))), .id = id };
