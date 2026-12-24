@@ -704,3 +704,55 @@ fn wholesaleOom(a: std.mem.Allocator) !void {
 test "allocation failures in nested key validation leave the model and subscribers untouched" {
     try t.checkAllAllocationFailures(t.allocator, wholesaleOom, .{});
 }
+
+test "unobserved reads allocate no triggers and an observer can subscribe later" {
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    var rt = g.Runtime.init(failing.allocator());
+    defer rt.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    const trip = try s.Store(Trip).new(owner, .{ .stops = visits(&.{1}) });
+    const stops = trip.field(.stops);
+    const note = stops.atKey(1).field(.note);
+    const missing = stops.atKey(2).field(.note);
+    // Warm path storage and slots independently of graph subscriptions.
+    try t.expectEqual(1, try note.getUntracked());
+    try t.expectError(error.Absent, missing.getUntracked());
+    const nodes = rt.stats.nodes;
+    failing.fail_index = failing.alloc_index;
+    try t.expectEqual(1, try note.get());
+    try t.expectEqual(null, try missing.tryGet());
+    try stops.trackMembership();
+    try t.expectEqual(1, (try stops.atIndex(0).get()).id);
+    try t.expectEqual(nodes, rt.stats.nodes);
+    failing.fail_index = std.math.maxInt(usize);
+
+    var watcher = Watch{ .field = try missing.erase(owner) };
+    _ = try g.RenderEffect.new(owner, &watcher, Watch.run);
+    try t.expectEqual(null, watcher.value);
+    try stops.patch(visits(&.{ 1, 2 }));
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(2, watcher.value);
+    try t.expectEqual(2, watcher.runs);
+}
+
+test "a deferred guard reports an immediate observer error once" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    const value = try s.Store(u8).new(owner, 0);
+    _ = try g.ImmediateEffect.new(owner, value, struct {
+        fn observe(v: s.Store(u8)) anyerror!void {
+            if (try v.get() != 0) return error.ObserverFailed;
+        }
+    }.observe);
+    {
+        var guard = try value.write();
+        defer guard.deinit();
+        guard.value.* = 1;
+    }
+    try t.expectError(error.ObserverFailed, rt.checkImmediate());
+    try rt.checkImmediate();
+    try t.expectEqual(1, try value.getUntracked());
+}

@@ -104,8 +104,12 @@ Known keys merge recursively in incoming order. A row without a reserved
 segment takes its incoming value wholesale, including local fields, and
 counts as a structure change even if equal. This follows the upstream cold
 Vec branch. Warm slots persist for removed keys. Cached positions are
-validated before access and repaired without discarding identity. Trigger
-paths and slots are retained until the store dies.
+validated before access and repaired without discarding identity. Reads
+outside an observer may allocate paths and key slots. Graph triggers are
+created only when an observer subscribes. Paths, slots and their triggers
+remain until the store dies, so memory grows with the distinct keys visited
+over a session. Scope a store to the lifetime of its document. Merge a
+revision into that same store to preserve open editors and local fields.
 
 A patch stages a copy, the diff, and notifications before publishing. Errors
 during staging leave the model unchanged. Once the borrow ends, collection

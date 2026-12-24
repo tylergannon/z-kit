@@ -44,6 +44,7 @@ pub const Path = struct {
     }
 
     pub fn track(self: *Path, rt: *g.Runtime, membership: bool) !void {
+        if (!rt.isTracking()) return;
         try watch(if (membership) &self.structure else &self.children, rt);
         var cur: ?*Path = self;
         while (cur) |p| : (cur = p.parent) try watch(&p.this, rt);
@@ -177,7 +178,7 @@ pub fn WriteGuard(comptime T: type) type {
                     pubn.send(path.children);
                 }
             }
-            if (rt.pending_error == null) rt.pending_error = pubn.failure;
+            if (pubn.failure) |err| rt.recordImmediateFailure(err);
         }
     };
 }
