@@ -50,8 +50,11 @@ try rt.executor.runUntilIdle(); // prints 2
   runs retain the prior dependencies. User side effects are never rolled back.
 - Attach a host with executor.setWake(ptr, wakeFn). The callback signals
   the host when an idle queue receives work and when a bounded turn leaves
-  work pending, including on errors. Check hasWork and
-  invoke drain (one bounded turn) or runUntilIdle on a neutral host turn.
+  work pending, including on errors. Check hasWork on a neutral host turn.
+  Call `try rt.executor.runFor(max_tasks)` to dispatch up to that many
+  callbacks, capped at the queue length on entry. Use `drain()` for the
+  full entry budget or `runUntilIdle()` to process successive turns.
+  A task budget cannot interrupt a long-running callback.
   Handle errors and continue servicing pending work. Never dispatch inside
   a wake hook, computation or cleanup. Clear the hook before freeing its
   context. Closing a scope stops its effects synchronously. The next turn

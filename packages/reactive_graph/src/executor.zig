@@ -1,7 +1,6 @@
 //! Intrusive, coalescing FIFO. Enqueuing and cancellation cannot fail.
 //! Task storage must remain stable until popped or cancelled. Wake hooks only
 //! signal the host. Dispatch on a subsequent event-loop turn.
-const std = @import("std");
 
 pub const Task = struct {
     run: *const fn (*Task) anyerror!void,
@@ -72,6 +71,12 @@ pub const Executor = struct {
 
     /// Bound a turn to the initial queue length, including on self-wake.
     pub fn drain(self: *Executor) anyerror!void {
+        return self.runFor(self.pending);
+    }
+
+    /// Dispatch at most max_tasks callbacks in a single host turn. As with
+    /// drain, work added during the turn cannot increase its initial budget.
+    pub fn runFor(self: *Executor, max_tasks: usize) anyerror!void {
         if (self.running) return error.ReentrantDrain;
         self.running = true;
         defer {
@@ -80,7 +85,7 @@ pub const Executor = struct {
             // failed or a new task joined a queue that never became empty.
             if (self.hasWork()) self.wakeHost();
         }
-        for (0..self.pending) |_| {
+        for (0..@min(max_tasks, self.pending)) |_| {
             const task = self.head orelse break;
             self.cancel(task);
             try task.run(task);
