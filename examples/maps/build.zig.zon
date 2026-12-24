@@ -3,6 +3,8 @@
     .fingerprint = 0x472e08a57f72744b,
     .version = "0.0.0",
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .reactive_graph = .{ .path = "../../packages/reactive_graph" },
+    },
     .paths = .{ "build.zig", "build.zig.zon", "src", "data", "tools", "README.md" },
 }

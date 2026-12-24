@@ -13,7 +13,6 @@ pub const Session = struct {
     path: ?[*:0]u8,
     timer: c.guint = 0,
     writes: u32 = 0,
-    primed: bool = false,
 
     const group = "maps";
 
@@ -69,22 +68,32 @@ pub const Session = struct {
         return camera;
     }
 
+    /// What gets saved. The watch below reruns whenever any of it changes.
+    const Snapshot = struct {
+        saved: mapdata.PlaceSet,
+        readout: bool,
+        overview: bool,
+        camera: ?geo.Camera,
+    };
+
     /// Starts watching. Call once the main pane exists.
     pub fn watch(self: *Session) !void {
         if (self.path == null) return;
-        _ = try g.Effect.new(self.app.owner, self, changed);
+        _ = try g.watch(self.app.owner, self, snapshot, changed, false);
     }
 
-    fn changed(self: *Session) anyerror!void {
-        _ = try self.app.saved.get();
-        _ = try self.app.show_readout.get();
-        _ = try self.app.show_overview.get();
-        if (try self.app.panes[0].get()) |pane| _ = try pane.camera.get();
-        if (!self.primed) {
-            // The first run only subscribes; there is nothing new to write yet.
-            self.primed = true;
-            return;
-        }
+    fn snapshot(self: *Session) anyerror!Snapshot {
+        const app = self.app;
+        return .{
+            .saved = try app.saved.get(),
+            .readout = try app.show_readout.get(),
+            .overview = try app.show_overview.get(),
+            .camera = if (try app.panes[0].get()) |pane| try pane.camera.get() else null,
+        };
+    }
+
+    /// Arms one short timer per burst of changes; a drag writes the file once, not per frame.
+    fn changed(self: *Session, _: Snapshot, _: ?Snapshot) anyerror!void {
         if (self.timer == 0) self.timer = c.g_timeout_add(400, onTimer, self);
     }
 

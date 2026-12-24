@@ -50,6 +50,4 @@ the query and what was changed. Café details are copied from OSM tags; nothing 
 The rule the code follows: a GTK event handler only writes signals. Each view updates
 itself from its own effects, and no view calls into another.
 
-**`src/interim_graph.zig` is temporary.** It stands in for `packages/reactive_graph`
-with the same public names until that package merges. Build against the real one with
-`zig build -Dgraph=<path to its root source file>`.
+All reactive state comes from [`packages/reactive_graph`](../../packages/reactive_graph).

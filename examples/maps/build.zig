@@ -4,10 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
 
-    // Until packages/reactive_graph is merged, a stand-in with the same public
-    // surface is used. `-Dgraph=../../packages/reactive_graph/src/root.zig` swaps it.
-    const graph_root = b.option([]const u8, "graph", "Path to reactive_graph's root source file") orelse "src/interim_graph.zig";
-    const graph = b.createModule(.{ .root_source_file = b.path(graph_root), .target = target, .optimize = optimize });
+    const graph = b.dependency("reactive_graph", .{ .target = target, .optimize = optimize }).module("reactive_graph");
 
     const gtk = b.addTranslateC(.{
         .root_source_file = b.path("src/gtk.h"),

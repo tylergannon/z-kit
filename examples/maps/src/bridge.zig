@@ -2,8 +2,10 @@
 //!
 //! One persistent, non-recursive GSource. The executor's wake callback only pokes
 //! the main context; work happens later in `dispatch`, never inside the signal
-//! write that scheduled it. Priority sits between input events and the frame
-//! clock, so effects triggered by a drag finish before the frame that paints them.
+//! write that scheduled it. Each dispatch runs one bounded turn (`drain`), then
+//! returns to the loop, so effects that reschedule themselves cannot starve input
+//! or paint. Priority sits between input events and the frame clock, so effects
+//! triggered by a drag finish before the frame that paints them.
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
@@ -38,6 +40,7 @@ pub const Bridge = struct {
     }
 
     pub fn detach(self: *Bridge) void {
+        self.rt.executor.clearWake();
         c.g_source_destroy(self.source);
         c.g_source_unref(self.source);
     }
@@ -63,7 +66,7 @@ pub const Bridge = struct {
     fn dispatch(source: [*c]c.GSource, _: c.GSourceFunc, _: c.gpointer) callconv(.c) c.gboolean {
         const self = of(source);
         self.dispatches += 1;
-        self.rt.executor.runUntilIdle() catch |err| std.log.err("reactive effect failed: {t}", .{err});
+        self.rt.executor.drain() catch |err| std.log.err("reactive effect failed: {t}", .{err});
         return 1;
     }
 };

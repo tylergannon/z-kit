@@ -53,8 +53,8 @@ pub fn main() !void {
     shell.destroy();
     try rt.executor.runUntilIdle();
     if (c.g_getenv("ZKIT_MAPS_STATS") != null) {
-        std.debug.print("reactive stats at exit: owners={d} effects={d} guards={d} nodes={d}; executor dispatches={d}\n", .{
-            rt.stats.owners, rt.stats.effects, rt.stats.guards, rt.stats.nodes, bridge.dispatches,
+        std.debug.print("reactive stats at exit: owners={d} effects={d} guards={d} nodes={d} tasks={d}; executor dispatches={d}\n", .{
+            rt.stats.owners, rt.stats.effects, rt.stats.guards, rt.stats.nodes, rt.stats.tasks, bridge.dispatches,
         });
     }
 }
