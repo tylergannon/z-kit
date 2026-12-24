@@ -1,0 +1,11 @@
+# Independent research brief
+
+Map the Leptos reactive graph and stores deeply enough to guide a faithful port to Zig 0.17.1. Use the token cache at `repos/a71be8edcfd66b91eb9624f4/5385e265e6affb527d3bffe77d8fe6f24803195d/` as read-only evidence. Cover every file in `reactive_graph` and `reactive_stores`, including manifests and tests. Include `reactive_stores_macro` as the companion defining generated behavior. Keep the repo, revision and precise line ranges traceable.
+
+Build a focused semantic index from scratch. Walk the corpus multiple ways, by source and responsibility, then independently by user behavior, data flow and lifetime. Provide Markdown entry points, routes, evidence leaves and lightweight coverage checklists. Distinguish reviewed sources from future acceptance work. Check routes for coverage and usefulness.
+
+For every logical subsystem supply a concrete feature of a substantial OpenStreetMap-based desktop application written in ordinary Zig. Describe, in prose, the manual walkthrough an independent agent can perform. Explain what the reviewer must see, what failure would expose a wrong implementation, and how to inspect actual library use to rule out shortcuts or app-side duplication. Identify one to three hard Zig risks per subsystem, especially where Rust borrowing, ownership, destruction, async behavior or allocation make the translation difficult. Flag cases screen evidence alone cannot distinguish. No claims of a running port.
+
+Preserve upstream module divisions, names, API shape and semantics as closely as possible, accepting awkwardness for the first port. Justify unavoidable Zig deviations. Keep the reactive library standalone, independent of ZUI and Z-Kit. Read across the completed map, then sketch an implementation order driven by visible, useful Maps features from the first slice. Give each slice a human acceptance decision before extending the port. Avoid a long library build before the first app proof. Leave room for a second, different application to challenge the public API later.
+
+Deliver only Markdown research and planning. No product code, sample code, automation, test programs, new infrastructure or changes to the cache. Each reviewer works independently before comparing results.

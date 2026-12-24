@@ -37,3 +37,9 @@ The check resolves indexed source ranges and runs the retrieval cases.
 The December 20 check covered 287 ranges in 147 files and returned the
 expected first note for all 28 retrieval cases after tuning the headings.
 Those cases were used during tuning.
+
+## Leptos reactive graph and stores
+
+The [Leptos research index](../research/leptos-index/README.md) covers the graph, stores and store derive companion for the standalone Zig port study. Follow [upstream responsibilities](../research/leptos-index/topics.md), [Maps interactions](../research/leptos-index/themes.md) or the [file ledger](../research/leptos-index/coverage.md).
+
+Resolve source ranges under the project token cache's `repos/a71be8edcfd66b91eb9624f4/5385e265e6affb527d3bffe77d8fe6f24803195d/` directory, or an independent checkout of the [same upstream revision](https://github.com/leptos-rs/leptos/tree/5385e265e6affb527d3bffe77d8fe6f24803195d). The study's open application checks are prospective. They do not change the ZUI v0.1 milestone.
