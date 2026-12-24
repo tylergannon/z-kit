@@ -1,6 +1,7 @@
 //! Generational arena and ownership tree. Only payloads have stable addresses.
 //! Remove a slot and unlink it before calling a destructor, which can reenter.
 const std = @import("std");
+const Sender = @import("channel.zig").Sender;
 const Runtime = @import("runtime.zig").Runtime;
 const Allocator = std.mem.Allocator;
 
@@ -127,6 +128,7 @@ const Context = struct {
 const Data = struct {
     contexts: std.ArrayList(Context) = .empty,
     paused: bool = false,
+    delayed_start: ?Sender = null,
     parent: ?Owner,
     children: List = .{},
     cleanups: List = .{},
@@ -134,6 +136,13 @@ const Data = struct {
     cleaning: bool = false,
     closing: bool = false,
 };
+
+/// Each deferred effect has a dedicated scope. Keep an unstarted effect's
+/// first wake there until it can run or the scope is destroyed.
+pub fn delayStart(scope: Owner, sender: Sender) void {
+    const data = scope.dataPtr() orelse return;
+    if (data.delayed_start == null) data.delayed_start = sender.clone();
+}
 
 pub const Owner = struct {
     rt: *Runtime,
@@ -223,6 +232,13 @@ pub const Owner = struct {
     fn setPaused(self: Owner, value: bool) void {
         const data = self.dataPtr() orelse return;
         data.paused = value;
+        if (!value) {
+            if (data.delayed_start) |sender| {
+                data.delayed_start = null;
+                sender.notify();
+                sender.deinit();
+            }
+        }
         var cursor = data.children.first;
         while (cursor) |key| {
             (Owner{ .rt = self.rt, .key = key }).setPaused(value);
@@ -272,6 +288,7 @@ pub const Owner = struct {
         while (data.nodes.first) |key| rt.arena.remove(rt.allocator, key);
         data.cleaning = false;
         if (data.closing) {
+            if (data.delayed_start) |sender| sender.deinit();
             for (data.contexts.items) |entry| entry.destroy(rt.allocator, entry.ptr);
             data.contexts.deinit(rt.allocator);
             rt.stats.owners -= 1;

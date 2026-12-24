@@ -9,14 +9,16 @@ const Observer = graph.Observer;
 pub fn ReadGuard(comptime T: type) type {
     return struct {
         value: *const T,
-        handle: Observer,
+        handle: ?Observer,
 
         pub fn deinit(self: *@This()) void {
-            const n = self.handle.get();
+            const handle = self.handle orelse return;
+            self.handle = null;
+            self.value = undefined;
+            const n = handle.get();
             n.readers -= 1;
             n.rt.stats.guards -= 1;
-            self.handle.deinit();
-            self.* = undefined;
+            handle.deinit();
         }
     };
 }
@@ -24,11 +26,12 @@ pub fn ReadGuard(comptime T: type) type {
 pub fn WriteGuard(comptime T: type) type {
     return struct {
         value: *T,
-        handle: Observer,
+        handle: ?Observer,
         publish: bool = true,
 
         pub fn commit(self: *@This()) anyerror!void {
-            const rt = self.handle.get().rt;
+            const handle = self.handle orelse return;
+            const rt = handle.get().rt;
             self.deinit();
             try rt.checkImmediate();
         }
@@ -38,9 +41,12 @@ pub fn WriteGuard(comptime T: type) type {
         }
 
         pub fn deinit(self: *@This()) void {
-            const handle = self.handle;
+            const handle = self.handle orelse return;
+            // Disarm before publication. An immediate callback may itself
+            // release the same guard or close its owner.
+            self.handle = null;
+            self.value = undefined;
             const publish = self.publish;
-            self.* = undefined;
             defer handle.deinit();
             const n = handle.get();
             n.writing = false;

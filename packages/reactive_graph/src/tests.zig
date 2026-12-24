@@ -562,3 +562,191 @@ test "channel clones coalesce and only the final sender closes" {
     try t.expect(ex.hasWork());
     try t.expect(channel.receiver.poll() == .closed);
 }
+
+test "watch keeps completed dependency reads across first and later handler failures" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const C = struct {
+        use_b: g.RwSignal(bool),
+        a: g.RwSignal(i32),
+        b: g.RwSignal(i32),
+        attempts: usize = 0,
+        previous: ?i32 = null,
+        saved: ?i32 = null,
+
+        fn dependency(c: *@This()) !i32 {
+            return if (try c.use_b.get()) c.b.get() else c.a.get();
+        }
+        fn save(c: *@This(), value: i32, previous: ?i32) !void {
+            c.attempts += 1;
+            if (c.attempts == 1 or c.attempts == 3) return error.Disk;
+            c.previous = previous;
+            c.saved = value;
+        }
+    };
+    var c = C{
+        .use_b = try g.RwSignal(bool).new(root, false),
+        .a = try g.RwSignal(i32).new(root, 1),
+        .b = try g.RwSignal(i32).new(root, 10),
+    };
+    _ = try g.watch(root, &c, C.dependency, C.save, true);
+    try t.expectError(error.Disk, rt.executor.drain());
+    try t.expect(!rt.executor.hasWork());
+    try c.a.set(2);
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(@as(?i32, 2), c.saved);
+    try t.expect(c.previous == null);
+    try c.use_b.set(true);
+    try t.expectError(error.Disk, rt.executor.drain());
+    try c.a.set(3);
+    try t.expect(!rt.executor.hasWork());
+    try c.b.set(11);
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(@as(?i32, 11), c.saved);
+    try t.expectEqual(@as(?i32, 2), c.previous);
+    try t.expectEqual(4, c.attempts);
+}
+
+test "paused first turn delays subscription until resume, with no replay for existing watches" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const C = struct {
+        signal: g.RwSignal(i32),
+        calls: usize = 0,
+        value: i32 = 0,
+
+        fn dependency(c: *@This()) !i32 {
+            return c.signal.get();
+        }
+        fn save(c: *@This(), value: i32, _: ?i32) void {
+            c.calls += 1;
+            c.value = value;
+        }
+    };
+    var c = C{ .signal = try g.RwSignal(i32).new(root, 1) };
+    const child = try root.child();
+    _ = try g.watch(child, &c, C.dependency, C.save, true);
+    root.pause();
+    try rt.executor.runUntilIdle();
+    try t.expect(!rt.executor.hasWork());
+    try t.expectEqual(0, c.calls);
+    root.unpause();
+    try c.signal.set(2);
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(1, c.calls);
+    try t.expectEqual(2, c.value);
+    root.pause();
+    try c.signal.set(3);
+    try rt.executor.runUntilIdle();
+    root.unpause();
+    try t.expect(!rt.executor.hasWork());
+    try c.signal.set(4);
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(2, c.calls);
+    try t.expectEqual(4, c.value);
+    root.pause();
+    _ = try g.watch(child, &c, C.dependency, C.save, true);
+    try rt.executor.runUntilIdle();
+    child.deinit();
+    root.unpause();
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(0, rt.stats.tasks);
+    try t.expectEqual(2, c.calls);
+}
+
+test "batch body error takes precedence and consumes simultaneous immediate error" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const C = struct {
+        fn render(signal: g.RwSignal(i32)) !void {
+            if (try signal.get() != 0) return error.RenderFailure;
+        }
+        fn body(signal: g.RwSignal(i32)) !void {
+            try signal.set(1);
+            return error.BodyFailure;
+        }
+        fn success(signal: g.RwSignal(i32)) !void {
+            try signal.set(2);
+        }
+    };
+    const a = try g.RwSignal(i32).new(root, 0);
+    const b = try g.RwSignal(i32).new(root, 0);
+    _ = try g.ImmediateEffect.new(root, a, C.render);
+    try t.expectError(error.BodyFailure, rt.batch(a, C.body));
+    try b.set(2);
+    try t.expectError(error.RenderFailure, rt.batch(a, C.success));
+    try b.set(3);
+}
+
+test "deferred guard cleanup is safe after commit, early return, and effect failure" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const C = struct {
+        signal: g.RwSignal(i32),
+        runs: usize = 0,
+
+        fn render(c: *@This()) !void {
+            c.runs += 1;
+            if (try c.signal.get() == 3) return error.RenderFailure;
+        }
+
+        fn edit(c: *@This(), value: i32) !void {
+            var w = try c.signal.write();
+            defer w.deinit();
+            w.value.* = value;
+            if (value == 2) return error.EarlyReturn;
+            try w.commit();
+            try w.commit();
+        }
+    };
+    var c = C{ .signal = try g.RwSignal(i32).new(root, 0) };
+    _ = try g.ImmediateEffect.new(root, &c, C.render);
+    try c.edit(1);
+    try t.expectError(error.EarlyReturn, c.edit(2));
+    try t.expectError(error.RenderFailure, c.edit(3));
+    try c.edit(4);
+    try t.expectEqual(5, c.runs);
+    var r = try c.signal.readUntracked();
+    defer r.deinit();
+    try t.expectEqual(4, r.value.*);
+    root.deinit();
+    r.deinit();
+    try t.expectEqual(0, rt.stats.guards);
+    try t.expectEqual(0, rt.stats.nodes);
+}
+
+test "an immediate failure cannot reach a sibling callback's unrelated setter" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    const C = struct {
+        a: g.RwSignal(i32),
+        b: g.RwSignal(i32),
+        completed: bool = false,
+
+        fn first(c: *@This()) !void {
+            if (try c.a.get() == 1) return error.First;
+        }
+        fn second(c: *@This()) anyerror!void {
+            if (try c.a.get() == 1) {
+                try c.b.set(2);
+                c.completed = true;
+            }
+        }
+    };
+    var c = C{ .a = try g.RwSignal(i32).new(owner, 0), .b = try g.RwSignal(i32).new(owner, 0) };
+    _ = try g.ImmediateEffect.new(owner, &c, C.first);
+    _ = try g.ImmediateEffect.new(owner, &c, C.second);
+    try t.expectError(error.First, c.a.set(1));
+    try t.expect(c.completed);
+    try c.b.set(3);
+}

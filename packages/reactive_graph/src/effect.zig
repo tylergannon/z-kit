@@ -15,6 +15,7 @@ const Runner = struct {
     rt: *Runtime,
     receiver: ch.Receiver,
     weak: Weak(Node),
+    needs_start: bool,
 
     fn run(task: *Task) anyerror!void {
         const self: *Runner = @fieldParentPtr("task", task);
@@ -29,18 +30,24 @@ const Runner = struct {
             .ready => {
                 const handle = self.weak.upgrade() orelse return;
                 defer handle.deinit();
-                if (!handle.get().scope.?.paused()) try Node.refresh(handle);
+                const n = handle.get();
+                if (n.scope.?.paused()) {
+                    if (self.needs_start) @import("owner.zig").delayStart(n.scope.?, n.sender.?);
+                    return;
+                }
+                self.needs_start = false;
+                try Node.refresh(handle);
             },
         }
     }
 
-    fn create(handle: Observer) !void {
+    fn create(handle: Observer, needs_start: bool) !void {
         const n = handle.get();
         const rt = n.rt;
         const runner = try rt.allocator.create(Runner);
         errdefer rt.allocator.destroy(runner);
         const channel = try ch.Channel.init(rt.allocator, &rt.executor, &runner.task);
-        runner.* = .{ .rt = rt, .receiver = channel.receiver, .weak = handle.downgrade() };
+        runner.* = .{ .rt = rt, .receiver = channel.receiver, .weak = handle.downgrade(), .needs_start = needs_start };
         n.sender = channel.sender;
         rt.stats.tasks += 1;
     }
@@ -82,7 +89,7 @@ fn Subscription(comptime timing: enum { render, deferred, immediate }) type {
             const n = handle.get();
             n.compute = Payload.run;
             n.scope = try owner.child();
-            if (timing == .immediate) n.immediate = handle else try Runner.create(handle);
+            if (timing == .immediate) n.immediate = handle else try Runner.create(handle, timing == .deferred);
             const item = try ArenaItem(Observer).newWithDrop(owner, handle, stop);
             _ = handle.clone();
             errdefer item.dispose();
@@ -137,6 +144,10 @@ pub fn watch(owner: Owner, context: anytype, comptime dependency: anytype, compt
                     s.rt.observer = observer;
                     s.rt.current_owner = scope;
                 }
+                // The dependency function succeeded. Even a failed first
+                // handler needs its new reads to wake on the next edit.
+                // Keep previous at the last successfully handled value.
+                errdefer observer.?.get().commitSources();
                 try @import("callback.zig").call(handler, .{ s.context, value, s.previous });
             }
             s.previous = value;

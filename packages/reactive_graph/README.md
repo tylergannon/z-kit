@@ -34,8 +34,10 @@ try rt.executor.runUntilIdle(); // prints 2
   Zig values and callback contexts are shallow copies. Keep pointees alive
   through their last use. Use onCleanup for external resources.
 - Use `try s.get()` to track, `try s.getUntracked()` to sample. Reads
-  and writes report stale handles and borrow conflicts. Deinit each guard
-  once. Its value pointer expires at that point. Write guard deinit releases
+  and writes report stale handles and borrow conflicts. Keep guards in a
+  single variable. Copying one does not acquire another borrow. The value
+  pointer expires on commit or deinit, whichever comes first. Repeated
+  releases of the same variable are harmless. Write guard deinit releases
   exclusivity before publishing, even on error exits. Call untrack first to
   suppress publication. Reads in an observer can allocate when adding edges.
 - Memo(T).new(owner, ctx, compute) takes a function returning anyerror!T.
@@ -46,8 +48,9 @@ try rt.executor.runUntilIdle(); // prints 2
   Each takes an owner, context and function returning anyerror!void.
   A rerun uses a fresh set of reads, even for equal memo results. Failed
   runs retain the prior dependencies. User side effects are never rolled back.
-- Attach a host with executor.setWake(ptr, wakeFn). The callback only
-  signals the host on empty-to-nonempty transitions. Check hasWork and
+- Attach a host with executor.setWake(ptr, wakeFn). The callback signals
+  the host when an idle queue receives work and when a bounded turn leaves
+  work pending, including on errors. Check hasWork and
   invoke drain (one bounded turn) or runUntilIdle on a neutral host turn.
   Handle errors and continue servicing pending work. Never dispatch inside
   a wake hook, computation or cleanup. Clear the hook before freeing its
@@ -60,8 +63,11 @@ try rt.executor.runUntilIdle(); // prints 2
   `try owner.provideContext(value)` stores a copy by exact Zig type.
   `owner.useContext(T)` returns the nearest copy, or null. The context
   survives soft cleanup. `owner.pause()` and `owner.unpause()` recurse
-  through child scopes. Wakes consumed while paused are discarded. A new
-  write after resume can wake the effect again.
+  through child scopes. Established subscriptions discard wakes consumed
+  while paused and wait for another write after resume. One deliberate
+  difference from Leptos is that an Effect or watch paused before its
+  initial turn gets a deferred first run on resume. Otherwise it could
+  never establish subscriptions. Closing it cancels this deferred start.
 - `StoredValue(T).new(owner, value)` and `ArcStoredValue(T).new(&rt, value)`
   hold nonreactive data. Use getValue, withValue, setValue and updateValue.
   Pass a destructor to newWithDrop for owned data. Ownership transfers
@@ -74,15 +80,30 @@ try rt.executor.runUntilIdle(); // prints 2
   Effect. The dependency returns D. The handler receives (ctx, D, ?D) with
   the previous value. Only dependency reads track. The handler runs outside
   the dependency scope. Set immediate to include the first scheduled run.
+  If a handler fails, its completed dependency reads still subscribe so
+  the next edit can retry. The previous value advances only on success.
   Use the caller context for any persistent handler state.
 - `ImmediateEffect.new(owner, ctx, callback)` runs on creation and before a
   write returns. `try rt.batch(ctx, function)` delays immediate work to the
   outer exit, including error exits. Batches are local to one Runtime. A
   write from within an immediate effect queues another pass after the
   current one. Avoid infinite feedback. Scheduled effects remain deferred.
-  For manual writes, `try guard.commit()` releases the guard and reports
-  immediate failures. With `defer guard.deinit()`, check `rt.checkImmediate()`
-  for pending errors. A failed callback can occur after a write took effect.
-- Deferred dispatch rearms the host once if a bounded turn leaves work,
-  including on errors. A failed pull waits for another write to a previous
-  dependency. No task retries an error in a busy loop.
+  If the batch body and immediate callbacks both fail, the batch consumes
+  both errors and reports the body error. Otherwise the batch reports the
+  first immediate failure. A failed callback can follow a successful write.
+- A failed pull waits for another write to a previous dependency. The
+  executor does not automatically retry failures.
+
+## Manual writes
+
+Install deferred cleanup immediately and commit explicitly to report
+synchronous errors. If an early return skips commit, deinit still releases
+and publishes the write. Use `rt.checkImmediate()` to consume any immediate
+failure from that cleanup. Call untrack to suppress publication when needed.
+
+```zig
+var guard = try count.write();
+defer guard.deinit();
+guard.value.* += 1;
+try guard.commit();
+```

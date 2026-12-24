@@ -34,19 +34,26 @@ pub const Runtime = struct {
         const result = @import("callback.zig").call(f, .{context});
         self.batch_depth -= 1;
         self.flushImmediate();
+        // Consume both results at this boundary. The body error takes
+        // precedence if the writes it made also caused an effect to fail.
+        const effects = self.checkImmediate();
         try result;
-        try self.checkImmediate();
+        try effects;
     }
 
     // A guard may be closed with defer and cannot return an error. Remember
     // the first failure until a fallible commit or explicit check consumes it.
     pub fn flushImmediate(self: *Runtime) void {
         if (self.batch_depth != 0 or self.immediate.running) return;
+        // Keep failures local until all siblings finish. A later callback
+        // may itself write and check the result of that unrelated write.
+        var failure: ?anyerror = null;
         while (self.immediate.hasWork()) {
             self.immediate.drain() catch |err| {
-                if (self.pending_error == null) self.pending_error = err;
+                if (failure == null) failure = err;
             };
         }
+        if (self.pending_error == null) self.pending_error = failure;
     }
 
     pub fn checkImmediate(self: *Runtime) anyerror!void {

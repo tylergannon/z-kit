@@ -173,6 +173,11 @@ pub const Node = struct {
         }
     }
 
+    pub fn commitSources(n: *Node) void {
+        n.sources.clearExcept(n.next, n);
+        std.mem.swap(SourceSet, &n.sources, &n.next);
+    }
+
     pub fn refresh(handle: Observer) anyerror!void {
         const n = handle.get();
         if (n.stopped) return error.Disposed;
@@ -216,8 +221,7 @@ pub const Node = struct {
             n.state = .dirty;
             return err;
         };
-        n.sources.clearExcept(n.next, n);
-        std.mem.swap(SourceSet, &n.sources, &n.next);
+        n.commitSources();
         if (changed) n.version += 1;
     }
 };
