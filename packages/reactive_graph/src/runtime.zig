@@ -29,6 +29,12 @@ pub const Runtime = struct {
         return .{ .allocator = allocator };
     }
 
+    /// Whether a tracked read here can subscribe the current observer.
+    /// Lazy sources can skip allocating triggers when this returns false.
+    pub fn isTracking(self: *const Runtime) bool {
+        return self.observer != null;
+    }
+
     pub fn batch(self: *Runtime, context: anytype, comptime f: anytype) anyerror!void {
         self.batch_depth += 1;
         const result = @import("callback.zig").call(f, .{context});
@@ -53,9 +59,16 @@ pub const Runtime = struct {
                 if (failure == null) failure = err;
             };
         }
-        if (self.pending_error == null) self.pending_error = failure;
+        if (failure) |err| self.recordImmediateFailure(err);
     }
 
+    /// Preserve the first unconsumed failure from a guard or publication
+    /// that cannot return an error directly.
+    pub fn recordImmediateFailure(self: *Runtime, err: anyerror) void {
+        if (self.pending_error == null) self.pending_error = err;
+    }
+
+    /// Take the pending error once, leaving the next publication independent.
     pub fn checkImmediate(self: *Runtime) anyerror!void {
         if (self.pending_error) |err| {
             self.pending_error = null;

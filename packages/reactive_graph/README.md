@@ -110,3 +110,15 @@ defer guard.deinit();
 guard.value.* += 1;
 try guard.commit();
 ```
+
+## Integrating lazy sources and write guards
+
+Use `rt.isTracking()` to check whether a tracked read has an active
+observer before allocating a trigger. This is local to the runtime and the
+current computation. A memo pulled with `getUntracked()` still tracks its
+own inputs. Watch handlers run without an observer.
+
+When a guard's cleanup cannot return a publication error, call
+`rt.recordImmediateFailure(err)`. The first pending error wins until
+`try rt.checkImmediate()` consumes it. Fallible commits and batch exits
+also perform this check.
