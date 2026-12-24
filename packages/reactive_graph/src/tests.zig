@@ -750,3 +750,106 @@ test "an immediate failure cannot reach a sibling callback's unrelated setter" {
     try t.expect(c.completed);
     try c.b.set(3);
 }
+
+test "host task budget preserves FIFO, yields on self-wake, and rearms remaining work" {
+    const Worker = struct {
+        executor: *g.Executor,
+        task: g.Task = .{ .run = run },
+        runs: usize = 0,
+        wakes: usize = 0,
+        requeue: bool = false,
+
+        fn run(task: *g.Task) anyerror!void {
+            const self: *@This() = @fieldParentPtr("task", task);
+            self.runs += 1;
+            if (self.requeue) self.executor.enqueue(task);
+        }
+        fn wake(self: *@This()) void {
+            self.wakes += 1;
+        }
+    };
+    var ex: g.Executor = .{};
+    var a = Worker{ .executor = &ex, .requeue = true };
+    var b = Worker{ .executor = &ex };
+    var c = Worker{ .executor = &ex };
+    ex.setWake(&a, Worker.wake);
+    ex.enqueue(&a.task);
+    ex.enqueue(&b.task);
+    ex.enqueue(&c.task);
+    try ex.runFor(2);
+    try t.expectEqual(1, a.runs);
+    try t.expectEqual(1, b.runs);
+    try t.expectEqual(0, c.runs);
+    try t.expectEqual(2, a.wakes);
+    try ex.runFor(1);
+    try t.expectEqual(1, c.runs);
+    try t.expectEqual(1, a.runs);
+    try ex.runFor(64);
+    try t.expectEqual(2, a.runs);
+    try t.expectEqual(4, a.wakes);
+    a.requeue = false;
+    try ex.runFor(1);
+    try t.expect(!ex.hasWork());
+    try t.expectEqual(4, a.wakes);
+}
+
+test "parent effect unpublishes child pointer before close and cleanup writes safely" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    const Child = struct {
+        owner: g.Owner,
+        mask: g.RwSignal(std.StaticBitSet(128)),
+    };
+    const C = struct {
+        open: g.RwSignal(bool),
+        current: g.RwSignal(?*Child),
+        active: g.RwSignal(bool),
+        visible: g.Memo(std.StaticBitSet(128)) = undefined,
+        draws: usize = 0,
+
+        fn toggle(c: *@This()) anyerror!void {
+            if (try c.open.get()) return;
+            const ptr = try c.current.getUntracked() orelse return;
+            try c.current.set(null);
+            ptr.owner.deinit();
+        }
+        fn cleanup(c: *@This()) void {
+            c.active.set(false) catch @panic("unavailable parent");
+        }
+        fn compute(c: *@This()) anyerror!std.StaticBitSet(128) {
+            const ptr = try c.current.get() orelse return .empty;
+            return ptr.mask.get();
+        }
+        fn draw(c: *@This()) anyerror!void {
+            _ = try c.visible.get();
+            c.draws += 1;
+        }
+    };
+    var child = Child{ .owner = try owner.child(), .mask = undefined };
+    var mask: std.StaticBitSet(128) = .empty;
+    mask.set(110);
+    child.mask = try .new(child.owner, mask);
+    var c = C{
+        .open = try .new(owner, true),
+        .current = try .new(owner, &child),
+        .active = try .new(owner, true),
+    };
+    c.visible = try .new(owner, &c, C.compute);
+    try child.owner.onCleanup(&c, C.cleanup);
+    _ = try g.RenderEffect.new(owner, &c, C.toggle);
+    _ = try g.RenderEffect.new(owner, &c, C.draw);
+    try child.mask.set(mask);
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(1, c.draws);
+    const callback_data: *g.RwSignal(bool) = &c.open;
+    try callback_data.set(false);
+    try rt.executor.runFor(1);
+    try t.expect(child.owner.isDisposed());
+    try t.expect(!try c.active.getUntracked());
+    try t.expect((try c.current.getUntracked()) == null);
+    try t.expectEqual(0, (try c.visible.getUntracked()).count());
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(2, c.draws);
+}
