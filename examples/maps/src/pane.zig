@@ -241,10 +241,17 @@ pub const MapPane = struct {
         const cam = try self.state.camera.getUntracked();
         const size = try self.state.size.getUntracked();
         const target = self.app.map.places[place].at;
-        // Centre it in the part of the map no floating card covers.
-        const cover: f32 = if (size.w > self.covered_left + 360) self.covered_left else 0;
         const zoom = @max(cam.zoom, 1.9);
-        self.start(.{ .fly = .{ .x = target.x - cover / 2 / zoom, .y = target.y, .zoom = zoom } });
+        // Aim for the part of the map no floating card covers: beside the card when
+        // there is room, otherwise low in the view, under it.
+        var dx: f32 = 0;
+        var dy: f32 = 0;
+        if (self.covered_left > 0) {
+            if (size.w > self.covered_left + 360) {
+                dx = self.covered_left / 2;
+            } else if (size.h > 420) dy = size.h / 2 - 120;
+        }
+        self.start(.{ .fly = .{ .x = target.x - dx / zoom, .y = target.y - dy / zoom, .zoom = zoom } });
     }
 
     // ---- animation ----
