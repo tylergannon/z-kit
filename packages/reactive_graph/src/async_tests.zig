@@ -1,0 +1,521 @@
+const std = @import("std");
+const g = @import("root.zig");
+const t = std.testing;
+const helpers = @import("worker_tests.zig");
+const Host = helpers.Host;
+const Gate = helpers.Gate;
+const Text = helpers.Text;
+const Q = helpers.Q;
+const q = helpers.q;
+const shout = helpers.shout;
+const Search = g.Action(Q, Text);
+
+fn expectValue(a: Search, want: ?[]const u8) !void {
+    var guard = try (try a.value()).readUntracked();
+    defer guard.deinit();
+    if (want) |s| try t.expectEqualStrings(s, guard.value.*.?.ok.s) else try t.expect(guard.value.* == null);
+}
+
+test "action: a late older result never replaces a newer one" {
+    var h: Host = undefined;
+    try h.init(4, .unlimited);
+    defer h.deinit();
+    const a = try Search.new(h.root, &h.worker, shout);
+    var slow = Gate.init(false);
+    _ = try a.dispatch(try q("ca", &slow));
+    _ = try a.dispatch(try q("cafe", null));
+    for (0..5000) |_| {
+        if (try (try a.version()).getUntracked() != 0) break;
+        try h.turn();
+        h.ms(1);
+    }
+    try expectValue(a, "CAFE");
+    try t.expect(try a.pending());
+    slow.store(true, .release);
+    try h.settle();
+    try expectValue(a, "CAFE");
+    try t.expect(!try a.pending());
+    try t.expectEqual(1, try (try a.version()).getUntracked());
+    try t.expect((try (try a.input()).getUntracked()) == null);
+    // Errors are values, not lost.
+    _ = try a.dispatch(try q("", null));
+    try h.settle();
+    try t.expectEqual(error.Empty, (try (try a.value()).getUntracked()).?.err);
+}
+
+test "action: abort settles at once, a stale abort does nothing, UI code can resolve" {
+    var h: Host = undefined;
+    try h.init(1, .unlimited);
+    defer h.deinit();
+    const a = try Search.new(h.root, &h.worker, shout);
+    var never = Gate.init(false);
+    const first = try a.dispatch(try q("one", &never));
+    const second = try a.dispatch(try q("two", &never)); // waiting for the lane
+    try second.abort();
+    try first.abort();
+    try t.expect(!try a.pending());
+    try h.settle();
+    try expectValue(a, null);
+    const third = try a.dispatch(try q("three", null));
+    try h.settle();
+    try third.abort();
+    try expectValue(a, "THREE");
+    const dialog = try a.begin(try q("path", null));
+    try t.expect(try a.pending());
+    try dialog.resolve(try Text.init(t.allocator, "picked"));
+    try expectValue(a, "picked");
+}
+
+test "action: closing its pane mid-request cancels, frees, and never calls back" {
+    var h: Host = undefined;
+    try h.init(4, .unlimited);
+    defer h.deinit();
+    const pane = try h.root.child();
+    const a = try Search.new(pane, &h.worker, shout);
+    var never = Gate.init(false);
+    var seen: usize = 0;
+    const Ctx = struct { a: Search, n: *usize };
+    _ = try g.Effect.new(pane, Ctx{ .a = a, .n = &seen }, struct {
+        fn f(c: Ctx) !void {
+            var guard = try (try c.a.value()).read();
+            guard.deinit();
+            c.n.* += 1;
+        }
+    }.f);
+    const ticket = try a.dispatch(try q("x", &never));
+    try h.turn();
+    try t.expectEqual(1, seen);
+    pane.deinit();
+    try h.settle();
+    try t.expectEqual(1, seen);
+    try ticket.abort();
+    try t.expectError(error.Disposed, a.pending());
+}
+
+test "multi action: downloads finish independently and one can be canceled" {
+    var h: Host = undefined;
+    try h.init(2, .unlimited);
+    defer h.deinit();
+    const M = g.MultiAction(Q, Text);
+    const m = try M.new(h.root, &h.worker, shout);
+    var a = Gate.init(false);
+    var b = Gate.init(false);
+    const s1 = try m.dispatch(try q("north", &a));
+    const s2 = try m.dispatch(try q("south", &b));
+    const s3 = try m.dispatch(try q("east", null));
+    try s1.cancel();
+    for (0..5000) |_| {
+        if (!try s3.pending.getUntracked()) break;
+        try h.turn();
+        h.ms(1);
+    }
+    try t.expect(try s2.pending.getUntracked());
+    b.store(true, .release);
+    try h.settle();
+    try t.expect((try s1.value.getUntracked()) == null);
+    var guard = try s2.value.readUntracked();
+    defer guard.deinit();
+    try t.expectEqualStrings("SOUTH", guard.value.*.?.ok.s);
+    try t.expectEqual(3, try m.version.getUntracked());
+    try t.expectEqual(3, (try m.submissions.getUntracked()).slice().len);
+}
+
+test "aborting newest ticket never revives older result and duplicate completion drops payload" {
+    var h: Host = undefined;
+    try h.init(2, .unlimited);
+    defer h.deinit();
+    const a = try Search.new(h.root, &h.worker, shout);
+    const old = try a.begin(try q("old", null));
+    const newer = try a.begin(try q("new", null));
+    try newer.abort();
+    try t.expect(try a.pending());
+    try old.resolve(try Text.init(t.allocator, "stale"));
+    try newer.resolve(try Text.init(t.allocator, "aborted"));
+    try expectValue(a, null);
+    try t.expectEqual(0, try (try a.version()).getUntracked());
+    try t.expect(!try a.pending());
+}
+const Num = struct { n: u32, gate: ?*Gate };
+fn square(c: g.Control, in: *const Num) anyerror!u32 {
+    if (in.gate) |gate| while (!gate.load(.acquire)) {
+        try c.check();
+        try c.io.sleep(.fromMilliseconds(1), .awake);
+    };
+    return in.n * in.n;
+}
+const Src = struct { sig: g.RwSignal(u32), gate: ?*Gate };
+fn source(s: Src) !Num {
+    return .{ .n = try s.sig.get(), .gate = s.gate };
+}
+const Derived = g.AsyncDerived(u32);
+fn current(d: Derived) !?u32 {
+    var guard = try d.read();
+    defer guard.deinit();
+    return if (guard.value.*) |v| v.ok else null;
+}
+
+test "async derived: changes during a load collapse, and suspense is per pane" {
+    var h: Host = undefined;
+    try h.init(4, .unlimited);
+    defer h.deinit();
+    const sig = try g.RwSignal(u32).new(h.root, 2);
+    var gate = Gate.init(false);
+    const d = try Derived.new(h.root, &h.worker, Src{ .sig = sig, .gate = &gate }, source, square);
+    const quiet = try Derived.new(h.root, &h.worker, Src{ .sig = sig, .gate = null }, source, square);
+
+    const View = struct { d: Derived, last: ?u32 = null, runs: usize = 0 };
+    const show = struct {
+        fn f(v: *View) !void {
+            v.last = try current(v.d);
+            v.runs += 1;
+        }
+    }.f;
+    var views = [_]View{ .{ .d = d }, .{ .d = quiet }, .{ .d = d } };
+    var panes: [3]g.Owner = undefined;
+    var sus: [3]g.Suspense = undefined;
+    for (&views, &panes, &sus) |*v, *p, *s| {
+        p.* = try h.root.child();
+        s.* = try g.Suspense.provide(p.*);
+        _ = try g.Effect.new(p.*, v, show);
+    }
+    for (0..5000) |_| {
+        if (views[1].last != null) break;
+        try h.turn();
+        h.ms(1);
+    }
+    try t.expect(try sus[0].pending());
+    try t.expect(!try sus[1].pending());
+    // Five edits while the first load is stuck.
+    for (3..8) |n| {
+        try sig.set(@intCast(n));
+        try h.turn();
+    }
+    panes[2].deinit(); // a reader closes mid-load
+    gate.store(true, .release);
+    try h.settle();
+    try t.expectEqual(49, views[0].last.?);
+    try t.expectEqual(49, views[1].last.?);
+    try t.expect(!try sus[0].pending());
+    try t.expectEqual(3, views[0].runs);
+
+    // The old value stays while a reload is pending, and suspense returns.
+    gate.store(false, .release);
+    try sig.set(9);
+    try h.turn();
+    try t.expect(try sus[0].pending());
+    try t.expectEqual(49, (try current(d)).?);
+    // An optimistic value beats the load already running.
+    try d.set(1000);
+    try t.expect(!try d.loading());
+    try t.expect(!try sus[0].pending());
+    gate.store(true, .release);
+    try h.settle();
+    try t.expectEqual(1000, (try current(d)).?);
+    try t.expect(!try sus[0].pending());
+}
+
+const Trans = struct {
+    h: *Host,
+    owner: g.Owner,
+    sig: g.RwSignal(u32),
+    gate: *Gate,
+    done: *usize,
+    create: bool,
+    fn action(c: Trans) !void {
+        if (c.create) {
+            for (0..2) |_| _ = try Derived.new(c.owner, &c.h.worker, Src{ .sig = c.sig, .gate = c.gate }, source, square);
+        } else try c.sig.set(50);
+    }
+    fn finished(c: Trans) anyerror!void {
+        c.done.* += 1;
+    }
+};
+
+test "transition: waits for loads created inside, survives closing, misses reloads" {
+    var h: Host = undefined;
+    try h.init(4, .unlimited);
+    defer h.deinit();
+    const sig = try g.RwSignal(u32).new(h.root, 2);
+    var gate = Gate.init(false);
+    var done: usize = 0;
+    var c = Trans{ .h = &h, .owner = h.root, .sig = sig, .gate = &gate, .done = &done, .create = true };
+    try g.transition(h.root, c, Trans.action, Trans.finished);
+    for (0..10) |_| {
+        try h.turn();
+        h.ms(1);
+    }
+    try t.expectEqual(0, done);
+    gate.store(true, .release);
+    try h.settle();
+    try t.expectEqual(1, done);
+
+    // The pane creating the loads closes. The transition still ends.
+    gate.store(false, .release);
+    const pane = try h.root.child();
+    c.owner = pane;
+    try g.transition(h.root, c, Trans.action, Trans.finished);
+    pane.deinit();
+    try h.settle();
+    try t.expectEqual(2, done);
+    // The transition's own pane closes. Its callback must not run.
+    const other = try h.root.child();
+    c.owner = other;
+    try g.transition(other, c, Trans.action, Trans.finished);
+    other.deinit();
+    try h.settle();
+    try t.expectEqual(2, done);
+
+    // Writing a source starts reloads on a later turn, outside the transition.
+    c.create = false;
+    try g.transition(h.root, c, Trans.action, Trans.finished);
+    try h.turn();
+    try h.turn();
+    try t.expectEqual(3, done);
+    try t.expect(h.worker.count != 0);
+    gate.store(true, .release);
+    try h.settle();
+}
+
+test "stream preserves every sample through one coalesced wake and a terminal close" {
+    const Reader = struct {
+        stream: g.Stream(Text),
+        count: usize = 0,
+        runs: usize = 0,
+        closed: bool = false,
+        fn drain(self: *@This()) !void {
+            self.runs += 1;
+            while (try self.stream.next()) |sample| {
+                var text = sample;
+                defer text.deinit();
+                try t.expectEqual(@as(u8, @intCast(self.count)), text.s[0]);
+                self.count += 1;
+            }
+            self.closed = try self.stream.closed();
+        }
+    };
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    var r = Reader{ .stream = try .new(root) };
+    _ = try g.RenderEffect.new(root, &r, Reader.drain);
+    for (0..100) |i| try r.stream.send(try Text.init(t.allocator, &.{@intCast(i)}));
+    try r.stream.close();
+    try t.expectError(error.Closed, r.stream.send(try Text.init(t.allocator, "late")));
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(100, r.count);
+    try t.expect(r.closed);
+    try t.expectEqual(2, r.runs);
+}
+
+fn allFailures(a: std.mem.Allocator) !void {
+    // Pool refusal lets us exercise every allocation on the calling
+    // thread, including job storage, without sharing FailingAllocator.
+    var pool = std.Io.Threaded.init(t.allocator, .{ .concurrent_limit = .nothing });
+    defer pool.deinit();
+    var rt = g.Runtime.init(a);
+    defer rt.deinit();
+    var worker = g.Worker{
+        .rt = &rt,
+        .io = pool.io(),
+        .gpa = a,
+        .limit = 2,
+        .host = &rt,
+        .wake = struct {
+            fn wake(_: *anyopaque) void {}
+        }.wake,
+    };
+    defer worker.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+
+    const action = try Search.new(root, &worker, shout);
+    _ = try action.dispatch(.{ .text = try Text.init(a, "hello") });
+    const ticket = try action.begin(.{ .text = try Text.init(a, "manual") });
+    try ticket.resolve(try Text.init(a, "result"));
+    const multi = try g.MultiAction(Q, Text).new(root, &worker, shout);
+    _ = try multi.dispatch(.{ .text = try Text.init(a, "job") });
+    const stream = try g.Stream(Text).new(root);
+    try stream.send(try Text.init(a, "sample"));
+
+    const C = struct {
+        root: g.Owner,
+        worker: *g.Worker,
+        sig: g.RwSignal(u32),
+        fn begin(c: @This()) !void {
+            const d = try Derived.new(c.root, c.worker, Src{ .sig = c.sig, .gate = null }, source, square);
+            _ = try g.RenderEffect.new(c.root, d, show);
+        }
+        fn show(d: Derived) !void {
+            var r = try d.read();
+            defer r.deinit();
+        }
+        fn done(_: @This()) void {}
+    };
+    _ = try g.Suspense.provide(root);
+    const c = C{ .root = root, .worker = &worker, .sig = try .new(root, 1) };
+    try g.transition(root, c, C.begin, C.done);
+    try rt.executor.runUntilIdle();
+    try c.sig.set(2);
+    try rt.executor.runUntilIdle();
+}
+
+test "all async constructors, dispatch, owned clones, subscriptions, stream and transition unwind on OOM" {
+    try t.checkAllAllocationFailures(t.allocator, allFailures, .{});
+}
+
+const Route = struct {
+    const D = g.AsyncDerived(Text);
+    revision: g.RwSignal(u8),
+    gate: Gate = .init(false),
+    started: std.atomic.Value(usize) = .init(0),
+    route: D = undefined,
+
+    const Input = struct {
+        data: Text,
+        gate: *Gate,
+        started: *std.atomic.Value(usize),
+
+        pub fn deinit(self: *@This()) void {
+            self.data.deinit();
+        }
+    };
+
+    fn sample(r: *Route) !Input {
+        const rev = try r.revision.get();
+        return .{ .data = try Text.init(t.allocator, &.{rev}), .gate = &r.gate, .started = &r.started };
+    }
+    fn load(c: g.Control, in: *const Input) anyerror!Text {
+        _ = in.started.fetchAdd(1, .monotonic);
+        while (!in.gate.load(.acquire)) {
+            try c.check();
+            try c.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return in.data.clone();
+    }
+    fn show(r: *Route) !void {
+        var guard = try r.route.read();
+        defer guard.deinit();
+    }
+    fn expect(r: *Route, rev: u8) !void {
+        var guard = try r.route.read();
+        defer guard.deinit();
+        try t.expectEqual(rev, guard.value.*.?.ok.s[0]);
+    }
+};
+
+fn awaitCompletion(h: *Host) !void {
+    for (0..5000) |_| {
+        if (h.worker.hasWork()) return;
+        h.ms(1);
+    }
+    return error.Timeout;
+}
+
+test "A finishes before coalesced C, a failed C submission releases suspense and the next edit recovers" {
+    for ([_]bool{ false, true }) |fail| {
+        var jobs = t.FailingAllocator.init(t.allocator, .{});
+        var route: Route = undefined;
+        var h: Host = undefined;
+        try h.init(2, .unlimited);
+        defer h.deinit();
+        // Only UI job storage uses the failing allocator. The load uses
+        // its own thread-safe allocator for the output buffer.
+        h.worker.gpa = jobs.allocator();
+        route = .{ .revision = try .new(h.root, 'A') };
+        const pane = try g.Suspense.provide(h.root);
+        route.route = try Route.D.new(h.root, &h.worker, &route, Route.sample, Route.load);
+        _ = try g.RenderEffect.new(h.root, &route, Route.show);
+        try route.revision.set('B');
+        try h.turn();
+        try route.revision.set('C');
+        try h.turn();
+        try t.expectEqual(1, try pane.count());
+        route.gate.store(true, .release);
+        try awaitCompletion(&h);
+        if (fail) jobs.fail_index = jobs.alloc_index;
+        if (fail) try t.expectError(error.OutOfMemory, h.turn()) else try h.turn();
+        jobs.fail_index = std.math.maxInt(usize);
+        try route.expect('A');
+        try t.expectEqual(!fail, try route.route.loading());
+        try t.expectEqual(!fail, try pane.pending());
+        try h.settle();
+        try route.expect(if (fail) 'A' else 'C');
+        try t.expectEqual(@as(usize, if (fail) 1 else 2), route.started.load(.monotonic));
+        try t.expect(!try pane.pending());
+        try route.revision.set('D');
+        try h.settle();
+        try route.expect('D');
+        try t.expect(!try pane.pending());
+    }
+}
+
+test "queued and late completions never touch recycled arena slots" {
+    var gate = Gate.init(false);
+    var h: Host = undefined;
+    try h.init(2, .unlimited);
+    defer h.deinit();
+    for (0..60) |i| {
+        const pane = try h.root.child();
+        const a = try Search.new(pane, &h.worker, shout);
+        const m = try g.MultiAction(Q, Text).new(pane, &h.worker, shout);
+        const t1 = try a.dispatch(try q("cancel", &gate));
+        _ = try a.dispatch(try q("latest", null));
+        const sub = try m.dispatch(try q("tile", null));
+        if (i % 3 == 0) try h.turn();
+        if (i % 5 == 0) try t1.abort();
+        pane.deinit();
+        try t.expectError(error.Disposed, sub.cancel());
+        try t1.resolve(try Text.init(t.allocator, "too late"));
+    }
+    try h.settle();
+    try t.expectEqual(0, h.rt.stats.nodes);
+    try t.expectEqual(1, h.rt.stats.owners);
+}
+
+test "owned async results transfer once even on guard conflict, observer failure and disposal" {
+    var route: Route = undefined;
+    var h: Host = undefined;
+    try h.init(1, .unlimited);
+    defer h.deinit();
+    route = .{ .revision = try .new(h.root, 'A') };
+    route.route = try Route.D.new(h.root, &h.worker, &route, Route.sample, Route.load);
+    const show = struct {
+        fn run(d: Route.D) !void {
+            var value = try d.read();
+            defer value.deinit();
+            if (value.value.* != null) return error.Render;
+        }
+    }.run;
+    _ = try g.ImmediateEffect.new(h.root, route.route, show);
+    try t.expectError(error.Render, route.route.set(try Text.init(t.allocator, "B")));
+    var held = try route.route.read();
+    defer held.deinit();
+    try t.expectError(error.Borrowed, route.route.set(try Text.init(t.allocator, "C")));
+    route.route.deinit();
+    try t.expectError(error.Disposed, route.route.set(try Text.init(t.allocator, "D")));
+    try h.settle();
+    try t.expectEqualStrings("B", held.value.*.?.ok.s);
+}
+
+test "closing a pane during immediate action publication cancels safely" {
+    var gate = Gate.init(false);
+    var h: Host = undefined;
+    try h.init(2, .unlimited);
+    defer h.deinit();
+    const pane = try h.root.child();
+    const action = try Search.new(pane, &h.worker, shout);
+    const View = struct {
+        owner: g.Owner,
+        action: Search,
+        fn render(v: @This()) !void {
+            if (try v.action.pending()) v.owner.deinit();
+        }
+    };
+    _ = try g.ImmediateEffect.new(h.root, View{ .owner = pane, .action = action }, View.render);
+    const ticket = try action.dispatch(try q("hello", &gate));
+    try t.expect(pane.isDisposed());
+    try ticket.abort();
+    try h.settle();
+    try t.expectEqual(0, h.worker.count);
+}
