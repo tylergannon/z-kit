@@ -109,15 +109,25 @@ pub fn AsyncDerived(comptime T: type) type {
                 if (s.job) |job| job.cancel();
                 const rt = s.rt;
                 rt.batch_depth += 1;
-                s.release();
+                s.release(false);
                 s.readers.deinit(rt.allocator);
                 s.holds.deinit(rt.allocator);
                 rt.batch_depth -= 1;
                 rt.flushImmediate();
             }
 
-            fn release(s: *Shared) void {
-                while (s.holds.pop()) |pane| pane.adjust(false);
+            fn release(s: *Shared, retain_readers: bool) void {
+                for (s.holds.items) |pane| pane.adjust(false);
+                // An unpublished completion cannot wake value readers to
+                // re-register. The holds already include both the original
+                // panes and any that joined mid-load. Reuse that list so
+                // cancellation and failed handoffs never need to allocate.
+                if (retain_readers) std.mem.swap(std.ArrayList(Suspense), &s.readers, &s.holds);
+                s.holds.clearRetainingCapacity();
+                s.releaseTransition();
+            }
+
+            fn releaseTransition(s: *Shared) void {
                 if (s.barrier) |b| b.deinit();
                 s.barrier = null;
             }
@@ -146,8 +156,8 @@ pub fn AsyncDerived(comptime T: type) type {
                 if (is_loading) s.hold(pane);
             }
 
-            fn settle(s: *Shared) void {
-                s.release();
+            fn settle(s: *Shared, retain_readers: bool) void {
+                s.release(retain_readers);
                 s.loading.set(false) catch |err| s.rt.recordImmediateFailure(err);
             }
         };
@@ -223,6 +233,9 @@ pub fn AsyncDerived(comptime T: type) type {
                             failure = err;
                         };
                     }
+                    // The transition counted this job only. Suspense, in
+                    // contrast, stays pending across the queued handoff.
+                    s.releaseTransition();
                     // The previous result stays readable throughout a handoff.
                     // Even on OOM, release every pending hold and queued input.
                     if (l.queued != null and !l.worker.closed) {
@@ -233,7 +246,9 @@ pub fn AsyncDerived(comptime T: type) type {
                     if (s.job == null) {
                         w.drop(?I)(&l.queued);
                         l.queued = null;
-                        s.settle();
+                        // A manual set changed the version and already
+                        // released the holds. Keep its fresh registrations.
+                        s.settle(s.version == sink.version and out != null);
                     }
                     rt.batch_depth -= 1;
                     rt.flushImmediate();
@@ -293,7 +308,7 @@ pub fn AsyncDerived(comptime T: type) type {
                 }
                 try actions.publish(T, s.value, &output);
                 s.version += 1;
-                s.settle();
+                s.settle(false);
             }
             try rt.checkImmediate();
         }
