@@ -304,6 +304,10 @@ fn View(comptime T: type, comptime is_shared: bool, comptime key_field: anytype,
             if (c.writing) return error.Borrowed;
             const loc = try self.spec.locate(c, false);
             if (loc.ptr == null) return error.Absent;
+            if (loc.path.incarnation == null) {
+                c.last_incarnation = try std.math.add(u64, c.last_incarnation, 1);
+                loc.path.incarnation = c.last_incarnation;
+            }
             var p: ?*sf.Path = loc.path;
             while (p) |path| : (p = path.parent) path.attached = true;
             var editor = self;

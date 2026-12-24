@@ -598,3 +598,109 @@ test "optional and tagged ancestors retire attached editors" {
     try t.expectError(error.Absent, second.get());
     try t.expectEqual(1, (try row.get()).note);
 }
+
+const Journey = struct {
+    id: u32,
+    stops: Stops,
+    local: u32 = 0,
+    pub const store_options = .{ .stops = .{ .key = .id }, .local = .{ .skip = true } };
+};
+const Journeys = struct {
+    trips: s.Vec(Journey, 4) = .{},
+    pub const store_options = .{ .trips = .{ .key = .id } };
+};
+
+test "optional insertion and variant switch reject duplicate nested keys before publication" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    const trip = try s.Store(?Trip).new(owner, null);
+    const bad = Trip{ .stops = visits(&.{ 10, 20, 20 }) };
+    try t.expectError(error.DuplicateKey, trip.patch(bad));
+    try t.expectEqual(null, try trip.getUntracked());
+    const Page = union(enum) { closed, open: Trip };
+    const page = try s.Store(Page).new(owner, .closed);
+    try t.expectError(error.DuplicateKey, page.patch(.{ .open = bad }));
+    try t.expect(try page.is(.closed));
+}
+
+test "wholesale rows validate nested keys without warming the collection or applying skipped fields" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    const model = try s.Store(Journeys).new(owner, .{});
+    const positional = try s.Store(s.Vec(Journey, 4)).new(owner, .{});
+    var next: Journeys = .{};
+    try next.trips.append(.{ .id = 1, .stops = visits(&.{ 10, 20, 20 }) });
+    try t.expectError(error.DuplicateKey, model.patch(next));
+    try t.expectError(error.DuplicateKey, positional.patch(next.trips));
+    try t.expectEqual(0, try model.field(.trips).len());
+    try t.expectEqual(0, try positional.len());
+    next.trips.items()[0].stops = visits(&.{ 10, 20 });
+    try model.patch(next);
+    next.trips.items()[0].local = 8;
+    try model.patch(next);
+    try t.expectEqual(8, (try model.getUntracked()).trips.buffer[0].local);
+    next.trips.items()[0].stops = visits(&.{ 20, 20 });
+    try t.expectError(error.DuplicateKey, model.patch(next));
+    try t.expectEqual(10, (try model.getUntracked()).trips.buffer[0].stops.buffer[0].id);
+}
+
+test "attached nested key refuses a different trip at the same position" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    var initial: Journeys = .{};
+    try initial.trips.append(.{ .id = 1, .stops = visits(&.{20}) });
+    try initial.trips.append(.{ .id = 2, .stops = visits(&.{20}) });
+    const model = try s.Store(Journeys).new(owner, initial);
+    const list = model.field(.trips);
+    const first = list.atIndex(0).field(.stops).atKey(20);
+    const editor = try (try first.attached()).field(.note).erase(owner);
+    const same = try first.attached();
+    const other = try list.atIndex(1).field(.stops).atKey(20).attached();
+    const stable = try list.atKey(1).field(.stops).atKey(20).attached();
+    try editor.set(11);
+    try other.field(.note).set(22);
+    try t.expectEqual(11, (try same.getUntracked()).note);
+    var reversed = try list.getUntracked();
+    std.mem.swap(Journey, &reversed.items()[0], &reversed.items()[1]);
+    try list.patch(reversed);
+    try t.expectError(error.Absent, editor.set(99));
+    try t.expectEqual(null, try editor.tryGet());
+    try t.expectError(error.Absent, other.get());
+    try t.expectEqual(22, (try first.getUntracked()).note);
+    try stable.field(.note).set(33);
+    try t.expectEqual(33, (try list.atKey(1).getUntracked()).stops.buffer[0].note);
+}
+
+fn wholesaleOom(a: std.mem.Allocator) !void {
+    var rt = g.Runtime.init(a);
+    defer rt.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    const model = try s.Store(?Journeys).new(owner, null);
+    _ = try g.RenderEffect.new(owner, model, struct {
+        fn run(m: s.Store(?Journeys)) anyerror!void {
+            _ = try m.get();
+        }
+    }.run);
+    var incoming: Journeys = .{};
+    try incoming.trips.append(.{ .id = 1, .stops = visits(&.{ 1, 2, 3 }) });
+    try incoming.trips.append(.{ .id = 2, .stops = visits(&.{ 1, 2, 3, 4, 5, 6, 7, 8 }) });
+    model.patch(incoming) catch |err| {
+        try t.expectEqual(null, try model.getUntracked());
+        try t.expect(!rt.executor.hasWork());
+        return err;
+    };
+    try t.expect(rt.executor.hasWork());
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(8, (try model.getUntracked()).?.trips.buffer[1].stops.len);
+}
+
+test "allocation failures in nested key validation leave the model and subscribers untouched" {
+    try t.checkAllAllocationFailures(t.allocator, wholesaleOom, .{});
+}

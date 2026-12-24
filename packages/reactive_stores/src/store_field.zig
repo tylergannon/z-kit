@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 pub const Path = struct {
     parent: ?*Path = null,
     attached: bool = false,
-    incarnation: u64 = 0,
+    incarnation: ?u64 = null,
     variant: ?usize = null,
     paths: std.AutoHashMapUnmanaged(usize, *Path) = .empty,
     keys: FieldKeys = .{},
@@ -80,6 +80,9 @@ pub const Core = struct {
     destroy: *const fn (Allocator, *anyopaque) void,
     writing: bool = false,
     revision: u64 = 0,
+    // Different paths may contain identical local row IDs. Never reuse an
+    // editor token, even if its old path has already been retired.
+    last_incarnation: u64 = 0,
     readers: usize = 0,
 
     fn drop(self: *Core) void {
