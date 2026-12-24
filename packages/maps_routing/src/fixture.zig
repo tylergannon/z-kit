@@ -1,4 +1,4 @@
-//! ZKMAP01 street table reader. Record layout shared with examples/maps/src/mapdata.zig.
+//! ZKMAP01 and ZKMAP02 street table reader. The street layout is shared across versions.
 const std = @import("std");
 const types = @import("types.zig");
 const Allocator = std.mem.Allocator;
@@ -9,7 +9,13 @@ pub const Streets = struct {
 };
 
 pub fn read(a: Allocator, bytes: []const u8) !Streets {
-    if (bytes.len < 64 or !std.mem.eql(u8, bytes[0..8], "ZKMAP01\x00")) return error.InvalidMap;
+    if (bytes.len < 64) return error.InvalidMap;
+    const place_stride: usize = if (std.mem.eql(u8, bytes[0..8], "ZKMAP01\x00"))
+        84
+    else if (std.mem.eql(u8, bytes[0..8], "ZKMAP02\x00"))
+        96
+    else
+        return error.InvalidMap;
     const projection: types.Projection = .{
         .lat0 = @bitCast(int(u64, bytes, 8)),
         .lon0 = @bitCast(int(u64, bytes, 16)),
@@ -19,7 +25,7 @@ pub fn read(a: Allocator, bytes: []const u8) !Streets {
     const lines_table = try table(bytes, &at, int(u32, bytes, 44), 16);
     _ = try table(bytes, &at, int(u32, bytes, 48), 16); // Areas
     _ = try table(bytes, &at, int(u32, bytes, 52), 8); // Rings
-    _ = try table(bytes, &at, int(u32, bytes, 56), 84); // Places
+    _ = try table(bytes, &at, int(u32, bytes, 56), place_stride); // Places
     const strings = try table(bytes, &at, int(u32, bytes, 60), 1);
     if (at != bytes.len) return error.InvalidMap;
 

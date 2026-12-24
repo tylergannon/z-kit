@@ -36,7 +36,7 @@ A graph is immutable after construction. Workers can share it while each uses a 
 
 Use `Graph.portland` for the included extract or `Graph.fromRoutingData` to read a compatible `ZKROUT01` binary. The format stores little-endian tables for OSM nodes, street ways, directed mode-filtered arcs, turn restriction states, transitions, and street names. See [data attribution](data/ATTRIBUTION.md) for the OSM license, coverage, and converter command.
 
-`Graph.init` builds from `Road` polylines and infers junctions from bounded geometry contacts. `Graph.fromZkMap` adapts the app’s drawing fixture through that path. The raw Portland extract retains OSM node IDs and travel direction independently of drawing simplification. For generic polylines, bridge and tunnel flags keep mid-span crossings separated.
+`Graph.init` builds from `Road` polylines and infers junctions from bounded geometry contacts. `Graph.fromZkMap` adapts `ZKMAP01` and `ZKMAP02` drawing fixtures through that path. The raw Portland extract retains OSM node IDs and travel direction independently of drawing simplification. For generic polylines, bridge and tunnel flags keep mid-span crossings separated.
 
 The extract models static access, mode-specific direction, numeric `maxspeed`, cycling facilities and supported OSM turn restrictions. The access policy excludes private, customer-only and destination-only roads. Traffic, conditional tags and lane-specific rules are outside the model.
 

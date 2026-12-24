@@ -1,6 +1,21 @@
 const std = @import("std");
 const maps = @import("root.zig");
 
+test "the drawing adapter skips the place table using the file version" {
+    const a = std.testing.allocator;
+    const versions = .{ .{ "ZKMAP01\x00", 84 }, .{ "ZKMAP02\x00", 96 } };
+    inline for (versions) |version| {
+        var bytes: [64 + version[1] + 1]u8 = @splat(0);
+        @memcpy(bytes[0..8], version[0]);
+        std.mem.writeInt(u32, bytes[56..60], 1, .little); // One place
+        std.mem.writeInt(u32, bytes[60..64], 1, .little); // One string byte
+        var graph = try maps.Graph.fromZkMap(a, &bytes);
+        defer graph.deinit();
+        try std.testing.expectEqual(0, graph.nodeCount());
+        try std.testing.expectError(error.InvalidMap, maps.Graph.fromZkMap(a, bytes[0 .. bytes.len - 1]));
+    }
+}
+
 test "turns, distance, ETA and trail on merged streets" {
     const a = std.testing.allocator;
     const start: maps.Point = .{ .x = 0, .y = 100 };

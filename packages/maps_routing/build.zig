@@ -22,7 +22,7 @@ pub fn build(b: *std.Build) void {
 
     // Keep the Portland fixture in Maps. A package archive can still run unit tests.
     const default_fixture = "../../examples/maps/data/portland.zkmap";
-    const fixture = if (b.option([]const u8, "fixture", "Path to a Portland ZKMAP01 fixture")) |path|
+    const fixture = if (b.option([]const u8, "fixture", "Path to a Portland drawing fixture (ZKMAP01 or ZKMAP02)")) |path|
         b.graph.cwdRelativePath(path)
     else blk: {
         const file = b.root.openFile(b.graph.io, default_fixture, .{}) catch return;
