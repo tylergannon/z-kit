@@ -36,8 +36,16 @@ pub const Selector = @import("selector.zig").Selector;
 pub const Worker = @import("worker.zig").Worker;
 pub const Control = @import("worker.zig").Control;
 pub const Job = @import("worker.zig").Job;
+pub const Outcome = @import("actions.zig").Outcome;
+pub const Action = @import("actions.zig").Action;
+pub const MultiAction = @import("actions.zig").MultiAction;
+pub const AsyncDerived = @import("async_derived.zig").AsyncDerived;
+pub const Suspense = @import("async_derived.zig").Suspense;
+pub const transition = @import("async_derived.zig").transition;
+pub const Stream = @import("stream.zig").Stream;
 
 test {
     _ = @import("worker_tests.zig");
+    _ = @import("async_tests.zig");
     _ = @import("tests.zig");
 }

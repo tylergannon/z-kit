@@ -173,3 +173,102 @@ defer root.deinit();
   valid only until delivery begins.
 - Close owners first. Worker.deinit cancels, joins and releases the queue
   at shutdown. Then release the runtime and finally the Threaded pool.
+
+## Actions and asynchronous values
+
+All high-level handles, tickets and submissions are copyable on the UI
+thread. Their generational checks work through owner disposal while the
+runtime remains alive. Closing an owner requests cooperative cancellation.
+Use one runtime for the owner and worker.
+
+**Ownership.** Action dispatch, begin, ticket resolution, multi-action
+dispatch, AsyncDerived.set and Stream.send consume the input or result
+even on error. A successful tracked source hands its return value to the
+loader. Use plain data or types with a public `deinit(self: *T) void`.
+Action inputs that own memory also need `pub fn clone(self: *const T) !T`
+because the UI and worker each keep a copy. A struct containing pointers
+is responsible for their lifetimes, cloning and thread safety. Use independent
+storage for outputs. Async signal reads are **borrowed**, including get.
+Keep a read guard for the duration of use, release it before writes and
+before returning to the event loop.
+
+### Latest dispatch
+
+```zig
+const Search = g.Action(Query, Results);
+const search = try Search.new(owner, &worker, find);
+const ticket = try search.dispatch(query);
+// May be ignored, or cancel this dispatch with try ticket.abort().
+// In a view callback:
+var result = try (try search.value()).read();
+defer result.deinit();
+if (result.value.*) |outcome| switch (outcome) {
+    .ok => |items| show(items),
+    .err => |err| showError(err),
+};
+```
+
+- `find` takes `(g.Control, *const Query)` and returns `anyerror!Results`.
+  `try search.input()`, `try search.value()` and `try search.version()`
+  return read signals of `?Query`, `?g.Outcome(Results)` and `usize`.
+  `try search.pending()` tracks whether any dispatch is unsettled.
+- Each accepted dispatch permanently supersedes older publications.
+  Older work may overlap and remains pending until it settles or is
+  aborted. Abort never restores an older dispatch's right to publish.
+  Input clears when the last ticket settles. Only the winning outcome
+  advances version. `error.Canceled` is reserved for cancellation.
+- Use `const t = try search.begin(input)` to complete work from a UI
+  callback. Call `try t.resolve(result)` or `try t.abort()`. Late or
+  duplicate resolutions drop their result.
+
+### Independent submissions
+
+`const jobs = try g.MultiAction(I, O).new(owner, &worker, work)` uses the
+same work signature. `const sub = try jobs.dispatch(input)` returns a
+submission with input, value, pending and canceled read signals.
+`try sub.cancel()` suppresses publication and asks the worker to stop.
+Settlement clears input and pending and advances `jobs.version`, including
+on cancellation. The history read signal `jobs.submissions` exposes a
+list with `slice()` in dispatch order. History retains results until
+teardown. Scope it to a finite batch, especially for large buffers.
+
+### Derived loads, suspense and transitions
+
+```zig
+const route = try g.AsyncDerived(Route).new(owner, &worker, ctx, source, load);
+const pane = try owner.child();
+const busy = try g.Suspense.provide(pane);
+// In a render effect under pane:
+var previous = try route.read();
+defer previous.deinit();
+const pending = try busy.pending();
+```
+
+- The initial tracked `source(ctx)` runs synchronously on the UI thread.
+  It returns an owned I or !I. The pool calls
+  `load(g.Control, *const I) anyerror!Route`. Signal reads after handoff
+  cannot be tracked from worker code.
+- `read()` guards `?g.Outcome(Route)`. `loading()` is a tracked bool.
+  One load runs at a time. Edits during the load replace a single waiting
+  input. The active load publishes before the next one starts. The previous
+  value stays readable and loading stays true across the handoff. A failed
+  submission settles loading and releases suspense holds. A later edit
+  can retry. `try route.set(value)` overrides the running result and
+  releases current holds. Queued and future inputs can start a fresh load.
+- A read registers its nearest Suspense context. `count()` tracks distinct
+  pending loads there. Closing a pane retires its counter. A shared load
+  continues for the remaining readers.
+- `try g.transition(owner, ctx, action, done)` runs action synchronously
+  and schedules done after derived loads started during the call settle
+  or close. It cannot capture reloads first started on a later executor
+  turn. Owner closure or action failure suppresses done.
+
+### Sample streams
+
+`const samples = try g.Stream(Point).new(owner)` creates an ordered,
+single-consumer UI queue. `try samples.send(point)` accepts one sample.
+In an effect use `while (try samples.next()) |point| { ... }` to consume
+every point even if notifications coalesced. The consumer owns each
+returned point. `try samples.close()` wakes the reader and rejects further
+sends. Check `try samples.closed()` after draining. Teardown drops unread
+samples. The queue grows with unread data. Use Worker to cross threads.
