@@ -70,7 +70,9 @@ pub const Pane = struct {
     /// Unpublishes the pane, then disposes everything created under its owner.
     pub fn deinit(pane: *Pane) void {
         const app = pane.app;
-        app.panes[pane.index].set(null) catch {};
+        // Nothing may still hold this pane's address once it is freed, so a failed
+        // unpublish is fatal rather than ignored.
+        app.panes[pane.index].set(null) catch |err| std.debug.panic("could not unpublish map pane {d}: {t}", .{ pane.index, err });
         if ((app.active_pane.getUntracked() catch 0) == pane.index) app.active_pane.set(0) catch {};
         pane.owner.deinit();
     }

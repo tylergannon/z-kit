@@ -34,6 +34,8 @@ pub fn main() !void {
 
     var app: state.App = undefined;
     try app.init(&rt, &map);
+    var app_open = true;
+    defer if (app_open) app.deinit();
     var session = Session.init(&app);
     const camera = try session.restore();
 
@@ -52,6 +54,7 @@ pub fn main() !void {
     session.deinit();
     shell.closeViews();
     app.deinit();
+    app_open = false;
     shell.destroy();
     try rt.executor.runUntilIdle();
     if (c.g_getenv("ZKIT_MAPS_STATS") != null) {

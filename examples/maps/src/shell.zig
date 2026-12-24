@@ -42,6 +42,7 @@ pub const Shell = struct {
             .compare_switch = ui.widget(c.gtk_toggle_button_new_with_label("Compare")),
         };
         errdefer self.fonts.deinit();
+        errdefer c.gtk_window_destroy(@ptrCast(self.window));
         loadStyle();
 
         const window: *c.GtkWindow = @ptrCast(self.window);
@@ -62,9 +63,12 @@ pub const Shell = struct {
         const body = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0);
         c.gtk_window_set_child(window, body);
         try self.sidebar.build(self);
+        errdefer self.sidebar.deinit(gpa);
         ui.append(body, self.sidebar.root);
 
         self.main = try MapPane.create(gpa, app, 0, camera, &self.fonts);
+        // Also closes an overview or comparison that a show-effect below already opened.
+        errdefer self.closeViews();
         c.gtk_paned_set_start_child(@ptrCast(self.paned), self.main.root);
         c.gtk_paned_set_resize_start_child(@ptrCast(self.paned), 1);
         c.gtk_paned_set_shrink_start_child(@ptrCast(self.paned), 0);
@@ -195,6 +199,10 @@ pub const Shell = struct {
         const ctrl = mods & c.GDK_CONTROL_MASK != 0;
         if ((ctrl and keyval == c.GDK_KEY_f) or (!ctrl and keyval == c.GDK_KEY_slash)) {
             _ = c.gtk_widget_grab_focus(self.sidebar.search);
+            return 1;
+        }
+        if (ctrl and keyval == c.GDK_KEY_q) {
+            c.gtk_window_close(@ptrCast(self.window));
             return 1;
         }
         if (keyval == c.GDK_KEY_Escape) {
@@ -649,9 +657,12 @@ const Details = struct {
             inline for (.{ "https://", "http://", "www." }) |prefix| {
                 if (std.mem.startsWith(u8, shown_uri, prefix)) shown_uri = shown_uri[prefix.len..];
             }
-            shown_uri = std.mem.trimEnd(u8, shown_uri[0..@min(shown_uri.len, 38)], "/");
-            const text = try std.mem.printSentinel(&buf, "{s}", .{shown_uri}, 0);
+            const text = try std.mem.printSentinel(&buf, "{s}", .{std.mem.trimEnd(u8, shown_uri, "/")}, 0);
             c.gtk_button_set_label(@ptrCast(self.website), text.ptr);
+            // A long address ends in an ellipsis instead of running out of the card.
+            const link_text = c.gtk_button_get_child(@ptrCast(self.website));
+            c.gtk_label_set_ellipsize(@ptrCast(link_text), c.PANGO_ELLIPSIZE_END);
+            c.gtk_label_set_max_width_chars(@ptrCast(link_text), 30);
         }
 
         c.gtk_button_set_label(@ptrCast(self.save), if (saved) "\u{2605} Saved" else "\u{2606} Save");
@@ -759,6 +770,7 @@ const Overview = struct {
         c.gtk_drawing_area_set_draw_func(@ptrCast(self.area), onDraw, self, null);
         c.gtk_overlay_set_child(@ptrCast(self.root), self.area);
 
+        errdefer self.signals.disconnectAll();
         const drag = c.gtk_gesture_drag_new();
         self.signals.connect(drag, "drag-begin", onDragBegin, self);
         self.signals.connect(drag, "drag-update", onDragUpdate, self);

@@ -22,7 +22,8 @@ Needs Zig 0.17.1 and GTK 4 development files (`pkg-config gtk4`).
 | Type in the search box (`/` or Ctrl+F) | Filter pins and list by name, street, cuisine or amenity |
 | **Saved** | List the cafés you saved from a details card |
 | **Coordinates**, **Overview**, **Compare** | Show or hide the readout, the overview map, a second map |
-| Esc | Clear the search box, or close the details card |
+| Esc | Close the details card; with none open, clear the search |
+| Ctrl+Q | Quit |
 
 Saved cafés, the map position and the panel switches are kept in
 `$XDG_STATE_HOME/z-kit-maps/session.ini`. Set `ZKIT_MAPS_STATE=<path>` to move it or

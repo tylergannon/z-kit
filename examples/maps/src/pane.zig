@@ -63,6 +63,7 @@ pub const MapPane = struct {
         _ = c.g_object_ref_sink(self.root);
         errdefer c.g_object_unref(self.root);
         self.build(index);
+        errdefer self.signals.disconnectAll();
         try self.state.init(app, index, camera.clamped(app.map.bounds, .{}));
         errdefer self.state.deinit();
 
@@ -92,7 +93,8 @@ pub const MapPane = struct {
         c.gtk_widget_set_hexpand(area, 1);
         c.gtk_widget_set_vexpand(area, 1);
         c.gtk_widget_set_focusable(area, 1);
-        c.gtk_widget_set_size_request(area, 240, 200);
+        // The main map keeps room for the details card that floats over it.
+        c.gtk_widget_set_size_request(area, if (index == 0) 350 else 260, 220);
         ui.a11yName(area, if (index == 0) "Map" else "Comparison map");
         ui.addClass(self.root, "map-pane");
         c.gtk_drawing_area_set_draw_func(@ptrCast(area), onDraw, self, null);
