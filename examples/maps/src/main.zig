@@ -5,6 +5,7 @@ const g = @import("reactive_graph");
 const mapdata = @import("mapdata.zig");
 const state = @import("state.zig");
 const Bridge = @import("bridge.zig").Bridge;
+const Clock = @import("clock.zig").Clock;
 const Session = @import("persist.zig").Session;
 const Shell = @import("shell.zig").Shell;
 
@@ -38,6 +39,8 @@ pub fn main() !void {
     defer if (app_open) app.deinit();
     var session = Session.init(&app);
     const camera = try session.restore();
+    var clock: Clock = undefined;
+    try clock.start(&app);
 
     const shell = try Shell.create(gpa, &app, camera);
     try session.watch();
@@ -52,6 +55,7 @@ pub fn main() !void {
 
     // Teardown order: save, stop every effect, then widgets, then the state they pointed at.
     session.deinit();
+    clock.deinit();
     shell.closeViews();
     app.deinit();
     app_open = false;
@@ -66,6 +70,8 @@ pub fn main() !void {
 
 test {
     _ = @import("geo.zig");
+    _ = @import("hours.zig");
+    _ = @import("clock.zig");
     _ = @import("mapdata.zig");
     _ = @import("state.zig");
     _ = @import("pins.zig");

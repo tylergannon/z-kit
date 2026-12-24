@@ -1,6 +1,6 @@
 //! Reads the embedded OpenStreetMap fixture written by tools/build_fixture.py.
 //!
-//! Little endian. Header: "ZKMAP01\0", f64 lat0, lon0, f32 box[4], u32 counts[6]
+//! Little endian. Header: "ZKMAP02\0", f64 lat0, lon0, f32 box[4], u32 counts[6]
 //! (points, lines, polygons, rings, places, string bytes). Then the tables in that
 //! order and the string bytes. Record shapes are the `read*` functions below.
 const std = @import("std");
@@ -27,18 +27,85 @@ pub const Area = struct {
     bounds: Rect,
 };
 
+pub const Category = enum(u8) {
+    coffee,
+    food,
+    bars,
+    shops,
+    hotels,
+    culture,
+    parks,
+    transit,
+
+    pub const count = @typeInfo(Category).@"enum".field_names.len;
+
+    pub fn label(category: Category) [:0]const u8 {
+        return switch (category) {
+            .coffee => "Coffee",
+            .food => "Food",
+            .bars => "Bars",
+            .shops => "Shops",
+            .hotels => "Hotels",
+            .culture => "Culture",
+            .parks => "Parks",
+            .transit => "Transit",
+        };
+    }
+};
+
+/// Any combination of categories; none set means "everything".
+pub const CategorySet = std.EnumSet(Category);
+
+/// A place's permanent identity: its OpenStreetMap element. Saved places and trip
+/// stops store this, never a `PlaceIndex`, so they survive a refreshed map file.
+pub const PlaceKey = struct {
+    kind: OsmKind,
+    id: u64,
+
+    pub const OsmKind = enum(u8) { node, way, relation };
+
+    /// Written as OpenStreetMap's own short form: "n123", "w456", "r7".
+    pub fn write(key: PlaceKey, buf: []u8) ![]u8 {
+        const letter: u8 = switch (key.kind) {
+            .node => 'n',
+            .way => 'w',
+            .relation => 'r',
+        };
+        return std.mem.print(buf, "{c}{d}", .{ letter, key.id });
+    }
+
+    pub fn parse(text: []const u8) ?PlaceKey {
+        if (text.len < 2) return null;
+        const kind: OsmKind = switch (text[0]) {
+            'n' => .node,
+            'w' => .way,
+            'r' => .relation,
+            else => return null,
+        };
+        return .{ .kind = kind, .id = std.fmt.parseInt(u64, text[1..], 10) catch return null };
+    }
+};
+
+/// Position of a place in this loaded map. Only meaningful while the map is loaded.
+pub const PlaceIndex = u16;
+
 pub const Place = struct {
-    osm_id: u64,
-    osm_kind: enum(u8) { node, way, relation },
+    key: PlaceKey,
+    category: Category,
+    /// 0 is shown from far out, 3 only close in.
+    rank: u8,
     at: Point,
     name: []const u8,
     street: []const u8,
     city: []const u8,
     hours: []const u8,
-    cuisine: []const u8,
+    /// Cuisine for food and drink, routes or network for transit stops.
+    detail: []const u8,
     website: []const u8,
     phone: []const u8,
-    brand: []const u8,
+    branch: []const u8,
+    /// What it is, in words: "Restaurant", "Bookshop", "Bus stop".
+    kind: []const u8,
     wifi: bool,
     wifi_free: bool,
     no_wifi: bool,
@@ -51,8 +118,8 @@ pub const Place = struct {
     toilets: bool,
 };
 
-/// The app holds at most this many cafés so a set of them fits in one value.
-pub const max_places = 128;
+/// The app holds at most this many places so a set of them fits in one value.
+pub const max_places = 2048;
 pub const PlaceSet = std.StaticBitSet(max_places);
 
 pub const Map = struct {
@@ -71,7 +138,7 @@ pub const Map = struct {
         errdefer arena.deinit();
         const a = arena.allocator();
         var r: Reader = .{ .bytes = bytes };
-        if (!std.mem.eql(u8, try r.take(8), "ZKMAP01\x00")) return error.NotAMap;
+        if (!std.mem.eql(u8, try r.take(8), "ZKMAP02\x00")) return error.NotAMap;
         const lat0: f64 = @bitCast(try r.int(u64));
         const lon0: f64 = @bitCast(try r.int(u64));
         const bounds: Rect = .{ .x0 = try r.float(), .y0 = try r.float(), .x1 = try r.float(), .y1 = try r.float() };
@@ -83,7 +150,7 @@ pub const Map = struct {
         const n_strings = try r.int(u32);
         if (n_places > max_places) return error.TooManyPlaces;
         const strings_at = r.at + @as(usize, n_points) * 8 + @as(usize, n_lines) * 16 + @as(usize, n_areas) * 16 +
-            @as(usize, n_rings) * 8 + @as(usize, n_places) * 84;
+            @as(usize, n_rings) * 8 + @as(usize, n_places) * 96;
         if (strings_at + n_strings != bytes.len) return error.Truncated;
         const strings = try a.dupe(u8, bytes[strings_at..]);
 
@@ -143,26 +210,30 @@ pub const Map = struct {
         for (places) |*place| {
             const id = try r.int(u64);
             const kind = try r.int(u8);
-            _ = try r.int(u8);
+            const category = try r.int(u8);
             const bits = try r.int(u16);
             const at: Point = .{ .x = try r.float(), .y = try r.float() };
-            var text: [8][]const u8 = undefined;
+            const rank = try r.int(u8);
+            _ = try r.take(3);
+            var text: [9][]const u8 = undefined;
             for (&text) |*t| {
                 const off = try r.int(u32);
                 t.* = try slice(u8, strings, off, try r.int(u32));
             }
             place.* = .{
-                .osm_id = id,
-                .osm_kind = std.enums.fromInt(@FieldType(Place, "osm_kind"), kind) orelse return error.BadClass,
+                .key = .{ .kind = std.enums.fromInt(PlaceKey.OsmKind, kind) orelse return error.BadClass, .id = id },
+                .category = std.enums.fromInt(Category, category) orelse return error.BadClass,
+                .rank = rank,
                 .at = at,
                 .name = text[0],
                 .street = text[1],
                 .city = text[2],
                 .hours = text[3],
-                .cuisine = text[4],
+                .detail = text[4],
                 .website = text[5],
                 .phone = text[6],
-                .brand = text[7],
+                .branch = text[7],
+                .kind = text[8],
                 .wifi = bits & 1 != 0,
                 .no_wifi = bits & 2 != 0,
                 .wifi_free = bits & 4 != 0,
@@ -180,6 +251,14 @@ pub const Map = struct {
 
     pub fn deinit(map: *Map) void {
         map.arena.deinit();
+    }
+
+    /// Where a place with this permanent identity sits in the loaded map, if it is still there.
+    pub fn find(map: *const Map, key: PlaceKey) ?PlaceIndex {
+        for (map.places, 0..) |place, i| {
+            if (place.key.id == key.id and place.key.kind == key.kind) return @intCast(i);
+        }
+        return null;
     }
 
     pub const LatLon = struct { lat: f64, lon: f64 };
@@ -227,7 +306,8 @@ const Reader = struct {
 test "the embedded Portland map loads" {
     var map = try Map.load(std.testing.allocator, Map.embedded);
     defer map.deinit();
-    try std.testing.expect(map.places.len >= 25);
+    try std.testing.expect(map.places.len >= 500 and map.places.len <= max_places);
+    try std.testing.expectEqual(@as(?PlaceIndex, 7), map.find(map.places[7].key));
     try std.testing.expect(map.lines.len > 500);
     for (map.places) |place| {
         try std.testing.expect(place.name.len != 0);

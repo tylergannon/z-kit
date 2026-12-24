@@ -6,6 +6,7 @@ const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
 const geo = @import("geo.zig");
+const mapdata = @import("mapdata.zig");
 const pins = @import("pins.zig");
 const render = @import("render.zig");
 const state = @import("state.zig");
@@ -179,6 +180,7 @@ pub const MapPane = struct {
             .cam = try self.state.camera.getUntracked(),
             .size = try self.state.size.getUntracked(),
             .shown = try self.app.matching.getUntracked(),
+            .focused = try self.app.focused.getUntracked(),
             .selected = try self.app.selected.getUntracked(),
             .hovered = try self.app.hovered.getUntracked(),
             .saved = try self.app.saved.getUntracked(),
@@ -229,13 +231,13 @@ pub const MapPane = struct {
         c.gtk_widget_set_cursor_from_name(self.area, if (dragging) "grabbing" else if (over_pin) "pointer" else "grab");
     }
 
-    fn wantedPlace(self: *MapPane) anyerror!?u8 {
+    fn wantedPlace(self: *MapPane) anyerror!?mapdata.PlaceIndex {
         return self.app.goto.get();
     }
 
     /// Runs on each "show on map" request, never on the first subscribe.
     /// Only the pane the user last touched moves.
-    fn flyToPlace(self: *MapPane, wanted: ?u8, _: ??u8) anyerror!void {
+    fn flyToPlace(self: *MapPane, wanted: ?mapdata.PlaceIndex, _: ??mapdata.PlaceIndex) anyerror!void {
         const place = wanted orelse return;
         if (try self.app.active_pane.getUntracked() != self.state.index) return;
         const cam = try self.state.camera.getUntracked();
@@ -387,7 +389,7 @@ pub const MapPane = struct {
         const self = of(data);
         ui.report(self.state.dragging.set(false));
         if (std.math.hypot(dx, dy) < 4) {
-            // A press and release in place is a click: pick the café under it, or clear the selection.
+            // A press and release in place is a click: pick the place under it, or clear the selection.
             var x: f64 = 0;
             var y: f64 = 0;
             _ = c.gtk_gesture_drag_get_start_point(gesture, &x, &y);

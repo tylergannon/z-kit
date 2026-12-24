@@ -1,4 +1,4 @@
-//! The Maps window: header switches, café sidebar, details card, overview and the
+//! The Maps window: header switches, places sidebar, details card, overview and the
 //! optional comparison pane. Each part owns its widgets and follows the app's
 //! signals through its own effects. Handlers only call `state.App` input methods.
 const std = @import("std");
@@ -10,7 +10,10 @@ const render = @import("render.zig");
 const state = @import("state.zig");
 const ui = @import("ui.zig");
 const MapPane = @import("pane.zig").MapPane;
+const hours = @import("hours.zig");
 const App = state.App;
+const Category = mapdata.Category;
+const PlaceIndex = mapdata.PlaceIndex;
 
 pub const Shell = struct {
     gpa: std.mem.Allocator,
@@ -101,6 +104,7 @@ pub const Shell = struct {
                 self.main.draws, @as(f64, @floatFromInt(self.main.draw_micros)) / 1000.0 / @as(f64, @floatFromInt(self.main.draws)),
             });
         }
+        self.details.deinit();
         if (self.overview) |overview| overview.destroy(self);
         self.overview = null;
         if (self.compare) |compare| {
@@ -222,6 +226,7 @@ const Sidebar = struct {
     app: *App,
     root: *c.GtkWidget,
     search: *c.GtkWidget,
+    chips: [Category.count]Chip,
     in_view: *c.GtkWidget,
     saved: *c.GtkWidget,
     count: *c.GtkWidget,
@@ -230,19 +235,31 @@ const Sidebar = struct {
     empty: *c.GtkWidget,
     empty_title: *c.GtkWidget,
     empty_hint: *c.GtkWidget,
+    /// One row per place, indexed by place.
     rows: []Row,
+    /// Places in the order their rows sit in the list: best-known first.
+    order: []PlaceIndex,
+    /// What the widgets currently show, so an effect only touches rows that change.
+    rows_shown: mapdata.PlaceSet = .empty,
+    row_hovered: ?PlaceIndex = null,
     /// Row waiting to be scrolled into view once GTK has laid the list out again.
     reveal_row: ?*c.GtkWidget = null,
     reveal_idle: c.guint = 0,
 
-    const Row = struct { sidebar: *Sidebar, place: u8, row: *c.GtkWidget, star: *c.GtkWidget };
+    const Row = struct { sidebar: *Sidebar, place: PlaceIndex, row: *c.GtkWidget, star: *c.GtkWidget };
+    const Chip = struct { sidebar: *Sidebar, category: Category, button: *c.GtkWidget };
 
     fn build(self: *Sidebar, shell: *Shell) !void {
         const app = shell.app;
+        const rows = try shell.gpa.alloc(Row, app.map.places.len);
+        errdefer shell.gpa.free(rows);
+        const order = try shell.gpa.alloc(PlaceIndex, app.map.places.len);
+        errdefer shell.gpa.free(order);
         self.* = .{
             .app = app,
             .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
             .search = ui.widget(c.gtk_search_entry_new()),
+            .chips = undefined,
             .in_view = ui.widget(c.gtk_toggle_button_new_with_label("On the map")),
             .saved = ui.widget(c.gtk_toggle_button_new_with_label("Saved")),
             .count = ui.label("", "count"),
@@ -251,25 +268,54 @@ const Sidebar = struct {
             .empty = ui.box(c.GTK_ORIENTATION_VERTICAL, 6),
             .empty_title = ui.label("", "empty-title"),
             .empty_hint = ui.label("", null),
-            .rows = try shell.gpa.alloc(Row, app.map.places.len),
+            .rows = rows,
+            .order = order,
         };
         ui.addClass(self.root, "sidebar");
         c.gtk_widget_set_size_request(self.root, 312, -1);
 
-        c.gtk_search_entry_set_placeholder_text(@ptrCast(self.search), "Search caf\u{00E9}s");
+        c.gtk_search_entry_set_placeholder_text(@ptrCast(self.search), "Search places");
         c.gtk_search_entry_set_search_delay(@ptrCast(self.search), 0);
-        ui.a11yName(self.search, "Search caf\u{00E9}s");
+        ui.a11yName(self.search, "Search places");
         ui.connect(self.search, "search-changed", onSearch, self);
         ui.connect(self.search, "stop-search", onStopSearch, self);
         ui.append(self.root, self.search);
+
+        // Category chips, four to a line. Each shows the badge its pins wear on the map.
+        const grid = ui.widget(c.gtk_grid_new());
+        ui.addClass(grid, "chips");
+        c.gtk_grid_set_column_homogeneous(@ptrCast(grid), 1);
+        c.gtk_grid_set_column_spacing(@ptrCast(grid), 5);
+        c.gtk_grid_set_row_spacing(@ptrCast(grid), 5);
+        for (&self.chips, 0..) |*chip, i| {
+            const category: Category = @fromBackingInt(@intCast(i));
+            chip.* = .{ .sidebar = self, .category = category, .button = ui.widget(c.gtk_toggle_button_new()) };
+            const inside = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 4);
+            c.gtk_widget_set_halign(inside, c.GTK_ALIGN_CENTER);
+            const badge = ui.widget(c.gtk_drawing_area_new());
+            c.gtk_widget_set_size_request(badge, 16, 16);
+            c.gtk_widget_set_valign(badge, c.GTK_ALIGN_CENTER);
+            c.gtk_drawing_area_set_draw_func(@ptrCast(badge), onDrawChip, chip, null);
+            ui.append(inside, badge);
+            ui.append(inside, ui.label(category.label(), null));
+            c.gtk_button_set_child(@ptrCast(chip.button), inside);
+            ui.addClass(chip.button, "category");
+            var tip: [64]u8 = undefined;
+            const text = std.mem.printSentinel(&tip, "Show only {s} (pick several to combine)", .{category.label()}, 0) catch unreachable;
+            c.gtk_widget_set_tooltip_text(chip.button, text.ptr);
+            ui.a11yName(chip.button, category.label());
+            ui.connect(chip.button, "toggled", onChip, chip);
+            c.gtk_grid_attach(@ptrCast(grid), chip.button, @intCast(i % 4), @intCast(i / 4), 1, 1);
+        }
+        ui.append(self.root, grid);
 
         const modes = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0);
         ui.addClass(modes, "linked");
         ui.addClass(modes, "mode-switch");
         c.gtk_box_set_homogeneous(@ptrCast(modes), 1);
         c.gtk_toggle_button_set_group(@ptrCast(self.saved), @ptrCast(self.in_view));
-        c.gtk_widget_set_tooltip_text(self.in_view, "Caf\u{00E9}s inside the map view");
-        c.gtk_widget_set_tooltip_text(self.saved, "Caf\u{00E9}s you saved");
+        c.gtk_widget_set_tooltip_text(self.in_view, "Places inside the map view");
+        c.gtk_widget_set_tooltip_text(self.saved, "Places you saved");
         ui.connect(self.in_view, "toggled", onMode, self);
         ui.connect(self.saved, "toggled", onMode, self);
         ui.append(modes, self.in_view);
@@ -277,35 +323,55 @@ const Sidebar = struct {
         ui.append(self.root, modes);
         ui.append(self.root, self.count);
 
-        ui.addClass(self.list, "cafe-list");
+        ui.addClass(self.list, "place-list");
         c.gtk_list_box_set_selection_mode(@ptrCast(self.list), c.GTK_SELECTION_SINGLE);
         c.gtk_list_box_set_activate_on_single_click(@ptrCast(self.list), 1);
-        ui.a11yName(self.list, "Caf\u{00E9}s");
+        ui.a11yName(self.list, "Places");
         ui.connect(self.list, "row-activated", onRowActivated, self);
-        for (app.map.places, self.rows, 0..) |place, *row, i| {
-            row.* = .{ .sidebar = self, .place = @intCast(i), .row = ui.widget(c.gtk_list_box_row_new()), .star = ui.label("\u{2605}", "star") };
-            const line = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
+
+        for (self.order, 0..) |*slot, i| slot.* = @intCast(i);
+        std.mem.sort(PlaceIndex, self.order, app.map, struct {
+            fn before(map: *const mapdata.Map, x: PlaceIndex, y: PlaceIndex) bool {
+                const px = map.places[x];
+                const py = map.places[y];
+                if (px.rank != py.rank) return px.rank < py.rank;
+                return std.ascii.lessThanIgnoreCase(px.name, py.name);
+            }
+        }.before);
+        for (self.order) |index| {
+            const place = app.map.places[index];
+            const row = &self.rows[index];
+            // Rows start hidden; `showList` shows the ones that belong.
+            row.* = .{ .sidebar = self, .place = index, .row = ui.widget(c.gtk_list_box_row_new()), .star = ui.label("\u{2605}", "star") };
+            c.gtk_widget_set_visible(row.row, 0);
+            const line = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 9);
+            const dot = ui.label("", "row-dot");
+            var markup: [64]u8 = undefined;
+            const span = std.mem.printSentinel(&markup, "<span foreground=\"{s}\">\u{25CF}</span>", .{render.categoryHex(place.category)}, 0) catch unreachable;
+            c.gtk_label_set_markup(@ptrCast(dot), span.ptr);
+            c.gtk_widget_set_valign(dot, c.GTK_ALIGN_START);
+            ui.append(line, dot);
             const text = ui.box(c.GTK_ORIENTATION_VERTICAL, 2);
             c.gtk_widget_set_hexpand(text, 1);
             const title = ui.label("", "row-name");
-            ui.setText(title, place.name);
+            if (place.branch.len != 0) ui.setTextFmt(title, "{s} \u{2014} {s}", .{ place.name, place.branch }) else ui.setText(title, place.name);
             c.gtk_label_set_ellipsize(@ptrCast(title), c.PANGO_ELLIPSIZE_END);
             ui.append(text, title);
-            const street = ui.label("", "dim");
-            ui.setText(street, if (place.street.len != 0) place.street else "Address not mapped");
-            c.gtk_label_set_ellipsize(@ptrCast(street), c.PANGO_ELLIPSIZE_END);
-            ui.append(text, street);
-            var buf: [160]u8 = undefined;
-            const extras = amenityLine(&buf, place);
-            if (extras.len != 0) {
-                const more = ui.label("", "dim");
-                ui.setText(more, extras);
-                c.gtk_label_set_ellipsize(@ptrCast(more), c.PANGO_ELLIPSIZE_END);
-                ui.append(text, more);
+            var buf: [200]u8 = undefined;
+            const what = ui.label("", "dim");
+            ui.setText(what, kindLine(&buf, place, false));
+            c.gtk_label_set_ellipsize(@ptrCast(what), c.PANGO_ELLIPSIZE_END);
+            ui.append(text, what);
+            if (place.street.len != 0) {
+                const street = ui.label("", "dim");
+                ui.setText(street, place.street);
+                c.gtk_label_set_ellipsize(@ptrCast(street), c.PANGO_ELLIPSIZE_END);
+                ui.append(text, street);
             }
             ui.append(line, text);
             c.gtk_widget_set_valign(row.star, c.GTK_ALIGN_CENTER);
             c.gtk_widget_set_tooltip_text(row.star, "Saved");
+            c.gtk_widget_set_visible(row.star, 0);
             ui.append(line, row.star);
             c.gtk_list_box_row_set_child(@ptrCast(row.row), line);
             const motion = c.gtk_event_controller_motion_new();
@@ -334,14 +400,17 @@ const Sidebar = struct {
     fn deinit(self: *Sidebar, gpa: std.mem.Allocator) void {
         if (self.reveal_idle != 0) _ = c.g_source_remove(self.reveal_idle);
         gpa.free(self.rows);
+        gpa.free(self.order);
     }
 
     fn watch(self: *Sidebar) !void {
         const owner = self.app.owner;
         _ = try g.RenderEffect.new(owner, self, showList);
+        _ = try g.RenderEffect.new(owner, self, showCount);
         _ = try g.RenderEffect.new(owner, self, showSelection);
         _ = try g.RenderEffect.new(owner, self, showStars);
         _ = try g.RenderEffect.new(owner, self, showMode);
+        _ = try g.RenderEffect.new(owner, self, showChips);
         _ = try g.RenderEffect.new(owner, self, showHover);
     }
 
@@ -353,31 +422,47 @@ const Sidebar = struct {
 
     fn showList(self: *Sidebar) anyerror!void {
         const listed = try self.app.listed.get();
-        const mode = try self.app.list_mode.get();
-        const query = try self.app.query.get();
-        for (self.rows, 0..) |row, i| c.gtk_widget_set_visible(row.row, @intFromBool(listed.isSet(i)));
-        const n = listed.count();
-        const noun: []const u8 = if (n == 1) "caf\u{00E9}" else "caf\u{00E9}s";
+        var changed = listed.xorWith(self.rows_shown).iterator(.{});
+        while (changed.next()) |i| c.gtk_widget_set_visible(self.rows[i].row, @intFromBool(listed.isSet(i)));
+        self.rows_shown = listed;
+    }
+
+    fn showCount(self: *Sidebar) anyerror!void {
+        const app = self.app;
+        const n = (try app.listed.get()).count();
+        const mode = try app.list_mode.get();
+        const query = try app.query.get();
+        const filtered = (try app.categories.get()).count() != 0;
+        const noun: []const u8 = if (n == 1) "place" else "places";
         if (mode == .saved) {
             ui.setTextFmt(self.count, "{d} saved {s}", .{ n, noun });
-        } else if (query.len == 0) {
-            ui.setTextFmt(self.count, "{d} {s} on the map", .{ n, noun });
-        } else {
-            const here = (try self.app.in_view.get()).count();
+        } else if (query.len != 0) {
+            const here = (try app.in_view.get()).count();
             ui.setTextFmt(self.count, "{d} {s} \u{00B7} {d} on the map", .{ n, if (n == 1) "result" else "results", here });
+        } else {
+            const here = (try app.in_view.get()).count();
+            if (here > n) {
+                ui.setTextFmt(self.count, "Top {d} of {d} places on the map", .{ n, here });
+            } else ui.setTextFmt(self.count, "{d} {s} on the map", .{ n, noun });
         }
         c.gtk_widget_set_visible(self.scroller, @intFromBool(n != 0));
         c.gtk_widget_set_visible(self.empty, @intFromBool(n == 0));
         c.gtk_widget_set_visible(self.count, @intFromBool(n != 0));
         if (n != 0) return;
-        if (query.len != 0 and (try self.app.matching.get()).count() == 0) {
-            ui.setTextFmt(self.empty_title, "No caf\u{00E9}s match \u{201C}{s}\u{201D}", .{query.text()});
-            ui.setText(self.empty_hint, "Try a name, a street or a word like \u{201C}outdoor\u{201D}.");
+        if ((try app.matching.get()).count() == 0) {
+            if (query.len != 0) {
+                ui.setTextFmt(self.empty_title, "Nothing matches \u{201C}{s}\u{201D}", .{query.text()});
+                ui.setText(self.empty_hint, if (filtered) "Try switching a category off, or another word." else "Try a name, a street, or a word like \u{201C}pizza\u{201D} or \u{201C}outdoor\u{201D}.");
+            } else {
+                ui.setText(self.empty_title, "No places in these categories");
+                ui.setText(self.empty_hint, "Switch a category off to see more.");
+            }
         } else if (mode == .saved) {
-            ui.setText(self.empty_title, if (query.len != 0) "No saved caf\u{00E9}s match" else "No saved caf\u{00E9}s yet");
-            ui.setText(self.empty_hint, "Open a caf\u{00E9} and choose Save to keep it here.");
+            const narrowed = query.len != 0 or filtered;
+            ui.setText(self.empty_title, if (narrowed) "No saved places match" else "No saved places yet");
+            ui.setText(self.empty_hint, if (narrowed) "Clear the search or categories to see everything you saved." else "Open a place and choose Save to keep it here.");
         } else {
-            ui.setText(self.empty_title, "No caf\u{00E9}s in this part of the map");
+            ui.setText(self.empty_title, "Nothing here in this part of the map");
             ui.setText(self.empty_hint, "Zoom out or move the map to see more.");
         }
     }
@@ -429,11 +514,16 @@ const Sidebar = struct {
         c.gtk_toggle_button_set_active(@ptrCast(if (mode == .saved) self.saved else self.in_view), 1);
     }
 
+    fn showChips(self: *Sidebar) anyerror!void {
+        const on = try self.app.categories.get();
+        for (self.chips) |chip| c.gtk_toggle_button_set_active(@ptrCast(chip.button), @intFromBool(on.contains(chip.category)));
+    }
+
     fn showHover(self: *Sidebar) anyerror!void {
         const hovered = try self.app.hovered.get();
-        for (self.rows, 0..) |row, i| {
-            if (hovered == @as(?u8, @intCast(i))) c.gtk_widget_add_css_class(row.row, "hovered") else c.gtk_widget_remove_css_class(row.row, "hovered");
-        }
+        if (self.row_hovered) |old| c.gtk_widget_remove_css_class(self.rows[old].row, "hovered");
+        if (hovered) |new| c.gtk_widget_add_css_class(self.rows[new].row, "hovered");
+        self.row_hovered = hovered;
     }
 
     // ---- handlers ----
@@ -447,6 +537,17 @@ const Sidebar = struct {
         c.gtk_editable_set_text(@ptrCast(entry), "");
     }
 
+    fn onChip(button: ?*c.GtkToggleButton, data: ?*anyopaque) callconv(.c) void {
+        const chip: *Chip = @ptrCast(@alignCast(data.?));
+        ui.report(chip.sidebar.app.setCategory(chip.category, c.gtk_toggle_button_get_active(button) != 0));
+    }
+
+    /// The chip's little badge: the same colour and pictogram as that category's pins.
+    fn onDrawChip(_: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, w: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
+        const chip: *Chip = @ptrCast(@alignCast(data.?));
+        render.drawBadge(cr.?, chip.category, @as(f64, @floatFromInt(w)) / 2, @as(f64, @floatFromInt(h)) / 2, @as(f64, @floatFromInt(@min(w, h))) / 2);
+    }
+
     fn onMode(button: ?*c.GtkToggleButton, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         if (c.gtk_toggle_button_get_active(button) == 0) return;
@@ -455,8 +556,9 @@ const Sidebar = struct {
     }
 
     fn onRowActivated(_: ?*c.GtkListBox, row: ?*c.GtkListBoxRow, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
         const index = c.gtk_list_box_row_get_index(row);
-        if (index >= 0) ui.report(of(data).app.showOnMap(@intCast(index)));
+        if (index >= 0) ui.report(self.app.showOnMap(self.order[@intCast(index)]));
     }
 
     fn onRowEnter(_: ?*c.GtkEventControllerMotion, _: f64, _: f64, data: ?*anyopaque) callconv(.c) void {
@@ -471,22 +573,21 @@ const Sidebar = struct {
     }
 };
 
-/// Short amenity summary built only from tags the café has in OpenStreetMap.
-fn amenityLine(buf: []u8, place: mapdata.Place) []const u8 {
+/// "Restaurant · Thai": what a place is, from its OpenStreetMap tags. With
+/// `with_branch`, a chain's branch name goes in the middle.
+fn kindLine(buf: []u8, place: mapdata.Place, with_branch: bool) []const u8 {
     var len: usize = 0;
-    const parts = [_]struct { bool, []const u8 }{
-        .{ place.cuisine.len != 0, place.cuisine },
-        .{ place.wifi, if (place.wifi_free) "Free Wi-Fi" else "Wi-Fi" },
-        .{ place.outdoor, "Outdoor seating" },
-        .{ place.takeaway, "Takeaway" },
-    };
+    const parts = [_][]const u8{ place.kind, if (with_branch) place.branch else "", place.detail };
     for (parts) |part| {
-        if (!part[0]) continue;
+        if (part.len == 0) continue;
+        // "Café · Coffee shop" says the same thing twice.
+        if (len != 0 and std.ascii.findIgnoreCase(buf[0..len], part) != null) continue;
         const sep: []const u8 = if (len == 0) "" else " \u{00B7} ";
-        const text = std.mem.print(buf[len..], "{s}{s}", .{ sep, part[1] }) catch break;
+        const start = len + sep.len;
+        const text = std.mem.print(buf[len..], "{s}{s}", .{ sep, part }) catch break;
         len += text.len;
+        buf[start] = std.ascii.toUpper(buf[start]);
     }
-    if (len != 0) buf[0] = std.ascii.toUpper(buf[0]);
     return buf[0..len];
 }
 
@@ -496,6 +597,7 @@ const Details = struct {
     const width = 300;
 
     app: *App,
+    display: *c.GtkWidget,
     root: *c.GtkWidget,
     title: *c.GtkWidget,
     kind: *c.GtkWidget,
@@ -504,16 +606,21 @@ const Details = struct {
     address_head: *c.GtkWidget,
     address: *c.GtkWidget,
     hours_head: *c.GtkWidget,
+    status: *c.GtkWidget,
     hours: *c.GtkWidget,
     contact_head: *c.GtkWidget,
     phone: *c.GtkWidget,
     website: *c.GtkWidget,
     osm: *c.GtkWidget,
     save: *c.GtkWidget,
+    copy_address: *c.GtkWidget,
+    copy_coords: *c.GtkWidget,
+    notice_timer: c.guint = 0,
 
     fn build(self: *Details, shell: *Shell) void {
         self.* = .{
             .app = shell.app,
+            .display = shell.window,
             .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 3),
             .title = ui.label("", "title"),
             .kind = ui.label("", "kind"),
@@ -522,12 +629,15 @@ const Details = struct {
             .address_head = ui.label("ADDRESS", "section"),
             .address = ui.label("", "body"),
             .hours_head = ui.label("HOURS", "section"),
+            .status = ui.label("", "status"),
             .hours = ui.label("", "body"),
             .contact_head = ui.label("CONTACT", "section"),
             .phone = ui.label("", "body"),
             .website = ui.widget(c.gtk_link_button_new("")),
             .osm = ui.label("", "osm"),
             .save = ui.widget(c.gtk_button_new_with_label("Save")),
+            .copy_address = ui.widget(c.gtk_button_new_with_label("Copy Address")),
+            .copy_coords = ui.widget(c.gtk_button_new_with_label("Copy Coordinates")),
         };
         const root = self.root;
         ui.addClass(root, "card");
@@ -550,6 +660,8 @@ const Details = struct {
         ui.connect(close, "clicked", onClose, self);
         ui.append(head, close);
         ui.append(root, head);
+        c.gtk_label_set_wrap(@ptrCast(self.kind), 1);
+        c.gtk_label_set_max_width_chars(@ptrCast(self.kind), 34);
         ui.append(root, self.kind);
 
         c.gtk_widget_set_margin_top(self.chips, 8);
@@ -564,10 +676,11 @@ const Details = struct {
             c.gtk_label_set_max_width_chars(@ptrCast(@field(self, field)), 34);
             c.gtk_label_set_selectable(@ptrCast(@field(self, field)), 1);
         }
+        ui.append(root, self.hours_head);
+        ui.append(root, self.status);
+        ui.append(root, self.hours);
         ui.append(root, self.address_head);
         ui.append(root, self.address);
-        ui.append(root, self.hours_head);
-        ui.append(root, self.hours);
         ui.append(root, self.contact_head);
         ui.append(root, self.phone);
         ui.addClass(self.website, "link");
@@ -581,15 +694,35 @@ const Details = struct {
         ui.connect(self.save, "clicked", onSave, self);
         ui.append(actions, self.save);
         const reveal = ui.widget(c.gtk_button_new_with_label("Show on Map"));
-        c.gtk_widget_set_tooltip_text(reveal, "Bring this caf\u{00E9} back into view");
+        c.gtk_widget_set_tooltip_text(reveal, "Bring this place back into view");
         ui.connect(reveal, "clicked", onShow, self);
         ui.append(actions, reveal);
         ui.append(root, actions);
+
+        const copies = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
+        ui.addClass(copies, "actions");
+        ui.addClass(copies, "copies");
+        c.gtk_box_set_homogeneous(@ptrCast(copies), 1);
+        c.gtk_widget_set_tooltip_text(self.copy_address, "Copy the street address to the clipboard");
+        c.gtk_widget_set_tooltip_text(self.copy_coords, "Copy latitude and longitude to the clipboard");
+        ui.connect(self.copy_address, "clicked", onCopyAddress, self);
+        ui.connect(self.copy_coords, "clicked", onCopyCoords, self);
+        ui.append(copies, self.copy_address);
+        ui.append(copies, self.copy_coords);
+        ui.append(root, copies);
         ui.append(root, self.osm);
+    }
+
+    /// Stops the pending "copied" timer. Call before the app's signals are disposed.
+    fn deinit(self: *Details) void {
+        if (self.notice_timer != 0) _ = c.g_source_remove(self.notice_timer);
+        self.notice_timer = 0;
     }
 
     fn watch(self: *Details) !void {
         _ = try g.RenderEffect.new(self.app.owner, self, show);
+        _ = try g.RenderEffect.new(self.app.owner, self, showHours);
+        _ = try g.RenderEffect.new(self.app.owner, self, showNotice);
     }
 
     fn of(data: ?*anyopaque) *Details {
@@ -605,13 +738,12 @@ const Details = struct {
         var buf: [512]u8 = undefined;
 
         ui.setText(self.title, place.name);
-        if (place.cuisine.len != 0) {
-            var cuisine: [96]u8 = undefined;
-            const n = @min(cuisine.len, place.cuisine.len);
-            @memcpy(cuisine[0..n], place.cuisine[0..n]);
-            cuisine[0] = std.ascii.toUpper(cuisine[0]);
-            ui.setTextFmt(self.kind, "Caf\u{00E9} \u{00B7} {s}", .{cuisine[0..n]});
-        } else ui.setText(self.kind, "Caf\u{00E9}");
+        var kind_buf: [200]u8 = undefined;
+        var escaped: [400]u8 = undefined;
+        const markup = try std.mem.printSentinel(&buf, "<span foreground=\"{s}\">{s}</span>", .{
+            render.categoryTextHex(place.category), escapeMarkup(&escaped, kindLine(&kind_buf, place, true)),
+        }, 0);
+        c.gtk_label_set_markup(@ptrCast(self.kind), markup.ptr);
 
         const chips = [_]struct { bool, []const u8 }{
             .{ place.wifi, if (place.wifi_free) "Free Wi-Fi" else "Wi-Fi" },
@@ -636,14 +768,11 @@ const Details = struct {
         const has_address = place.street.len != 0 or place.city.len != 0;
         c.gtk_widget_set_visible(self.address_head, @intFromBool(has_address));
         c.gtk_widget_set_visible(self.address, @intFromBool(has_address));
+        c.gtk_widget_set_sensitive(self.copy_address, @intFromBool(place.street.len != 0));
         if (place.street.len != 0 and place.city.len != 0)
             ui.setTextFmt(self.address, "{s}\n{s}", .{ place.street, place.city })
         else
             ui.setTextFmt(self.address, "{s}{s}", .{ place.street, place.city });
-
-        c.gtk_widget_set_visible(self.hours_head, @intFromBool(place.hours.len != 0));
-        c.gtk_widget_set_visible(self.hours, @intFromBool(place.hours.len != 0));
-        ui.setText(self.hours, formatHours(&buf, place.hours));
 
         const has_contact = place.phone.len != 0 or place.website.len != 0;
         c.gtk_widget_set_visible(self.contact_head, @intFromBool(has_contact));
@@ -666,9 +795,47 @@ const Details = struct {
         }
 
         c.gtk_button_set_label(@ptrCast(self.save), if (saved) "\u{2605} Saved" else "\u{2606} Save");
-        c.gtk_widget_set_tooltip_text(self.save, if (saved) "Remove from saved caf\u{00E9}s" else "Keep this caf\u{00E9} in Saved");
+        c.gtk_widget_set_tooltip_text(self.save, if (saved) "Remove from your saved places" else "Keep this place in Saved");
         if (saved) c.gtk_widget_add_css_class(self.save, "saved") else c.gtk_widget_remove_css_class(self.save, "saved");
-        ui.setTextFmt(self.osm, "OpenStreetMap {t} {d}", .{ place.osm_kind, place.osm_id });
+        ui.setTextFmt(self.osm, "OpenStreetMap {t} {d}", .{ place.key.kind, place.key.id });
+    }
+
+    /// The open-or-closed line. It reads the clock signal, so it turns over by
+    /// itself at closing time while the card stays open.
+    fn showHours(self: *Details) anyerror!void {
+        const index = try self.app.selected.get() orelse return;
+        const place = self.app.map.places[index];
+        var buf: [512]u8 = undefined;
+        // A bus stop or a park with no hours mapped simply has no hours section.
+        const expects_hours = place.category != .transit and place.category != .parks;
+        const has_section = place.hours.len != 0 or expects_hours;
+        c.gtk_widget_set_visible(self.hours_head, @intFromBool(has_section));
+        c.gtk_widget_set_visible(self.hours, @intFromBool(has_section));
+        c.gtk_widget_remove_css_class(self.hours, "missing");
+        if (place.hours.len == 0) {
+            c.gtk_widget_set_visible(self.status, 0);
+            c.gtk_widget_add_css_class(self.hours, "missing");
+            ui.setText(self.hours, "Hours not listed");
+            return;
+        }
+        ui.setText(self.hours, formatHours(&buf, place.hours));
+        // Only hours this app fully understands get an open/closed line. Anything
+        // else (holidays, seasons, "by appointment") is shown as written above.
+        const now = try self.app.now.get();
+        const status = if (now) |moment| hours.describe(&buf, place.hours, moment) else null;
+        c.gtk_widget_set_visible(self.status, @intFromBool(status != null));
+        if (status) |line| {
+            ui.setText(self.status, line.text);
+            c.gtk_widget_remove_css_class(self.status, if (line.open) "closed" else "open");
+            c.gtk_widget_add_css_class(self.status, if (line.open) "open" else "closed");
+        }
+    }
+
+    /// A copy button says "Copied" for a moment.
+    fn showNotice(self: *Details) anyerror!void {
+        const notice = try self.app.notice.get();
+        c.gtk_button_set_label(@ptrCast(self.copy_address), if (notice == .address) "\u{2713} Copied" else "Copy Address");
+        c.gtk_button_set_label(@ptrCast(self.copy_coords), if (notice == .coordinates) "\u{2713} Copied" else "Copy Coordinates");
     }
 
     fn onClose(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
@@ -684,7 +851,59 @@ const Details = struct {
         const app = of(data).app;
         if (app.selected.getUntracked() catch null) |place| ui.report(app.showOnMap(place));
     }
+
+    fn onCopyAddress(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        const index = (self.app.selected.getUntracked() catch null) orelse return;
+        const place = self.app.map.places[index];
+        var buf: [400]u8 = undefined;
+        const sep: []const u8 = if (place.street.len != 0 and place.city.len != 0) ", " else "";
+        const text = std.mem.printSentinel(&buf, "{s}{s}{s}", .{ place.street, sep, place.city }, 0) catch return;
+        self.copy(text, .address);
+    }
+
+    fn onCopyCoords(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        const index = (self.app.selected.getUntracked() catch null) orelse return;
+        const at = self.app.map.latLon(self.app.map.places[index].at);
+        var buf: [64]u8 = undefined;
+        const text = std.mem.printSentinel(&buf, "{d:.5}, {d:.5}", .{ at.lat, at.lon }, 0) catch return;
+        self.copy(text, .coordinates);
+    }
+
+    /// Puts text on the system clipboard and writes the notice input; the buttons
+    /// follow that signal.
+    fn copy(self: *Details, text: [:0]const u8, notice: state.Notice) void {
+        c.gdk_clipboard_set_text(c.gtk_widget_get_clipboard(self.display), text.ptr);
+        ui.report(self.app.notice.set(notice));
+        if (self.notice_timer != 0) _ = c.g_source_remove(self.notice_timer);
+        self.notice_timer = c.g_timeout_add(1600, onNoticeDone, self);
+    }
+
+    fn onNoticeDone(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = of(data);
+        self.notice_timer = 0;
+        ui.report(self.app.notice.set(.none));
+        return 0;
+    }
 };
+
+/// Makes text safe inside Pango markup.
+fn escapeMarkup(buf: []u8, text: []const u8) []const u8 {
+    var len: usize = 0;
+    for (text) |ch| {
+        const piece: []const u8 = switch (ch) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            else => &.{ch},
+        };
+        if (len + piece.len > buf.len) break;
+        @memcpy(buf[len..][0..piece.len], piece);
+        len += piece.len;
+    }
+    return buf[0..len];
+}
 
 /// Turns OSM `opening_hours` into readable lines: one rule per line, day names spelled out.
 fn formatHours(buf: []u8, raw: []const u8) []const u8 {
@@ -784,7 +1003,7 @@ const Overview = struct {
         self.signals.connect(close, "clicked", onClose, self);
         c.gtk_overlay_add_overlay(@ptrCast(self.root), close);
 
-        // It sits under the café list, clear of both maps.
+        // It sits under the place list, clear of both maps.
         _ = c.g_object_ref_sink(self.root);
         ui.append(shell.sidebar.root, self.root);
         errdefer {

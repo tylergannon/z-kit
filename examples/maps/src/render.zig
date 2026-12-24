@@ -25,36 +25,76 @@ const Rgb = struct {
 };
 
 const palette = struct {
-    const land: Rgb = .hex(0xF4F1EA);
-    const park: Rgb = .hex(0xCBE6BC);
-    const grass: Rgb = .hex(0xD9EDCB);
-    const wood: Rgb = .hex(0xBCDFB0);
-    const pitch: Rgb = .hex(0xC2E3B4);
-    const plaza: Rgb = .hex(0xECE8DF);
-    const water: Rgb = .hex(0xA9D6F5);
-    const building: Rgb = .hex(0xE9E4D9);
-    const building_edge: Rgb = .hex(0xDAD4C6);
+    const land: Rgb = .hex(0xF7F5F0);
+    const park: Rgb = .hex(0xC5E5B8);
+    const grass: Rgb = .hex(0xD6ECC9);
+    const wood: Rgb = .hex(0xB8DDAB);
+    const pitch: Rgb = .hex(0xBDE0AE);
+    const plaza: Rgb = .hex(0xEEEAE1);
+    const water: Rgb = .hex(0x9CCFF2);
+    const building: Rgb = .hex(0xE6E1D8);
+    const building_edge: Rgb = .hex(0xCFC8BA);
     const road: Rgb = .hex(0xFFFFFF);
-    const road_casing: Rgb = .hex(0xDCD6CA);
-    const arterial: Rgb = .hex(0xFCEBB0);
-    const arterial_casing: Rgb = .hex(0xEBCF80);
-    const motorway: Rgb = .hex(0xF9D98C);
-    const motorway_casing: Rgb = .hex(0xE2B75C);
+    const road_casing: Rgb = .hex(0xD3CCBF);
+    const arterial: Rgb = .hex(0xFFE9A3);
+    const arterial_casing: Rgb = .hex(0xE3C25F);
+    const motorway: Rgb = .hex(0xFBCB6B);
+    const motorway_casing: Rgb = .hex(0xD79F3C);
     const path: Rgb = .hex(0xFBFAF6);
     const path_casing: Rgb = .hex(0xD5CDBD);
-    const rail: Rgb = .hex(0xC2BCB0);
-    const road_text: Rgb = .hex(0x77716A);
-    const arterial_text: Rgb = .hex(0x6E624A);
-    const park_text: Rgb = .hex(0x3F8043);
-    const water_text: Rgb = .hex(0x3B7DB4);
-    const pin: Rgb = .hex(0xF28B30);
-    const pin_edge: Rgb = .hex(0xD46E12);
-    const pin_saved: Rgb = .hex(0xF2B01E);
-    const pin_saved_edge: Rgb = .hex(0xC98A00);
-    const pin_text: Rgb = .hex(0xB3590B);
+    const rail: Rgb = .hex(0xBDB6A9);
+    const road_text: Rgb = .hex(0x5F5A54);
+    const arterial_text: Rgb = .hex(0x4A4336);
+    const park_text: Rgb = .hex(0x2C6B33);
+    const water_text: Rgb = .hex(0x1F5F96);
+    const saved: Rgb = .hex(0xD6336C);
+    const saved_text: Rgb = .hex(0xA81F50);
     const accent: Rgb = .hex(0x0A84FF);
     const compare: Rgb = .hex(0xAF52DE);
 };
+
+/// Badge colour and the darker shade used for that category's names on the map.
+pub const CategoryStyle = struct { fill: Rgb, text: Rgb };
+
+pub fn categoryStyle(category: mapdata.Category) CategoryStyle {
+    return switch (category) {
+        .coffee => .{ .fill = .hex(0xD9650B), .text = .hex(0x8F3F00) },
+        .food => .{ .fill = .hex(0xE2492F), .text = .hex(0xA32A14) },
+        .bars => .{ .fill = .hex(0x9B4FCB), .text = .hex(0x6B2A99) },
+        .shops => .{ .fill = .hex(0xC48A00), .text = .hex(0x7A5600) },
+        .hotels => .{ .fill = .hex(0x5565D8), .text = .hex(0x3340A8) },
+        .culture => .{ .fill = .hex(0x0E9384), .text = .hex(0x076558) },
+        .parks => .{ .fill = .hex(0x3E9A48), .text = .hex(0x2C6B33) },
+        .transit => .{ .fill = .hex(0x2B7BDD), .text = .hex(0x1B539C) },
+    };
+}
+
+/// A category's pin badge on its own, for legends: coloured disc and pictogram.
+pub fn drawBadge(cr: *c.cairo_t, category: mapdata.Category, x: f64, y: f64, r: f64) void {
+    c.cairo_arc(cr, x, y, r, 0, 2 * std.math.pi);
+    color(cr, categoryStyle(category).fill, 1);
+    c.cairo_fill(cr);
+    drawGlyph(cr, category, x, y, r / 9.5);
+}
+
+fn hexOf(rgb: Rgb) [7:0]u8 {
+    var out: [7:0]u8 = undefined;
+    _ = std.mem.print(&out, "#{x:0>2}{x:0>2}{x:0>2}", .{
+        @as(u8, @intFromFloat(@round(rgb.r * 255))), @as(u8, @intFromFloat(@round(rgb.g * 255))), @as(u8, @intFromFloat(@round(rgb.b * 255))),
+    }) catch unreachable;
+    out[7] = 0;
+    return out;
+}
+
+/// The darker category shade as "#rrggbb", for text on white.
+pub fn categoryTextHex(category: mapdata.Category) [7:0]u8 {
+    return hexOf(categoryStyle(category).text);
+}
+
+/// The category colour as "#rrggbb"
+pub fn categoryHex(category: mapdata.Category) [7:0]u8 {
+    return hexOf(categoryStyle(category).fill);
+}
 
 fn color(cr: *c.cairo_t, rgb: Rgb, alpha: f64) void {
     c.cairo_set_source_rgba(cr, rgb.r, rgb.g, rgb.b, alpha);
@@ -68,7 +108,7 @@ pub const Fonts = struct {
     pin_small: *c.PangoFontDescription,
     pin_strong: *c.PangoFontDescription,
 
-    const family = "Inter, SF Pro Text, Cantarell, Noto Sans, sans-serif";
+    const family = "Adwaita Sans, Inter, Cantarell, Noto Sans, sans-serif";
 
     pub fn init() Fonts {
         return .{
@@ -94,7 +134,7 @@ pub const Fonts = struct {
 
 /// Screen rectangles already taken by pins and labels this frame.
 const Taken = struct {
-    rects: [384]Rect = undefined,
+    rects: [4096]Rect = undefined,
     len: usize = 0,
 
     fn free(taken: *const Taken, rect: Rect) bool {
@@ -171,13 +211,14 @@ pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View) void {
     for (pin_layout.kind, 0..) |kind, i| {
         const p = pin_layout.at[i];
         switch (kind) {
-            .hidden, .dot => {},
+            .hidden => {},
+            .dot => taken.add(square(p, pins.dot_radius + 1)),
             .badge => taken.add(square(p, pins.badge_radius + 1)),
             .balloon => taken.add(square(.{ .x = p.x, .y = p.y - pins.balloon_lift }, pins.balloon_radius + 2)),
         }
     }
-    // Room is handed out in order of importance: the selected and hovered cafés,
-    // main street names, the other cafés, then side streets and parks.
+    // Room is handed out in order of importance: the selected and hovered places,
+    // main street names, the other places, then side streets and parks.
     var pin_labels: [mapdata.max_places]?Rect = @splat(null);
     placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, true);
     drawRoadLabels(cr, layout, fonts, view, map, &taken, true);
@@ -208,6 +249,21 @@ fn drawAreas(cr: *c.cairo_t, view: View, map: *const Map, zoom: f32, overview: b
             any = true;
         }
         if (!any) continue;
+        if (class == .building and !overview and zoom >= 1.2) {
+            // A uniform soft drop under every roof gives depth. The data has no
+            // heights, so every building gets the same one.
+            const h: f64 = std.math.clamp(1.1 * zoom, 1.4, 4);
+            const path = c.cairo_copy_path(cr);
+            defer c.cairo_path_destroy(path);
+            c.cairo_new_path(cr);
+            c.cairo_save(cr);
+            c.cairo_translate(cr, 0.6 * h, h);
+            c.cairo_append_path(cr, path);
+            c.cairo_restore(cr);
+            color(cr, palette.building_edge, 1);
+            c.cairo_fill(cr);
+            c.cairo_append_path(cr, path);
+        }
         color(cr, switch (class) {
             .park => palette.park,
             .grass => palette.grass,
@@ -233,7 +289,7 @@ fn drawRoads(cr: *c.cairo_t, view: View, map: *const Map, zoom: f32, overview: b
         for (order) |class| {
             const style = roadStyle(class);
             if (zoom < style.from_zoom and !overview) continue;
-            if (overview and @intFromEnum(class) > @intFromEnum(mapdata.RoadClass.tertiary)) continue;
+            if (overview and @backingInt(class) > @backingInt(mapdata.RoadClass.tertiary)) continue;
             const is_rail = class == .tram or class == .rail;
             const width = if (overview) @max(0.7, style.width * 0.16) else roadWidth(style, zoom);
             if (casing_pass and (is_rail or overview or width < 2.2)) continue;
@@ -285,6 +341,8 @@ fn haloText(cr: *c.cairo_t, layout: *c.PangoLayout, x: f64, y: f64, rgb: Rgb, ha
     c.cairo_move_to(cr, x, y);
     color(cr, rgb, 1);
     c.pango_cairo_show_layout(cr, layout);
+    // Leave no current point behind, or the next arc would draw a line from here.
+    c.cairo_new_path(cr);
 }
 
 fn measure(layout: *c.PangoLayout, font: *const c.PangoFontDescription, text: []const u8) geo.Size {
@@ -392,14 +450,29 @@ fn drawAreaLabels(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, v
     }
 }
 
+/// What a pin's label says. The branch ("Downtown") is only spelled out for the
+/// selected and hovered place, where there is always room made for it.
+fn pinLabel(buf: *[200]u8, place: mapdata.Place, strong: bool) []const u8 {
+    if (!strong or place.branch.len == 0) return place.name;
+    return std.mem.print(buf, "{s} — {s}", .{ place.name, place.branch }) catch place.name;
+}
+
+fn isStrong(scene: pins.View, kind: pins.Kind, i: usize) bool {
+    return kind == .balloon or (scene.hovered != null and scene.hovered.? == i);
+}
+
 fn placePinLabels(layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, taken: *Taken, out: *[mapdata.max_places]?Rect, strong_pass: bool) void {
     const screen: Rect = .{ .x0 = 2, .y0 = 2, .x1 = scene.size.w - 2, .y1 = scene.size.h - 2 };
-    for (scene.map.places, 0..) |place, i| {
+    // Better-known places ask for label room first, so zooming in adds names
+    // instead of swapping them.
+    for (0..4) |rank| for (scene.map.places, 0..) |place, i| {
+        if (@min(place.rank, 3) != rank) continue;
         const kind = pin_layout.kind[i];
-        // The selected and hovered cafés always get their name; the rest take what room is left.
-        const strong = kind == .balloon or scene.hovered == @as(?u8, @intCast(i));
+        // The selected and hovered places always get their name; the rest take what room is left.
+        const strong = isStrong(scene, kind, i);
         if (strong != strong_pass or kind == .hidden or kind == .dot) continue;
-        const text = measure(layout, pinFont(fonts, scene, kind), place.name);
+        var buf: [200]u8 = undefined;
+        const text = measure(layout, pinFont(fonts, scene, kind), pinLabel(&buf, place, strong));
         const p = pin_layout.at[i];
         const candidates: [3]Point = if (kind == .balloon)
             .{ .{ .x = p.x - text.w / 2, .y = p.y + 5 }, .{ .x = p.x + pins.balloon_radius + 5, .y = p.y - pins.balloon_lift - text.h / 2 }, .{ .x = p.x - pins.balloon_radius - 5 - text.w, .y = p.y - pins.balloon_lift - text.h / 2 } }
@@ -417,10 +490,10 @@ fn placePinLabels(layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View,
                 break :placed;
             }
         }
-    }
+    };
 }
 
-/// Café names shrink a little when the map is zoomed out and crowded.
+/// Place names shrink a little when the map is zoomed out and crowded.
 fn pinFont(fonts: *const Fonts, scene: pins.View, kind: pins.Kind) *const c.PangoFontDescription {
     if (kind == .balloon) return fonts.pin_strong;
     return if (scene.cam.zoom < 1.0) fonts.pin_small else fonts.pin;
@@ -428,9 +501,10 @@ fn pinFont(fonts: *const Fonts, scene: pins.View, kind: pins.Kind) *const c.Pang
 
 fn drawPins(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, labels: *const [mapdata.max_places]?Rect) void {
     // Dots, then badges, then the hovered badge, then the selected balloon on top.
+    const hovered: usize = scene.hovered orelse std.math.maxInt(usize);
     for ([_]pins.Kind{ .dot, .badge, .balloon }) |pass| {
         for (0..scene.map.places.len) |i| {
-            if (pin_layout.kind[i] != pass or scene.hovered == @as(?u8, @intCast(i))) continue;
+            if (pin_layout.kind[i] != pass or i == hovered) continue;
             drawPin(cr, layout, fonts, scene, pin_layout, labels, i);
         }
         if (pass == .badge) if (scene.hovered) |h| if (pin_layout.kind[h] == .badge) drawPin(cr, layout, fonts, scene, pin_layout, labels, h);
@@ -440,16 +514,18 @@ fn drawPins(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, scene: 
 
 fn drawPin(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, labels: *const [mapdata.max_places]?Rect, i: usize) void {
     const p = pin_layout.at[i];
+    const place = scene.map.places[i];
     const saved = scene.saved.isSet(i);
-    const hovered = scene.hovered == @as(?u8, @intCast(i));
-    const fill = if (saved) palette.pin_saved else palette.pin;
-    const edge = if (saved) palette.pin_saved_edge else palette.pin_edge;
+    const hovered = scene.hovered != null and scene.hovered.? == i;
+    // Saved places keep one colour and a star whatever their category, so they
+    // read as "mine" at a glance.
+    const style: CategoryStyle = if (saved) .{ .fill = palette.saved, .text = palette.saved_text } else categoryStyle(place.category);
     const tau = 2 * std.math.pi;
     switch (pin_layout.kind[i]) {
         .hidden => return,
         .dot => {
             c.cairo_arc(cr, p.x, p.y, pins.dot_radius, 0, tau);
-            color(cr, fill, 1);
+            color(cr, style.fill, 1);
             c.cairo_fill_preserve(cr);
             c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
             c.cairo_set_line_width(cr, 1.4);
@@ -461,17 +537,17 @@ fn drawPin(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, scene: p
             c.cairo_set_source_rgba(cr, 0, 0, 0, 0.16);
             c.cairo_fill(cr);
             c.cairo_arc(cr, p.x, p.y, r, 0, tau);
-            color(cr, fill, 1);
+            color(cr, style.fill, 1);
             c.cairo_fill_preserve(cr);
             c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
             c.cairo_set_line_width(cr, 1.8);
             c.cairo_stroke(cr);
-            if (saved) drawStar(cr, p.x, p.y, 1) else drawCup(cr, p.x, p.y, 1);
+            if (saved) drawStar(cr, p.x, p.y, 1) else drawGlyph(cr, place.category, p.x, p.y, 1);
         },
         .balloon => {
             const cy = p.y - pins.balloon_lift;
             const r: f64 = pins.balloon_radius;
-            // Ground shadow under the tip, then a teardrop: a circle with a tail to the café.
+            // Ground shadow under the tip, then a teardrop: a circle with a tail to the place.
             c.cairo_save(cr);
             c.cairo_translate(cr, p.x, p.y);
             c.cairo_scale(cr, 1, 0.45);
@@ -484,46 +560,163 @@ fn drawPin(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, scene: p
             c.cairo_arc(cr, p.x, cy, r, std.math.pi / 2.0 + spread, std.math.pi / 2.0 - spread + tau);
             c.cairo_line_to(cr, p.x, p.y - 1);
             c.cairo_close_path(cr);
-            color(cr, fill, 1);
+            color(cr, style.fill, 1);
             c.cairo_fill_preserve(cr);
-            color(cr, edge, 1);
+            color(cr, style.text, 1);
             c.cairo_set_line_width(cr, 1.2);
             c.cairo_stroke(cr);
             c.cairo_arc(cr, p.x, cy, r - 3.2, 0, tau);
             c.cairo_set_source_rgba(cr, 1, 1, 1, 0.22);
             c.cairo_fill(cr);
-            if (saved) drawStar(cr, p.x, cy, 1.45) else drawCup(cr, p.x, cy, 1.45);
+            if (saved) drawStar(cr, p.x, cy, 1.45) else drawGlyph(cr, place.category, p.x, cy, 1.45);
         },
     }
     if (labels[i]) |box| {
-        _ = measure(layout, pinFont(fonts, scene, pin_layout.kind[i]), scene.map.places[i].name);
-        haloText(cr, layout, box.x0 + 3, box.y0 + 1, if (saved) palette.pin_saved_edge else palette.pin_text, 3.4);
+        var buf: [200]u8 = undefined;
+        const kind = pin_layout.kind[i];
+        _ = measure(layout, pinFont(fonts, scene, kind), pinLabel(&buf, place, isStrong(scene, kind, i)));
+        haloText(cr, layout, box.x0 + 3, box.y0 + 1, style.text, 3.4);
     }
 }
 
-fn drawCup(cr: *c.cairo_t, x: f64, y: f64, k: f64) void {
+/// A category's white pictogram, drawn in a box about eleven units wide around
+/// (x, y) and scaled by `k`. Public so the legend chips can show the same shapes.
+pub fn drawGlyph(cr: *c.cairo_t, category: mapdata.Category, x: f64, y: f64, k: f64) void {
+    const pi = std.math.pi;
     c.cairo_save(cr);
-    c.cairo_translate(cr, x - 0.8 * k, y + 0.3 * k);
+    defer c.cairo_restore(cr);
+    c.cairo_translate(cr, x, y);
     c.cairo_scale(cr, k, k);
     c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
-    // Mug body: flat top, rounded bottom.
+    c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
+    c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
     c.cairo_new_path(cr);
-    c.cairo_move_to(cr, -4.2, -3.2);
-    c.cairo_line_to(cr, 3.4, -3.2);
-    c.cairo_line_to(cr, 3.4, 0.6);
-    c.cairo_curve_to(cr, 3.4, 3.0, 1.8, 4.2, -0.4, 4.2);
-    c.cairo_curve_to(cr, -2.6, 4.2, -4.2, 3.0, -4.2, 0.6);
-    c.cairo_close_path(cr);
-    c.cairo_fill(cr);
-    // Handle.
-    c.cairo_new_path(cr);
-    c.cairo_arc(cr, 3.9, -0.5, 2.1, -std.math.pi / 2.0, std.math.pi / 2.0);
-    c.cairo_set_line_width(cr, 1.3);
-    c.cairo_stroke(cr);
-    c.cairo_restore(cr);
+    switch (category) {
+        .coffee => {
+            // Mug: flat top, rounded bottom, handle on the right.
+            c.cairo_translate(cr, -0.8, 0.3);
+            c.cairo_move_to(cr, -4.2, -3.2);
+            c.cairo_line_to(cr, 3.4, -3.2);
+            c.cairo_line_to(cr, 3.4, 0.6);
+            c.cairo_curve_to(cr, 3.4, 3.0, 1.8, 4.2, -0.4, 4.2);
+            c.cairo_curve_to(cr, -2.6, 4.2, -4.2, 3.0, -4.2, 0.6);
+            c.cairo_close_path(cr);
+            c.cairo_fill(cr);
+            c.cairo_arc(cr, 3.9, -0.5, 2.1, -pi / 2.0, pi / 2.0);
+            c.cairo_set_line_width(cr, 1.3);
+            c.cairo_stroke(cr);
+        },
+        .food => {
+            // Fork on the left, knife on the right.
+            c.cairo_set_line_width(cr, 1.15);
+            for ([_]f64{ -4.0, -2.5, -1.0 }) |tx| {
+                c.cairo_move_to(cr, tx, -4.8);
+                c.cairo_line_to(cr, tx, -1.8);
+            }
+            c.cairo_move_to(cr, -4.0, -1.8);
+            c.cairo_curve_to(cr, -4.0, -0.2, -1.0, -0.2, -1.0, -1.8);
+            c.cairo_move_to(cr, -2.5, -0.6);
+            c.cairo_line_to(cr, -2.5, 4.8);
+            c.cairo_stroke(cr);
+            c.cairo_move_to(cr, 2.0, -4.9);
+            c.cairo_curve_to(cr, 4.4, -3.8, 4.4, -0.6, 2.9, 0.6);
+            c.cairo_line_to(cr, 2.0, 0.6);
+            c.cairo_close_path(cr);
+            c.cairo_fill(cr);
+            c.cairo_set_line_width(cr, 1.4);
+            c.cairo_move_to(cr, 2.5, 0.2);
+            c.cairo_line_to(cr, 2.5, 4.8);
+            c.cairo_stroke(cr);
+        },
+        .bars => {
+            // Cocktail glass.
+            c.cairo_move_to(cr, -4.6, -4.4);
+            c.cairo_line_to(cr, 4.6, -4.4);
+            c.cairo_line_to(cr, 0, 0.6);
+            c.cairo_close_path(cr);
+            c.cairo_fill(cr);
+            c.cairo_set_line_width(cr, 1.3);
+            c.cairo_move_to(cr, 0, 0.2);
+            c.cairo_line_to(cr, 0, 4.4);
+            c.cairo_move_to(cr, -2.6, 4.5);
+            c.cairo_line_to(cr, 2.6, 4.5);
+            c.cairo_stroke(cr);
+        },
+        .shops => {
+            // Shopping bag with a handle.
+            c.cairo_move_to(cr, -4.0, -1.6);
+            c.cairo_line_to(cr, 4.0, -1.6);
+            c.cairo_line_to(cr, 4.4, 4.6);
+            c.cairo_line_to(cr, -4.4, 4.6);
+            c.cairo_close_path(cr);
+            c.cairo_fill(cr);
+            c.cairo_arc(cr, 0, -2.0, 2.1, pi, 2.0 * pi);
+            c.cairo_set_line_width(cr, 1.3);
+            c.cairo_stroke(cr);
+        },
+        .hotels => {
+            // Bed seen from the side: headboard, pillow, mattress, foot.
+            c.cairo_set_line_width(cr, 1.5);
+            c.cairo_move_to(cr, -4.7, -3.6);
+            c.cairo_line_to(cr, -4.7, 3.8);
+            c.cairo_move_to(cr, 4.7, 0.6);
+            c.cairo_line_to(cr, 4.7, 3.8);
+            c.cairo_stroke(cr);
+            c.cairo_rectangle(cr, -4.7, 0.2, 9.4, 2.2);
+            c.cairo_fill(cr);
+            c.cairo_arc(cr, -2.3, -1.5, 1.4, 0, 2.0 * pi);
+            c.cairo_fill(cr);
+            c.cairo_move_to(cr, 0, 0.2);
+            c.cairo_line_to(cr, 0, -1.6);
+            c.cairo_curve_to(cr, 3.2, -1.6, 4.7, -1.0, 4.7, 0.2);
+            c.cairo_close_path(cr);
+            c.cairo_fill(cr);
+        },
+        .culture => {
+            // A museum front: pediment, three columns, a step.
+            c.cairo_move_to(cr, -5.0, -1.8);
+            c.cairo_line_to(cr, 0, -5.0);
+            c.cairo_line_to(cr, 5.0, -1.8);
+            c.cairo_close_path(cr);
+            c.cairo_fill(cr);
+            for ([_]f64{ -3.9, -0.75, 2.4 }) |cx| c.cairo_rectangle(cr, cx, -0.9, 1.5, 3.6);
+            c.cairo_rectangle(cr, -5.0, 3.3, 10.0, 1.4);
+            c.cairo_fill(cr);
+        },
+        .parks => {
+            // A round tree.
+            c.cairo_arc(cr, 0, -1.3, 3.8, 0, 2.0 * pi);
+            c.cairo_fill(cr);
+            c.cairo_rectangle(cr, -0.8, 1.6, 1.6, 3.3);
+            c.cairo_fill(cr);
+        },
+        .transit => {
+            // The front of a tram: body with a windscreen and two lamps cut out.
+            c.cairo_set_fill_rule(cr, c.CAIRO_FILL_RULE_EVEN_ODD);
+            c.cairo_move_to(cr, -3.7, -2.9);
+            c.cairo_curve_to(cr, -3.7, -4.2, -2.9, -4.8, -1.8, -4.8);
+            c.cairo_line_to(cr, 1.8, -4.8);
+            c.cairo_curve_to(cr, 2.9, -4.8, 3.7, -4.2, 3.7, -2.9);
+            c.cairo_line_to(cr, 3.7, 3.0);
+            c.cairo_line_to(cr, -3.7, 3.0);
+            c.cairo_close_path(cr);
+            c.cairo_rectangle(cr, -2.5, -3.4, 5.0, 2.7);
+            c.cairo_new_sub_path(cr);
+            c.cairo_arc(cr, -1.9, 1.2, 0.75, 0, 2.0 * pi);
+            c.cairo_new_sub_path(cr);
+            c.cairo_arc(cr, 1.9, 1.2, 0.75, 0, 2.0 * pi);
+            c.cairo_fill(cr);
+            c.cairo_set_line_width(cr, 1.2);
+            c.cairo_move_to(cr, -2.2, 3.2);
+            c.cairo_line_to(cr, -3.4, 5.0);
+            c.cairo_move_to(cr, 2.2, 3.2);
+            c.cairo_line_to(cr, 3.4, 5.0);
+            c.cairo_stroke(cr);
+        },
+    }
 }
 
-fn drawStar(cr: *c.cairo_t, x: f64, y: f64, k: f64) void {
+pub fn drawStar(cr: *c.cairo_t, x: f64, y: f64, k: f64) void {
     c.cairo_new_path(cr);
     for (0..10) |i| {
         const r: f64 = if (i % 2 == 0) 6.2 * k else 2.7 * k;
