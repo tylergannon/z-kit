@@ -48,6 +48,7 @@ pub const Node = struct {
     payload: *anyopaque,
     value: *anyopaque = undefined,
     destroy: *const fn (*Node) void,
+    drop_value: ?*const fn (*anyopaque) void = null,
     compute: ?*const fn (*Node) anyerror!bool = null,
     scope: ?Owner = null,
     sender: ?Sender = null,
@@ -111,6 +112,7 @@ pub const Node = struct {
         n.next.edges.deinit(a);
         for (n.subscribers.edges.items) |w| w.deinit();
         n.subscribers.edges.deinit(a);
+        if (n.drop_value) |drop| drop(n.value);
         n.destroy(n);
         n.rt.stats.nodes -= 1;
     }

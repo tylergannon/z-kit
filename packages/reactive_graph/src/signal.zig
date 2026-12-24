@@ -29,6 +29,14 @@ pub fn WriteGuard(comptime T: type) type {
         handle: ?Observer,
         publish: bool = true,
 
+        /// Moves value into this guard. The old payload is destroyed
+        /// under the exclusive borrow, before any subscriber can run.
+        pub fn replace(self: *@This(), value: T) void {
+            const node = self.handle.?.get();
+            if (node.drop_value) |drop| drop(@ptrCast(self.value));
+            self.value.* = value;
+        }
+
         pub fn commit(self: *@This()) anyerror!void {
             const handle = self.handle orelse return;
             const rt = handle.get().rt;
@@ -95,6 +103,20 @@ fn Handle(comptime T: type, comptime kind: Kind, comptime shared: bool) type {
             const p: *Payload = @ptrCast(@alignCast(h.get().payload));
             h.get().value = @ptrCast(&p.value);
             return wrap(parent, h);
+        }
+
+        /// Ownership transfers only on success. The last guard or strong
+        /// handle keeps the payload alive across owner disposal.
+        pub fn newWithDrop(parent: Parent, value: T, comptime drop: fn (*T) void) !Self {
+            if (kind != .rw) @compileError("requires a read-write signal");
+            const self = try newSignal(parent, value);
+            const h = try self.resolve();
+            h.get().drop_value = struct {
+                fn destroy(raw: *anyopaque) void {
+                    drop(@ptrCast(@alignCast(raw)));
+                }
+            }.destroy;
+            return self;
         }
 
         fn newTrigger(parent: Parent) !Self {
@@ -219,7 +241,7 @@ fn Handle(comptime T: type, comptime kind: Kind, comptime shared: bool) type {
 
         pub fn set(self: Self, value: T) !void {
             var guard = try self.write();
-            guard.value.* = value;
+            guard.replace(value);
             try guard.commit();
         }
 
