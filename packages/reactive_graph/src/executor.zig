@@ -44,8 +44,12 @@ pub const Executor = struct {
             last.next = task;
         } else {
             self.head = task;
-            if (self.on_wake) |wake| wake(self.context);
+            if (!self.running) self.wakeHost();
         }
+    }
+
+    fn wakeHost(self: *Executor) void {
+        if (self.on_wake) |wake| wake(self.context);
     }
 
     pub fn cancel(self: *Executor, task: *Task) void {
@@ -70,7 +74,12 @@ pub const Executor = struct {
     pub fn drain(self: *Executor) anyerror!void {
         if (self.running) return error.ReentrantDrain;
         self.running = true;
-        defer self.running = false;
+        defer {
+            self.running = false;
+            // A host turn consumes one wake. Rearm once even if a callback
+            // failed or a new task joined a queue that never became empty.
+            if (self.hasWork()) self.wakeHost();
+        }
         for (0..self.pending) |_| {
             const task = self.head orelse break;
             self.cancel(task);

@@ -5,6 +5,7 @@ const Runtime = @import("runtime.zig").Runtime;
 const Owner = @import("owner.zig").Owner;
 const Arc = @import("arc.zig").Arc;
 const Weak = @import("arc.zig").Weak;
+const Task = @import("executor.zig").Task;
 const Sender = @import("channel.zig").Sender;
 
 pub const Observer = Arc(Node);
@@ -50,6 +51,8 @@ pub const Node = struct {
     compute: ?*const fn (*Node) anyerror!bool = null,
     scope: ?Owner = null,
     sender: ?Sender = null,
+    immediate: ?Observer = null, // borrowed for as long as the item is live
+    task: Task = .{ .run = runImmediate },
     sources: SourceSet = .{},
     next: SourceSet = .{},
     subscribers: SubscriberSet = .{},
@@ -82,9 +85,18 @@ pub const Node = struct {
         return node;
     }
 
+    fn runImmediate(task: *Task) anyerror!void {
+        const n: *Node = @fieldParentPtr("task", task);
+        if (n.scope.?.paused()) return;
+        const handle = n.immediate.?.clone();
+        defer handle.deinit();
+        try refresh(handle);
+    }
+
     pub fn stop(n: *Node) void {
         if (n.stopped) return;
         n.stopped = true;
+        if (n.immediate != null) n.rt.immediate.cancel(&n.task);
         if (n.sender) |sender| sender.deinit();
         n.sender = null;
         if (n.scope) |scope| scope.deinit();
@@ -124,6 +136,7 @@ pub const Node = struct {
         n.version += 1;
         n.rt.push_id += 1;
         n.propagate(n.rt.push_id);
+        n.rt.flushImmediate();
     }
 
     // This walk only marks nodes and queues tasks. No user computations
@@ -152,7 +165,11 @@ pub const Node = struct {
                 if (!read) continue;
             }
             if (sub.state == .clean) sub.state = .check;
-            if (sub.sender) |sender| sender.notify() else sub.propagate(push_id);
+            if (sub.sender) |sender| {
+                sender.notify();
+            } else if (sub.immediate != null) {
+                sub.rt.immediate.enqueue(&sub.task);
+            } else sub.propagate(push_id);
         }
     }
 

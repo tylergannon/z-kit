@@ -1,6 +1,5 @@
 //! The owner holds the sender via a node. A sleeping task holds only weak
 //! references, so even an idle subscription can be closed without a cycle.
-const std = @import("std");
 const graph = @import("graph.zig");
 const Node = graph.Node;
 const Observer = graph.Observer;
@@ -30,7 +29,7 @@ const Runner = struct {
             .ready => {
                 const handle = self.weak.upgrade() orelse return;
                 defer handle.deinit();
-                try Node.refresh(handle);
+                if (!handle.get().scope.?.paused()) try Node.refresh(handle);
             },
         }
     }
@@ -52,19 +51,23 @@ fn stop(handle: *Observer) void {
     handle.deinit();
 }
 
-fn Subscription(comptime sync: bool) type {
+fn Subscription(comptime timing: enum { render, deferred, immediate }) type {
     return struct {
         const Self = @This();
         item: ArenaItem(Observer),
 
         pub fn new(owner: Owner, context: anytype, comptime callback: anytype) anyerror!Self {
+            return init(owner, context, callback, false);
+        }
+
+        fn init(owner: Owner, context: anytype, comptime callback: anytype, comptime by_ref: bool) anyerror!Self {
             const Payload = struct {
                 context: @TypeOf(context),
                 rt: *Runtime,
 
                 fn run(n: *Node) anyerror!bool {
                     const p: *@This() = @ptrCast(@alignCast(n.payload));
-                    try callback(p.context);
+                    try @import("callback.zig").call(callback, .{if (by_ref) &p.context else p.context});
                     return false;
                 }
 
@@ -79,11 +82,27 @@ fn Subscription(comptime sync: bool) type {
             const n = handle.get();
             n.compute = Payload.run;
             n.scope = try owner.child();
-            try Runner.create(handle);
+            if (timing == .immediate) n.immediate = handle else try Runner.create(handle);
             const item = try ArenaItem(Observer).newWithDrop(owner, handle, stop);
             _ = handle.clone();
             errdefer item.dispose();
-            if (sync) try Node.refresh(handle) else n.sender.?.notify();
+            switch (timing) {
+                .render => try Node.refresh(handle),
+                .deferred => n.sender.?.notify(),
+                .immediate => {
+                    // Serialize reentrant writes after this run has committed its reads.
+                    rt.batch_depth += 1;
+                    const result = Node.refresh(handle);
+                    rt.batch_depth -= 1;
+                    result catch |err| {
+                        item.dispose();
+                        rt.flushImmediate();
+                        return err;
+                    };
+                    rt.flushImmediate();
+                    try rt.checkImmediate();
+                },
+            }
             return .{ .item = item };
         }
 
@@ -93,5 +112,35 @@ fn Subscription(comptime sync: bool) type {
     };
 }
 
-pub const RenderEffect = Subscription(true);
-pub const Effect = Subscription(false);
+pub const RenderEffect = Subscription(.render);
+pub const Effect = Subscription(.deferred);
+pub const ImmediateEffect = Subscription(.immediate);
+
+/// Dependency reads alone subscribe. Handlers run outside the dependency's
+/// scope and observer, and receive the last successful dependency value.
+pub fn watch(owner: Owner, context: anytype, comptime dependency: anytype, comptime handler: anytype, immediate: bool) anyerror!Effect {
+    const D = @import("callback.zig").Payload(dependency);
+    const State = struct {
+        context: @TypeOf(context),
+        rt: *Runtime,
+        immediate: bool,
+        previous: ?D = null,
+
+        fn run(s: *@This()) anyerror!void {
+            const value = try @import("callback.zig").call(dependency, .{s.context});
+            if (s.immediate or s.previous != null) {
+                const observer = s.rt.observer;
+                const scope = s.rt.current_owner;
+                s.rt.observer = null;
+                s.rt.current_owner = null;
+                defer {
+                    s.rt.observer = observer;
+                    s.rt.current_owner = scope;
+                }
+                try @import("callback.zig").call(handler, .{ s.context, value, s.previous });
+            }
+            s.previous = value;
+        }
+    };
+    return Effect.init(owner, State{ .context = context, .rt = owner.rt, .immediate = immediate }, State.run, true);
+}

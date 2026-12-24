@@ -110,7 +110,23 @@ pub fn ArenaItem(comptime T: type) type {
     };
 }
 
+// A monomorphized token distinguishes even unrelated types with equal layout.
+fn typeId(comptime T: type) *const u8 {
+    return &struct {
+        const Type = T;
+        var id: u8 = 0;
+    }.id;
+}
+
+const Context = struct {
+    id: *const u8,
+    ptr: *anyopaque,
+    destroy: *const fn (Allocator, *anyopaque) void,
+};
+
 const Data = struct {
+    contexts: std.ArrayList(Context) = .empty,
+    paused: bool = false,
     parent: ?Owner,
     children: List = .{},
     cleanups: List = .{},
@@ -123,12 +139,18 @@ pub const Owner = struct {
     rt: *Runtime,
     key: Key,
 
+    pub fn current(rt: *Runtime) ?Owner {
+        return rt.current_owner;
+    }
+
+    pub const unpause = @"resume";
+
     pub fn new(rt: *Runtime) !Owner {
         return create(rt, &rt.arena.roots, null);
     }
 
     fn create(rt: *Runtime, group: *List, parent: ?Owner) !Owner {
-        const item = try ArenaItem(Data).init(rt, group, .{ .parent = parent }, null);
+        const item = try ArenaItem(Data).init(rt, group, .{ .parent = parent, .paused = if (parent) |p| p.paused() else false }, null);
         rt.stats.owners += 1;
         return .{ .rt = rt, .key = item.key };
     }
@@ -151,6 +173,69 @@ pub const Owner = struct {
     pub fn child(self: Owner) !Owner {
         const data = try self.active();
         return create(self.rt, &data.children, self);
+    }
+
+    pub fn provideContext(self: Owner, value: anytype) !void {
+        const T = @TypeOf(value);
+        const data = try self.active();
+        for (data.contexts.items) |entry| {
+            if (entry.id == typeId(T)) {
+                const ptr: *T = @ptrCast(@alignCast(entry.ptr));
+                ptr.* = value;
+                return;
+            }
+        }
+        const a = self.rt.allocator;
+        const ptr = try a.create(T);
+        errdefer a.destroy(ptr);
+        ptr.* = value;
+        try data.contexts.append(a, .{
+            .id = typeId(T),
+            .ptr = @ptrCast(ptr),
+            .destroy = struct {
+                fn destroy(allocator: Allocator, raw: *anyopaque) void {
+                    const typed: *T = @ptrCast(@alignCast(raw));
+                    allocator.destroy(typed);
+                }
+            }.destroy,
+        });
+    }
+
+    pub fn useContext(self: Owner, comptime T: type) ?T {
+        var cursor: ?Owner = self;
+        while (cursor) |owner| {
+            const data = owner.dataPtr() orelse return null;
+            for (data.contexts.items) |entry| {
+                if (entry.id == typeId(T)) {
+                    const ptr: *T = @ptrCast(@alignCast(entry.ptr));
+                    return ptr.*;
+                }
+            }
+            cursor = data.parent;
+        }
+        return null;
+    }
+
+    pub fn paused(self: Owner) bool {
+        return if (self.dataPtr()) |data| data.paused else true;
+    }
+
+    fn setPaused(self: Owner, value: bool) void {
+        const data = self.dataPtr() orelse return;
+        data.paused = value;
+        var cursor = data.children.first;
+        while (cursor) |key| {
+            (Owner{ .rt = self.rt, .key = key }).setPaused(value);
+            cursor = self.rt.arena.slots.items[key.index].next;
+        }
+    }
+
+    pub fn pause(self: Owner) void {
+        self.setPaused(true);
+    }
+
+    pub fn @"resume"(self: Owner) void {
+        self.setPaused(false);
     }
 
     pub fn with(self: Owner, context: anytype, comptime f: anytype) @typeInfo(@TypeOf(f)).@"fn".return_type.? {
@@ -187,6 +272,8 @@ pub const Owner = struct {
         while (data.nodes.first) |key| rt.arena.remove(rt.allocator, key);
         data.cleaning = false;
         if (data.closing) {
+            for (data.contexts.items) |entry| entry.destroy(rt.allocator, entry.ptr);
+            data.contexts.deinit(rt.allocator);
             rt.stats.owners -= 1;
             rt.arena.remove(rt.allocator, self.key);
         }

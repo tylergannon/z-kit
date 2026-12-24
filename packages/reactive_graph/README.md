@@ -53,3 +53,36 @@ try rt.executor.runUntilIdle(); // prints 2
   a wake hook, computation or cleanup. Clear the hook before freeing its
   context. Closing a scope stops its effects synchronously. The next turn
   reclaims their terminal tasks. Runtime.deinit also drains terminal wakes.
+
+## Scopes, selection and synchronous effects
+
+- Use `Owner.current(&rt)` inside a callback to find its per-run scope.
+  `try owner.provideContext(value)` stores a copy by exact Zig type.
+  `owner.useContext(T)` returns the nearest copy, or null. The context
+  survives soft cleanup. `owner.pause()` and `owner.unpause()` recurse
+  through child scopes. Wakes consumed while paused are discarded. A new
+  write after resume can wake the effect again.
+- `StoredValue(T).new(owner, value)` and `ArcStoredValue(T).new(&rt, value)`
+  hold nonreactive data. Use getValue, withValue, setValue and updateValue.
+  Pass a destructor to newWithDrop for owned data. Ownership transfers
+  after successful construction. getValue returns a shallow copy.
+- `Selector(Key).new(owner, ctx, source)` requires a hashable value key.
+  `try selector.selected(key)` tracks one key. After its first synchronous
+  read, the selector updates on render turns, notifying only the previous
+  and next keys. Use remove or clear to retire registrations.
+- `try watch(owner, ctx, dependency, handler, immediate)` returns a deferred
+  Effect. The dependency returns D. The handler receives (ctx, D, ?D) with
+  the previous value. Only dependency reads track. The handler runs outside
+  the dependency scope. Set immediate to include the first scheduled run.
+  Use the caller context for any persistent handler state.
+- `ImmediateEffect.new(owner, ctx, callback)` runs on creation and before a
+  write returns. `try rt.batch(ctx, function)` delays immediate work to the
+  outer exit, including error exits. Batches are local to one Runtime. A
+  write from within an immediate effect queues another pass after the
+  current one. Avoid infinite feedback. Scheduled effects remain deferred.
+  For manual writes, `try guard.commit()` releases the guard and reports
+  immediate failures. With `defer guard.deinit()`, check `rt.checkImmediate()`
+  for pending errors. A failed callback can occur after a write took effect.
+- Deferred dispatch rearms the host once if a bounded turn leaves work,
+  including on errors. A failed pull waits for another write to a previous
+  dependency. No task retries an error in a busy loop.

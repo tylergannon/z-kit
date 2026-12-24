@@ -271,3 +271,294 @@ test "a new write wakes failed and borrowed memo chains without busy retries" {
     try rt.executor.runUntilIdle();
     try t.expectEqual(5, c.shown);
 }
+
+test "context shadows by type, soft cleanup preserves it, pause consumes wakes without replay" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    const child = try owner.child();
+    try owner.provideContext(@as(u32, 8));
+    try owner.provideContext(@as(i32, 3));
+    try t.expectEqual(8, child.useContext(u32).?);
+    try child.provideContext(@as(u32, 4));
+    try child.provideContext(@as(u32, 5));
+    child.cleanup();
+    try t.expectEqual(5, child.useContext(u32).?);
+    try t.expectEqual(3, child.useContext(i32).?);
+    try t.expectEqual(8, owner.useContext(u32).?);
+    try t.expect(child.useContext(u64) == null);
+    const s = try g.RwSignal(i32).new(owner, 1);
+    var c = Counter{ .signal = s.split()[0] };
+    _ = try g.RenderEffect.new(child, &c, Counter.render);
+    owner.pause();
+    try t.expect((try child.child()).paused());
+    try s.set(9);
+    try rt.executor.runUntilIdle();
+    owner.unpause();
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(1, c.runs);
+    try s.set(10);
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(2, c.runs);
+    try t.expectEqual(10, c.value);
+}
+
+test "nonreactive stored values and fallible visitor flattening" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    const C = struct {
+        fn read(_: void, x: *const i32) !i32 {
+            if (x.* < 0) return error.Negative;
+            return x.*;
+        }
+        fn increment(_: void, x: *i32) void {
+            x.* += 1;
+        }
+    };
+    const v = try g.StoredValue(i32).new(owner, 1);
+    try v.updateValue({}, C.increment);
+    try t.expectEqual(2, try v.withValue({}, C.read));
+    const shared = try g.ArcStoredValue(i32).new(&rt, 3);
+    defer shared.deinit();
+    const copy = shared.clone();
+    defer copy.deinit();
+    try copy.setValue(5);
+    try t.expectEqual(5, try shared.getValue());
+    const s = try g.RwSignal(i32).new(owner, -2);
+    try t.expectError(error.Negative, s.with({}, C.read));
+    try s.update({}, C.increment);
+    try t.expectEqual(-1, try s.getUntracked());
+    owner.cleanup();
+    try t.expectError(error.Disposed, v.getValue());
+}
+
+test "immediate effects observe released writes and drain once on nested batch exit including errors" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    const s = try g.RwSignal(i32).new(owner, 0);
+    var c = Counter{ .signal = s.split()[0] };
+    var d = c;
+    _ = try g.ImmediateEffect.new(owner, &c, Counter.render);
+    _ = try g.RenderEffect.new(owner, &d, Counter.render);
+    try s.set(1);
+    try t.expectEqual(1, c.value);
+    try t.expectEqual(0, d.value);
+    const Batch = struct {
+        rt: *g.Runtime,
+        signal: g.RwSignal(i32),
+        counter: *Counter,
+        fn inner(b: *@This()) anyerror!void {
+            try b.signal.set(3);
+        }
+        fn outer(b: *@This()) anyerror!void {
+            try b.signal.set(2);
+            try b.rt.batch(b, inner);
+            try t.expectEqual(1, b.counter.value);
+            try b.signal.set(4);
+            return error.AfterWrite;
+        }
+    };
+    var b = Batch{ .rt = &rt, .signal = s, .counter = &c };
+    try t.expectError(error.AfterWrite, g.batch(&rt, &b, Batch.outer));
+    try t.expectEqual(4, c.value);
+    try t.expectEqual(3, c.runs);
+    try t.expectEqual(0, d.value);
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(4, d.value);
+    try t.expectEqual(2, d.runs);
+    var w = try s.write();
+    w.value.* = 5;
+    w.untrack();
+    w.deinit();
+    try t.expectEqual(4, c.value);
+    try s.notify();
+    try t.expectEqual(5, c.value);
+}
+
+fn watchAndSelect(a: std.mem.Allocator) !void {
+    var rt = g.Runtime.init(a);
+    defer rt.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    const C = struct {
+        rt: *g.Runtime,
+        choice: g.RwSignal(u32),
+        format: g.RwSignal(u32),
+        saves: usize = 0,
+        saved: u32 = 0,
+
+        fn dep(c: *@This()) !u32 {
+            try t.expect(g.Owner.current(c.rt) != null);
+            return c.choice.get();
+        }
+        fn save(c: *@This(), value: u32, prev: ?u32) anyerror!void {
+            try t.expect(g.Owner.current(c.rt) == null);
+            try t.expectEqual(1, prev.?);
+            c.saved = value + try c.format.get();
+            c.saves += 1;
+        }
+    };
+    var c = C{ .rt = &rt, .choice = try g.RwSignal(u32).new(owner, 1), .format = try g.RwSignal(u32).new(owner, 10) };
+    _ = try g.watch(owner, &c, C.dep, C.save, false);
+    const selector = try g.Selector(u32).new(owner, &c, C.dep);
+    const Row = struct {
+        key: u32,
+        selector: g.Selector(u32),
+        runs: usize = 0,
+        selected: bool = false,
+
+        fn draw(r: *@This()) !void {
+            r.selected = try r.selector.selected(r.key);
+            r.runs += 1;
+        }
+    };
+    var rows: [3]Row = undefined;
+    for (&rows, 1..) |*row, key| {
+        row.* = .{ .key = @intCast(key), .selector = selector };
+        _ = try g.RenderEffect.new(owner, row, Row.draw);
+    }
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(0, c.saves);
+    try c.format.set(20);
+    try c.choice.set(2);
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(22, c.saved);
+    try t.expectEqual(1, c.saves);
+    try c.format.set(30);
+    try t.expect(!rt.executor.hasWork());
+    try t.expect(!rows[0].selected and rows[1].selected and !rows[2].selected);
+    try t.expectEqual(2, rows[0].runs);
+    try t.expectEqual(2, rows[1].runs);
+    try t.expectEqual(1, rows[2].runs);
+    selector.remove(3);
+    selector.clear();
+    selector.deinit();
+}
+
+test "watch isolates handler reads, selector wakes just two keys, allocation failure unwinds" {
+    try t.checkAllAllocationFailures(t.allocator, watchAndSelect, .{});
+}
+
+test "bounded executor re-arms leftover work after success and error" {
+    const C = struct {
+        executor: g.Executor = .{},
+        first: g.Task = .{ .run = append },
+        second: g.Task = .{ .run = noop },
+        third: g.Task = .{ .run = noop },
+        wakes: usize = 0,
+        fail: bool,
+
+        fn append(task: *g.Task) anyerror!void {
+            const c: *@This() = @fieldParentPtr("first", task);
+            c.executor.enqueue(&c.third);
+            if (c.fail) return error.Transient;
+        }
+        fn noop(_: *g.Task) anyerror!void {}
+        fn wake(c: *@This()) void {
+            c.wakes += 1;
+        }
+    };
+    for ([_]bool{ false, true }) |fail| {
+        var c = C{ .fail = fail };
+        c.executor.setWake(&c, C.wake);
+        c.executor.enqueue(&c.first);
+        c.executor.enqueue(&c.second);
+        try t.expectEqual(1, c.wakes);
+        if (fail) try t.expectError(error.Transient, c.executor.drain()) else try c.executor.drain();
+        try t.expectEqual(2, c.wakes);
+        try t.expect(c.executor.hasWork());
+        try c.executor.drain();
+        try t.expect(!c.executor.hasWork());
+        try t.expectEqual(2, c.wakes);
+    }
+}
+
+test "every failed second mount preserves original subscriber and frees all partial resources" {
+    var offset: usize = 0;
+    while (true) : (offset += 1) {
+        var allocator = t.FailingAllocator.init(t.allocator, .{});
+        var rt = g.Runtime.init(allocator.allocator());
+        defer rt.deinit();
+        const root = try g.Owner.new(&rt);
+        defer root.deinit();
+        const signal = try g.RwSignal(i32).new(root, 1);
+        var existing = Counter{ .signal = signal.split()[0] };
+        var other = existing;
+        _ = try g.RenderEffect.new(root, &existing, Counter.render);
+        const before = rt.stats;
+        allocator.fail_index = allocator.alloc_index + offset;
+        const second = g.RenderEffect.new(root, &other, Counter.render);
+        allocator.fail_index = std.math.maxInt(usize);
+        if (second) |effect| {
+            effect.deinit();
+            break;
+        } else |err| try t.expectEqual(error.OutOfMemory, err);
+        try rt.executor.runUntilIdle();
+        try t.expectEqualDeep(before, rt.stats);
+        try signal.set(7);
+        try rt.executor.runUntilIdle();
+        try t.expectEqual(7, existing.value);
+        try t.expectEqual(0, other.runs);
+    }
+    try t.expect(offset > 0);
+}
+
+test "immediate callback may close a queued sibling, reschedule itself, and return errors" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const s = try g.RwSignal(i32).new(root, 0);
+    const child = try root.child();
+    const C = struct {
+        signal: g.RwSignal(i32),
+        sibling: g.Owner,
+        runs: usize = 0,
+        fn run(c: *@This()) anyerror!void {
+            c.runs += 1;
+            switch (try c.signal.get()) {
+                1 => {
+                    c.sibling.deinit();
+                    try c.signal.set(2);
+                },
+                3 => return error.Transient,
+                else => {},
+            }
+        }
+    };
+    var c = C{ .signal = s, .sibling = child };
+    var other = Counter{ .signal = s.split()[0] };
+    _ = try g.ImmediateEffect.new(root, &c, C.run);
+    _ = try g.ImmediateEffect.new(child, &other, Counter.render);
+    try s.set(1);
+    try t.expectEqual(3, c.runs);
+    try t.expectEqual(1, other.runs);
+    try t.expectError(error.Transient, s.set(3));
+    try s.set(4);
+    try t.expectEqual(5, c.runs);
+}
+
+test "channel clones coalesce and only the final sender closes" {
+    var ex: g.Executor = .{};
+    var task = g.Task{ .run = struct {
+        fn run(_: *g.Task) anyerror!void {}
+    }.run };
+    const channel = try g.Channel.init(t.allocator, &ex, &task);
+    defer channel.receiver.deinit();
+    const second = channel.sender.clone();
+    channel.sender.notify();
+    channel.sender.deinit();
+    second.notify();
+    try t.expectEqual(1, ex.pending);
+    try ex.drain();
+    try t.expect(channel.receiver.poll() == .ready);
+    try t.expect(channel.receiver.poll() == .pending);
+    second.deinit();
+    try t.expect(ex.hasWork());
+    try t.expect(channel.receiver.poll() == .closed);
+}

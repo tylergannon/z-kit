@@ -17,6 +17,9 @@ pub const Runtime = struct {
     allocator: std.mem.Allocator,
     arena: owner.Arena = .{},
     executor: Executor = .{},
+    immediate: Executor = .{},
+    batch_depth: usize = 0,
+    pending_error: ?anyerror = null,
     current_owner: ?owner.Owner = null,
     observer: ?graph.Observer = null,
     stats: Stats = .{},
@@ -24,6 +27,33 @@ pub const Runtime = struct {
 
     pub fn init(allocator: std.mem.Allocator) Runtime {
         return .{ .allocator = allocator };
+    }
+
+    pub fn batch(self: *Runtime, context: anytype, comptime f: anytype) anyerror!void {
+        self.batch_depth += 1;
+        const result = @import("callback.zig").call(f, .{context});
+        self.batch_depth -= 1;
+        self.flushImmediate();
+        try result;
+        try self.checkImmediate();
+    }
+
+    // A guard may be closed with defer and cannot return an error. Remember
+    // the first failure until a fallible commit or explicit check consumes it.
+    pub fn flushImmediate(self: *Runtime) void {
+        if (self.batch_depth != 0 or self.immediate.running) return;
+        while (self.immediate.hasWork()) {
+            self.immediate.drain() catch |err| {
+                if (self.pending_error == null) self.pending_error = err;
+            };
+        }
+    }
+
+    pub fn checkImmediate(self: *Runtime) anyerror!void {
+        if (self.pending_error) |err| {
+            self.pending_error = null;
+            return err;
+        }
     }
 
     pub fn deinit(self: *Runtime) void {

@@ -27,6 +27,12 @@ pub fn WriteGuard(comptime T: type) type {
         handle: Observer,
         publish: bool = true,
 
+        pub fn commit(self: *@This()) anyerror!void {
+            const rt = self.handle.get().rt;
+            self.deinit();
+            try rt.checkImmediate();
+        }
+
         pub fn untrack(self: *@This()) void {
             self.publish = false;
         }
@@ -106,7 +112,7 @@ fn Handle(comptime T: type, comptime kind: Kind, comptime shared: bool) type {
 
                 fn run(n: *Node) anyerror!bool {
                     const p: *@This() = @ptrCast(@alignCast(n.payload));
-                    const value = try compute(p.context);
+                    const value = try @import("callback.zig").call(compute, .{p.context});
                     const changed = !p.initialized or !equals(p.value, value);
                     p.value = value;
                     p.initialized = true;
@@ -189,7 +195,7 @@ fn Handle(comptime T: type, comptime kind: Kind, comptime shared: bool) type {
             return guard.value.*;
         }
 
-        pub fn with(self: Self, context: anytype, comptime f: anytype) !@typeInfo(@TypeOf(f)).@"fn".return_type.? {
+        pub fn with(self: Self, context: anytype, comptime f: anytype) anyerror!@import("callback.zig").Payload(f) {
             var guard = try self.read();
             defer guard.deinit();
             return f(context, guard.value);
@@ -207,21 +213,24 @@ fn Handle(comptime T: type, comptime kind: Kind, comptime shared: bool) type {
 
         pub fn set(self: Self, value: T) !void {
             var guard = try self.write();
-            defer guard.deinit();
             guard.value.* = value;
+            try guard.commit();
         }
 
         pub fn update(self: Self, context: anytype, comptime f: fn (@TypeOf(context), *T) void) !void {
             var guard = try self.write();
-            defer guard.deinit();
             f(context, guard.value);
+            try guard.commit();
         }
 
         pub fn notify(self: Self) !void {
             if (kind == .read or kind == .memo) @compileError("read-only handle");
-            const n = (try self.resolve()).get();
+            const h = (try self.resolve()).clone();
+            defer h.deinit();
+            const n = h.get();
             if (n.writing) return error.Borrowed;
             n.notify();
+            try n.rt.checkImmediate();
         }
     };
 }

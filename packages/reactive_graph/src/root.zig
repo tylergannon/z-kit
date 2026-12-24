@@ -26,6 +26,13 @@ pub const Memo = @import("signal.zig").Memo;
 pub const ArcMemo = @import("signal.zig").ArcMemo;
 pub const Trigger = @import("signal.zig").Trigger;
 pub const ArcTrigger = @import("signal.zig").ArcTrigger;
+pub const StoredValue = @import("stored.zig").StoredValue;
+pub const ArcStoredValue = @import("stored.zig").ArcStoredValue;
+pub const ImmediateEffect = @import("effect.zig").ImmediateEffect;
+pub const watch = @import("effect.zig").watch;
+pub const batch = Runtime.batch;
+pub const Selector = @import("selector.zig").Selector;
+
 test {
     _ = @import("tests.zig");
 }
