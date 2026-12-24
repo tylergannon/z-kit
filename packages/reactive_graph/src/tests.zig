@@ -853,3 +853,59 @@ test "parent effect unpublishes child pointer before close and cleanup writes sa
     try rt.executor.runUntilIdle();
     try t.expectEqual(2, c.draws);
 }
+
+test "tracking is local to the active computation, including untracked memo pulls" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    var other = g.Runtime.init(t.allocator);
+    defer other.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const Context = struct {
+        rt: *const g.Runtime,
+        other: *const g.Runtime,
+        memo: g.Memo(bool) = undefined,
+        handled: bool = false,
+
+        fn compute(c: *@This()) !bool {
+            try t.expect(!c.other.isTracking());
+            return c.rt.isTracking();
+        }
+        fn dependency(c: *@This()) !bool {
+            try t.expect(c.rt.isTracking());
+            return c.memo.get();
+        }
+        fn handler(c: *@This(), value: bool, _: ?bool) !void {
+            try t.expect(value);
+            try t.expect(!c.rt.isTracking());
+            c.handled = true;
+        }
+    };
+    var c = Context{ .rt = &rt, .other = &other };
+    c.memo = try .new(root, &c, Context.compute);
+    try t.expect(!rt.isTracking());
+    try t.expect(try c.memo.getUntracked());
+    try t.expect(!rt.isTracking());
+    _ = try g.watch(root, &c, Context.dependency, Context.handler, true);
+    try rt.executor.runUntilIdle();
+    try t.expect(c.handled);
+    try t.expect(!rt.isTracking());
+}
+
+test "external publication errors preserve the first failure until checked or batched" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const publish = struct {
+        fn run(runtime: *g.Runtime) void {
+            runtime.recordImmediateFailure(error.First);
+            runtime.recordImmediateFailure(error.Second);
+        }
+    }.run;
+    publish(&rt);
+    try t.expectError(error.First, rt.checkImmediate());
+    try rt.checkImmediate();
+    rt.recordImmediateFailure(error.Next);
+    try t.expectError(error.Next, rt.checkImmediate());
+    try t.expectError(error.First, rt.batch(&rt, publish));
+    try rt.checkImmediate();
+}
