@@ -228,3 +228,46 @@ test "closing while queued never dispatches the invalidated callback" {
     }
     try t.expectEqual(200, c.runs);
 }
+
+test "a new write wakes failed and borrowed memo chains without busy retries" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    const C = struct {
+        source: g.RwSignal(i32),
+        inner: g.Memo(i32) = undefined,
+        outer: g.Memo(i32) = undefined,
+        shown: i32 = 0,
+
+        fn compute(c: *@This()) anyerror!i32 {
+            const v = try c.source.get();
+            if (v == 2) return error.Transient;
+            return v;
+        }
+        fn derive(c: *@This()) anyerror!i32 {
+            return c.inner.get();
+        }
+        fn show(c: *@This()) anyerror!void {
+            c.shown = try c.outer.get();
+        }
+    };
+    var c = C{ .source = try g.RwSignal(i32).new(owner, 1) };
+    c.inner = try g.Memo(i32).new(owner, &c, C.compute);
+    c.outer = try g.Memo(i32).new(owner, &c, C.derive);
+    _ = try g.RenderEffect.new(owner, &c, C.show);
+    try c.source.set(2);
+    try t.expectError(error.Transient, rt.executor.drain());
+    try t.expect(!rt.executor.hasWork());
+    try c.source.set(3);
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(3, c.shown);
+    var guard = try c.inner.readUntracked();
+    try c.source.set(4);
+    try t.expectError(error.Borrowed, rt.executor.drain());
+    guard.deinit();
+    try t.expect(!rt.executor.hasWork());
+    try c.source.set(5);
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(5, c.shown);
+}

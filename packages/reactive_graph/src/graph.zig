@@ -54,6 +54,7 @@ pub const Node = struct {
     next: SourceSet = .{},
     subscribers: SubscriberSet = .{},
     version: u64 = 0,
+    last_push: u64 = 0,
     state: enum { dirty, check, clean } = .dirty,
     running: bool = false,
     checking: bool = false,
@@ -121,12 +122,17 @@ pub const Node = struct {
 
     pub fn notify(n: *Node) void {
         n.version += 1;
-        n.propagate();
+        n.rt.push_id += 1;
+        n.propagate(n.rt.push_id);
     }
 
     // This walk only marks nodes and queues tasks. No user computations
     // run until the entire fanout has been marked.
-    fn propagate(n: *Node) void {
+    fn propagate(n: *Node, push_id: u64) void {
+        // Dirty nodes may have consumed their last wake during a failed pull
+        // or while paused. Deduplicate within one push, never across writes.
+        if (n.last_push == push_id) return;
+        n.last_push = push_id;
         var i: usize = 0;
         while (i < n.subscribers.edges.items.len) {
             const w = n.subscribers.edges.items[i];
@@ -145,9 +151,8 @@ pub const Node = struct {
                 }
                 if (!read) continue;
             }
-            const clean = sub.state == .clean;
-            if (clean) sub.state = .check;
-            if (sub.sender) |sender| sender.notify() else if (clean) sub.propagate();
+            if (sub.state == .clean) sub.state = .check;
+            if (sub.sender) |sender| sender.notify() else sub.propagate(push_id);
         }
     }
 

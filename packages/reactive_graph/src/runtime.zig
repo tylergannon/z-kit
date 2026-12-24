@@ -20,6 +20,7 @@ pub const Runtime = struct {
     current_owner: ?owner.Owner = null,
     observer: ?graph.Observer = null,
     stats: Stats = .{},
+    push_id: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) Runtime {
         return .{ .allocator = allocator };
