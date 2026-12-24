@@ -6,6 +6,7 @@ const std = @import("std");
 const g = @import("reactive_graph");
 const geo = @import("geo.zig");
 const mapdata = @import("mapdata.zig");
+const pins = @import("pins.zig");
 const Map = mapdata.Map;
 const PlaceSet = mapdata.PlaceSet;
 const Camera = geo.Camera;
@@ -38,10 +39,14 @@ pub const Pane = struct {
     owner: g.Owner,
     camera: g.RwSignal(Camera),
     size: g.RwSignal(geo.Size),
-    /// World position under the pointer, when the pointer is over this view.
-    cursor: g.RwSignal(?geo.Point),
+    /// Where the pointer is inside this view, in view pixels; null when it is elsewhere.
+    /// The world position and the pin under it are derived, so they stay right when
+    /// the map moves under a still pointer.
+    pointer: g.RwSignal(?geo.Point),
     dragging: g.RwSignal(bool),
     viewport: g.Memo(geo.Rect),
+    /// The café pin under the pointer, if any.
+    pin_hover: g.Memo(?u8),
 
     pub fn init(pane: *Pane, app: *App, index: u8, camera: Camera) !void {
         const owner = try app.owner.child();
@@ -52,11 +57,13 @@ pub const Pane = struct {
             .owner = owner,
             .camera = try .new(owner, camera),
             .size = try .new(owner, .{}),
-            .cursor = try .new(owner, null),
+            .pointer = try .new(owner, null),
             .dragging = try .new(owner, false),
             .viewport = undefined,
+            .pin_hover = undefined,
         };
         pane.viewport = try .new(owner, pane, computeViewport);
+        pane.pin_hover = try .new(owner, pane, computePinHover);
         try app.panes[index].set(pane);
     }
 
@@ -70,6 +77,21 @@ pub const Pane = struct {
 
     fn computeViewport(pane: *Pane) anyerror!geo.Rect {
         return (try pane.camera.get()).viewport(try pane.size.get());
+    }
+
+    fn computePinHover(pane: *Pane) anyerror!?u8 {
+        const pointer = try pane.pointer.get() orelse return null;
+        if (try pane.dragging.get()) return null;
+        const app = pane.app;
+        const layout: pins.Layout = .compute(.{
+            .map = app.map,
+            .cam = try pane.camera.get(),
+            .size = try pane.size.get(),
+            .shown = try app.matching.get(),
+            .selected = try app.selected.get(),
+            .saved = try app.saved.get(),
+        });
+        return layout.hit(pointer);
     }
 
     /// The nearest camera this pane may show: inside the mapped area at its current size.
@@ -95,7 +117,8 @@ pub const App = struct {
 
     query: g.RwSignal(Query),
     selected: g.RwSignal(?u8),
-    hovered: g.RwSignal(?u8),
+    /// The sidebar row under the pointer, if any.
+    row_hover: g.RwSignal(?u8),
     saved: g.RwSignal(PlaceSet),
     list_mode: g.RwSignal(ListMode),
     show_readout: g.RwSignal(bool),
@@ -107,6 +130,8 @@ pub const App = struct {
     /// The café most recently asked to be brought into view. Each write is a new request.
     goto: g.RwSignal(?u8),
 
+    /// The café to highlight everywhere: the hovered row, else the pin under the pointer.
+    hovered: g.Memo(?u8),
     /// Cafés matching the search text.
     matching: g.Memo(PlaceSet),
     /// Matching cafés inside the active pane's viewport.
@@ -125,7 +150,7 @@ pub const App = struct {
             .owner = owner,
             .query = try .new(owner, .{}),
             .selected = try .new(owner, null),
-            .hovered = try .new(owner, null),
+            .row_hover = try .new(owner, null),
             .saved = try .new(owner, .empty),
             .list_mode = try .new(owner, .in_view),
             .show_readout = try .new(owner, true),
@@ -134,10 +159,12 @@ pub const App = struct {
             .active_pane = try .new(owner, 0),
             .panes = .{ try .new(owner, null), try .new(owner, null) },
             .goto = try .new(owner, null),
+            .hovered = undefined,
             .matching = undefined,
             .in_view = undefined,
             .listed = undefined,
         };
+        app.hovered = try .new(owner, app, computeHovered);
         app.matching = try .new(owner, app, computeMatching);
         app.in_view = try .new(owner, app, computeInView);
         app.listed = try .new(owner, app, computeListed);
@@ -145,6 +172,15 @@ pub const App = struct {
 
     pub fn deinit(app: *App) void {
         app.owner.deinit();
+    }
+
+    fn computeHovered(app: *App) anyerror!?u8 {
+        if (try app.row_hover.get()) |place| return place;
+        for (app.panes) |slot| {
+            const pane = try slot.get() orelse continue;
+            if (try pane.pin_hover.get()) |place| return place;
+        }
+        return null;
     }
 
     fn computeMatching(app: *App) anyerror!PlaceSet {
@@ -182,8 +218,8 @@ pub const App = struct {
         if (try app.selected.getUntracked() != place) try app.selected.set(place);
     }
 
-    pub fn hover(app: *App, place: ?u8) !void {
-        if (try app.hovered.getUntracked() != place) try app.hovered.set(place);
+    pub fn hoverRow(app: *App, place: ?u8) !void {
+        if (try app.row_hover.getUntracked() != place) try app.row_hover.set(place);
     }
 
     /// Selects a café and asks the active pane to bring it into view.
@@ -248,5 +284,17 @@ test "the sidebar follows the active pane and survives that pane closing" {
     try app.query.set(.from("  STUMPTOWN "));
     const hits = try app.matching.get();
     try std.testing.expect(hits.count() >= 1 and hits.count() < 10);
+
+    // A pin stays hovered when the map slides under a still pointer, and stops when it leaves.
+    try app.query.set(.{});
+    const first = map.places[(try app.in_view.get()).findFirstSet().?];
+    const cam = try main.camera.get();
+    try main.pointer.set(cam.toScreen(try main.size.get(), first.at));
+    const under = (try app.hovered.get()).?;
+    try std.testing.expectEqualStrings(first.name, map.places[under].name);
+    try main.moveTo(.{ .x = cam.x + 300, .y = cam.y, .zoom = cam.zoom });
+    try std.testing.expect(try app.hovered.get() != under);
+    try app.hoverRow(3);
+    try std.testing.expectEqual(3, try app.hovered.get());
     main.deinit();
 }

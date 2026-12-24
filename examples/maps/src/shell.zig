@@ -223,6 +223,9 @@ const Sidebar = struct {
     empty_title: *c.GtkWidget,
     empty_hint: *c.GtkWidget,
     rows: []Row,
+    /// Row waiting to be scrolled into view once GTK has laid the list out again.
+    reveal_row: ?*c.GtkWidget = null,
+    reveal_idle: c.guint = 0,
 
     const Row = struct { sidebar: *Sidebar, place: u8, row: *c.GtkWidget, star: *c.GtkWidget };
 
@@ -321,6 +324,7 @@ const Sidebar = struct {
     }
 
     fn deinit(self: *Sidebar, gpa: std.mem.Allocator) void {
+        if (self.reveal_idle != 0) _ = c.g_source_remove(self.reveal_idle);
         gpa.free(self.rows);
     }
 
@@ -384,17 +388,27 @@ const Sidebar = struct {
         c.gtk_list_box_unselect_all(list);
     }
 
-    /// Scrolls the list just far enough that `row` is fully visible.
+    /// Scrolls the list just far enough that `row` is fully visible. Rows may have
+    /// just been shown or hidden, so this waits for the next layout before measuring.
     fn reveal(self: *Sidebar, row: *c.GtkWidget) void {
+        self.reveal_row = row;
+        if (self.reveal_idle == 0) self.reveal_idle = c.g_idle_add(onRevealIdle, self);
+    }
+
+    fn onRevealIdle(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = of(data);
+        self.reveal_idle = 0;
+        const row = self.reveal_row orelse return 0;
+        self.reveal_row = null;
         var box: c.graphene_rect_t = undefined;
-        if (c.gtk_widget_compute_bounds(row, self.list, &box) == 0) return;
+        if (c.gtk_widget_get_mapped(row) == 0 or c.gtk_widget_compute_bounds(row, self.list, &box) == 0) return 0;
         const scroll = c.gtk_scrolled_window_get_vadjustment(@ptrCast(self.scroller));
         const top = c.gtk_adjustment_get_value(scroll);
         const page = c.gtk_adjustment_get_page_size(scroll);
-        if (page <= 0) return;
         const row_top: f64 = box.origin.y;
         const row_bottom: f64 = box.origin.y + box.size.height;
         if (row_top < top) c.gtk_adjustment_set_value(scroll, row_top) else if (row_bottom > top + page) c.gtk_adjustment_set_value(scroll, row_bottom - page);
+        return 0;
     }
 
     fn showStars(self: *Sidebar) anyerror!void {
@@ -439,13 +453,13 @@ const Sidebar = struct {
 
     fn onRowEnter(_: ?*c.GtkEventControllerMotion, _: f64, _: f64, data: ?*anyopaque) callconv(.c) void {
         const row: *Row = @ptrCast(@alignCast(data.?));
-        ui.report(row.sidebar.app.hover(row.place));
+        ui.report(row.sidebar.app.hoverRow(row.place));
     }
 
     fn onRowLeave(_: ?*c.GtkEventControllerMotion, data: ?*anyopaque) callconv(.c) void {
         const row: *Row = @ptrCast(@alignCast(data.?));
         const app = row.sidebar.app;
-        if ((app.hovered.getUntracked() catch null) == row.place) ui.report(app.hover(null));
+        if ((app.row_hover.getUntracked() catch null) == row.place) ui.report(app.hoverRow(null));
     }
 };
 
