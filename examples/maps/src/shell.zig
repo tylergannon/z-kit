@@ -74,6 +74,7 @@ pub const Shell = struct {
 
         self.details.build(self);
         c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.details.root);
+        self.main.covered_left = Details.width + 24;
 
         const keys = c.gtk_event_controller_key_new();
         ui.connect(keys, "key-pressed", onKey, self);
@@ -91,6 +92,11 @@ pub const Shell = struct {
     /// Closes every map view: each disposes its own owner, then drops its widgets.
     /// Call before `App.deinit`, which owns the scopes these views were created under.
     pub fn closeViews(self: *Shell) void {
+        if (c.g_getenv("ZKIT_MAPS_STATS") != null and self.main.draws != 0) {
+            std.debug.print("main map: {d} frames drawn, {d:.2} ms each on average\n", .{
+                self.main.draws, @as(f64, @floatFromInt(self.main.draw_micros)) / 1000.0 / @as(f64, @floatFromInt(self.main.draws)),
+            });
+        }
         if (self.overview) |overview| overview.destroy(self);
         self.overview = null;
         if (self.compare) |compare| {
@@ -300,8 +306,11 @@ const Sidebar = struct {
         ui.append(self.root, self.scroller);
 
         ui.addClass(self.empty, "empty");
-        c.gtk_label_set_wrap(@ptrCast(self.empty_hint), 1);
-        c.gtk_label_set_wrap(@ptrCast(self.empty_title), 1);
+        // Wrap inside the sidebar instead of widening it.
+        for ([_]*c.GtkWidget{ self.empty_title, self.empty_hint }) |text| {
+            c.gtk_label_set_wrap(@ptrCast(text), 1);
+            c.gtk_label_set_max_width_chars(@ptrCast(text), 26);
+        }
         ui.append(self.empty, self.empty_title);
         ui.append(self.empty, self.empty_hint);
         c.gtk_widget_set_vexpand(self.empty, 1);
@@ -444,6 +453,8 @@ fn amenityLine(buf: []u8, place: mapdata.Place) []const u8 {
 // ---------------------------------------------------------------------------
 
 const Details = struct {
+    const width = 300;
+
     app: *App,
     root: *c.GtkWidget,
     title: *c.GtkWidget,
@@ -483,7 +494,7 @@ const Details = struct {
         ui.addClass(root, "details");
         c.gtk_widget_set_halign(root, c.GTK_ALIGN_START);
         c.gtk_widget_set_valign(root, c.GTK_ALIGN_START);
-        c.gtk_widget_set_size_request(root, 300, -1);
+        c.gtk_widget_set_size_request(root, width, -1);
         c.gtk_widget_set_visible(root, 0);
 
         const head = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
@@ -570,14 +581,14 @@ const Details = struct {
             .{ place.toilets, "Restrooms" },
         };
         var shown: usize = 0;
-        var width: usize = 0;
+        var used: usize = 0;
         for (chips, self.chip) |chip, widget| {
             // Keep the row inside the card: stop adding chips once it would overflow.
-            const fits = chip[0] and width + chip[1].len <= 30;
+            const fits = chip[0] and used + chip[1].len <= 30;
             c.gtk_widget_set_visible(widget, @intFromBool(fits));
             if (!fits) continue;
             ui.setText(widget, chip[1]);
-            width += chip[1].len + 3;
+            used += chip[1].len + 3;
             shown += 1;
         }
         c.gtk_widget_set_visible(self.chips, @intFromBool(shown != 0));
@@ -693,7 +704,7 @@ const Overview = struct {
     base_size: geo.Size = .{},
     signals: ui.Connections = .{},
 
-    const height = 252;
+    const height = 204;
 
     fn create(shell: *Shell) !*Overview {
         const self = try shell.gpa.create(Overview);

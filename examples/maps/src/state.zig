@@ -29,9 +29,6 @@ pub const Query = struct {
 
 pub const ListMode = enum { in_view, saved };
 
-/// A request to bring a café into view. `serial` makes repeats of the same café count.
-pub const Goto = struct { place: u8 = 0, serial: u32 = 0 };
-
 pub const pane_count = 2;
 
 /// One map view's own reactive state. Lives in that view's owner and dies with it.
@@ -107,7 +104,8 @@ pub const App = struct {
     /// Which pane the sidebar follows and "show on map" moves: the one last touched.
     active_pane: g.RwSignal(u8),
     panes: [pane_count]g.RwSignal(?*Pane),
-    goto: g.RwSignal(Goto),
+    /// The café most recently asked to be brought into view. Each write is a new request.
+    goto: g.RwSignal(?u8),
 
     /// Cafés matching the search text.
     matching: g.Memo(PlaceSet),
@@ -135,7 +133,7 @@ pub const App = struct {
             .show_compare = try .new(owner, false),
             .active_pane = try .new(owner, 0),
             .panes = .{ try .new(owner, null), try .new(owner, null) },
-            .goto = try .new(owner, .{}),
+            .goto = try .new(owner, null),
             .matching = undefined,
             .in_view = undefined,
             .listed = undefined,
@@ -191,14 +189,14 @@ pub const App = struct {
     /// Selects a café and asks the active pane to bring it into view.
     pub fn showOnMap(app: *App, place: u8) !void {
         try app.select(place);
-        const last = try app.goto.getUntracked();
-        try app.goto.set(.{ .place = place, .serial = last.serial +% 1 });
+        try app.goto.set(place);
     }
 
     pub fn toggleSaved(app: *App, place: u8) !void {
         var guard = try app.saved.write();
         defer guard.deinit();
         guard.value.toggle(place);
+        try guard.commit();
     }
 
     pub fn activate(app: *App, pane: u8) !void {

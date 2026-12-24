@@ -42,8 +42,10 @@ pub const MapPane = struct {
     anim: ?Anim = null,
     tick: c.guint = 0,
     tick_time: i64 = 0,
-    seen_goto: u32 = 0,
     draws: u64 = 0,
+    draw_micros: i64 = 0,
+    /// Screen width on the left that a floating card covers; fly-to aims clear of it.
+    covered_left: f32 = 0,
 
     pub fn create(gpa: std.mem.Allocator, app: *state.App, index: u8, camera: Camera, fonts: *const render.Fonts) !*MapPane {
         const self = try gpa.create(MapPane);
@@ -64,14 +66,13 @@ pub const MapPane = struct {
         self.build(index);
         try self.state.init(app, index, camera.clamped(app.map.bounds, .{}));
         errdefer self.state.deinit();
-        self.seen_goto = (try app.goto.getUntracked()).serial;
 
         const owner = self.state.owner;
         _ = try g.RenderEffect.new(owner, self, repaint);
         _ = try g.RenderEffect.new(owner, self, showReadout);
         _ = try g.RenderEffect.new(owner, self, showScale);
         _ = try g.RenderEffect.new(owner, self, showCursor);
-        _ = try g.Effect.new(owner, self, followGoto);
+        _ = try g.watch(owner, self, wantedPlace, flyToPlace, false);
         return self;
     }
 
@@ -226,17 +227,25 @@ pub const MapPane = struct {
         c.gtk_widget_set_cursor_from_name(self.area, if (dragging) "grabbing" else if (over_pin) "pointer" else "grab");
     }
 
-    fn followGoto(self: *MapPane) anyerror!void {
-        const goto = try self.app.goto.get();
-        if (goto.serial == self.seen_goto) return;
-        self.seen_goto = goto.serial;
+    fn wantedPlace(self: *MapPane) anyerror!?u8 {
+        return self.app.goto.get();
+    }
+
+    /// Runs on each "show on map" request, never on the first subscribe.
+    /// Only the pane the user last touched moves.
+    fn flyToPlace(self: *MapPane, wanted: ?u8, _: ??u8) anyerror!void {
+        const place = wanted orelse return;
         if (try self.app.active_pane.getUntracked() != self.state.index) return;
         const cam = try self.state.camera.getUntracked();
         const size = try self.state.size.getUntracked();
-        const target = self.app.map.places[goto.place].at;
-        const comfortable = cam.viewport(size).grow(-70 / cam.zoom);
+        const target = self.app.map.places[place].at;
+        // Leave it alone when it is already comfortably visible beside any floating card.
+        const cover: f32 = if (size.w > self.covered_left + 360) self.covered_left else 0;
+        var comfortable = cam.viewport(size).grow(-70 / cam.zoom);
+        comfortable.x0 += cover / cam.zoom;
         if (comfortable.contains(target) and cam.zoom >= 1.0) return;
-        self.start(.{ .fly = .{ .x = target.x, .y = target.y, .zoom = @max(cam.zoom, 1.9) } });
+        const zoom = @max(cam.zoom, 1.9);
+        self.start(.{ .fly = .{ .x = target.x - cover / 2 / zoom, .y = target.y, .zoom = zoom } });
     }
 
     // ---- animation ----
@@ -317,7 +326,11 @@ pub const MapPane = struct {
 
     fn onDraw(_: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, _: c_int, _: c_int, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
-        self.draws += 1;
+        const began = c.g_get_monotonic_time();
+        defer {
+            self.draws += 1;
+            self.draw_micros += c.g_get_monotonic_time() - began;
+        }
         const view = self.scene() catch return;
         render.drawMap(cr.?, self.fonts, view);
         const marked = (self.app.show_compare.getUntracked() catch false) and (self.app.active_pane.getUntracked() catch 0) == self.state.index;
