@@ -33,6 +33,11 @@ pub const watch = @import("effect.zig").watch;
 pub const batch = Runtime.batch;
 pub const Selector = @import("selector.zig").Selector;
 
+pub const Worker = @import("worker.zig").Worker;
+pub const Control = @import("worker.zig").Control;
+pub const Job = @import("worker.zig").Job;
+
 test {
+    _ = @import("worker_tests.zig");
     _ = @import("tests.zig");
 }

@@ -122,3 +122,54 @@ When a guard's cleanup cannot return a publication error, call
 `rt.recordImmediateFailure(err)`. The first pending error wins until
 `try rt.checkImmediate()` consumes it. Fallible commits and batch exits
 also perform this check.
+
+## Owned signals
+
+`RwSignal(T).newWithDrop(owner, initial, drop)` and its Arc counterpart
+take ownership on successful construction. The destructor is `fn (*T) void`.
+Use `guard.replace(value)` for replacement under an exclusive borrow. It
+transfers ownership immediately and destroys the old value. A later
+`commit()` failure does not undo the transfer. `set` also replaces, but can
+return an error either before transfer (borrow or disposal) or after (an
+immediate callback). Prefer an explicit guard for owned values. Use read
+guards to pin data. A plain get is a shallow copy. Direct field mutation
+and update are responsible for anything they overwrite themselves.
+
+## Worker handoff
+
+Keep the pool, runtime, worker and host context at stable addresses.
+
+```zig
+var pool = std.Io.Threaded.init(thread_safe_allocator, .{ .concurrent_limit = .unlimited });
+defer pool.deinit();
+var rt = g.Runtime.init(ui_allocator);
+defer rt.deinit();
+var worker = g.Worker{
+    .rt = &rt, .io = pool.io(), .gpa = thread_safe_allocator, .limit = 4,
+    .host = &host, .wake = wakeFromPool,
+};
+defer worker.deinit();
+const root = try g.Owner.new(&rt);
+defer root.deinit();
+```
+
+- The worker limits active jobs. Leave the Threaded pool unlimited so a
+  retiring task can overlap its successor. A refused start delivers
+  `error.ConcurrencyUnavailable` on the UI thread. Work never falls back
+  to an inline call.
+- Supply a thread-safe `fn (*anyopaque) void` wake hook that only signals
+  the host loop. Test `worker.hasWork() or rt.executor.hasWork()` in the
+  host readiness check. In dispatch, call `worker.pump()` before running
+  the executor. Keep the wake context alive through worker shutdown.
+- `worker.submit(I, O, input, ctx, work, done)` takes input on success.
+  The pool calls `work(control, *const I) anyerror!O`. Pass only owned or
+  independently synchronized data. Never access graph handles there.
+  Poll `try control.check()` between chunks of CPU work or blocking I/O.
+  Cancellation only sets a flag. A blocking operation can hold a lane.
+- On the UI thread `done(ctx, anyerror!O) anyerror!void` consumes the
+  result, including cancellation during shutdown. The job destroys its
+  input after delivery. Use a struct with public `deinit(*T)` for owned
+  buffers. Never return an alias into the input. The raw job pointer is
+  valid only until delivery begins.
+- Close owners first. Worker.deinit cancels, joins and releases the queue
+  at shutdown. Then release the runtime and finally the Threaded pool.
