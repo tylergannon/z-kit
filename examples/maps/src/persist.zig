@@ -1,0 +1,134 @@
+//! Remembers saved cafés, the main camera and the panel switches between runs.
+//!
+//! An effect notices changes and arms one short timer; the timer writes the file.
+//! `ZKIT_MAPS_STATE=<path>` moves the file; `ZKIT_MAPS_STATE=none` turns this off.
+const std = @import("std");
+const c = @import("c");
+const g = @import("reactive_graph");
+const state = @import("state.zig");
+const mapdata = @import("mapdata.zig");
+
+pub const Session = struct {
+    app: *state.App,
+    path: ?[*:0]u8,
+    timer: c.guint = 0,
+    writes: u32 = 0,
+    primed: bool = false,
+
+    const group = "maps";
+
+    pub fn init(app: *state.App) Session {
+        const override = c.g_getenv("ZKIT_MAPS_STATE");
+        const path: ?[*:0]u8 = if (override != null)
+            (if (std.mem.eql(u8, std.mem.span(override), "none")) null else c.g_strdup(override))
+        else
+            c.g_build_filename(c.g_get_user_state_dir(), "z-kit-maps", "session.ini", @as(?*anyopaque, null));
+        return .{ .app = app, .path = path };
+    }
+
+    pub fn deinit(self: *Session) void {
+        if (self.timer != 0) {
+            _ = c.g_source_remove(self.timer);
+            self.timer = 0;
+            self.write();
+        }
+        if (self.path) |path| c.g_free(path);
+    }
+
+    /// Reads the last session into the app's signals. Where the main map should open.
+    pub fn restore(self: *Session) !geo.Camera {
+        var camera = state.App.home;
+        const path = self.path orelse return camera;
+        const file = c.g_key_file_new();
+        defer c.g_key_file_free(file);
+        if (c.g_key_file_load_from_file(file, path, c.G_KEY_FILE_NONE, null) == 0) return camera;
+        if (c.g_key_file_has_key(file, group, "zoom", null) != 0) {
+            camera = (geo.Camera{
+                .x = @floatCast(c.g_key_file_get_double(file, group, "x", null)),
+                .y = @floatCast(c.g_key_file_get_double(file, group, "y", null)),
+                .zoom = @floatCast(c.g_key_file_get_double(file, group, "zoom", null)),
+            }).clamped(self.app.map.bounds, .{});
+            if (!std.math.isFinite(camera.x + camera.y + camera.zoom)) camera = state.App.home;
+        }
+        if (c.g_key_file_has_key(file, group, "readout", null) != 0)
+            try self.app.show_readout.set(c.g_key_file_get_boolean(file, group, "readout", null) != 0);
+        if (c.g_key_file_has_key(file, group, "overview", null) != 0)
+            try self.app.show_overview.set(c.g_key_file_get_boolean(file, group, "overview", null) != 0);
+        const saved = c.g_key_file_get_string(file, group, "saved", null);
+        if (saved != null) {
+            defer c.g_free(saved);
+            var set: mapdata.PlaceSet = .empty;
+            var ids = std.mem.tokenizeScalar(u8, std.mem.span(saved), ',');
+            // Saved cafés are stored by OpenStreetMap id, so they survive a refreshed map.
+            while (ids.next()) |id| {
+                const n = std.fmt.parseInt(u64, id, 10) catch continue;
+                if (self.app.placeByOsmId(n)) |place| set.set(place);
+            }
+            try self.app.saved.set(set);
+        }
+        return camera;
+    }
+
+    /// Starts watching. Call once the main pane exists.
+    pub fn watch(self: *Session) !void {
+        if (self.path == null) return;
+        _ = try g.Effect.new(self.app.owner, self, changed);
+    }
+
+    fn changed(self: *Session) anyerror!void {
+        _ = try self.app.saved.get();
+        _ = try self.app.show_readout.get();
+        _ = try self.app.show_overview.get();
+        if (try self.app.panes[0].get()) |pane| _ = try pane.camera.get();
+        if (!self.primed) {
+            // The first run only subscribes; there is nothing new to write yet.
+            self.primed = true;
+            return;
+        }
+        if (self.timer == 0) self.timer = c.g_timeout_add(400, onTimer, self);
+    }
+
+    fn onTimer(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self: *Session = @ptrCast(@alignCast(data.?));
+        self.timer = 0;
+        self.write();
+        return 0;
+    }
+
+    fn write(self: *Session) void {
+        const path = self.path orelse return;
+        const app = self.app;
+        const file = c.g_key_file_new();
+        defer c.g_key_file_free(file);
+        if (app.panes[0].getUntracked() catch null) |pane| {
+            const cam = pane.camera.getUntracked() catch return;
+            c.g_key_file_set_double(file, group, "x", cam.x);
+            c.g_key_file_set_double(file, group, "y", cam.y);
+            c.g_key_file_set_double(file, group, "zoom", cam.zoom);
+        }
+        c.g_key_file_set_boolean(file, group, "readout", @intFromBool(app.show_readout.getUntracked() catch true));
+        c.g_key_file_set_boolean(file, group, "overview", @intFromBool(app.show_overview.getUntracked() catch true));
+        const saved = app.saved.getUntracked() catch return;
+        var buf: [mapdata.max_places * 21 + 1]u8 = undefined;
+        var len: usize = 0;
+        for (app.map.places, 0..) |place, i| {
+            if (!saved.isSet(i)) continue;
+            len += (std.mem.print(buf[len..], "{d},", .{place.osm_id}) catch break).len;
+        }
+        buf[len] = 0;
+        c.g_key_file_set_string(file, group, "saved", &buf);
+
+        const dir = c.g_path_get_dirname(path);
+        defer c.g_free(dir);
+        _ = c.g_mkdir_with_parents(dir, 0o700);
+        var err: [*c]c.GError = null;
+        if (c.g_key_file_save_to_file(file, path, &err) == 0) {
+            std.log.warn("could not save the session: {s}", .{err.*.message});
+            c.g_error_free(err);
+            return;
+        }
+        self.writes += 1;
+    }
+};
+
+const geo = @import("geo.zig");

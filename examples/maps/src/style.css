@@ -1,0 +1,51 @@
+window { background: #f6f5f2; color: #1d1d1f; }
+label { color: inherit; }
+headerbar { min-height: 44px; }
+.sidebar { background: #f7f6f3; border-right: 1px solid alpha(black, 0.10); }
+.sidebar entry { margin: 12px 12px 8px 12px; min-height: 34px; border-radius: 9px; }
+.mode-switch { margin: 0 12px 8px 12px; }
+.mode-switch button { min-height: 26px; padding: 0 10px; font-size: 12.5px; }
+.count { margin: 2px 16px 6px 16px; font-size: 12px; font-weight: 600; color: alpha(black, 0.5); }
+.cafe-list { background: transparent; }
+.cafe-list row { padding: 9px 12px 9px 16px; border-radius: 9px; margin: 1px 6px; }
+.cafe-list row:hover, .cafe-list row.hovered { background: alpha(black, 0.055); }
+.cafe-list row:selected { background: #0a84ff; color: white; }
+.cafe-list row:selected .dim, .cafe-list row:selected .star { color: alpha(white, 0.85); }
+.row-name { font-weight: 600; font-size: 14px; }
+.dim { color: alpha(black, 0.55); font-size: 12.5px; }
+.star { color: #e0a100; font-size: 15px; }
+.empty { margin: 36px 24px; color: alpha(black, 0.5); font-size: 13.5px; }
+.empty-title { font-weight: 700; font-size: 15px; color: alpha(black, 0.65); }
+
+.card { background: alpha(white, 0.96); border-radius: 12px; border: 1px solid alpha(black, 0.10);
+  box-shadow: 0 2px 10px alpha(black, 0.16); }
+.zoom-box { margin: 12px; }
+.zoom-box button { min-width: 34px; min-height: 34px; padding: 0; border: none; box-shadow: none;
+  background: transparent; font-size: 19px; font-weight: 500; border-radius: 12px; }
+.zoom-box button:hover { background: alpha(black, 0.07); }
+.zoom-box separator { margin: 0 6px; }
+.map-corner { margin: 0 0 12px 12px; }
+.readout { padding: 5px 11px; font-size: 12px; font-feature-settings: "tnum"; color: alpha(black, 0.72); }
+.scale-label { font-size: 11px; font-weight: 600; color: alpha(black, 0.7);
+  text-shadow: 0 0 2px white, 0 0 2px white, 0 0 3px white; }
+.attribution { margin: 0 6px 4px 0; padding: 1px 6px; font-size: 10.5px; color: alpha(black, 0.62);
+  background: alpha(white, 0.72); border-radius: 5px; }
+.pane-title { margin: 12px; padding: 4px 4px 4px 12px; font-size: 12.5px; font-weight: 600; }
+.pane-title button, .overview button, .details .close { min-width: 24px; min-height: 24px; padding: 0;
+  border-radius: 12px; border: none; box-shadow: none; background: alpha(black, 0.07); font-size: 13px; }
+.pane-title button:hover, .overview button:hover, .details .close:hover { background: alpha(black, 0.14); }
+
+.details { margin: 12px; padding: 16px 16px 14px 16px; }
+.details .title { font-size: 19px; font-weight: 700; }
+.details .kind { font-size: 13px; color: #b3590b; font-weight: 600; }
+.details .section { font-size: 11px; font-weight: 700; color: alpha(black, 0.45); margin-top: 10px; }
+.details .body { font-size: 13.5px; }
+.details .osm { font-size: 11px; color: alpha(black, 0.45); margin-top: 10px; }
+.details .link { padding: 0; min-height: 0; border: none; box-shadow: none; background: none; }
+.chip { background: alpha(black, 0.065); border-radius: 10px; padding: 2px 9px; font-size: 12px; font-weight: 500; }
+.details .actions { margin-top: 12px; }
+.details .actions button { min-height: 30px; border-radius: 9px; font-weight: 600; }
+.details .save.saved { background: #f2b01e; color: white; border-color: #c98a00; }
+
+.overview { margin: 6px 12px 12px 12px; padding: 0; }
+.overview button { margin: 4px; background: alpha(white, 0.85); }

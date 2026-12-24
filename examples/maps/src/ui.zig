@@ -1,0 +1,80 @@
+//! Small GTK conveniences shared by the views.
+const std = @import("std");
+const c = @import("c");
+
+pub fn widget(p: anytype) *c.GtkWidget {
+    return @ptrCast(@alignCast(p));
+}
+
+/// Connects a C-ABI handler. GTK drops the connection when `instance` is finalized.
+pub fn connect(instance: anytype, signal: [*:0]const u8, handler: anytype, data: ?*anyopaque) void {
+    _ = c.g_signal_connect_data(@ptrCast(instance), signal, @ptrCast(&handler), data, null, 0);
+}
+
+/// Signal connections whose callback data dies before the widgets might.
+/// GTK can keep a closed view's widgets alive for a moment (pointer focus, a
+/// pending frame), so the view disconnects everything before freeing itself.
+pub const Connections = struct {
+    items: [24]Item = undefined,
+    len: usize = 0,
+
+    const Item = struct { instance: *c.GObject, id: c.gulong };
+
+    pub fn connect(self: *Connections, instance: anytype, signal: [*:0]const u8, handler: anytype, data: ?*anyopaque) void {
+        const object: *c.GObject = @ptrCast(@alignCast(instance));
+        const id = c.g_signal_connect_data(object, signal, @ptrCast(&handler), data, null, 0);
+        self.items[self.len] = .{ .instance = @ptrCast(@alignCast(c.g_object_ref(object))), .id = id };
+        self.len += 1;
+    }
+
+    pub fn disconnectAll(self: *Connections) void {
+        for (self.items[0..self.len]) |item| {
+            c.g_signal_handler_disconnect(item.instance, item.id);
+            c.g_object_unref(item.instance);
+        }
+        self.len = 0;
+    }
+};
+
+pub fn addClass(w: *c.GtkWidget, name: [*:0]const u8) void {
+    c.gtk_widget_add_css_class(w, name);
+}
+
+pub fn label(text: [*:0]const u8, class: ?[*:0]const u8) *c.GtkWidget {
+    const w = widget(c.gtk_label_new(text));
+    c.gtk_label_set_xalign(@ptrCast(w), 0);
+    c.gtk_widget_set_halign(w, c.GTK_ALIGN_START);
+    if (class) |name| addClass(w, name);
+    return w;
+}
+
+pub fn box(orientation: c.GtkOrientation, spacing: c_int) *c.GtkWidget {
+    return widget(c.gtk_box_new(orientation, spacing));
+}
+
+pub fn append(parent: *c.GtkWidget, child: *c.GtkWidget) void {
+    c.gtk_box_append(@ptrCast(parent), child);
+}
+
+pub fn setText(w: *c.GtkWidget, text: []const u8) void {
+    var buf: [1024]u8 = undefined;
+    const n = @min(text.len, buf.len - 1);
+    @memcpy(buf[0..n], text[0..n]);
+    buf[n] = 0;
+    c.gtk_label_set_text(@ptrCast(w), &buf);
+}
+
+pub fn setTextFmt(w: *c.GtkWidget, comptime fmt: []const u8, args: anytype) void {
+    var buf: [1024]u8 = undefined;
+    const text = std.mem.printSentinel(&buf, fmt, args, 0) catch return;
+    c.gtk_label_set_text(@ptrCast(w), text.ptr);
+}
+
+pub fn a11yName(w: *c.GtkWidget, text: [*:0]const u8) void {
+    c.gtk_accessible_update_property(@ptrCast(w), c.GTK_ACCESSIBLE_PROPERTY_LABEL, text, @as(c_int, -1));
+}
+
+/// GTK callbacks cannot return errors; a failed reactive write is logged, not hidden.
+pub fn report(result: anyerror!void) void {
+    result catch |err| std.log.err("maps: {t}", .{err});
+}
