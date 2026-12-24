@@ -10,7 +10,7 @@ const keyed = @import("keyed.zig");
 fn retire(p: *sf.Path) void {
     if (!p.attached) return;
     p.attached = false;
-    p.incarnation += 1;
+    p.incarnation = null;
     var it = p.paths.valueIterator();
     while (it.next()) |child| retire(child.*);
 }

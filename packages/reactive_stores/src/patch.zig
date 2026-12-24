@@ -94,6 +94,38 @@ fn equal(comptime T: type, a: T, b: T) bool {
     return std.meta.eql(a, b);
 }
 
+// A wholesale copy bypasses recursive reconciliation. Validate its active
+// keyed fields without reserving store paths or invoking merge policies.
+fn validateWhole(comptime T: type, value: *const T, a: std.mem.Allocator) (std.mem.Allocator.Error || error{DuplicateKey})!void {
+    if (comptime vec.isVec(T)) {
+        for (value.slice()) |*item| try validateWhole(T.Element, item, a);
+        return;
+    }
+    switch (@typeInfo(T)) {
+        .@"struct" => inline for (comptime std.meta.fieldNames(T)) |name| {
+            const f = schema.Field(T, @field(std.meta.FieldEnum(T), name));
+            if (comptime f.skip) continue;
+            const child = &@field(value.*, name);
+            if (comptime @TypeOf(f.key) != @TypeOf(null)) {
+                const rows = if (comptime vec.isVec(f.Value)) child.slice() else child[0..];
+                var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+                defer seen.deinit(a);
+                for (rows) |*row| {
+                    const entry = try seen.getOrPut(a, keyed.id(row, f.key));
+                    if (entry.found_existing) return error.DuplicateKey;
+                }
+            }
+            try validateWhole(f.Value, child, a);
+        },
+        .optional => |opt| if (value.*) |*v| try validateWhole(opt.child, v, a),
+        .@"union" => switch (value.*) {
+            inline else => |*v| try validateWhole(@TypeOf(v.*), v, a),
+        },
+        .array => |arr| for (value) |*item| try validateWhole(arr.child, item, a),
+        else => {},
+    }
+}
+
 fn merge(comptime T: type, comptime key: anytype, old: *T, new: *const T, r: Route, n: *Notifications) anyerror!void {
     if (comptime @TypeOf(key) != @TypeOf(null)) return reconcile(T, key, old, new, r, n);
     if (comptime vec.isVec(T)) {
@@ -102,6 +134,7 @@ fn merge(comptime T: type, comptime key: anytype, old: *T, new: *const T, r: Rou
             try merge(T.Element, null, a, b, r.child(i), n);
         }
         if (old.len != new.len) {
+            for (new.slice()[overlap..]) |*item| try validateWhole(T.Element, item, n.a);
             old.len = new.len;
             @memcpy(old.items()[overlap..], new.slice()[overlap..]);
             try n.value(r);
@@ -119,6 +152,7 @@ fn merge(comptime T: type, comptime key: anytype, old: *T, new: *const T, r: Rou
                 if (comptime @TypeOf(f.custom) != @TypeOf(null)) {
                     if (!equal(f.Value, a.*, b.*)) {
                         f.custom(a, b.*);
+                        try validateWhole(f.Value, a, n.a);
                         try n.value(child);
                     }
                 } else try merge(f.Value, f.key, a, b, child, n);
@@ -143,6 +177,7 @@ fn merge(comptime T: type, comptime key: anytype, old: *T, new: *const T, r: Rou
         .void => return,
         else => if (equal(T, old.*, new.*)) return,
     }
+    try validateWhole(T, new, n.a);
     old.* = new.*;
     try n.value(r);
 }
@@ -168,6 +203,7 @@ fn reconcile(comptime T: type, comptime key: anytype, old: *T, new: *const T, r:
         const entry = try indices.getOrPut(a, id);
         const slot = if (r.path) |p| p.keys.slots.get(id) else null;
         if (!entry.found_existing) {
+            try validateWhole(vec.Element(T), incoming, a);
             changed = true;
             if (slot) |s| try n.value(r.child(s.segment));
         } else {
@@ -179,6 +215,7 @@ fn reconcile(comptime T: type, comptime key: anytype, old: *T, new: *const T, r:
             } else {
                 // Pinned Vec semantics: cold rows take the incoming value
                 // whole. Do not seed an incomplete key map during a patch.
+                try validateWhole(vec.Element(T), incoming, a);
                 changed = true;
             }
         }

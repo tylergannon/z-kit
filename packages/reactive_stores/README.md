@@ -69,11 +69,16 @@ try note.set(text); // writes visit 20 at its new position
 
 Use immutable, unique integer or enum keys of up to 64 bits. Change
 membership through the collection or its ancestors. Imported keyed diffs
-reject duplicate IDs. Raw writes and initial data must uphold uniqueness.
+reject duplicate IDs, including in nested lists copied wholesale during
+patching. Raw writes and initial data must uphold uniqueness.
 `atIndex(i)` follows a position. `atKey(id)` follows a key across moves,
 absence and return. `try row.attached()` binds to a present incarnation and
 expires at its first committed absence, including an untracked removal.
-An uninterrupted key is the same incarnation. Rebinding a widget or
+An attachment also checks the resolved path. If an indexed parent in a
+keyed list moves to a different key, the editor reports error.Absent even
+when both parents contain the same local row ID. Use atKey on each parent
+to follow the original row through a reorder. Unkeyed collections have
+only positional identity. Rebinding a widget or
 switching a model still requires invalidating queued UI events from the
 previous binding. Scope erased fields to the editor lifetime.
 
