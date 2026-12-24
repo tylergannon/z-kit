@@ -117,7 +117,9 @@ test "multi action: downloads finish independently and one can be canceled" {
     defer guard.deinit();
     try t.expectEqualStrings("SOUTH", guard.value.*.?.ok.s);
     try t.expectEqual(3, try m.version.getUntracked());
-    try t.expectEqual(3, (try m.submissions.getUntracked()).slice().len);
+    var history = try m.submissions.readUntracked();
+    defer history.deinit();
+    try t.expectEqual(3, history.value.slice().len);
 }
 
 test "aborting newest ticket never revives older result and duplicate completion drops payload" {
@@ -518,4 +520,187 @@ test "closing a pane during immediate action publication cancels safely" {
     try ticket.abort();
     try h.settle();
     try t.expectEqual(0, h.worker.count);
+}
+
+test "canceled loads preserve suspense without waking route readers, including queued replacement" {
+    const View = struct {
+        route: Derived,
+        busy: g.Suspense,
+        draws: usize = 0,
+        last: ?u32 = null,
+        spinning: bool = false,
+
+        fn load(_: g.Control, n: *const Num) anyerror!u32 {
+            if (n.n == 3 or n.n == 5) return error.Canceled;
+            return n.n;
+        }
+        fn draw(view: *@This()) !void {
+            view.draws += 1;
+            view.last = try current(view.route);
+        }
+        fn spinner(view: *@This()) !void {
+            view.spinning = try view.busy.pending();
+        }
+    };
+
+    for ([_]bool{ false, true }) |queue_replacement| {
+        var h: Host = undefined;
+        try h.init(1, .unlimited);
+        defer h.deinit();
+        const pane = try h.root.child();
+        const sig = try g.RwSignal(u32).new(h.root, 2);
+        var view = View{
+            .route = try Derived.new(h.root, &h.worker, Src{ .sig = sig, .gate = null }, source, View.load),
+            .busy = try g.Suspense.provide(pane),
+        };
+        _ = try g.RenderEffect.new(pane, &view, View.draw);
+        _ = try g.RenderEffect.new(pane, &view, View.spinner);
+        try h.settle();
+        const initial = view.draws;
+        try t.expectEqual(2, view.last.?);
+        try sig.set(3);
+        try h.rt.executor.runUntilIdle();
+        try t.expect(view.spinning);
+        try t.expectEqual(1, try view.busy.count());
+        if (queue_replacement) {
+            // Keep 3 active on the UI side until 5 is queued, even if
+            // the pool has already finished 3. Both loads cancel.
+            try sig.set(5);
+            try h.rt.executor.runUntilIdle();
+            try awaitCompletion(&h);
+            try h.turn();
+            try t.expect(view.spinning);
+            try t.expectEqual(1, try view.busy.count());
+        }
+        try h.settle();
+        try t.expect(!view.spinning);
+        try t.expect(!try view.route.loading());
+        try t.expectEqual(initial, view.draws);
+        try t.expectEqual(2, view.last.?);
+
+        try sig.set(4);
+        try h.rt.executor.runUntilIdle();
+        try t.expect(try view.route.loading());
+        try t.expectEqual(1, try view.busy.count());
+        try t.expect(view.spinning);
+        try h.settle();
+        try t.expect(!view.spinning);
+        try t.expectEqual(initial + 1, view.draws);
+        try t.expectEqual(4, view.last.?);
+    }
+}
+
+test "transition releases its own load while queued reload keeps suspense pending" {
+    const C = struct {
+        h: *Host,
+        sig: g.RwSignal(u32),
+        next_gate: Gate = .init(false),
+        route: Derived = undefined,
+        completions: usize = 0,
+
+        fn sample(c: *@This()) !Num {
+            const n = try c.sig.get();
+            return .{ .n = n, .gate = if (n == 1) null else &c.next_gate };
+        }
+        fn start(c: *@This()) !void {
+            c.route = try Derived.new(c.h.root, &c.h.worker, c, sample, square);
+        }
+        fn done(c: *@This()) void {
+            c.completions += 1;
+        }
+        fn read(c: *@This()) !void {
+            _ = try current(c.route);
+        }
+    };
+    var c: C = undefined;
+    var h: Host = undefined;
+    try h.init(1, .unlimited);
+    defer h.deinit();
+    c = .{ .h = &h, .sig = try .new(h.root, 1) };
+    const busy = try g.Suspense.provide(h.root);
+    try g.transition(h.root, &c, C.start, C.done);
+    _ = try g.RenderEffect.new(h.root, &c, C.read);
+    try c.sig.set(2);
+    try h.rt.executor.runUntilIdle();
+    try t.expectEqual(0, c.completions);
+    try awaitCompletion(&h);
+    h.worker.pump();
+    try h.rt.executor.runUntilIdle();
+    try t.expectEqual(1, (try current(c.route)).?);
+    try t.expect(try c.route.loading());
+    try t.expectEqual(1, try busy.count());
+    try t.expectEqual(1, c.completions);
+    c.next_gate.store(true, .release);
+    try h.settle();
+    try t.expectEqual(4, (try current(c.route)).?);
+    try t.expectEqual(1, c.completions);
+    try t.expect(!try busy.pending());
+}
+
+test "MultiAction retires settled and pending submissions without stale handles or growth" {
+    const M = g.MultiAction(Q, Text);
+    const View = struct {
+        jobs: M,
+        renders: usize = 0,
+        len: usize = 0,
+
+        fn show(v: *@This()) !void {
+            var history = try v.jobs.submissions.read();
+            defer history.deinit();
+            v.renders += 1;
+            v.len = history.value.slice().len;
+        }
+    };
+    var gate = Gate.init(false);
+    var h: Host = undefined;
+    try h.init(1, .unlimited);
+    defer h.deinit();
+    const jobs = try M.new(h.root, &h.worker, shout);
+    var v = View{ .jobs = jobs };
+    _ = try g.RenderEffect.new(h.root, &v, View.show);
+    const first = try jobs.dispatch(try q("first", null));
+    const second = try jobs.dispatch(try q("second", null));
+    const third = try jobs.dispatch(try q("third", null));
+    try h.settle();
+    try t.expectEqual(3, v.len);
+    var output = try second.value.readUntracked();
+    defer output.deinit();
+    try t.expect(try jobs.remove(second));
+    try t.expectEqualStrings("SECOND", output.value.*.?.ok.s);
+    output.deinit();
+    try t.expectError(error.Disposed, second.cancel());
+    try h.settle();
+    try t.expectEqual(2, v.len);
+    {
+        var history = try jobs.submissions.readUntracked();
+        defer history.deinit();
+        const entries = history.value.slice();
+        try t.expect(std.meta.eql(first, entries[0]));
+        try t.expect(std.meta.eql(third, entries[1]));
+        try t.expectError(error.Borrowed, jobs.clear());
+        try t.expectError(error.Borrowed, jobs.remove(first));
+    }
+    const pending = try jobs.dispatch(try q("gated", &gate));
+    const waiting = try jobs.dispatch(try q("waiting", &gate));
+    try t.expect(!try jobs.remove(second));
+    try t.expect(try jobs.remove(pending));
+    try jobs.clear();
+    try t.expectError(error.Disposed, waiting.pending.getUntracked());
+    try h.settle();
+    try t.expectEqual(3, try jobs.version.getUntracked());
+    try t.expectEqual(0, v.len);
+    const baseline = h.rt.stats;
+    const renders = v.renders;
+    try jobs.clear();
+    try t.expect(!try jobs.remove(first));
+    try h.settle();
+    try t.expectEqual(renders, v.renders);
+    for (0..10) |_| {
+        for (0..24) |_| _ = try jobs.dispatch(try q("tile", null));
+        try jobs.clear();
+        try h.settle();
+        try t.expectEqual(baseline.nodes, h.rt.stats.nodes);
+        try t.expectEqual(baseline.owners, h.rt.stats.owners);
+        try t.expectEqual(0, h.worker.count);
+    }
 }

@@ -179,7 +179,9 @@ defer root.deinit();
 All high-level handles, tickets and submissions are copyable on the UI
 thread. Their generational checks work through owner disposal while the
 runtime remains alive. Closing an owner requests cooperative cancellation.
-Use one runtime for the owner and worker.
+Use one runtime for the owner and worker. Cleanup can synchronously run
+immediate effects. Readers of an Action or AsyncDerived that may already
+be closing should handle `error.Disposed`.
 
 **Ownership.** Action dispatch, begin, ticket resolution, multi-action
 dispatch, AsyncDerived.set and Stream.send consume the input or result
@@ -228,9 +230,26 @@ same work signature. `const sub = try jobs.dispatch(input)` returns a
 submission with input, value, pending and canceled read signals.
 `try sub.cancel()` suppresses publication and asks the worker to stop.
 Settlement clears input and pending and advances `jobs.version`, including
-on cancellation. The history read signal `jobs.submissions` exposes a
-list with `slice()` in dispatch order. History retains results until
-teardown. Scope it to a finite batch, especially for large buffers.
+on cancellation. Read the ordered history under a guard.
+
+```zig
+var history = try jobs.submissions.read();
+defer history.deinit();
+for (history.value.slice()) |entry| {
+    if (try entry.pending.get()) showPending(entry);
+}
+```
+
+Release the history guard before dispatching or retiring entries. The
+history retains results until removed or disposed. `try jobs.remove(sub)`
+returns false for an absent or stale entry. `try jobs.clear()` retires all
+entries. Both cancel unfinished jobs and invalidate the retired handles.
+Late delivery drops its output without incrementing the version. Retire
+finished entries regularly to bound retained memory.
+
+An immediate history observer can fail after dispatch has already accepted
+a job. The error propagates to the caller. Check the history before retrying
+an operation that must run only once.
 
 ### Derived loads, suspense and transitions
 
@@ -257,11 +276,13 @@ const pending = try busy.pending();
   releases current holds. Queued and future inputs can start a fresh load.
 - A read registers its nearest Suspense context. `count()` tracks distinct
   pending loads there. Closing a pane retires its counter. A shared load
-  continues for the remaining readers.
+  continues for the remaining readers. Cancellation keeps the previous
+  result and the registrations for the next load without rerunning readers.
 - `try g.transition(owner, ctx, action, done)` runs action synchronously
   and schedules done after derived loads started during the call settle
   or close. It cannot capture reloads first started on a later executor
-  turn. Owner closure or action failure suppresses done.
+  turn. A queued reload keeps suspense pending without extending the
+  original transition. Owner closure or action failure suppresses done.
 
 ### Sample streams
 

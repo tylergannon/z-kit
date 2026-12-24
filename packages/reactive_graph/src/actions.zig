@@ -199,6 +199,7 @@ pub fn MultiAction(comptime I: type, comptime O: type) type {
             }
         };
         pub const Submission = struct {
+            scope: g.Owner,
             input: g.ReadSignal(?I),
             value: g.ReadSignal(?Outcome(O)),
             pending: g.ReadSignal(bool),
@@ -289,10 +290,43 @@ pub fn MultiAction(comptime I: type, comptime O: type) type {
 
         /// Consumes input even on failure. Each submission has its own
         /// cancellation flag, result and lifetime in the retained history.
+        /// A synchronous history observer may fail after job acceptance.
+        /// Inspect submissions before retrying a non-idempotent operation.
         pub fn dispatch(self: Self, in: I) !Submission {
             const sub = try self.prepare(in);
             try self.list.notify();
             return sub;
+        }
+
+        /// Retire the matching generation and cancel any pending job. Late
+        /// delivery drops its output without advancing the completion count.
+        pub fn remove(self: Self, sub: Submission) !bool {
+            var guard = try self.list.write();
+            guard.untrack();
+            defer guard.deinit();
+            for (guard.value.slice(), 0..) |entry, i| {
+                if (!std.meta.eql(entry.scope, sub.scope)) continue;
+                const removed = guard.value.items.orderedRemove(i);
+                guard.deinit();
+                removed.scope.deinit();
+                try self.list.notify();
+                return true;
+            }
+            return false;
+        }
+
+        /// Detach the history before calling destructors. Submissions made
+        /// by a destructor belong to the new history.
+        pub fn clear(self: Self) !void {
+            var guard = try self.list.write();
+            guard.untrack();
+            var retired = guard.value.*;
+            guard.value.items = .empty;
+            guard.deinit();
+            defer retired.drop();
+            if (retired.slice().len == 0) return;
+            for (retired.slice()) |sub| sub.scope.deinit();
+            try self.list.notify();
         }
 
         fn prepare(self: Self, in: I) !Submission {
@@ -321,6 +355,7 @@ pub fn MultiAction(comptime I: type, comptime O: type) type {
             input_guard.deinit();
             sink.active.get().?.job = try self.start(self.worker, copy, sink);
             const sub = Submission{
+                .scope = scope,
                 .input = sink.input.split()[0],
                 .value = sink.value.split()[0],
                 .pending = sink.pending.split()[0],
