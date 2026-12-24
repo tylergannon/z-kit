@@ -44,6 +44,8 @@ pub fn main() !void {
     defer c.g_main_loop_unref(loop);
     _ = c.g_signal_connect_data(shell.window, "close-request", @ptrCast(&onCloseRequest), loop, null, 0);
     c.gtk_window_present(@ptrCast(shell.window));
+    // Keys go to the map first, so + and the arrows work straight away.
+    _ = c.gtk_widget_grab_focus(shell.main.area);
     c.g_main_loop_run(loop);
 
     // Teardown order: save, stop every effect, then widgets, then the state they pointed at.

@@ -198,7 +198,10 @@ pub const Shell = struct {
             return 1;
         }
         if (keyval == c.GDK_KEY_Escape) {
-            ui.report(self.app.select(null));
+            // First Esc closes the details card; with none open it clears the search.
+            if ((self.app.selected.getUntracked() catch null) != null) {
+                ui.report(self.app.select(null));
+            } else c.gtk_editable_set_text(@ptrCast(self.sidebar.search), "");
             return 1;
         }
         return 0;
@@ -372,11 +375,26 @@ const Sidebar = struct {
         if (try self.app.selected.get()) |place| {
             // Reading `listed` keeps the highlight right when the row scrolls back into the list.
             if ((try self.app.listed.get()).isSet(place)) {
-                c.gtk_list_box_select_row(list, @ptrCast(self.rows[place].row));
+                const row = self.rows[place].row;
+                c.gtk_list_box_select_row(list, @ptrCast(row));
+                self.reveal(row);
                 return;
             }
         }
         c.gtk_list_box_unselect_all(list);
+    }
+
+    /// Scrolls the list just far enough that `row` is fully visible.
+    fn reveal(self: *Sidebar, row: *c.GtkWidget) void {
+        var box: c.graphene_rect_t = undefined;
+        if (c.gtk_widget_compute_bounds(row, self.list, &box) == 0) return;
+        const scroll = c.gtk_scrolled_window_get_vadjustment(@ptrCast(self.scroller));
+        const top = c.gtk_adjustment_get_value(scroll);
+        const page = c.gtk_adjustment_get_page_size(scroll);
+        if (page <= 0) return;
+        const row_top: f64 = box.origin.y;
+        const row_bottom: f64 = box.origin.y + box.size.height;
+        if (row_top < top) c.gtk_adjustment_set_value(scroll, row_top) else if (row_bottom > top + page) c.gtk_adjustment_set_value(scroll, row_bottom - page);
     }
 
     fn showStars(self: *Sidebar) anyerror!void {

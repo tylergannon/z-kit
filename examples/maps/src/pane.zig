@@ -239,11 +239,8 @@ pub const MapPane = struct {
         const cam = try self.state.camera.getUntracked();
         const size = try self.state.size.getUntracked();
         const target = self.app.map.places[place].at;
-        // Leave it alone when it is already comfortably visible beside any floating card.
+        // Centre it in the part of the map no floating card covers.
         const cover: f32 = if (size.w > self.covered_left + 360) self.covered_left else 0;
-        var comfortable = cam.viewport(size).grow(-70 / cam.zoom);
-        comfortable.x0 += cover / cam.zoom;
-        if (comfortable.contains(target) and cam.zoom >= 1.0) return;
         const zoom = @max(cam.zoom, 1.9);
         self.start(.{ .fly = .{ .x = target.x - cover / 2 / zoom, .y = target.y, .zoom = zoom } });
     }
