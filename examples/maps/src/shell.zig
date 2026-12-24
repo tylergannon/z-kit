@@ -1,0 +1,816 @@
+//! The Maps window: header switches, café sidebar, details card, overview and the
+//! optional comparison pane. Each part owns its widgets and follows the app's
+//! signals through its own effects. Handlers only call `state.App` input methods.
+const std = @import("std");
+const c = @import("c");
+const g = @import("reactive_graph");
+const geo = @import("geo.zig");
+const mapdata = @import("mapdata.zig");
+const render = @import("render.zig");
+const state = @import("state.zig");
+const ui = @import("ui.zig");
+const MapPane = @import("pane.zig").MapPane;
+const App = state.App;
+
+pub const Shell = struct {
+    gpa: std.mem.Allocator,
+    app: *App,
+    fonts: render.Fonts,
+    window: *c.GtkWidget,
+    paned: *c.GtkWidget,
+    main: *MapPane,
+    compare: ?*MapPane = null,
+    overview: ?*Overview = null,
+    sidebar: Sidebar = undefined,
+    details: Details = undefined,
+    readout_switch: *c.GtkWidget,
+    overview_switch: *c.GtkWidget,
+    compare_switch: *c.GtkWidget,
+
+    pub fn create(gpa: std.mem.Allocator, app: *App, camera: geo.Camera) !*Shell {
+        const self = try gpa.create(Shell);
+        errdefer gpa.destroy(self);
+        self.* = .{
+            .gpa = gpa,
+            .app = app,
+            .fonts = .init(),
+            .window = ui.widget(c.gtk_window_new()),
+            .paned = ui.widget(c.gtk_paned_new(c.GTK_ORIENTATION_HORIZONTAL)),
+            .main = undefined,
+            .readout_switch = ui.widget(c.gtk_toggle_button_new_with_label("Coordinates")),
+            .overview_switch = ui.widget(c.gtk_toggle_button_new_with_label("Overview")),
+            .compare_switch = ui.widget(c.gtk_toggle_button_new_with_label("Compare")),
+        };
+        errdefer self.fonts.deinit();
+        loadStyle();
+
+        const window: *c.GtkWindow = @ptrCast(self.window);
+        c.gtk_window_set_title(window, "Maps \u{2014} Downtown Portland");
+        c.gtk_window_set_default_size(window, 1280, 800);
+        const header = ui.widget(c.gtk_header_bar_new());
+        c.gtk_widget_set_tooltip_text(self.readout_switch, "Show or hide the coordinate readout");
+        c.gtk_widget_set_tooltip_text(self.overview_switch, "Show or hide the overview map");
+        c.gtk_widget_set_tooltip_text(self.compare_switch, "Open a second map beside this one");
+        c.gtk_header_bar_pack_end(@ptrCast(header), self.compare_switch);
+        c.gtk_header_bar_pack_end(@ptrCast(header), self.overview_switch);
+        c.gtk_header_bar_pack_end(@ptrCast(header), self.readout_switch);
+        c.gtk_window_set_titlebar(window, header);
+        ui.connect(self.readout_switch, "toggled", onSwitch, &app.show_readout);
+        ui.connect(self.overview_switch, "toggled", onSwitch, &app.show_overview);
+        ui.connect(self.compare_switch, "toggled", onSwitch, &app.show_compare);
+
+        const body = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0);
+        c.gtk_window_set_child(window, body);
+        try self.sidebar.build(self);
+        ui.append(body, self.sidebar.root);
+
+        self.main = try MapPane.create(gpa, app, 0, camera, &self.fonts);
+        c.gtk_paned_set_start_child(@ptrCast(self.paned), self.main.root);
+        c.gtk_paned_set_resize_start_child(@ptrCast(self.paned), 1);
+        c.gtk_paned_set_shrink_start_child(@ptrCast(self.paned), 0);
+        c.gtk_paned_set_shrink_end_child(@ptrCast(self.paned), 0);
+        c.gtk_widget_set_hexpand(self.paned, 1);
+        ui.append(body, self.paned);
+
+        self.details.build(self);
+        c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.details.root);
+
+        const keys = c.gtk_event_controller_key_new();
+        ui.connect(keys, "key-pressed", onKey, self);
+        c.gtk_widget_add_controller(self.window, keys);
+
+        const owner = app.owner;
+        _ = try g.RenderEffect.new(owner, self, showSwitches);
+        _ = try g.RenderEffect.new(owner, self, showOverview);
+        _ = try g.RenderEffect.new(owner, self, showCompare);
+        try self.sidebar.watch();
+        try self.details.watch();
+        return self;
+    }
+
+    /// Closes every map view: each disposes its own owner, then drops its widgets.
+    /// Call before `App.deinit`, which owns the scopes these views were created under.
+    pub fn closeViews(self: *Shell) void {
+        if (self.overview) |overview| overview.destroy(self);
+        self.overview = null;
+        if (self.compare) |compare| {
+            c.gtk_paned_set_end_child(@ptrCast(self.paned), null);
+            compare.destroy();
+        }
+        self.compare = null;
+        c.gtk_paned_set_start_child(@ptrCast(self.paned), null);
+        self.main.destroy();
+    }
+
+    /// Destroys the window and frees the shell. The app owner, which holds the
+    /// shell's own effects, must already be disposed.
+    pub fn destroy(self: *Shell) void {
+        c.gtk_window_destroy(@ptrCast(self.window));
+        self.sidebar.deinit(self.gpa);
+        self.fonts.deinit();
+        self.gpa.destroy(self);
+    }
+
+    fn loadStyle() void {
+        // The map is drawn in a light palette, so the window around it stays light too.
+        c.g_object_set(c.gtk_settings_get_default(), "gtk-interface-color-scheme", @as(c_int, c.GTK_INTERFACE_COLOR_SCHEME_LIGHT), "gtk-theme-name", "Default", @as(?*anyopaque, null));
+        const provider = c.gtk_css_provider_new();
+        defer c.g_object_unref(provider);
+        const css = @embedFile("style.css");
+        c.gtk_css_provider_load_from_string(provider, css);
+        c.gtk_style_context_add_provider_for_display(c.gdk_display_get_default(), @ptrCast(provider), c.GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+
+    fn of(data: ?*anyopaque) *Shell {
+        return @ptrCast(@alignCast(data.?));
+    }
+
+    // ---- effects ----
+
+    fn showSwitches(self: *Shell) anyerror!void {
+        c.gtk_toggle_button_set_active(@ptrCast(self.readout_switch), @intFromBool(try self.app.show_readout.get()));
+        c.gtk_toggle_button_set_active(@ptrCast(self.overview_switch), @intFromBool(try self.app.show_overview.get()));
+        c.gtk_toggle_button_set_active(@ptrCast(self.compare_switch), @intFromBool(try self.app.show_compare.get()));
+    }
+
+    /// Mounts the overview while its switch is on; closing it disposes its whole scope.
+    fn showOverview(self: *Shell) anyerror!void {
+        const wanted = try self.app.show_overview.get();
+        if (wanted and self.overview == null) {
+            self.overview = try Overview.create(self);
+        } else if (!wanted) if (self.overview) |overview| {
+            self.overview = null;
+            overview.destroy(self);
+        };
+    }
+
+    /// Mounts the comparison map while its switch is on, starting from the main view.
+    fn showCompare(self: *Shell) anyerror!void {
+        const wanted = try self.app.show_compare.get();
+        if (wanted and self.compare == null) {
+            const from = try self.main.state.camera.getUntracked();
+            const pane = try MapPane.create(self.gpa, self.app, 1, .{ .x = from.x, .y = from.y, .zoom = from.zoom * 0.5 }, &self.fonts);
+            self.compare = pane;
+            const title = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
+            ui.addClass(title, "card");
+            ui.addClass(title, "pane-title");
+            c.gtk_widget_set_halign(title, c.GTK_ALIGN_START);
+            c.gtk_widget_set_valign(title, c.GTK_ALIGN_START);
+            ui.append(title, ui.label("Comparison", null));
+            const close = ui.widget(c.gtk_button_new_with_label("\u{2715}"));
+            c.gtk_widget_set_tooltip_text(close, "Close the comparison map");
+            ui.a11yName(close, "Close comparison map");
+            ui.connect(close, "clicked", onCloseCompare, self);
+            ui.append(title, close);
+            c.gtk_overlay_add_overlay(@ptrCast(pane.root), title);
+            c.gtk_paned_set_end_child(@ptrCast(self.paned), pane.root);
+            c.gtk_paned_set_position(@ptrCast(self.paned), @divTrunc(c.gtk_widget_get_width(self.paned), 2));
+        } else if (!wanted) if (self.compare) |pane| {
+            self.compare = null;
+            c.gtk_paned_set_end_child(@ptrCast(self.paned), null);
+            pane.destroy();
+        };
+    }
+
+    // ---- handlers ----
+
+    fn onSwitch(button: ?*c.GtkToggleButton, data: ?*anyopaque) callconv(.c) void {
+        const signal: *g.RwSignal(bool) = @ptrCast(@alignCast(data.?));
+        const on = c.gtk_toggle_button_get_active(button) != 0;
+        if ((signal.getUntracked() catch return) != on) ui.report(signal.set(on));
+    }
+
+    fn onCloseCompare(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        ui.report(of(data).app.show_compare.set(false));
+    }
+
+    fn onKey(_: ?*c.GtkEventControllerKey, keyval: c.guint, _: c.guint, mods: c.GdkModifierType, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = of(data);
+        const ctrl = mods & c.GDK_CONTROL_MASK != 0;
+        if ((ctrl and keyval == c.GDK_KEY_f) or (!ctrl and keyval == c.GDK_KEY_slash)) {
+            _ = c.gtk_widget_grab_focus(self.sidebar.search);
+            return 1;
+        }
+        if (keyval == c.GDK_KEY_Escape) {
+            ui.report(self.app.select(null));
+            return 1;
+        }
+        return 0;
+    }
+};
+
+// ---------------------------------------------------------------------------
+
+const Sidebar = struct {
+    app: *App,
+    root: *c.GtkWidget,
+    search: *c.GtkWidget,
+    in_view: *c.GtkWidget,
+    saved: *c.GtkWidget,
+    count: *c.GtkWidget,
+    list: *c.GtkWidget,
+    scroller: *c.GtkWidget,
+    empty: *c.GtkWidget,
+    empty_title: *c.GtkWidget,
+    empty_hint: *c.GtkWidget,
+    rows: []Row,
+
+    const Row = struct { sidebar: *Sidebar, place: u8, row: *c.GtkWidget, star: *c.GtkWidget };
+
+    fn build(self: *Sidebar, shell: *Shell) !void {
+        const app = shell.app;
+        self.* = .{
+            .app = app,
+            .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
+            .search = ui.widget(c.gtk_search_entry_new()),
+            .in_view = ui.widget(c.gtk_toggle_button_new_with_label("On the map")),
+            .saved = ui.widget(c.gtk_toggle_button_new_with_label("Saved")),
+            .count = ui.label("", "count"),
+            .list = ui.widget(c.gtk_list_box_new()),
+            .scroller = ui.widget(c.gtk_scrolled_window_new()),
+            .empty = ui.box(c.GTK_ORIENTATION_VERTICAL, 6),
+            .empty_title = ui.label("", "empty-title"),
+            .empty_hint = ui.label("", null),
+            .rows = try shell.gpa.alloc(Row, app.map.places.len),
+        };
+        ui.addClass(self.root, "sidebar");
+        c.gtk_widget_set_size_request(self.root, 312, -1);
+
+        c.gtk_search_entry_set_placeholder_text(@ptrCast(self.search), "Search caf\u{00E9}s");
+        c.gtk_search_entry_set_search_delay(@ptrCast(self.search), 0);
+        ui.a11yName(self.search, "Search caf\u{00E9}s");
+        ui.connect(self.search, "search-changed", onSearch, self);
+        ui.connect(self.search, "stop-search", onStopSearch, self);
+        ui.append(self.root, self.search);
+
+        const modes = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0);
+        ui.addClass(modes, "linked");
+        ui.addClass(modes, "mode-switch");
+        c.gtk_box_set_homogeneous(@ptrCast(modes), 1);
+        c.gtk_toggle_button_set_group(@ptrCast(self.saved), @ptrCast(self.in_view));
+        c.gtk_widget_set_tooltip_text(self.in_view, "Caf\u{00E9}s inside the map view");
+        c.gtk_widget_set_tooltip_text(self.saved, "Caf\u{00E9}s you saved");
+        ui.connect(self.in_view, "toggled", onMode, self);
+        ui.connect(self.saved, "toggled", onMode, self);
+        ui.append(modes, self.in_view);
+        ui.append(modes, self.saved);
+        ui.append(self.root, modes);
+        ui.append(self.root, self.count);
+
+        ui.addClass(self.list, "cafe-list");
+        c.gtk_list_box_set_selection_mode(@ptrCast(self.list), c.GTK_SELECTION_SINGLE);
+        c.gtk_list_box_set_activate_on_single_click(@ptrCast(self.list), 1);
+        ui.a11yName(self.list, "Caf\u{00E9}s");
+        ui.connect(self.list, "row-activated", onRowActivated, self);
+        for (app.map.places, self.rows, 0..) |place, *row, i| {
+            row.* = .{ .sidebar = self, .place = @intCast(i), .row = ui.widget(c.gtk_list_box_row_new()), .star = ui.label("\u{2605}", "star") };
+            const line = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
+            const text = ui.box(c.GTK_ORIENTATION_VERTICAL, 2);
+            c.gtk_widget_set_hexpand(text, 1);
+            const title = ui.label("", "row-name");
+            ui.setText(title, place.name);
+            c.gtk_label_set_ellipsize(@ptrCast(title), c.PANGO_ELLIPSIZE_END);
+            ui.append(text, title);
+            const street = ui.label("", "dim");
+            ui.setText(street, if (place.street.len != 0) place.street else "Address not mapped");
+            c.gtk_label_set_ellipsize(@ptrCast(street), c.PANGO_ELLIPSIZE_END);
+            ui.append(text, street);
+            var buf: [160]u8 = undefined;
+            const extras = amenityLine(&buf, place);
+            if (extras.len != 0) {
+                const more = ui.label("", "dim");
+                ui.setText(more, extras);
+                c.gtk_label_set_ellipsize(@ptrCast(more), c.PANGO_ELLIPSIZE_END);
+                ui.append(text, more);
+            }
+            ui.append(line, text);
+            c.gtk_widget_set_valign(row.star, c.GTK_ALIGN_CENTER);
+            c.gtk_widget_set_tooltip_text(row.star, "Saved");
+            ui.append(line, row.star);
+            c.gtk_list_box_row_set_child(@ptrCast(row.row), line);
+            const motion = c.gtk_event_controller_motion_new();
+            ui.connect(motion, "enter", onRowEnter, row);
+            ui.connect(motion, "leave", onRowLeave, row);
+            c.gtk_widget_add_controller(row.row, motion);
+            c.gtk_list_box_append(@ptrCast(self.list), row.row);
+        }
+        c.gtk_scrolled_window_set_policy(@ptrCast(self.scroller), c.GTK_POLICY_NEVER, c.GTK_POLICY_AUTOMATIC);
+        c.gtk_scrolled_window_set_child(@ptrCast(self.scroller), self.list);
+        c.gtk_widget_set_vexpand(self.scroller, 1);
+        ui.append(self.root, self.scroller);
+
+        ui.addClass(self.empty, "empty");
+        c.gtk_label_set_wrap(@ptrCast(self.empty_hint), 1);
+        c.gtk_label_set_wrap(@ptrCast(self.empty_title), 1);
+        ui.append(self.empty, self.empty_title);
+        ui.append(self.empty, self.empty_hint);
+        c.gtk_widget_set_vexpand(self.empty, 1);
+        ui.append(self.root, self.empty);
+    }
+
+    fn deinit(self: *Sidebar, gpa: std.mem.Allocator) void {
+        gpa.free(self.rows);
+    }
+
+    fn watch(self: *Sidebar) !void {
+        const owner = self.app.owner;
+        _ = try g.RenderEffect.new(owner, self, showList);
+        _ = try g.RenderEffect.new(owner, self, showSelection);
+        _ = try g.RenderEffect.new(owner, self, showStars);
+        _ = try g.RenderEffect.new(owner, self, showMode);
+        _ = try g.RenderEffect.new(owner, self, showHover);
+    }
+
+    fn of(data: ?*anyopaque) *Sidebar {
+        return @ptrCast(@alignCast(data.?));
+    }
+
+    // ---- effects ----
+
+    fn showList(self: *Sidebar) anyerror!void {
+        const listed = try self.app.listed.get();
+        const mode = try self.app.list_mode.get();
+        const query = try self.app.query.get();
+        for (self.rows, 0..) |row, i| c.gtk_widget_set_visible(row.row, @intFromBool(listed.isSet(i)));
+        const n = listed.count();
+        const noun: []const u8 = if (n == 1) "caf\u{00E9}" else "caf\u{00E9}s";
+        if (mode == .saved) {
+            ui.setTextFmt(self.count, "{d} saved {s}", .{ n, noun });
+        } else if (query.len == 0) {
+            ui.setTextFmt(self.count, "{d} {s} on the map", .{ n, noun });
+        } else {
+            const here = (try self.app.in_view.get()).count();
+            ui.setTextFmt(self.count, "{d} {s} \u{00B7} {d} on the map", .{ n, if (n == 1) "result" else "results", here });
+        }
+        c.gtk_widget_set_visible(self.scroller, @intFromBool(n != 0));
+        c.gtk_widget_set_visible(self.empty, @intFromBool(n == 0));
+        c.gtk_widget_set_visible(self.count, @intFromBool(n != 0));
+        if (n != 0) return;
+        if (query.len != 0 and (try self.app.matching.get()).count() == 0) {
+            ui.setTextFmt(self.empty_title, "No caf\u{00E9}s match \u{201C}{s}\u{201D}", .{query.text()});
+            ui.setText(self.empty_hint, "Try a name, a street or a word like \u{201C}outdoor\u{201D}.");
+        } else if (mode == .saved) {
+            ui.setText(self.empty_title, if (query.len != 0) "No saved caf\u{00E9}s match" else "No saved caf\u{00E9}s yet");
+            ui.setText(self.empty_hint, "Open a caf\u{00E9} and choose Save to keep it here.");
+        } else {
+            ui.setText(self.empty_title, "No caf\u{00E9}s in this part of the map");
+            ui.setText(self.empty_hint, "Zoom out or move the map to see more.");
+        }
+    }
+
+    fn showSelection(self: *Sidebar) anyerror!void {
+        const list: *c.GtkListBox = @ptrCast(self.list);
+        if (try self.app.selected.get()) |place| {
+            // Reading `listed` keeps the highlight right when the row scrolls back into the list.
+            if ((try self.app.listed.get()).isSet(place)) {
+                c.gtk_list_box_select_row(list, @ptrCast(self.rows[place].row));
+                return;
+            }
+        }
+        c.gtk_list_box_unselect_all(list);
+    }
+
+    fn showStars(self: *Sidebar) anyerror!void {
+        const saved = try self.app.saved.get();
+        for (self.rows, 0..) |row, i| c.gtk_widget_set_visible(row.star, @intFromBool(saved.isSet(i)));
+    }
+
+    fn showMode(self: *Sidebar) anyerror!void {
+        const mode = try self.app.list_mode.get();
+        c.gtk_toggle_button_set_active(@ptrCast(if (mode == .saved) self.saved else self.in_view), 1);
+    }
+
+    fn showHover(self: *Sidebar) anyerror!void {
+        const hovered = try self.app.hovered.get();
+        for (self.rows, 0..) |row, i| {
+            if (hovered == @as(?u8, @intCast(i))) c.gtk_widget_add_css_class(row.row, "hovered") else c.gtk_widget_remove_css_class(row.row, "hovered");
+        }
+    }
+
+    // ---- handlers ----
+
+    fn onSearch(entry: ?*c.GtkSearchEntry, data: ?*anyopaque) callconv(.c) void {
+        const text = c.gtk_editable_get_text(@ptrCast(entry));
+        ui.report(of(data).app.query.set(.from(std.mem.span(text))));
+    }
+
+    fn onStopSearch(entry: ?*c.GtkSearchEntry, _: ?*anyopaque) callconv(.c) void {
+        c.gtk_editable_set_text(@ptrCast(entry), "");
+    }
+
+    fn onMode(button: ?*c.GtkToggleButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        if (c.gtk_toggle_button_get_active(button) == 0) return;
+        const mode: state.ListMode = if (ui.widget(button) == self.saved) .saved else .in_view;
+        if ((self.app.list_mode.getUntracked() catch return) != mode) ui.report(self.app.list_mode.set(mode));
+    }
+
+    fn onRowActivated(_: ?*c.GtkListBox, row: ?*c.GtkListBoxRow, data: ?*anyopaque) callconv(.c) void {
+        const index = c.gtk_list_box_row_get_index(row);
+        if (index >= 0) ui.report(of(data).app.showOnMap(@intCast(index)));
+    }
+
+    fn onRowEnter(_: ?*c.GtkEventControllerMotion, _: f64, _: f64, data: ?*anyopaque) callconv(.c) void {
+        const row: *Row = @ptrCast(@alignCast(data.?));
+        ui.report(row.sidebar.app.hover(row.place));
+    }
+
+    fn onRowLeave(_: ?*c.GtkEventControllerMotion, data: ?*anyopaque) callconv(.c) void {
+        const row: *Row = @ptrCast(@alignCast(data.?));
+        const app = row.sidebar.app;
+        if ((app.hovered.getUntracked() catch null) == row.place) ui.report(app.hover(null));
+    }
+};
+
+/// Short amenity summary built only from tags the café has in OpenStreetMap.
+fn amenityLine(buf: []u8, place: mapdata.Place) []const u8 {
+    var len: usize = 0;
+    const parts = [_]struct { bool, []const u8 }{
+        .{ place.cuisine.len != 0, place.cuisine },
+        .{ place.wifi, if (place.wifi_free) "Free Wi-Fi" else "Wi-Fi" },
+        .{ place.outdoor, "Outdoor seating" },
+        .{ place.takeaway, "Takeaway" },
+    };
+    for (parts) |part| {
+        if (!part[0]) continue;
+        const sep: []const u8 = if (len == 0) "" else " \u{00B7} ";
+        const text = std.mem.print(buf[len..], "{s}{s}", .{ sep, part[1] }) catch break;
+        len += text.len;
+    }
+    if (len != 0) buf[0] = std.ascii.toUpper(buf[0]);
+    return buf[0..len];
+}
+
+// ---------------------------------------------------------------------------
+
+const Details = struct {
+    app: *App,
+    root: *c.GtkWidget,
+    title: *c.GtkWidget,
+    kind: *c.GtkWidget,
+    chips: *c.GtkWidget,
+    chip: [5]*c.GtkWidget,
+    address_head: *c.GtkWidget,
+    address: *c.GtkWidget,
+    hours_head: *c.GtkWidget,
+    hours: *c.GtkWidget,
+    contact_head: *c.GtkWidget,
+    phone: *c.GtkWidget,
+    website: *c.GtkWidget,
+    osm: *c.GtkWidget,
+    save: *c.GtkWidget,
+
+    fn build(self: *Details, shell: *Shell) void {
+        self.* = .{
+            .app = shell.app,
+            .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 3),
+            .title = ui.label("", "title"),
+            .kind = ui.label("", "kind"),
+            .chips = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 5),
+            .chip = undefined,
+            .address_head = ui.label("ADDRESS", "section"),
+            .address = ui.label("", "body"),
+            .hours_head = ui.label("HOURS", "section"),
+            .hours = ui.label("", "body"),
+            .contact_head = ui.label("CONTACT", "section"),
+            .phone = ui.label("", "body"),
+            .website = ui.widget(c.gtk_link_button_new("")),
+            .osm = ui.label("", "osm"),
+            .save = ui.widget(c.gtk_button_new_with_label("Save")),
+        };
+        const root = self.root;
+        ui.addClass(root, "card");
+        ui.addClass(root, "details");
+        c.gtk_widget_set_halign(root, c.GTK_ALIGN_START);
+        c.gtk_widget_set_valign(root, c.GTK_ALIGN_START);
+        c.gtk_widget_set_size_request(root, 300, -1);
+        c.gtk_widget_set_visible(root, 0);
+
+        const head = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
+        c.gtk_label_set_wrap(@ptrCast(self.title), 1);
+        c.gtk_label_set_max_width_chars(@ptrCast(self.title), 22);
+        c.gtk_widget_set_hexpand(self.title, 1);
+        ui.append(head, self.title);
+        const close = ui.widget(c.gtk_button_new_with_label("\u{2715}"));
+        ui.addClass(close, "close");
+        c.gtk_widget_set_valign(close, c.GTK_ALIGN_START);
+        c.gtk_widget_set_tooltip_text(close, "Close (Esc)");
+        ui.a11yName(close, "Close details");
+        ui.connect(close, "clicked", onClose, self);
+        ui.append(head, close);
+        ui.append(root, head);
+        ui.append(root, self.kind);
+
+        c.gtk_widget_set_margin_top(self.chips, 8);
+        for (&self.chip) |*chip| {
+            chip.* = ui.label("", "chip");
+            ui.append(self.chips, chip.*);
+        }
+        ui.append(root, self.chips);
+
+        inline for (.{ "address", "hours", "phone" }) |field| {
+            c.gtk_label_set_wrap(@ptrCast(@field(self, field)), 1);
+            c.gtk_label_set_max_width_chars(@ptrCast(@field(self, field)), 34);
+            c.gtk_label_set_selectable(@ptrCast(@field(self, field)), 1);
+        }
+        ui.append(root, self.address_head);
+        ui.append(root, self.address);
+        ui.append(root, self.hours_head);
+        ui.append(root, self.hours);
+        ui.append(root, self.contact_head);
+        ui.append(root, self.phone);
+        ui.addClass(self.website, "link");
+        c.gtk_widget_set_halign(self.website, c.GTK_ALIGN_START);
+        ui.append(root, self.website);
+
+        const actions = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
+        ui.addClass(actions, "actions");
+        c.gtk_box_set_homogeneous(@ptrCast(actions), 1);
+        ui.addClass(self.save, "save");
+        ui.connect(self.save, "clicked", onSave, self);
+        ui.append(actions, self.save);
+        const reveal = ui.widget(c.gtk_button_new_with_label("Show on Map"));
+        c.gtk_widget_set_tooltip_text(reveal, "Bring this caf\u{00E9} back into view");
+        ui.connect(reveal, "clicked", onShow, self);
+        ui.append(actions, reveal);
+        ui.append(root, actions);
+        ui.append(root, self.osm);
+    }
+
+    fn watch(self: *Details) !void {
+        _ = try g.RenderEffect.new(self.app.owner, self, show);
+    }
+
+    fn of(data: ?*anyopaque) *Details {
+        return @ptrCast(@alignCast(data.?));
+    }
+
+    fn show(self: *Details) anyerror!void {
+        const selected = try self.app.selected.get();
+        c.gtk_widget_set_visible(self.root, @intFromBool(selected != null));
+        const index = selected orelse return;
+        const place = self.app.map.places[index];
+        const saved = (try self.app.saved.get()).isSet(index);
+        var buf: [512]u8 = undefined;
+
+        ui.setText(self.title, place.name);
+        if (place.cuisine.len != 0) {
+            var cuisine: [96]u8 = undefined;
+            const n = @min(cuisine.len, place.cuisine.len);
+            @memcpy(cuisine[0..n], place.cuisine[0..n]);
+            cuisine[0] = std.ascii.toUpper(cuisine[0]);
+            ui.setTextFmt(self.kind, "Caf\u{00E9} \u{00B7} {s}", .{cuisine[0..n]});
+        } else ui.setText(self.kind, "Caf\u{00E9}");
+
+        const chips = [_]struct { bool, []const u8 }{
+            .{ place.wifi, if (place.wifi_free) "Free Wi-Fi" else "Wi-Fi" },
+            .{ place.outdoor, "Outdoor seating" },
+            .{ place.takeaway, "Takeaway" },
+            .{ place.wheelchair, "Step-free" },
+            .{ place.toilets, "Restrooms" },
+        };
+        var shown: usize = 0;
+        var width: usize = 0;
+        for (chips, self.chip) |chip, widget| {
+            // Keep the row inside the card: stop adding chips once it would overflow.
+            const fits = chip[0] and width + chip[1].len <= 30;
+            c.gtk_widget_set_visible(widget, @intFromBool(fits));
+            if (!fits) continue;
+            ui.setText(widget, chip[1]);
+            width += chip[1].len + 3;
+            shown += 1;
+        }
+        c.gtk_widget_set_visible(self.chips, @intFromBool(shown != 0));
+
+        const has_address = place.street.len != 0 or place.city.len != 0;
+        c.gtk_widget_set_visible(self.address_head, @intFromBool(has_address));
+        c.gtk_widget_set_visible(self.address, @intFromBool(has_address));
+        if (place.street.len != 0 and place.city.len != 0)
+            ui.setTextFmt(self.address, "{s}\n{s}", .{ place.street, place.city })
+        else
+            ui.setTextFmt(self.address, "{s}{s}", .{ place.street, place.city });
+
+        c.gtk_widget_set_visible(self.hours_head, @intFromBool(place.hours.len != 0));
+        c.gtk_widget_set_visible(self.hours, @intFromBool(place.hours.len != 0));
+        ui.setText(self.hours, formatHours(&buf, place.hours));
+
+        const has_contact = place.phone.len != 0 or place.website.len != 0;
+        c.gtk_widget_set_visible(self.contact_head, @intFromBool(has_contact));
+        c.gtk_widget_set_visible(self.phone, @intFromBool(place.phone.len != 0));
+        ui.setText(self.phone, place.phone);
+        c.gtk_widget_set_visible(self.website, @intFromBool(place.website.len != 0));
+        if (place.website.len != 0) {
+            const uri = try std.mem.printSentinel(&buf, "{s}", .{place.website}, 0);
+            c.gtk_link_button_set_uri(@ptrCast(self.website), uri.ptr);
+            var shown_uri: []const u8 = place.website;
+            inline for (.{ "https://", "http://", "www." }) |prefix| {
+                if (std.mem.startsWith(u8, shown_uri, prefix)) shown_uri = shown_uri[prefix.len..];
+            }
+            shown_uri = std.mem.trimEnd(u8, shown_uri[0..@min(shown_uri.len, 38)], "/");
+            const text = try std.mem.printSentinel(&buf, "{s}", .{shown_uri}, 0);
+            c.gtk_button_set_label(@ptrCast(self.website), text.ptr);
+        }
+
+        c.gtk_button_set_label(@ptrCast(self.save), if (saved) "\u{2605} Saved" else "\u{2606} Save");
+        c.gtk_widget_set_tooltip_text(self.save, if (saved) "Remove from saved caf\u{00E9}s" else "Keep this caf\u{00E9} in Saved");
+        if (saved) c.gtk_widget_add_css_class(self.save, "saved") else c.gtk_widget_remove_css_class(self.save, "saved");
+        ui.setTextFmt(self.osm, "OpenStreetMap {t} {d}", .{ place.osm_kind, place.osm_id });
+    }
+
+    fn onClose(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        ui.report(of(data).app.select(null));
+    }
+
+    fn onSave(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const app = of(data).app;
+        if (app.selected.getUntracked() catch null) |place| ui.report(app.toggleSaved(place));
+    }
+
+    fn onShow(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const app = of(data).app;
+        if (app.selected.getUntracked() catch null) |place| ui.report(app.showOnMap(place));
+    }
+};
+
+/// Turns OSM `opening_hours` into readable lines: one rule per line, day names spelled out.
+fn formatHours(buf: []u8, raw: []const u8) []const u8 {
+    const days = [_][2][]const u8{
+        .{ "Mo", "Mon" }, .{ "Tu", "Tue" }, .{ "We", "Wed" }, .{ "Th", "Thu" },
+        .{ "Fr", "Fri" }, .{ "Sa", "Sat" }, .{ "Su", "Sun" }, .{ "PH", "Holidays" },
+    };
+    var len: usize = 0;
+    var i: usize = 0;
+    outer: while (i < raw.len and len + 12 < buf.len) {
+        const before_ok = i == 0 or !std.ascii.isAlphabetic(raw[i - 1]);
+        const after_ok = i + 2 >= raw.len or !std.ascii.isAlphabetic(raw[i + 2]);
+        if (before_ok and after_ok and i + 2 <= raw.len) for (days) |day| {
+            if (std.mem.eql(u8, raw[i .. i + 2], day[0])) {
+                @memcpy(buf[len..][0..day[1].len], day[1]);
+                len += day[1].len;
+                i += 2;
+                continue :outer;
+            }
+        };
+        if (raw[i] == ';') {
+            buf[len] = '\n';
+            len += 1;
+            i += 1;
+            while (i < raw.len and raw[i] == ' ') i += 1;
+            continue;
+        }
+        if (raw[i] == ',' and i + 1 < raw.len and raw[i + 1] != ' ') {
+            buf[len] = ',';
+            buf[len + 1] = ' ';
+            len += 2;
+        } else if (raw[i] == '-') {
+            const dash = "\u{2013}";
+            @memcpy(buf[len..][0..dash.len], dash);
+            len += dash.len;
+        } else {
+            buf[len] = raw[i];
+            len += 1;
+        }
+        i += 1;
+    }
+    return buf[0..len];
+}
+
+test "opening hours read naturally" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("Mon\u{2013}Fri 07:00\u{2013}17:00\nSat, Sun 08:00\u{2013}16:00", formatHours(&buf, "Mo-Fr 07:00-17:00; Sa,Su 08:00-16:00"));
+}
+
+// ---------------------------------------------------------------------------
+
+/// The small whole-area map with each open pane's viewport drawn on it.
+const Overview = struct {
+    app: *App,
+    owner: g.Owner,
+    root: *c.GtkWidget,
+    area: *c.GtkWidget,
+    /// The static base map, painted once per size and reused every frame.
+    base: ?*c.cairo_surface_t = null,
+    base_size: geo.Size = .{},
+    signals: ui.Connections = .{},
+
+    const height = 252;
+
+    fn create(shell: *Shell) !*Overview {
+        const self = try shell.gpa.create(Overview);
+        errdefer shell.gpa.destroy(self);
+        const owner = try shell.app.owner.child();
+        errdefer owner.deinit();
+        self.* = .{
+            .app = shell.app,
+            .owner = owner,
+            .root = ui.widget(c.gtk_overlay_new()),
+            .area = ui.widget(c.gtk_drawing_area_new()),
+        };
+        ui.addClass(self.root, "card");
+        ui.addClass(self.root, "overview");
+        c.gtk_widget_set_overflow(self.root, c.GTK_OVERFLOW_HIDDEN);
+        c.gtk_widget_set_size_request(self.area, -1, height);
+        ui.a11yName(self.area, "Overview map");
+        c.gtk_widget_set_tooltip_text(self.area, "Click or drag to move the map");
+        c.gtk_widget_set_cursor_from_name(self.area, "crosshair");
+        c.gtk_drawing_area_set_draw_func(@ptrCast(self.area), onDraw, self, null);
+        c.gtk_overlay_set_child(@ptrCast(self.root), self.area);
+
+        const drag = c.gtk_gesture_drag_new();
+        self.signals.connect(drag, "drag-begin", onDragBegin, self);
+        self.signals.connect(drag, "drag-update", onDragUpdate, self);
+        c.gtk_widget_add_controller(self.area, @ptrCast(drag));
+
+        const close = ui.widget(c.gtk_button_new_with_label("\u{2715}"));
+        c.gtk_widget_set_halign(close, c.GTK_ALIGN_END);
+        c.gtk_widget_set_valign(close, c.GTK_ALIGN_START);
+        c.gtk_widget_set_tooltip_text(close, "Close the overview");
+        ui.a11yName(close, "Close overview");
+        self.signals.connect(close, "clicked", onClose, self);
+        c.gtk_overlay_add_overlay(@ptrCast(self.root), close);
+
+        // It sits under the café list, clear of both maps.
+        _ = c.g_object_ref_sink(self.root);
+        ui.append(shell.sidebar.root, self.root);
+        errdefer {
+            c.gtk_box_remove(@ptrCast(shell.sidebar.root), self.root);
+            c.g_object_unref(self.root);
+        }
+        _ = try g.RenderEffect.new(owner, self, repaint);
+        return self;
+    }
+
+    fn destroy(self: *Overview, shell: *Shell) void {
+        self.owner.deinit();
+        self.signals.disconnectAll();
+        c.gtk_drawing_area_set_draw_func(@ptrCast(self.area), null, null, null);
+        c.gtk_box_remove(@ptrCast(shell.sidebar.root), self.root);
+        c.g_object_unref(self.root);
+        if (self.base) |base| c.cairo_surface_destroy(base);
+        shell.gpa.destroy(self);
+    }
+
+    fn of(data: ?*anyopaque) *Overview {
+        return @ptrCast(@alignCast(data.?));
+    }
+
+    fn repaint(self: *Overview) anyerror!void {
+        _ = try self.app.active_pane.get();
+        for (self.app.panes) |slot| if (try slot.get()) |pane| {
+            _ = try pane.viewport.get();
+        };
+        c.gtk_widget_queue_draw(self.area);
+    }
+
+    fn onDraw(_: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, w: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        const size: geo.Size = .{ .w = @floatFromInt(w), .h = @floatFromInt(h) };
+        if (self.base == null or !std.meta.eql(self.base_size, size)) {
+            if (self.base) |old| c.cairo_surface_destroy(old);
+            // Match the window's pixel density so the cached map stays sharp.
+            const base = c.cairo_surface_create_similar(c.cairo_get_target(cr), c.CAIRO_CONTENT_COLOR, w, h).?;
+            const paint = c.cairo_create(base).?;
+            defer c.cairo_destroy(paint);
+            render.drawOverviewBase(paint, self.app.map, size);
+            self.base = base;
+            self.base_size = size;
+        }
+        c.cairo_set_source_surface(cr, self.base, 0, 0);
+        c.cairo_paint(cr);
+        const active = self.app.active_pane.getUntracked() catch 0;
+        // The active pane's box is drawn last so it stays on top.
+        for ([_]bool{ false, true }) |active_pass| {
+            for (self.app.panes, 0..) |slot, i| {
+                const pane = (slot.getUntracked() catch null) orelse continue;
+                if ((i == active) != active_pass) continue;
+                const viewport = pane.viewport.getUntracked() catch continue;
+                render.drawOverviewBox(cr.?, self.app.map, size, viewport, @intCast(i), i == active);
+            }
+        }
+    }
+
+    /// Centres the active pane on the overview point that was pressed or dragged to.
+    fn steer(self: *Overview, x: f64, y: f64) !void {
+        const size: geo.Size = .{ .w = @floatFromInt(c.gtk_widget_get_width(self.area)), .h = @floatFromInt(c.gtk_widget_get_height(self.area)) };
+        const world = render.overviewCamera(self.app.map, size).toWorld(size, .{ .x = @floatCast(x), .y = @floatCast(y) });
+        const active = try self.app.active_pane.getUntracked();
+        const pane = try self.app.panes[active].getUntracked() orelse return;
+        const cam = try pane.camera.getUntracked();
+        try pane.moveTo(.{ .x = world.x, .y = world.y, .zoom = cam.zoom });
+    }
+
+    fn onDragBegin(_: ?*c.GtkGestureDrag, x: f64, y: f64, data: ?*anyopaque) callconv(.c) void {
+        ui.report(of(data).steer(x, y));
+    }
+
+    fn onDragUpdate(gesture: ?*c.GtkGestureDrag, dx: f64, dy: f64, data: ?*anyopaque) callconv(.c) void {
+        var x: f64 = 0;
+        var y: f64 = 0;
+        _ = c.gtk_gesture_drag_get_start_point(gesture, &x, &y);
+        ui.report(of(data).steer(x + dx, y + dy));
+    }
+
+    fn onClose(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        ui.report(of(data).app.show_overview.set(false));
+    }
+};

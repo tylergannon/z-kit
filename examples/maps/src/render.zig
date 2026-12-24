@@ -1,0 +1,594 @@
+//! Draws the map with Cairo and Pango. Pure output: it reads a `pins.View` and paints.
+//! The `cairo_t` is borrowed from GTK; everything created here is released here.
+const std = @import("std");
+const c = @import("c");
+const geo = @import("geo.zig");
+const mapdata = @import("mapdata.zig");
+const pins = @import("pins.zig");
+const Point = geo.Point;
+const Rect = geo.Rect;
+const Camera = geo.Camera;
+const Map = mapdata.Map;
+
+const Rgb = struct {
+    r: f64,
+    g: f64,
+    b: f64,
+
+    fn hex(comptime v: u24) Rgb {
+        return .{
+            .r = @as(f64, @floatFromInt((v >> 16) & 0xff)) / 255.0,
+            .g = @as(f64, @floatFromInt((v >> 8) & 0xff)) / 255.0,
+            .b = @as(f64, @floatFromInt(v & 0xff)) / 255.0,
+        };
+    }
+};
+
+const palette = struct {
+    const land: Rgb = .hex(0xF4F1EA);
+    const park: Rgb = .hex(0xCBE6BC);
+    const grass: Rgb = .hex(0xD9EDCB);
+    const wood: Rgb = .hex(0xBCDFB0);
+    const pitch: Rgb = .hex(0xC2E3B4);
+    const plaza: Rgb = .hex(0xECE8DF);
+    const water: Rgb = .hex(0xA9D6F5);
+    const building: Rgb = .hex(0xE9E4D9);
+    const building_edge: Rgb = .hex(0xDAD4C6);
+    const road: Rgb = .hex(0xFFFFFF);
+    const road_casing: Rgb = .hex(0xDCD6CA);
+    const arterial: Rgb = .hex(0xFCEBB0);
+    const arterial_casing: Rgb = .hex(0xEBCF80);
+    const motorway: Rgb = .hex(0xF9D98C);
+    const motorway_casing: Rgb = .hex(0xE2B75C);
+    const path: Rgb = .hex(0xFBFAF6);
+    const path_casing: Rgb = .hex(0xD5CDBD);
+    const rail: Rgb = .hex(0xC2BCB0);
+    const road_text: Rgb = .hex(0x77716A);
+    const arterial_text: Rgb = .hex(0x6E624A);
+    const park_text: Rgb = .hex(0x3F8043);
+    const water_text: Rgb = .hex(0x3B7DB4);
+    const pin: Rgb = .hex(0xF28B30);
+    const pin_edge: Rgb = .hex(0xD46E12);
+    const pin_saved: Rgb = .hex(0xF2B01E);
+    const pin_saved_edge: Rgb = .hex(0xC98A00);
+    const pin_text: Rgb = .hex(0xB3590B);
+    const accent: Rgb = .hex(0x0A84FF);
+    const compare: Rgb = .hex(0xAF52DE);
+};
+
+fn color(cr: *c.cairo_t, rgb: Rgb, alpha: f64) void {
+    c.cairo_set_source_rgba(cr, rgb.r, rgb.g, rgb.b, alpha);
+}
+
+pub const Fonts = struct {
+    road: *c.PangoFontDescription,
+    arterial: *c.PangoFontDescription,
+    area: *c.PangoFontDescription,
+    pin: *c.PangoFontDescription,
+    pin_strong: *c.PangoFontDescription,
+
+    const family = "Inter, SF Pro Text, Cantarell, Noto Sans, sans-serif";
+
+    pub fn init() Fonts {
+        return .{
+            .road = make(family ++ " Medium", 10.5),
+            .arterial = make(family ++ " Semi-Bold", 11.5),
+            .area = make(family ++ " Medium Italic", 11.5),
+            .pin = make(family ++ " Semi-Bold", 11),
+            .pin_strong = make(family ++ " Bold", 12.5),
+        };
+    }
+
+    pub fn deinit(fonts: *Fonts) void {
+        inline for (@typeInfo(Fonts).@"struct".field_names) |field| c.pango_font_description_free(@field(fonts, field));
+    }
+
+    fn make(description: [*:0]const u8, px: f64) *c.PangoFontDescription {
+        const font: *c.PangoFontDescription = c.pango_font_description_from_string(description).?;
+        c.pango_font_description_set_absolute_size(font, px * c.PANGO_SCALE);
+        return font;
+    }
+};
+
+/// Screen rectangles already taken by pins and labels this frame.
+const Taken = struct {
+    rects: [384]Rect = undefined,
+    len: usize = 0,
+
+    fn free(taken: *const Taken, rect: Rect) bool {
+        for (taken.rects[0..taken.len]) |r| if (r.overlaps(rect)) return false;
+        return true;
+    }
+
+    fn add(taken: *Taken, rect: Rect) void {
+        if (taken.len == taken.rects.len) return;
+        taken.rects[taken.len] = rect;
+        taken.len += 1;
+    }
+};
+
+const RoadStyle = struct {
+    /// Width in pixels at one pixel per metre; grows slower than the zoom.
+    width: f32,
+    from_zoom: f32 = 0,
+    fill: Rgb = palette.road,
+    casing: Rgb = palette.road_casing,
+};
+
+fn roadStyle(class: mapdata.RoadClass) RoadStyle {
+    return switch (class) {
+        .motorway => .{ .width = 7.5, .fill = palette.motorway, .casing = palette.motorway_casing },
+        .trunk => .{ .width = 5.5, .fill = palette.motorway, .casing = palette.motorway_casing },
+        .primary => .{ .width = 7, .fill = palette.arterial, .casing = palette.arterial_casing },
+        .secondary => .{ .width = 6.4 },
+        .tertiary => .{ .width = 5.5 },
+        .minor => .{ .width = 4.8 },
+        .service => .{ .width = 2.6, .from_zoom = 0.75 },
+        .pedestrian => .{ .width = 3.4, .from_zoom = 0.5, .fill = palette.path, .casing = palette.path_casing },
+        .footway, .cycleway, .steps => .{ .width = 1.3, .from_zoom = 1.4, .fill = palette.path, .casing = palette.path_casing },
+        .tram, .rail => .{ .width = 1.1, .from_zoom = 0.45, .fill = palette.rail },
+    };
+}
+
+fn roadWidth(style: RoadStyle, zoom: f32) f32 {
+    return style.width * std.math.pow(f32, zoom, 0.8);
+}
+
+const View = struct {
+    cam: Camera,
+    size: geo.Size,
+    world: Rect,
+
+    fn trace(view: View, cr: *c.cairo_t, points: []const Point) void {
+        for (points, 0..) |p, i| {
+            const s = view.cam.toScreen(view.size, p);
+            if (i == 0) c.cairo_move_to(cr, s.x, s.y) else c.cairo_line_to(cr, s.x, s.y);
+        }
+    }
+};
+
+/// Paints one full map view.
+pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View) void {
+    const map = scene.map;
+    const view: View = .{ .cam = scene.cam, .size = scene.size, .world = scene.cam.viewport(scene.size).grow(30 / scene.cam.zoom) };
+    const zoom = scene.cam.zoom;
+
+    color(cr, palette.land, 1);
+    c.cairo_paint(cr);
+    c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
+    c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
+
+    drawAreas(cr, view, map, zoom, false);
+    drawRoads(cr, view, map, zoom, false);
+
+    const layout: *c.PangoLayout = c.pango_cairo_create_layout(cr).?;
+    defer c.g_object_unref(layout);
+
+    const pin_layout: pins.Layout = .compute(scene);
+    var taken: Taken = .{};
+    for (pin_layout.kind, 0..) |kind, i| {
+        const p = pin_layout.at[i];
+        switch (kind) {
+            .hidden, .dot => {},
+            .badge => taken.add(square(p, pins.badge_radius + 1)),
+            .balloon => taken.add(square(.{ .x = p.x, .y = p.y - pins.balloon_lift }, pins.balloon_radius + 2)),
+        }
+    }
+    var pin_labels: [mapdata.max_places]?Rect = @splat(null);
+    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels);
+
+    drawRoadLabels(cr, layout, fonts, view, map, &taken);
+    drawAreaLabels(cr, layout, fonts, view, map, &taken);
+    drawPins(cr, layout, fonts, scene, &pin_layout, &pin_labels);
+}
+
+fn square(p: Point, r: f32) Rect {
+    return .{ .x0 = p.x - r, .y0 = p.y - r, .x1 = p.x + r, .y1 = p.y + r };
+}
+
+fn drawAreas(cr: *c.cairo_t, view: View, map: *const Map, zoom: f32, overview: bool) void {
+    c.cairo_set_fill_rule(cr, c.CAIRO_FILL_RULE_EVEN_ODD);
+    const order = [_]mapdata.AreaClass{ .plaza, .grass, .park, .wood, .pitch, .water, .building };
+    for (order) |class| {
+        if (class == .building and (overview or zoom < 0.55)) continue;
+        if (overview and (class == .plaza or class == .pitch)) continue;
+        var any = false;
+        for (map.areas) |area| {
+            if (area.class != class or !area.bounds.overlaps(view.world)) continue;
+            if (area.bounds.width() * zoom < 1.5 and area.bounds.height() * zoom < 1.5) continue;
+            for (area.rings) |ring| {
+                view.trace(cr, ring);
+                c.cairo_close_path(cr);
+            }
+            any = true;
+        }
+        if (!any) continue;
+        color(cr, switch (class) {
+            .park => palette.park,
+            .grass => palette.grass,
+            .wood => palette.wood,
+            .water => palette.water,
+            .building => palette.building,
+            .pitch => palette.pitch,
+            .plaza => palette.plaza,
+        }, 1);
+        if (class == .building and zoom >= 1.0) {
+            c.cairo_fill_preserve(cr);
+            color(cr, palette.building_edge, 1);
+            c.cairo_set_line_width(cr, 0.8);
+            c.cairo_stroke(cr);
+        } else c.cairo_fill(cr);
+    }
+}
+
+fn drawRoads(cr: *c.cairo_t, view: View, map: *const Map, zoom: f32, overview: bool) void {
+    // Smallest roads first so bigger ones cover their junctions; all casings before any fill.
+    const order = [_]mapdata.RoadClass{ .footway, .steps, .cycleway, .service, .pedestrian, .minor, .tertiary, .secondary, .primary, .trunk, .motorway, .tram, .rail };
+    for ([_]bool{ true, false }) |casing_pass| {
+        for (order) |class| {
+            const style = roadStyle(class);
+            if (zoom < style.from_zoom and !overview) continue;
+            if (overview and @intFromEnum(class) > @intFromEnum(mapdata.RoadClass.tertiary)) continue;
+            const is_rail = class == .tram or class == .rail;
+            const width = if (overview) @max(0.7, style.width * 0.16) else roadWidth(style, zoom);
+            if (casing_pass and (is_rail or overview or width < 2.2)) continue;
+            var any = false;
+            for (map.lines) |line| {
+                if (line.class != class or line.tunnel or !line.bounds.overlaps(view.world)) continue;
+                view.trace(cr, line.points);
+                any = true;
+            }
+            if (!any) continue;
+            if (casing_pass) {
+                color(cr, style.casing, 1);
+                c.cairo_set_line_width(cr, width + 2);
+            } else {
+                const thin = !overview and !is_rail and width < 2.2;
+                color(cr, if (thin and class != .motorway and class != .primary and class != .trunk) palette.road_casing else style.fill, 1);
+                c.cairo_set_line_width(cr, if (is_rail) @max(1, style.width * @sqrt(zoom)) else width);
+            }
+            c.cairo_stroke(cr);
+        }
+    }
+}
+
+fn lengthOf(points: []const Point) f32 {
+    var total: f32 = 0;
+    for (points[1..], points[0 .. points.len - 1]) |b, a| total += std.math.hypot(b.x - a.x, b.y - a.y);
+    return total;
+}
+
+fn along(points: []const Point, distance: f32) Point {
+    var left = distance;
+    for (points[1..], points[0 .. points.len - 1]) |b, a| {
+        const seg = std.math.hypot(b.x - a.x, b.y - a.y);
+        if (left <= seg and seg > 0) {
+            const t = left / seg;
+            return .{ .x = a.x + (b.x - a.x) * t, .y = a.y + (b.y - a.y) * t };
+        }
+        left -= seg;
+    }
+    return points[points.len - 1];
+}
+
+fn haloText(cr: *c.cairo_t, layout: *c.PangoLayout, x: f64, y: f64, rgb: Rgb, halo: f64) void {
+    c.cairo_move_to(cr, x, y);
+    c.pango_cairo_layout_path(cr, layout);
+    c.cairo_set_source_rgba(cr, 1, 1, 1, 0.92);
+    c.cairo_set_line_width(cr, halo);
+    c.cairo_stroke(cr);
+    c.cairo_move_to(cr, x, y);
+    color(cr, rgb, 1);
+    c.pango_cairo_show_layout(cr, layout);
+}
+
+fn measure(layout: *c.PangoLayout, font: *const c.PangoFontDescription, text: []const u8) geo.Size {
+    c.pango_layout_set_font_description(layout, font);
+    c.pango_layout_set_text(layout, text.ptr, @intCast(text.len));
+    var w: c_int = 0;
+    var h: c_int = 0;
+    c.pango_layout_get_pixel_size(layout, &w, &h);
+    return .{ .w = @floatFromInt(w), .h = @floatFromInt(h) };
+}
+
+fn drawRoadLabels(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, view: View, map: *const Map, taken: *Taken) void {
+    const zoom = view.cam.zoom;
+    if (zoom < 0.42) return;
+    // Labels repeat at a spacing fixed in metres per zoom band, so they hold still while panning.
+    const spacing = std.math.pow(f32, 2, @ceil(@log2(420 / zoom)));
+    const screen: Rect = .{ .x0 = 0, .y0 = 0, .x1 = view.size.w, .y1 = view.size.h };
+    const Placed = struct { name: [*]const u8, at: Point };
+    var placed: [96]Placed = undefined;
+    var n_placed: usize = 0;
+
+    for (map.lines) |line| {
+        if (line.name.len == 0 or line.tunnel or !line.bounds.overlaps(view.world)) continue;
+        const arterial = switch (line.class) {
+            .motorway, .trunk => continue,
+            .primary, .secondary => true,
+            .tertiary, .minor => false,
+            .pedestrian, .service => if (zoom < 2.2) continue else false,
+            else => continue,
+        };
+        if (!arterial and zoom < 0.8) continue;
+        const total = lengthOf(line.points);
+        const text = measure(layout, if (arterial) fonts.arterial else fonts.road, line.name);
+        const half = (text.w / 2 + 6) / zoom;
+        if (total < half * 2) continue;
+
+        var s: f32 = if (total < spacing) total / 2 else spacing / 2;
+        while (s < total) : (s += spacing) {
+            const at = std.math.clamp(s, half, total - half);
+            const mid = view.cam.toScreen(view.size, along(line.points, at));
+            if (!screen.grow(-8).contains(mid)) continue;
+            const a = view.cam.toScreen(view.size, along(line.points, at - half));
+            const b = view.cam.toScreen(view.size, along(line.points, at + half));
+            // Only sit on stretches straight enough that flat text follows the street.
+            if (@abs((mid.x - a.x) * (b.y - a.y) - (mid.y - a.y) * (b.x - a.x)) / @max(1, std.math.hypot(b.x - a.x, b.y - a.y)) > 2.5) continue;
+            const repeat = for (placed[0..n_placed]) |p| {
+                if (p.name == line.name.ptr and std.math.hypot(p.at.x - mid.x, p.at.y - mid.y) < 260) break true;
+            } else false;
+            if (repeat) continue;
+
+            var angle = std.math.atan2(b.y - a.y, b.x - a.x);
+            if (angle > std.math.pi / 2.0 + 0.01) angle -= std.math.pi else if (angle < -std.math.pi / 2.0 + 0.01) angle += std.math.pi;
+            // Cover the slanted text with a row of small squares for overlap tests.
+            const steps: usize = @intFromFloat(@max(2, @ceil(text.w / text.h)));
+            var boxes: [48]Rect = undefined;
+            const count = @min(steps + 1, boxes.len);
+            var clear = true;
+            for (boxes[0..count], 0..) |*box, i| {
+                const t = (@as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(count - 1)) - 0.5) * text.w;
+                box.* = square(.{ .x = mid.x + @cos(angle) * t, .y = mid.y + @sin(angle) * t }, text.h / 2 + 2);
+                if (!taken.free(box.*)) clear = false;
+            }
+            if (!clear) continue;
+            for (boxes[0..count]) |box| taken.add(box);
+            if (n_placed < placed.len) {
+                placed[n_placed] = .{ .name = line.name.ptr, .at = mid };
+                n_placed += 1;
+            }
+
+            c.cairo_save(cr);
+            c.cairo_translate(cr, mid.x, mid.y);
+            c.cairo_rotate(cr, angle);
+            haloText(cr, layout, -text.w / 2, -text.h / 2, if (arterial) palette.arterial_text else palette.road_text, 3.2);
+            c.cairo_restore(cr);
+        }
+    }
+}
+
+fn drawAreaLabels(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, view: View, map: *const Map, taken: *Taken) void {
+    const zoom = view.cam.zoom;
+    for (map.areas) |area| {
+        if (area.name.len == 0 or !area.bounds.overlaps(view.world)) continue;
+        const rgb = switch (area.class) {
+            .park, .grass, .wood, .pitch => palette.park_text,
+            .water => palette.water_text,
+            else => continue,
+        };
+        if (area.bounds.width() * zoom < 46 or area.bounds.height() * zoom < 22) continue;
+        const text = measure(layout, fonts.area, area.name);
+        // Keep the name inside the part of the shape that is on screen.
+        const visible: Rect = .{
+            .x0 = @max(area.bounds.x0, view.world.x0),
+            .y0 = @max(area.bounds.y0, view.world.y0),
+            .x1 = @min(area.bounds.x1, view.world.x1),
+            .y1 = @min(area.bounds.y1, view.world.y1),
+        };
+        const world_at = if (area.class == .water) visible.center() else area.bounds.center();
+        const at = view.cam.toScreen(view.size, world_at);
+        const box: Rect = .{ .x0 = at.x - text.w / 2 - 4, .y0 = at.y - text.h / 2 - 2, .x1 = at.x + text.w / 2 + 4, .y1 = at.y + text.h / 2 + 2 };
+        if (box.x0 < 4 or box.y0 < 4 or box.x1 > view.size.w - 4 or box.y1 > view.size.h - 4) continue;
+        if (!taken.free(box)) continue;
+        taken.add(box);
+        haloText(cr, layout, at.x - text.w / 2, at.y - text.h / 2, rgb, 3);
+    }
+}
+
+fn placePinLabels(layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, taken: *Taken, out: *[mapdata.max_places]?Rect) void {
+    // The selected and hovered cafés always get their name; the rest take what room is left.
+    for ([_]bool{ true, false }) |strong_pass| {
+        for (scene.map.places, 0..) |place, i| {
+            const kind = pin_layout.kind[i];
+            const strong = kind == .balloon or scene.hovered == @as(?u8, @intCast(i));
+            if (strong != strong_pass or kind == .hidden or kind == .dot) continue;
+            if (!strong and scene.cam.zoom < 0.9) continue;
+            const text = measure(layout, if (kind == .balloon) fonts.pin_strong else fonts.pin, place.name);
+            const p = pin_layout.at[i];
+            const candidates: [3]Point = if (kind == .balloon)
+                .{ .{ .x = p.x - text.w / 2, .y = p.y + 5 }, .{ .x = p.x + pins.balloon_radius + 5, .y = p.y - pins.balloon_lift - text.h / 2 }, .{ .x = p.x - text.w / 2, .y = p.y + 5 } }
+            else
+                .{ .{ .x = p.x + pins.badge_radius + 4, .y = p.y - text.h / 2 }, .{ .x = p.x - text.w / 2, .y = p.y + pins.badge_radius + 2 }, .{ .x = p.x - pins.badge_radius - 4 - text.w, .y = p.y - text.h / 2 } };
+            for (candidates) |corner| {
+                const box: Rect = .{ .x0 = corner.x - 2, .y0 = corner.y, .x1 = corner.x + text.w + 2, .y1 = corner.y + text.h };
+                if (!strong and !taken.free(box)) continue;
+                taken.add(box);
+                out[i] = box;
+                break;
+            }
+        }
+    }
+}
+
+fn drawPins(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, labels: *const [mapdata.max_places]?Rect) void {
+    // Dots, then badges, then the hovered badge, then the selected balloon on top.
+    for ([_]pins.Kind{ .dot, .badge, .balloon }) |pass| {
+        for (0..scene.map.places.len) |i| {
+            if (pin_layout.kind[i] != pass or scene.hovered == @as(?u8, @intCast(i))) continue;
+            drawPin(cr, layout, fonts, scene, pin_layout, labels, i);
+        }
+        if (pass == .badge) if (scene.hovered) |h| if (pin_layout.kind[h] == .badge) drawPin(cr, layout, fonts, scene, pin_layout, labels, h);
+    }
+    if (scene.hovered) |h| if (pin_layout.kind[h] == .balloon) drawPin(cr, layout, fonts, scene, pin_layout, labels, h);
+}
+
+fn drawPin(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, labels: *const [mapdata.max_places]?Rect, i: usize) void {
+    const p = pin_layout.at[i];
+    const saved = scene.saved.isSet(i);
+    const hovered = scene.hovered == @as(?u8, @intCast(i));
+    const fill = if (saved) palette.pin_saved else palette.pin;
+    const edge = if (saved) palette.pin_saved_edge else palette.pin_edge;
+    const tau = 2 * std.math.pi;
+    switch (pin_layout.kind[i]) {
+        .hidden => return,
+        .dot => {
+            c.cairo_arc(cr, p.x, p.y, pins.dot_radius, 0, tau);
+            color(cr, fill, 1);
+            c.cairo_fill_preserve(cr);
+            c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
+            c.cairo_set_line_width(cr, 1.4);
+            c.cairo_stroke(cr);
+        },
+        .badge => {
+            const r: f64 = if (hovered) pins.badge_radius + 2 else pins.badge_radius;
+            c.cairo_arc(cr, p.x, p.y + 1.5, r + 1, 0, tau);
+            c.cairo_set_source_rgba(cr, 0, 0, 0, 0.16);
+            c.cairo_fill(cr);
+            c.cairo_arc(cr, p.x, p.y, r, 0, tau);
+            color(cr, fill, 1);
+            c.cairo_fill_preserve(cr);
+            c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
+            c.cairo_set_line_width(cr, 1.8);
+            c.cairo_stroke(cr);
+            if (saved) drawStar(cr, p.x, p.y, 1) else drawCup(cr, p.x, p.y, 1);
+        },
+        .balloon => {
+            const cy = p.y - pins.balloon_lift;
+            const r: f64 = pins.balloon_radius;
+            // Ground shadow under the tip, then a teardrop: a circle with a tail to the café.
+            c.cairo_save(cr);
+            c.cairo_translate(cr, p.x, p.y);
+            c.cairo_scale(cr, 1, 0.45);
+            c.cairo_arc(cr, 0, 0, 6, 0, tau);
+            c.cairo_restore(cr);
+            c.cairo_set_source_rgba(cr, 0, 0, 0, 0.22);
+            c.cairo_fill(cr);
+            const spread = 0.62;
+            c.cairo_new_path(cr);
+            c.cairo_arc(cr, p.x, cy, r, std.math.pi / 2.0 + spread, std.math.pi / 2.0 - spread + tau);
+            c.cairo_line_to(cr, p.x, p.y - 1);
+            c.cairo_close_path(cr);
+            color(cr, fill, 1);
+            c.cairo_fill_preserve(cr);
+            color(cr, edge, 1);
+            c.cairo_set_line_width(cr, 1.2);
+            c.cairo_stroke(cr);
+            c.cairo_arc(cr, p.x, cy, r - 3.2, 0, tau);
+            c.cairo_set_source_rgba(cr, 1, 1, 1, 0.22);
+            c.cairo_fill(cr);
+            if (saved) drawStar(cr, p.x, cy, 1.45) else drawCup(cr, p.x, cy, 1.45);
+        },
+    }
+    if (labels[i]) |box| {
+        const strong = pin_layout.kind[i] == .balloon;
+        _ = measure(layout, if (strong) fonts.pin_strong else fonts.pin, scene.map.places[i].name);
+        haloText(cr, layout, box.x0 + 2, box.y0, if (saved) palette.pin_saved_edge else palette.pin_text, 3.4);
+    }
+}
+
+fn drawCup(cr: *c.cairo_t, x: f64, y: f64, k: f64) void {
+    c.cairo_save(cr);
+    c.cairo_translate(cr, x - 0.8 * k, y + 0.3 * k);
+    c.cairo_scale(cr, k, k);
+    c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
+    // Mug body: flat top, rounded bottom.
+    c.cairo_new_path(cr);
+    c.cairo_move_to(cr, -4.2, -3.2);
+    c.cairo_line_to(cr, 3.4, -3.2);
+    c.cairo_line_to(cr, 3.4, 0.6);
+    c.cairo_curve_to(cr, 3.4, 3.0, 1.8, 4.2, -0.4, 4.2);
+    c.cairo_curve_to(cr, -2.6, 4.2, -4.2, 3.0, -4.2, 0.6);
+    c.cairo_close_path(cr);
+    c.cairo_fill(cr);
+    // Handle.
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, 3.9, -0.5, 2.1, -std.math.pi / 2.0, std.math.pi / 2.0);
+    c.cairo_set_line_width(cr, 1.3);
+    c.cairo_stroke(cr);
+    c.cairo_restore(cr);
+}
+
+fn drawStar(cr: *c.cairo_t, x: f64, y: f64, k: f64) void {
+    c.cairo_new_path(cr);
+    for (0..10) |i| {
+        const r: f64 = if (i % 2 == 0) 6.2 * k else 2.7 * k;
+        const a = -std.math.pi / 2.0 + @as(f64, @floatFromInt(i)) * std.math.pi / 5.0;
+        const px = x + @cos(a) * r;
+        const py = y + 0.4 * k + @sin(a) * r;
+        if (i == 0) c.cairo_move_to(cr, px, py) else c.cairo_line_to(cr, px, py);
+    }
+    c.cairo_close_path(cr);
+    c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
+    c.cairo_fill(cr);
+}
+
+/// Camera that fits the whole mapped area into a small overview.
+pub fn overviewCamera(map: *const Map, size: geo.Size) Camera {
+    const b = map.bounds;
+    return .{ .x = b.center().x, .y = b.center().y, .zoom = @max(0.01, @min(size.w / b.width(), size.h / b.height())) };
+}
+
+/// The simplified whole-area map behind the overview's viewport boxes.
+pub fn drawOverviewBase(cr: *c.cairo_t, map: *const Map, size: geo.Size) void {
+    const cam = overviewCamera(map, size);
+    const view: View = .{ .cam = cam, .size = size, .world = cam.viewport(size) };
+    color(cr, palette.land, 1);
+    c.cairo_paint(cr);
+    c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
+    c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
+    drawAreas(cr, view, map, cam.zoom, true);
+    drawRoads(cr, view, map, cam.zoom, true);
+}
+
+/// One pane's viewport as a tinted box on the overview.
+pub fn drawOverviewBox(cr: *c.cairo_t, map: *const Map, size: geo.Size, viewport: Rect, pane: u8, active: bool) void {
+    const cam = overviewCamera(map, size);
+    const a = cam.toScreen(size, .{ .x = viewport.x0, .y = viewport.y0 });
+    const b = cam.toScreen(size, .{ .x = viewport.x1, .y = viewport.y1 });
+    const x = std.math.clamp(a.x, 1, size.w - 1);
+    const y = std.math.clamp(a.y, 1, size.h - 1);
+    const w = @max(4, std.math.clamp(b.x, 1, size.w - 1) - x);
+    const h = @max(4, std.math.clamp(b.y, 1, size.h - 1) - y);
+    const rgb = if (pane == 0) palette.accent else palette.compare;
+    c.cairo_rectangle(cr, x, y, w, h);
+    color(cr, rgb, if (active) 0.18 else 0.08);
+    c.cairo_fill_preserve(cr);
+    color(cr, rgb, if (active) 1 else 0.7);
+    c.cairo_set_line_width(cr, if (active) 1.8 else 1.2);
+    c.cairo_stroke(cr);
+}
+
+pub const ScaleBar = struct { metres: f32, pixels: f32 };
+
+/// A round distance whose bar is about 90 pixels long at this zoom.
+pub fn scaleBar(zoom: f32) ScaleBar {
+    const want = 90 / zoom;
+    const magnitude = std.math.pow(f32, 10, @floor(@log10(want)));
+    const lead = want / magnitude;
+    const nice: f32 = if (lead >= 5) 5 else if (lead >= 2) 2 else 1;
+    return .{ .metres = nice * magnitude, .pixels = nice * magnitude * zoom };
+}
+
+pub fn drawScaleBar(cr: *c.cairo_t, bar: ScaleBar, height: f32) void {
+    const y = height - 3;
+    for ([_]bool{ true, false }) |halo| {
+        c.cairo_move_to(cr, 1.5, y - 5);
+        c.cairo_line_to(cr, 1.5, y);
+        c.cairo_line_to(cr, 1.5 + bar.pixels, y);
+        c.cairo_line_to(cr, 1.5 + bar.pixels, y - 5);
+        if (halo) c.cairo_set_source_rgba(cr, 1, 1, 1, 0.9) else c.cairo_set_source_rgba(cr, 0.25, 0.25, 0.27, 1);
+        c.cairo_set_line_width(cr, if (halo) 4 else 1.5);
+        c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_SQUARE);
+        c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_MITER);
+        c.cairo_stroke(cr);
+    }
+}
+
+/// Thin frame on the map the sidebar is following, in that pane's overview colour.
+pub fn drawActiveFrame(cr: *c.cairo_t, size: geo.Size, pane: u8) void {
+    c.cairo_rectangle(cr, 1.5, 1.5, size.w - 3, size.h - 3);
+    color(cr, if (pane == 0) palette.accent else palette.compare, 0.9);
+    c.cairo_set_line_width(cr, 3);
+    c.cairo_stroke(cr);
+}

@@ -1,0 +1,445 @@
+//! One map view: a drawing area with pan, zoom and pins, plus its floating controls.
+//!
+//! Pointer and key handlers only write this pane's signals or the app's inputs.
+//! Painting, the readout, the scale bar and the cursor each follow from effects.
+const std = @import("std");
+const c = @import("c");
+const g = @import("reactive_graph");
+const geo = @import("geo.zig");
+const pins = @import("pins.zig");
+const render = @import("render.zig");
+const state = @import("state.zig");
+const ui = @import("ui.zig");
+const Camera = geo.Camera;
+const Point = geo.Point;
+
+const Anim = union(enum) {
+    /// Zoom toward `zoom`, keeping the world point under `anchor` still.
+    zoom: struct { anchor: Point, zoom: f32 },
+    fly: Camera,
+    /// Coasting after a flick, in screen pixels per second.
+    fling: Point,
+};
+
+pub const MapPane = struct {
+    gpa: std.mem.Allocator,
+    app: *state.App,
+    state: state.Pane,
+    fonts: *const render.Fonts,
+    root: *c.GtkWidget,
+    area: *c.GtkWidget,
+    readout: *c.GtkWidget,
+    scale_area: *c.GtkWidget,
+    scale_label: *c.GtkWidget,
+
+    signals: ui.Connections = .{},
+
+    pointer: Point = .{},
+    drag_from: Camera = .{},
+    drag_last: Point = .{},
+    drag_velocity: Point = .{},
+    drag_time: i64 = 0,
+    anim: ?Anim = null,
+    tick: c.guint = 0,
+    tick_time: i64 = 0,
+    seen_goto: u32 = 0,
+    draws: u64 = 0,
+
+    pub fn create(gpa: std.mem.Allocator, app: *state.App, index: u8, camera: Camera, fonts: *const render.Fonts) !*MapPane {
+        const self = try gpa.create(MapPane);
+        errdefer gpa.destroy(self);
+        self.* = .{
+            .gpa = gpa,
+            .app = app,
+            .state = undefined,
+            .fonts = fonts,
+            .root = ui.widget(c.gtk_overlay_new()),
+            .area = ui.widget(c.gtk_drawing_area_new()),
+            .readout = ui.label("", "readout"),
+            .scale_area = ui.widget(c.gtk_drawing_area_new()),
+            .scale_label = ui.label("", "scale-label"),
+        };
+        _ = c.g_object_ref_sink(self.root);
+        errdefer c.g_object_unref(self.root);
+        self.build(index);
+        try self.state.init(app, index, camera.clamped(app.map.bounds, .{}));
+        errdefer self.state.deinit();
+        self.seen_goto = (try app.goto.getUntracked()).serial;
+
+        const owner = self.state.owner;
+        _ = try g.RenderEffect.new(owner, self, repaint);
+        _ = try g.RenderEffect.new(owner, self, showReadout);
+        _ = try g.RenderEffect.new(owner, self, showScale);
+        _ = try g.RenderEffect.new(owner, self, showCursor);
+        _ = try g.Effect.new(owner, self, followGoto);
+        return self;
+    }
+
+    /// Stops the pane's effects, cuts every callback into it, then releases its
+    /// widgets and frees it. The caller has already taken `root` out of its parent.
+    pub fn destroy(self: *MapPane) void {
+        if (self.tick != 0) c.gtk_widget_remove_tick_callback(self.area, self.tick);
+        self.state.deinit();
+        self.signals.disconnectAll();
+        c.gtk_drawing_area_set_draw_func(@ptrCast(self.area), null, null, null);
+        c.gtk_drawing_area_set_draw_func(@ptrCast(self.scale_area), null, null, null);
+        c.g_object_unref(self.root);
+        self.gpa.destroy(self);
+    }
+
+    fn build(self: *MapPane, index: u8) void {
+        const area = self.area;
+        c.gtk_widget_set_hexpand(area, 1);
+        c.gtk_widget_set_vexpand(area, 1);
+        c.gtk_widget_set_focusable(area, 1);
+        c.gtk_widget_set_size_request(area, 240, 200);
+        ui.a11yName(area, if (index == 0) "Map" else "Comparison map");
+        ui.addClass(self.root, "map-pane");
+        c.gtk_drawing_area_set_draw_func(@ptrCast(area), onDraw, self, null);
+        self.signals.connect(area, "resize", onResize, self);
+        c.gtk_overlay_set_child(@ptrCast(self.root), area);
+
+        const drag = c.gtk_gesture_drag_new();
+        c.gtk_gesture_single_set_button(@ptrCast(drag), 1);
+        self.signals.connect(drag, "drag-begin", onDragBegin, self);
+        self.signals.connect(drag, "drag-update", onDragUpdate, self);
+        self.signals.connect(drag, "drag-end", onDragEnd, self);
+        c.gtk_widget_add_controller(area, @ptrCast(drag));
+
+        const click = c.gtk_gesture_click_new();
+        c.gtk_gesture_single_set_button(@ptrCast(click), 1);
+        self.signals.connect(click, "pressed", onPressed, self);
+        c.gtk_widget_add_controller(area, @ptrCast(click));
+
+        const scroll = c.gtk_event_controller_scroll_new(c.GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
+        self.signals.connect(scroll, "scroll", onScroll, self);
+        c.gtk_widget_add_controller(area, scroll);
+
+        const motion = c.gtk_event_controller_motion_new();
+        self.signals.connect(motion, "motion", onMotion, self);
+        self.signals.connect(motion, "leave", onLeave, self);
+        c.gtk_widget_add_controller(area, motion);
+
+        const keys = c.gtk_event_controller_key_new();
+        self.signals.connect(keys, "key-pressed", onKey, self);
+        c.gtk_widget_add_controller(area, keys);
+
+        // Zoom buttons, top right.
+        const zoom = ui.box(c.GTK_ORIENTATION_VERTICAL, 0);
+        ui.addClass(zoom, "card");
+        ui.addClass(zoom, "zoom-box");
+        c.gtk_widget_set_halign(zoom, c.GTK_ALIGN_END);
+        c.gtk_widget_set_valign(zoom, c.GTK_ALIGN_START);
+        const plus = ui.widget(c.gtk_button_new_with_label("+"));
+        const minus = ui.widget(c.gtk_button_new_with_label("\u{2212}"));
+        c.gtk_widget_set_tooltip_text(plus, "Zoom in (+)");
+        c.gtk_widget_set_tooltip_text(minus, "Zoom out (\u{2212})");
+        ui.a11yName(plus, "Zoom in");
+        ui.a11yName(minus, "Zoom out");
+        self.signals.connect(plus, "clicked", onZoomIn, self);
+        self.signals.connect(minus, "clicked", onZoomOut, self);
+        ui.append(zoom, plus);
+        ui.append(zoom, ui.widget(c.gtk_separator_new(c.GTK_ORIENTATION_HORIZONTAL)));
+        ui.append(zoom, minus);
+        c.gtk_overlay_add_overlay(@ptrCast(self.root), zoom);
+
+        // Scale bar and coordinate readout, bottom left.
+        const corner = ui.box(c.GTK_ORIENTATION_VERTICAL, 6);
+        c.gtk_widget_set_halign(corner, c.GTK_ALIGN_START);
+        c.gtk_widget_set_valign(corner, c.GTK_ALIGN_END);
+        ui.addClass(corner, "map-corner");
+        c.gtk_widget_set_can_target(corner, 0);
+        ui.addClass(self.readout, "card");
+        ui.append(corner, self.readout);
+        const scale = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
+        c.gtk_widget_set_size_request(self.scale_area, 150, 12);
+        c.gtk_widget_set_valign(self.scale_area, c.GTK_ALIGN_END);
+        c.gtk_drawing_area_set_draw_func(@ptrCast(self.scale_area), onDrawScale, self, null);
+        ui.append(scale, self.scale_label);
+        ui.append(scale, self.scale_area);
+        ui.append(corner, scale);
+        c.gtk_overlay_add_overlay(@ptrCast(self.root), corner);
+
+        const credit = ui.label("\u{00A9} OpenStreetMap contributors", "attribution");
+        c.gtk_widget_set_halign(credit, c.GTK_ALIGN_END);
+        c.gtk_widget_set_valign(credit, c.GTK_ALIGN_END);
+        c.gtk_widget_set_can_target(credit, 0);
+        c.gtk_overlay_add_overlay(@ptrCast(self.root), credit);
+    }
+
+    fn of(data: ?*anyopaque) *MapPane {
+        return @ptrCast(@alignCast(data.?));
+    }
+
+    fn scene(self: *MapPane) !pins.View {
+        return .{
+            .map = self.app.map,
+            .cam = try self.state.camera.getUntracked(),
+            .size = try self.state.size.getUntracked(),
+            .shown = try self.app.matching.getUntracked(),
+            .selected = try self.app.selected.getUntracked(),
+            .hovered = try self.app.hovered.getUntracked(),
+            .saved = try self.app.saved.getUntracked(),
+        };
+    }
+
+    // ---- effects: the only code that touches this pane's widgets after build ----
+
+    fn repaint(self: *MapPane) anyerror!void {
+        _ = try self.state.camera.get();
+        _ = try self.app.matching.get();
+        _ = try self.app.selected.get();
+        _ = try self.app.hovered.get();
+        _ = try self.app.saved.get();
+        _ = try self.isMarked();
+        c.gtk_widget_queue_draw(self.area);
+    }
+
+    /// With two maps open, the one the sidebar follows gets a thin frame.
+    fn isMarked(self: *MapPane) !bool {
+        return try self.app.show_compare.get() and try self.app.active_pane.get() == self.state.index;
+    }
+
+    fn showReadout(self: *MapPane) anyerror!void {
+        const visible = try self.app.show_readout.get();
+        c.gtk_widget_set_visible(self.readout, @intFromBool(visible));
+        if (!visible) return;
+        const cam = try self.state.camera.get();
+        const at = try self.state.cursor.get() orelse Point{ .x = cam.x, .y = cam.y };
+        const ll = self.app.map.latLon(at);
+        // Web-map zoom level for this ground resolution, the number map users know.
+        const level = @log2(156543.03392 * @cos(std.math.degreesToRadians(self.app.map.lat0)) * cam.zoom);
+        ui.setTextFmt(self.readout, "{d:.5}\u{00B0} {s}   {d:.5}\u{00B0} {s}   \u{00B7}   zoom {d:.1}", .{
+            @abs(ll.lat), if (ll.lat >= 0) "N" else "S", @abs(ll.lon), if (ll.lon >= 0) "E" else "W", level,
+        });
+    }
+
+    fn showScale(self: *MapPane) anyerror!void {
+        const bar = render.scaleBar((try self.state.camera.get()).zoom);
+        if (bar.metres >= 1000) ui.setTextFmt(self.scale_label, "{d} km", .{bar.metres / 1000}) else ui.setTextFmt(self.scale_label, "{d} m", .{bar.metres});
+        c.gtk_widget_queue_draw(self.scale_area);
+    }
+
+    fn showCursor(self: *MapPane) anyerror!void {
+        const dragging = try self.state.dragging.get();
+        const over_pin = try self.app.hovered.get() != null and try self.state.cursor.get() != null;
+        c.gtk_widget_set_cursor_from_name(self.area, if (dragging) "grabbing" else if (over_pin) "pointer" else "grab");
+    }
+
+    fn followGoto(self: *MapPane) anyerror!void {
+        const goto = try self.app.goto.get();
+        if (goto.serial == self.seen_goto) return;
+        self.seen_goto = goto.serial;
+        if (try self.app.active_pane.getUntracked() != self.state.index) return;
+        const cam = try self.state.camera.getUntracked();
+        const size = try self.state.size.getUntracked();
+        const target = self.app.map.places[goto.place].at;
+        const comfortable = cam.viewport(size).grow(-70 / cam.zoom);
+        if (comfortable.contains(target) and cam.zoom >= 1.0) return;
+        self.start(.{ .fly = .{ .x = target.x, .y = target.y, .zoom = @max(cam.zoom, 1.9) } });
+    }
+
+    // ---- animation ----
+
+    fn start(self: *MapPane, anim: Anim) void {
+        self.anim = anim;
+        if (self.tick == 0) {
+            self.tick_time = 0;
+            self.tick = c.gtk_widget_add_tick_callback(self.area, onTick, self, null);
+        }
+    }
+
+    fn onTick(_: [*c]c.GtkWidget, clock: ?*c.GdkFrameClock, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = of(data);
+        const now = c.gdk_frame_clock_get_frame_time(clock);
+        const dt: f32 = if (self.tick_time == 0) 1.0 / 60.0 else std.math.clamp(@as(f32, @floatFromInt(now - self.tick_time)) / 1e6, 0.001, 0.05);
+        self.tick_time = now;
+        const done = self.step(dt) catch |err| blk: {
+            std.log.err("maps: {t}", .{err});
+            break :blk true;
+        };
+        if (!done) return 1;
+        self.anim = null;
+        self.tick = 0;
+        return 0;
+    }
+
+    /// Advances the running animation by writing the camera signal. True when it has settled.
+    fn step(self: *MapPane, dt: f32) !bool {
+        const anim = self.anim orelse return true;
+        const cam = try self.state.camera.getUntracked();
+        const size = try self.state.size.getUntracked();
+        switch (anim) {
+            .zoom => |z| {
+                const gap = @log(z.zoom) - @log(cam.zoom);
+                const settled = @abs(gap) < 0.003;
+                const next = if (settled) z.zoom else @exp(@log(cam.zoom) + gap * (1 - @exp(-dt * 18)));
+                try self.state.moveTo(cam.zoomedAbout(size, z.anchor, next));
+                // Also settled when the map's limits stopped the zoom short of its target.
+                return settled or (try self.state.camera.getUntracked()).zoom == cam.zoom;
+            },
+            .fly => |wanted| {
+                const to = try self.state.limit(wanted);
+                const k = 1 - @exp(-dt * 8);
+                const gap = @log(to.zoom) - @log(cam.zoom);
+                const settled = std.math.hypot(to.x - cam.x, to.y - cam.y) * cam.zoom < 0.6 and @abs(gap) < 0.003;
+                try self.state.moveTo(if (settled) to else .{
+                    .x = cam.x + (to.x - cam.x) * k,
+                    .y = cam.y + (to.y - cam.y) * k,
+                    .zoom = @exp(@log(cam.zoom) + gap * k),
+                });
+                return settled;
+            },
+            .fling => |v| {
+                const decay = @exp(-dt * 5.5);
+                const next: Point = .{ .x = v.x * decay, .y = v.y * decay };
+                try self.state.moveTo(.{ .x = cam.x - v.x * dt / cam.zoom, .y = cam.y - v.y * dt / cam.zoom, .zoom = cam.zoom });
+                self.anim = .{ .fling = next };
+                return std.math.hypot(next.x, next.y) < 25 or std.meta.eql(cam, try self.state.camera.getUntracked());
+            },
+        }
+    }
+
+    fn zoomBy(self: *MapPane, factor: f32, anchor: Point) void {
+        const from = switch (self.anim orelse Anim{ .fling = .{} }) {
+            .zoom => |z| z.zoom,
+            else => (self.state.camera.getUntracked() catch return).zoom,
+        };
+        self.start(.{ .zoom = .{ .anchor = anchor, .zoom = std.math.clamp(from * factor, Camera.min_zoom, Camera.max_zoom) } });
+    }
+
+    fn centre(self: *MapPane) Point {
+        const size = self.state.size.getUntracked() catch geo.Size{};
+        return .{ .x = size.w / 2, .y = size.h / 2 };
+    }
+
+    // ---- GTK handlers: write inputs, nothing else ----
+
+    fn onDraw(_: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, _: c_int, _: c_int, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        self.draws += 1;
+        const view = self.scene() catch return;
+        render.drawMap(cr.?, self.fonts, view);
+        const marked = (self.app.show_compare.getUntracked() catch false) and (self.app.active_pane.getUntracked() catch 0) == self.state.index;
+        if (marked) render.drawActiveFrame(cr.?, view.size, self.state.index);
+    }
+
+    fn onDrawScale(_: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, _: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        const cam = self.state.camera.getUntracked() catch return;
+        render.drawScaleBar(cr.?, render.scaleBar(cam.zoom), @floatFromInt(h));
+    }
+
+    fn onResize(_: [*c]c.GtkDrawingArea, w: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
+        ui.report(of(data).state.resize(.{ .w = @floatFromInt(w), .h = @floatFromInt(h) }));
+    }
+
+    fn onDragBegin(_: ?*c.GtkGestureDrag, x: f64, y: f64, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        self.anim = null;
+        self.drag_from = self.state.camera.getUntracked() catch return;
+        self.drag_last = .{ .x = @floatCast(x), .y = @floatCast(y) };
+        self.drag_velocity = .{};
+        self.drag_time = c.g_get_monotonic_time();
+        _ = c.gtk_widget_grab_focus(self.area);
+        ui.report(self.app.activate(self.state.index));
+        ui.report(self.state.dragging.set(true));
+    }
+
+    fn onDragUpdate(_: ?*c.GtkGestureDrag, dx: f64, dy: f64, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        const from = self.drag_from;
+        const off: Point = .{ .x = @floatCast(dx), .y = @floatCast(dy) };
+        const now = c.g_get_monotonic_time();
+        const dt = @as(f32, @floatFromInt(now - self.drag_time)) / 1e6;
+        if (dt > 0.004) {
+            const blend: f32 = 0.6;
+            self.drag_velocity = .{
+                .x = self.drag_velocity.x * (1 - blend) + (off.x - self.drag_last.x) / dt * blend,
+                .y = self.drag_velocity.y * (1 - blend) + (off.y - self.drag_last.y) / dt * blend,
+            };
+            self.drag_last = off;
+            self.drag_time = now;
+        }
+        ui.report(self.state.moveTo(.{ .x = from.x - off.x / from.zoom, .y = from.y - off.y / from.zoom, .zoom = from.zoom }));
+    }
+
+    fn onDragEnd(gesture: ?*c.GtkGestureDrag, dx: f64, dy: f64, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        ui.report(self.state.dragging.set(false));
+        if (std.math.hypot(dx, dy) < 4) {
+            // A press and release in place is a click: pick the café under it, or clear the selection.
+            var x: f64 = 0;
+            var y: f64 = 0;
+            _ = c.gtk_gesture_drag_get_start_point(gesture, &x, &y);
+            const view = self.scene() catch return;
+            const hit = pins.Layout.compute(view).hit(.{ .x = @floatCast(x + dx), .y = @floatCast(y + dy) });
+            ui.report(self.app.select(hit));
+            return;
+        }
+        const idle = @as(f32, @floatFromInt(c.g_get_monotonic_time() - self.drag_time)) / 1e6;
+        const v = self.drag_velocity;
+        if (idle < 0.08 and std.math.hypot(v.x, v.y) > 300) self.start(.{ .fling = v });
+    }
+
+    fn onPressed(_: ?*c.GtkGestureClick, n_press: c_int, x: f64, y: f64, data: ?*anyopaque) callconv(.c) void {
+        if (n_press == 2) of(data).zoomBy(2, .{ .x = @floatCast(x), .y = @floatCast(y) });
+    }
+
+    fn onScroll(_: ?*c.GtkEventControllerScroll, _: f64, dy: f64, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = of(data);
+        ui.report(self.app.activate(self.state.index));
+        self.zoomBy(@exp(@as(f32, @floatCast(-dy)) * 0.32), self.pointer);
+        return 1;
+    }
+
+    fn onMotion(_: ?*c.GtkEventControllerMotion, x: f64, y: f64, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        self.pointer = .{ .x = @floatCast(x), .y = @floatCast(y) };
+        const view = self.scene() catch return;
+        ui.report(self.state.cursor.set(view.cam.toWorld(view.size, self.pointer)));
+        if (self.state.dragging.getUntracked() catch false) return;
+        ui.report(self.app.hover(pins.Layout.compute(view).hit(self.pointer)));
+    }
+
+    fn onLeave(_: ?*c.GtkEventControllerMotion, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        ui.report(self.state.cursor.set(null));
+        ui.report(self.app.hover(null));
+    }
+
+    fn onKey(_: ?*c.GtkEventControllerKey, keyval: c.guint, _: c.guint, mods: c.GdkModifierType, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = of(data);
+        if (mods & (c.GDK_CONTROL_MASK | c.GDK_ALT_MASK) != 0) return 0;
+        const cam = self.state.camera.getUntracked() catch return 0;
+        const target = switch (self.anim orelse Anim{ .fling = .{} }) {
+            .fly => |to| to,
+            else => cam,
+        };
+        const nudge = 140 / cam.zoom;
+        switch (keyval) {
+            c.GDK_KEY_plus, c.GDK_KEY_equal, c.GDK_KEY_KP_Add => self.zoomBy(1.6, self.centre()),
+            c.GDK_KEY_minus, c.GDK_KEY_underscore, c.GDK_KEY_KP_Subtract => self.zoomBy(1.0 / 1.6, self.centre()),
+            c.GDK_KEY_Left => self.start(.{ .fly = .{ .x = target.x - nudge, .y = target.y, .zoom = target.zoom } }),
+            c.GDK_KEY_Right => self.start(.{ .fly = .{ .x = target.x + nudge, .y = target.y, .zoom = target.zoom } }),
+            c.GDK_KEY_Up => self.start(.{ .fly = .{ .x = target.x, .y = target.y - nudge, .zoom = target.zoom } }),
+            c.GDK_KEY_Down => self.start(.{ .fly = .{ .x = target.x, .y = target.y + nudge, .zoom = target.zoom } }),
+            c.GDK_KEY_0, c.GDK_KEY_Home => self.start(.{ .fly = state.App.home }),
+            else => return 0,
+        }
+        ui.report(self.app.activate(self.state.index));
+        return 1;
+    }
+
+    fn onZoomIn(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        ui.report(self.app.activate(self.state.index));
+        self.zoomBy(1.6, self.centre());
+    }
+
+    fn onZoomOut(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        ui.report(self.app.activate(self.state.index));
+        self.zoomBy(1.0 / 1.6, self.centre());
+    }
+};
