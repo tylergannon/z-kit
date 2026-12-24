@@ -1,4 +1,4 @@
-[out:json][timeout:90][bbox:45.5150,-122.6880,45.5300,-122.6660];
+[out:json][timeout:120][bbox:45.5150,-122.6880,45.5300,-122.6660];
 (
   way[highway];
   way[building];
@@ -10,8 +10,12 @@
   relation[leisure=park];
   relation[building];
   way[railway~"^(tram|light_rail|rail)$"];
-  nwr[amenity=cafe];
-  nwr[shop=coffee];
-  nwr[cuisine~"coffee"];
+  nwr[name][amenity~"^(cafe|restaurant|fast_food|food_court|ice_cream|bar|pub|biergarten|nightclub|cinema|theatre|arts_centre|library)$"];
+  nwr[name][shop];
+  nwr[name][craft=brewery];
+  nwr[name][tourism~"^(hotel|hostel|motel|guest_house|museum|gallery|attraction)$"];
+  nwr[name][leisure=park];
+  node[name][railway~"^(station|tram_stop|halt)$"];
+  node[name][highway=bus_stop];
 );
 out body geom;

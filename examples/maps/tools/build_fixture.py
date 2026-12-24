@@ -197,6 +197,67 @@ def polygon_class(t):
     return None
 
 
+COFFEE, FOOD, BARS, SHOPS, HOTELS, CULTURE, PARKS, TRANSIT = range(8)
+
+# What the place is, in words, straight from its main OSM tag.
+KIND_WORDS = {
+    "cafe": "Café", "fast_food": "Fast food", "food_court": "Food court", "ice_cream": "Ice cream",
+    "biergarten": "Beer garden", "nightclub": "Nightclub", "arts_centre": "Arts centre",
+    "theatre": "Theatre", "guest_house": "Guest house", "tram_stop": "Streetcar & MAX stop",
+    "station": "Station", "halt": "Station", "bus_stop": "Bus stop", "brewery": "Brewery",
+    "convenience": "Convenience store", "department_store": "Department store",
+    "clothes": "Clothing shop", "books": "Bookshop", "shoes": "Shoe shop", "jewelry": "Jeweller",
+    "alcohol": "Bottle shop", "gift": "Gift shop", "art": "Art shop", "bicycle": "Bike shop",
+    "mobile_phone": "Phone shop", "furniture": "Furniture shop", "cannabis": "Cannabis shop",
+    "beauty": "Beauty salon", "cosmetics": "Cosmetics shop", "yes": "Shop", "coffee": "Coffee shop",
+    "tea": "Tea shop", "tattoo": "Tattoo studio", "massage": "Massage", "optician": "Optician",
+    "outdoor": "Outdoor shop", "sports": "Sports shop", "music": "Music shop", "toys": "Toy shop",
+    "second_hand": "Second-hand shop", "variety_store": "Variety store", "chocolate": "Chocolate shop",
+    "confectionery": "Sweet shop", "florist": "Florist", "electronics": "Electronics shop",
+}
+
+
+def classify(t):
+    """(category, kind word) for a named place, or None when it is not one we show."""
+    a, shop, tour = t.get("amenity"), t.get("shop"), t.get("tourism")
+    word = lambda v: KIND_WORDS.get(v, v.replace("_", " ").capitalize())
+    if a == "cafe" or shop in ("coffee", "tea"):
+        return COFFEE, word(a if a == "cafe" else shop)
+    if a in ("restaurant", "fast_food", "food_court", "ice_cream"):
+        return FOOD, word(a)
+    if shop in ("bakery", "pastry", "deli"):
+        return FOOD, word(shop)
+    if a in ("bar", "pub", "biergarten", "nightclub"):
+        return BARS, word(a)
+    if t.get("craft") == "brewery":
+        return BARS, "Brewery"
+    if tour in ("hotel", "hostel", "motel", "guest_house"):
+        return HOTELS, word(tour)
+    if tour in ("museum", "gallery", "attraction") or a in ("cinema", "theatre", "arts_centre", "library"):
+        return CULTURE, word(tour if tour in ("museum", "gallery", "attraction") else a)
+    if shop and shop not in ("vacant", "no"):
+        return SHOPS, word(shop)
+    if t.get("leisure") == "park":
+        return PARKS, "Park"
+    if t.get("railway") in ("station", "tram_stop", "halt"):
+        return TRANSIT, word(t["railway"])
+    if t.get("highway") == "bus_stop":
+        return TRANSIT, "Bus stop"
+    return None
+
+
+def rank_of(category, t):
+    """0 (shown from far out) to 3 (shown only close in), from how much OSM knows about it."""
+    score = {HOTELS: 2, CULTURE: 2, PARKS: 2, COFFEE: 1, FOOD: 1, BARS: 1, SHOPS: 0, TRANSIT: 2}[category]
+    if t.get("highway") == "bus_stop":
+        score = -2
+    score += 3 if (t.get("wikidata") or t.get("wikipedia") or t.get("brand:wikidata")) else 0
+    score += 2 if (t.get("website") or t.get("contact:website")) else 0
+    score += 1 if t.get("opening_hours") else 0
+    score += 1 if (t.get("phone") or t.get("contact:phone")) else 0
+    return 0 if score >= 6 else 1 if score >= 4 else 2 if score >= 2 else 3
+
+
 def flag(t, key):
     v = t.get(key, "")
     return v not in ("", "no")
@@ -249,8 +310,9 @@ def main(src, dst):
     seen_places = set()
     for el in data["elements"]:
         t = el.get("tags", {})
-        is_cafe = t.get("amenity") == "cafe" or t.get("shop") == "coffee" or "coffee" in t.get("cuisine", "")
-        if is_cafe and t.get("name") and t.get("amenity") != "restaurant":
+        found = classify(t) if t.get("name") else None
+        if found:
+            category, kind_word = found
             x, y = centroid(el)
             if box[0] <= x <= box[2] and box[1] <= y <= box[3] and (el["type"], el["id"]) not in seen_places:
                 seen_places.add((el["type"], el["id"]))
@@ -272,15 +334,15 @@ def main(src, dst):
                 bits |= 128 if t.get("wheelchair") == "limited" else 0
                 bits |= 256 if flag(t, "indoor_seating") else 0
                 bits |= 512 if flag(t, "toilets") else 0
-                name = t["name"]
-                if t.get("branch"):
-                    name += " — " + t["branch"]
+                detail = t.get("cuisine") or ""
+                if category == TRANSIT:
+                    detail = t.get("route_ref") or t.get("network") or ""
                 places.append((
-                    el["id"], "nwr".index(el["type"][0]), bits, x, y,
-                    [s(name), s(street), s(city), s(t.get("opening_hours")),
-                     s(t.get("cuisine", "").replace(";", ", ").replace("_", " ")),
+                    el["id"], "nwr".index(el["type"][0]), category, bits, x, y, rank_of(category, t),
+                    [s(t["name"]), s(street), s(city), s(t.get("opening_hours")),
+                     s(detail.replace(";", ", ").replace("_", " ")),
                      s(t.get("website") or t.get("contact:website")),
-                     s(t.get("phone") or t.get("contact:phone")), s(t.get("brand"))],
+                     s(t.get("phone") or t.get("contact:phone")), s(t.get("branch")), s(kind_word)],
                 ))
 
         if el["type"] == "way" and "geometry" in el:
@@ -310,13 +372,20 @@ def main(src, dst):
             add_poly(cls, t.get("name"), assemble(outer) + assemble(inner))
 
     for (road, bits, name), run in chain(pieces):
-        first, count = add_points(simplify(run, 0.3))
+        if len(run) >= 4 and run[0] == run[-1]:
+            # A loop has no chord to measure against: split it at its far point.
+            far = max(range(len(run)), key=lambda i: math.dist(run[i], run[0]))
+            run = simplify(run[:far + 1], 0.3)[:-1] + simplify(run[far:], 0.3)
+        else:
+            run = simplify(run, 0.3)
+        first, count = add_points(run)
         lines.append((road, bits, s(name), first, count))
     lines.sort(key=lambda l: l[0])
 
-    places.sort(key=lambda p: strings[p[5][0][0]:p[5][0][0] + p[5][0][1]].decode().lower())
+    name_of = lambda p: strings[p[7][0][0]:p[7][0][0] + p[7][0][1]].decode().lower()
+    places.sort(key=lambda p: (name_of(p), p[0]))
     out = bytearray()
-    out += b"ZKMAP01\0"
+    out += b"ZKMAP02\0"
     out += struct.pack("<dd4f", LAT0, LON0, *box)
     out += struct.pack("<6I", len(points), len(lines), len(polys), len(rings), len(places), len(strings))
     for x, y in points:
@@ -327,14 +396,17 @@ def main(src, dst):
         out += struct.pack("<BBHIHHI", cls, 0, ln, off, nrings, 0, first_ring)
     for first, count in rings:
         out += struct.pack("<II", first, count)
-    for osm_id, kind, bits, x, y, refs in places:
-        out += struct.pack("<QBBH2f", osm_id, kind, 0, bits, x, y)
+    for osm_id, kind, category, bits, x, y, rank, refs in places:
+        out += struct.pack("<QBBH2fB3x", osm_id, kind, category, bits, x, y, rank)
         for off, ln in refs:
             out += struct.pack("<II", off, ln)
     out += strings
     open(dst, "wb").write(out)
+    import collections
+    print(sorted(collections.Counter(p[2] for p in places).items()), "by category;",
+          sorted(collections.Counter(p[6] for p in places).items()), "by rank")
     print(f"{len(points)} points, {len(lines)} lines, {len(polys)} polygons, "
-          f"{len(places)} cafés, {len(out)} bytes, osm base {data['osm3s']['timestamp_osm_base']}")
+          f"{len(places)} places, {len(out)} bytes, osm base {data['osm3s']['timestamp_osm_base']}")
 
 
 if __name__ == "__main__":

@@ -8,7 +8,11 @@ const geo = @import("geo.zig");
 const mapdata = @import("mapdata.zig");
 const pins = @import("pins.zig");
 const Map = mapdata.Map;
+const hours = @import("hours.zig");
 const PlaceSet = mapdata.PlaceSet;
+const PlaceIndex = mapdata.PlaceIndex;
+const Category = mapdata.Category;
+const CategorySet = mapdata.CategorySet;
 const Camera = geo.Camera;
 
 pub const Query = struct {
@@ -45,8 +49,8 @@ pub const Pane = struct {
     pointer: g.RwSignal(?geo.Point),
     dragging: g.RwSignal(bool),
     viewport: g.Memo(geo.Rect),
-    /// The café pin under the pointer, if any.
-    pin_hover: g.Memo(?u8),
+    /// The place pin under the pointer, if any.
+    pin_hover: g.Memo(?PlaceIndex),
 
     pub fn init(pane: *Pane, app: *App, index: u8, camera: Camera) !void {
         const owner = try app.owner.child();
@@ -81,7 +85,7 @@ pub const Pane = struct {
         return (try pane.camera.get()).viewport(try pane.size.get());
     }
 
-    fn computePinHover(pane: *Pane) anyerror!?u8 {
+    fn computePinHover(pane: *Pane) anyerror!?PlaceIndex {
         const pointer = try pane.pointer.get() orelse return null;
         if (try pane.dragging.get()) return null;
         const app = pane.app;
@@ -90,6 +94,7 @@ pub const Pane = struct {
             .cam = try pane.camera.get(),
             .size = try pane.size.get(),
             .shown = try app.matching.get(),
+            .focused = try app.focused.get(),
             .selected = try app.selected.get(),
             .saved = try app.saved.get(),
         });
@@ -118,9 +123,16 @@ pub const App = struct {
     owner: g.Owner,
 
     query: g.RwSignal(Query),
-    selected: g.RwSignal(?u8),
+    /// Category chips that are switched on. None on means every category.
+    categories: g.RwSignal(CategorySet),
+    /// The time in Portland, refreshed by a timer; open/closed lines derive from it.
+    /// Null when the time there cannot be worked out, and then nothing claims "open".
+    now: g.RwSignal(?hours.Moment),
+    /// Short confirmation after a copy action, cleared by a timer.
+    notice: g.RwSignal(Notice),
+    selected: g.RwSignal(?PlaceIndex),
     /// The sidebar row under the pointer, if any.
-    row_hover: g.RwSignal(?u8),
+    row_hover: g.RwSignal(?PlaceIndex),
     saved: g.RwSignal(PlaceSet),
     list_mode: g.RwSignal(ListMode),
     show_readout: g.RwSignal(bool),
@@ -129,17 +141,23 @@ pub const App = struct {
     /// Which pane the sidebar follows and "show on map" moves: the one last touched.
     active_pane: g.RwSignal(u8),
     panes: [pane_count]g.RwSignal(?*Pane),
-    /// The café most recently asked to be brought into view. Each write is a new request.
-    goto: g.RwSignal(?u8),
+    /// The place most recently asked to be brought into view. Each write is a new request.
+    goto: g.RwSignal(?PlaceIndex),
 
-    /// The café to highlight everywhere: the hovered row, else the pin under the pointer.
-    hovered: g.Memo(?u8),
-    /// Cafés matching the search text.
+    /// A search or a category chip is narrowing the map.
+    focused: g.Memo(bool),
+    /// The place to highlight everywhere: the hovered row, else the pin under the pointer.
+    hovered: g.Memo(?PlaceIndex),
+    /// Places matching the search text and the category chips.
     matching: g.Memo(PlaceSet),
-    /// Matching cafés inside the active pane's viewport.
+    /// Matching places inside the active pane's viewport.
     in_view: g.Memo(PlaceSet),
-    /// What the sidebar lists: cafés in view while browsing, every match while searching.
+    /// What the sidebar lists: places in view while browsing (the best-known
+    /// `list_cap` when there are more), every match while searching.
     listed: g.Memo(PlaceSet),
+
+    /// Rows the sidebar shows at most while browsing; `in_view` has the full count.
+    pub const list_cap = 80;
 
     pub const home: Camera = .{ .x = -330, .y = 60, .zoom = 1.25 };
 
@@ -151,6 +169,10 @@ pub const App = struct {
             .map = map,
             .owner = owner,
             .query = try .new(owner, .{}),
+            .categories = try .new(owner, .empty),
+            .now = try .new(owner, null),
+            .notice = try .new(owner, .none),
+            .focused = undefined,
             .selected = try .new(owner, null),
             .row_hover = try .new(owner, null),
             .saved = try .new(owner, .empty),
@@ -166,6 +188,7 @@ pub const App = struct {
             .in_view = undefined,
             .listed = undefined,
         };
+        app.focused = try .new(owner, app, computeFocused);
         app.hovered = try .new(owner, app, computeHovered);
         app.matching = try .new(owner, app, computeMatching);
         app.in_view = try .new(owner, app, computeInView);
@@ -176,7 +199,7 @@ pub const App = struct {
         app.owner.deinit();
     }
 
-    fn computeHovered(app: *App) anyerror!?u8 {
+    fn computeHovered(app: *App) anyerror!?PlaceIndex {
         if (try app.row_hover.get()) |place| return place;
         for (app.panes) |slot| {
             const pane = try slot.get() orelse continue;
@@ -185,10 +208,17 @@ pub const App = struct {
         return null;
     }
 
+    fn computeFocused(app: *App) anyerror!bool {
+        return (try app.query.get()).len != 0 or (try app.categories.get()).count() != 0;
+    }
+
     fn computeMatching(app: *App) anyerror!PlaceSet {
         const query = try app.query.get();
+        const categories = try app.categories.get();
+        const any_category = categories.count() == 0;
         var set: PlaceSet = .empty;
         for (app.map.places, 0..) |place, i| {
+            if (!any_category and !categories.contains(place.category)) continue;
             if (matches(place, query.text())) set.set(i);
         }
         return set;
@@ -207,30 +237,43 @@ pub const App = struct {
     }
 
     fn computeListed(app: *App) anyerror!PlaceSet {
-        return switch (try app.list_mode.get()) {
-            // Browsing lists what the map shows; a search lists every match, wherever it is.
-            .in_view => if ((try app.query.get()).len == 0) try app.in_view.get() else try app.matching.get(),
-            .saved => (try app.saved.get()).intersectWith(try app.matching.get()),
-        };
+        if (try app.list_mode.get() == .saved) return (try app.saved.get()).intersectWith(try app.matching.get());
+        // A search lists every match, wherever it is.
+        if ((try app.query.get()).len != 0) return try app.matching.get();
+        const in_view = try app.in_view.get();
+        if (in_view.count() <= list_cap) return in_view;
+        // Too many to scan in a list: keep the best-known, a whole rank at a time.
+        var set: PlaceSet = .empty;
+        var left: usize = list_cap;
+        for (0..4) |rank| {
+            for (app.map.places, 0..) |place, i| {
+                if (left == 0) return set;
+                if (place.rank == rank and in_view.isSet(i)) {
+                    set.set(i);
+                    left -= 1;
+                }
+            }
+        }
+        return set;
     }
 
     // ---- what event handlers are allowed to do: write inputs ----
 
-    pub fn select(app: *App, place: ?u8) !void {
+    pub fn select(app: *App, place: ?PlaceIndex) !void {
         if (try app.selected.getUntracked() != place) try app.selected.set(place);
     }
 
-    pub fn hoverRow(app: *App, place: ?u8) !void {
+    pub fn hoverRow(app: *App, place: ?PlaceIndex) !void {
         if (try app.row_hover.getUntracked() != place) try app.row_hover.set(place);
     }
 
-    /// Selects a café and asks the active pane to bring it into view.
-    pub fn showOnMap(app: *App, place: u8) !void {
+    /// Selects a place and asks the active pane to bring it into view.
+    pub fn showOnMap(app: *App, place: PlaceIndex) !void {
         try app.select(place);
         try app.goto.set(place);
     }
 
-    pub fn toggleSaved(app: *App, place: u8) !void {
+    pub fn toggleSaved(app: *App, place: PlaceIndex) !void {
         var guard = try app.saved.write();
         defer guard.deinit();
         guard.value.toggle(place);
@@ -241,17 +284,26 @@ pub const App = struct {
         if (try app.active_pane.getUntracked() != pane) try app.active_pane.set(pane);
     }
 
-    pub fn placeByOsmId(app: *const App, id: u64) ?u8 {
-        for (app.map.places, 0..) |place, i| if (place.osm_id == id) return @intCast(i);
-        return null;
+    pub fn toggleCategory(app: *App, category: Category) !void {
+        var guard = try app.categories.write();
+        defer guard.deinit();
+        guard.value.toggle(category);
+        try guard.commit();
+    }
+
+    pub fn setCategory(app: *App, category: Category, on: bool) !void {
+        if ((try app.categories.getUntracked()).contains(category) != on) try app.toggleCategory(category);
     }
 };
 
+pub const Notice = enum { none, address, coordinates };
+
 fn matches(place: mapdata.Place, needle: []const u8) bool {
     if (needle.len == 0) return true;
-    inline for (.{ "name", "street", "cuisine", "brand" }) |field| {
+    inline for (.{ "name", "branch", "kind", "detail", "street" }) |field| {
         if (std.ascii.findIgnoreCase(@field(place, field), needle) != null) return true;
     }
+    if (std.ascii.findIgnoreCase(place.category.label(), needle) != null) return true;
     if (place.outdoor and std.ascii.findIgnoreCase("outdoor seating patio", needle) != null) return true;
     if (place.wifi and std.ascii.findIgnoreCase("wi-fi wifi internet", needle) != null) return true;
     return false;
@@ -287,13 +339,26 @@ test "the sidebar follows the active pane and survives that pane closing" {
     const hits = try app.matching.get();
     try std.testing.expect(hits.count() >= 1 and hits.count() < 10);
 
-    // A pin stays hovered when the map slides under a still pointer, and stops when it leaves.
+    // Category chips narrow the same derived list, and a long list is capped.
     try app.query.set(.{});
-    const first = map.places[(try app.in_view.get()).findFirstSet().?];
+    try app.toggleCategory(.food);
+    for (map.places, 0..) |place, i| try std.testing.expectEqual(place.category == .food, (try app.matching.get()).isSet(i));
+    try std.testing.expect(try app.focused.get());
+    try app.toggleCategory(.food);
+    try main.moveTo(.{ .x = 0, .y = 0, .zoom = 0.3 });
+    try std.testing.expect((try app.in_view.get()).count() > App.list_cap);
+    try std.testing.expectEqual(App.list_cap, (try app.listed.get()).count());
+
+    // A pin stays hovered while the pointer is on it, and stops when the map slides away.
+    try main.moveTo(.{ .x = App.home.x, .y = App.home.y, .zoom = 2.5 });
     const cam = try main.camera.get();
-    try main.pointer.set(cam.toScreen(try main.size.get(), first.at));
+    const size = try main.size.get();
+    const first = map.places[(try app.in_view.get()).findFirstSet().?];
+    const pointer = cam.toScreen(size, first.at);
+    try main.pointer.set(pointer);
     const under = (try app.hovered.get()).?;
-    try std.testing.expectEqualStrings(first.name, map.places[under].name);
+    const at = cam.toScreen(size, map.places[under].at);
+    try std.testing.expect(std.math.hypot(at.x - pointer.x, at.y - pointer.y) < 16);
     try main.moveTo(.{ .x = cam.x + 300, .y = cam.y, .zoom = cam.zoom });
     try std.testing.expect(try app.hovered.get() != under);
     try app.hoverRow(3);

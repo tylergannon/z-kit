@@ -3,17 +3,24 @@ label { color: inherit; }
 headerbar { min-height: 44px; }
 .sidebar { background: #f7f6f3; border-right: 1px solid alpha(black, 0.10); }
 .sidebar entry { margin: 12px 12px 8px 12px; min-height: 34px; border-radius: 9px; }
+.chips { margin: 0 12px 10px 12px; }
+.chips button.category { min-height: 26px; padding: 0 2px; border-radius: 13px; font-size: 12px; font-weight: 500;
+  background: white; border: 1px solid alpha(black, 0.12); box-shadow: none; }
+.chips button.category:hover { background: alpha(black, 0.04); }
+.chips button.category:checked { background: #1d1d1f; color: white; border-color: #1d1d1f; }
 .mode-switch { margin: 0 12px 8px 12px; }
 .mode-switch button { min-height: 26px; padding: 0 10px; font-size: 12.5px; }
 .count { margin: 2px 16px 6px 16px; font-size: 12px; font-weight: 600; color: alpha(black, 0.5); }
-.cafe-list { background: transparent; }
-.cafe-list row { padding: 9px 12px 9px 16px; border-radius: 9px; margin: 1px 6px; }
-.cafe-list row:hover, .cafe-list row.hovered { background: alpha(black, 0.055); }
-.cafe-list row:selected { background: #0a84ff; color: white; }
-.cafe-list row:selected .dim, .cafe-list row:selected .star { color: alpha(white, 0.85); }
+.place-list { background: transparent; }
+.place-list row { padding: 8px 12px 8px 12px; border-radius: 9px; margin: 1px 6px; }
+.place-list row:hover, .place-list row.hovered { background: alpha(black, 0.055); }
+.place-list row:selected { background: #0a84ff; color: white; }
+.place-list row:selected .dim, .place-list row:selected .star { color: alpha(white, 0.85); }
 .row-name { font-weight: 600; font-size: 14px; }
 .dim { color: alpha(black, 0.55); font-size: 12.5px; }
-.star { color: #e0a100; font-size: 15px; }
+.star { color: #d6336c; font-size: 15px; }
+.row-dot { font-size: 11px; margin-top: 3px; }
+.place-list row:selected .row-dot { opacity: 0.9; }
 .empty { margin: 36px 24px; color: alpha(black, 0.5); font-size: 13.5px; }
 .empty-title { font-weight: 700; font-size: 15px; color: alpha(black, 0.65); }
 
@@ -37,7 +44,11 @@ headerbar { min-height: 44px; }
 
 .details { margin: 12px; padding: 16px 16px 14px 16px; }
 .details .title { font-size: 19px; font-weight: 700; }
-.details .kind { font-size: 13px; color: #b3590b; font-weight: 600; }
+.details .kind { font-size: 13px; font-weight: 600; }
+.details .status { font-size: 13.5px; font-weight: 700; }
+.details .status.open { color: #1f8a3b; }
+.details .status.closed { color: #c0392b; }
+.details .missing { color: alpha(black, 0.5); font-style: italic; }
 .details .section { font-size: 11px; font-weight: 700; color: alpha(black, 0.45); margin-top: 10px; }
 .details .body { font-size: 13.5px; }
 .details .osm { font-size: 11px; color: alpha(black, 0.45); margin-top: 10px; }
@@ -45,7 +56,9 @@ headerbar { min-height: 44px; }
 .chip { background: alpha(black, 0.065); border-radius: 10px; padding: 2px 9px; font-size: 12px; font-weight: 500; }
 .details .actions { margin-top: 12px; }
 .details .actions button { min-height: 30px; border-radius: 9px; font-weight: 600; }
-.details .save.saved { background: #f2b01e; color: white; border-color: #c98a00; }
+.details .save.saved { background: #d6336c; color: white; border-color: #a81f50; }
+.details .copies { margin-top: 6px; }
+.details .copies button { font-weight: 500; font-size: 12.5px; min-height: 28px; }
 
 .overview { margin: 6px 12px 12px 12px; padding: 0; }
 .overview button { margin: 4px; background: alpha(white, 0.85); }

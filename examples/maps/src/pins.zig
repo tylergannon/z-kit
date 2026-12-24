@@ -1,17 +1,23 @@
-//! Decides how each café pin is drawn at a camera, without touching Cairo, so
+//! Decides how each place pin is drawn at a camera, without touching Cairo, so
 //! drawing and pointer hit-testing always agree.
+//!
+//! With hundreds of places, not all can be badges. Importance decides who claims
+//! room first: the selected place, saved places, then places by `rank`. How deep
+//! into the ranks the map goes depends on zoom. A search or category filter lifts
+//! that limit, because then every match is something the user asked to see.
 const std = @import("std");
 const geo = @import("geo.zig");
 const mapdata = @import("mapdata.zig");
 const Point = geo.Point;
 const PlaceSet = mapdata.PlaceSet;
+const PlaceIndex = mapdata.PlaceIndex;
 
-pub const Kind = enum { hidden, dot, badge, balloon };
+pub const Kind = enum(u8) { hidden, dot, badge, balloon };
 
 pub const badge_radius: f32 = 11;
-pub const dot_radius: f32 = 4.5;
+pub const dot_radius: f32 = 4;
 pub const balloon_radius: f32 = 16;
-/// The balloon floats this far above the café so its tail points at it.
+/// The balloon floats this far above the place so its tail points at it.
 pub const balloon_lift: f32 = 30;
 
 pub const View = struct {
@@ -19,60 +25,88 @@ pub const View = struct {
     cam: geo.Camera,
     size: geo.Size,
     shown: PlaceSet,
-    selected: ?u8 = null,
-    hovered: ?u8 = null,
+    /// A search or category filter is active: every match may be a badge.
+    focused: bool = false,
+    selected: ?PlaceIndex = null,
+    hovered: ?PlaceIndex = null,
     saved: PlaceSet = .empty,
 };
+
+/// The deepest rank drawn as a badge, and as a dot, at a zoom.
+fn depth(zoom: f32) struct { badge: u8, dot: u8 } {
+    if (zoom < 0.75) return .{ .badge = 0, .dot = 1 };
+    if (zoom < 1.4) return .{ .badge = 1, .dot = 2 };
+    if (zoom < 2.2) return .{ .badge = 2, .dot = 3 };
+    return .{ .badge = 3, .dot = 3 };
+}
 
 pub const Layout = struct {
     kind: [mapdata.max_places]Kind = @splat(.hidden),
     at: [mapdata.max_places]Point = undefined,
+    /// Places drawn large so far, for spacing tests.
+    large: [mapdata.max_places]PlaceIndex = undefined,
+    large_len: usize = 0,
 
     pub fn compute(view: View) Layout {
         var out: Layout = .{};
         const places = view.map.places;
+        const limit = depth(view.cam.zoom);
         const screen: geo.Rect = .{ .x0 = -40, .y0 = -40, .x1 = view.size.w + 40, .y1 = view.size.h + 60 };
+        // First pass: who is on screen at all, as a dot.
+        var may_badge: PlaceSet = .empty;
         for (places, 0..) |place, i| {
             out.at[i] = view.cam.toScreen(view.size, place.at);
-            if (view.shown.isSet(i) and screen.contains(out.at[i])) out.kind[i] = .dot;
+            if (!view.shown.isSet(i) or !screen.contains(out.at[i])) continue;
+            const kept = view.focused or view.saved.isSet(i);
+            if (kept or place.rank <= limit.dot) out.kind[i] = .dot;
+            if (kept or place.rank <= limit.badge) may_badge.set(i);
         }
-        if (view.selected) |s| if (out.kind[s] != .hidden) {
+        if (view.selected) |s| if (s < places.len and view.shown.isSet(s) and screen.contains(out.at[s])) {
             out.kind[s] = .balloon;
+            out.claim(s);
         };
-        // Saved cafés claim room first, then the rest in a fixed order, so panning never reshuffles pins.
-        for ([_]bool{ true, false }) |saved_pass| {
-            for (places, 0..) |_, i| {
-                if (out.kind[i] != .dot or view.saved.isSet(i) != saved_pass) continue;
-                if (out.roomFor(i)) out.kind[i] = .badge;
+        // Saved places claim room first, then each rank in turn, in a fixed order, so
+        // panning never reshuffles pins.
+        for (0..5) |pass| {
+            for (places, 0..) |place, i| {
+                if (out.kind[i] != .dot or !may_badge.isSet(i)) continue;
+                const saved = view.saved.isSet(i);
+                if (if (pass == 0) !saved else (saved or place.rank != pass - 1)) continue;
+                if (out.roomFor(i)) {
+                    out.kind[i] = .badge;
+                    out.claim(@intCast(i));
+                }
             }
         }
-        if (view.hovered) |h| if (out.kind[h] == .dot) {
+        if (view.hovered) |h| if (h < places.len and out.kind[h] == .dot) {
             out.kind[h] = .badge;
         };
         return out;
     }
 
+    fn claim(out: *Layout, i: PlaceIndex) void {
+        out.large[out.large_len] = i;
+        out.large_len += 1;
+    }
+
     fn roomFor(out: *const Layout, i: usize) bool {
         const p = out.at[i];
-        for (out.kind, 0..) |kind, j| {
-            if (j == i) continue;
+        for (out.large[0..out.large_len]) |j| {
             const q = out.at[j];
-            const clear: f32 = switch (kind) {
-                .hidden, .dot => continue,
-                .badge => badge_radius * 2 + 3,
-                .balloon => badge_radius + 6,
-            };
-            if (std.math.hypot(p.x - q.x, p.y - q.y) < clear) return false;
+            const clear: f32 = if (out.kind[j] == .balloon) badge_radius + 6 else badge_radius * 2 + 3;
+            if (@abs(p.x - q.x) < clear and @abs(p.y - q.y) < clear and std.math.hypot(p.x - q.x, p.y - q.y) < clear) return false;
         }
         return true;
     }
 
-    /// The café under a pointer position, preferring whatever is drawn on top.
-    pub fn hit(out: *const Layout, pointer: Point) ?u8 {
-        var best: ?u8 = null;
+    /// The place under a pointer position, preferring whatever is drawn on top.
+    pub fn hit(out: *const Layout, pointer: Point) ?PlaceIndex {
+        var best: ?PlaceIndex = null;
         var best_score: f32 = std.math.floatMax(f32);
         for (out.kind, 0..) |kind, i| {
+            if (kind == .hidden) continue;
             const p = out.at[i];
+            if (@abs(pointer.x - p.x) > 40 or @abs(pointer.y - p.y) > 60) continue;
             const d = std.math.hypot(pointer.x - p.x, pointer.y - p.y);
             const score: f32 = switch (kind) {
                 .hidden => continue,
@@ -92,3 +126,34 @@ pub const Layout = struct {
         return best;
     }
 };
+
+test "far out only the best-known places are badges, and a filter lifts that" {
+    var map = try mapdata.Map.load(std.testing.allocator, mapdata.Map.embedded);
+    defer map.deinit();
+    const size: geo.Size = .{ .w = 960, .h = 760 };
+    var view: View = .{ .map = &map, .cam = .{ .x = 0, .y = 0, .zoom = 0.6 }, .size = size, .shown = .full };
+    const far: Layout = .compute(view);
+    var minor_badges: usize = 0;
+    var shown: usize = 0;
+    for (map.places, 0..) |place, i| {
+        if (far.kind[i] != .hidden) shown += 1;
+        if (far.kind[i] == .badge and place.rank > 0) minor_badges += 1;
+    }
+    try std.testing.expectEqual(0, minor_badges);
+    try std.testing.expect(shown > 20 and shown < map.places.len);
+
+    // Only shops, as a category filter would leave them: now every one may show.
+    view.focused = true;
+    view.shown = .empty;
+    var wanted: usize = 0;
+    for (map.places, 0..) |place, i| if (place.category == .shops) {
+        view.shown.set(i);
+        if ((geo.Rect{ .x0 = 0, .y0 = 0, .x1 = size.w, .y1 = size.h }).contains(view.cam.toScreen(size, place.at))) wanted += 1;
+    };
+    const filtered: Layout = .compute(view);
+    var drawn: usize = 0;
+    for (map.places, 0..) |_, i| if (filtered.kind[i] != .hidden) {
+        drawn += 1;
+    };
+    try std.testing.expect(drawn >= wanted and wanted > 100);
+}

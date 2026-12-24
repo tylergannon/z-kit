@@ -1,4 +1,4 @@
-//! Remembers saved cafés, the main camera and the panel switches between runs.
+//! Remembers saved places, the main camera and the panel switches between runs.
 //!
 //! An effect notices changes and arms one short timer; the timer writes the file.
 //! `ZKIT_MAPS_STATE=<path>` moves the file; `ZKIT_MAPS_STATE=none` turns this off.
@@ -13,6 +13,10 @@ pub const Session = struct {
     path: ?[*:0]u8,
     timer: c.guint = 0,
     writes: u32 = 0,
+    /// Saved places this map file does not contain, kept word for word so a
+    /// smaller or older map never erases them from the session file.
+    elsewhere: [1024]u8 = undefined,
+    elsewhere_len: usize = 0,
 
     const group = "maps";
 
@@ -58,14 +62,34 @@ pub const Session = struct {
             defer c.g_free(saved);
             var set: mapdata.PlaceSet = .empty;
             var ids = std.mem.tokenizeScalar(u8, std.mem.span(saved), ',');
-            // Saved cafés are stored by OpenStreetMap id, so they survive a refreshed map.
+            // Saved places are stored by OpenStreetMap element ("n123", "w456"), so
+            // they survive a refreshed map and never depend on list order.
             while (ids.next()) |id| {
-                const n = std.fmt.parseInt(u64, id, 10) catch continue;
-                if (self.app.placeByOsmId(n)) |place| set.set(place);
+                if (self.resolve(id)) |place| {
+                    set.set(place);
+                } else if (self.elsewhere_len + id.len + 1 <= self.elsewhere.len) {
+                    const kept = std.mem.print(self.elsewhere[self.elsewhere_len..], "{s},", .{id}) catch unreachable;
+                    self.elsewhere_len += kept.len;
+                }
             }
             try self.app.saved.set(set);
         }
         return camera;
+    }
+
+    fn resolve(self: *Session, text: []const u8) ?mapdata.PlaceIndex {
+        const map = self.app.map;
+        if (mapdata.PlaceKey.parse(text)) |key| return map.find(key);
+        // Sessions written before places had a kind stored a bare number, and every
+        // place then was a café. Take the element with that number, cafés first.
+        const id = std.fmt.parseInt(u64, text, 10) catch return null;
+        var found: ?mapdata.PlaceIndex = null;
+        for (map.places, 0..) |place, i| {
+            if (place.key.id != id) continue;
+            if (place.category == .coffee) return @intCast(i);
+            if (found == null) found = @intCast(i);
+        }
+        return found;
     }
 
     /// What gets saved. The watch below reruns whenever any of it changes.
@@ -118,12 +142,16 @@ pub const Session = struct {
         c.g_key_file_set_boolean(file, group, "readout", @intFromBool(app.show_readout.getUntracked() catch true));
         c.g_key_file_set_boolean(file, group, "overview", @intFromBool(app.show_overview.getUntracked() catch true));
         const saved = app.saved.getUntracked() catch return;
-        var buf: [mapdata.max_places * 21 + 1]u8 = undefined;
+        var buf: [mapdata.max_places * 22 + 1025]u8 = undefined;
         var len: usize = 0;
         for (app.map.places, 0..) |place, i| {
             if (!saved.isSet(i)) continue;
-            len += (std.mem.print(buf[len..], "{d},", .{place.osm_id}) catch break).len;
+            len += (place.key.write(buf[len..]) catch break).len;
+            buf[len] = ',';
+            len += 1;
         }
+        @memcpy(buf[len..][0..self.elsewhere_len], self.elsewhere[0..self.elsewhere_len]);
+        len += self.elsewhere_len;
         buf[len] = 0;
         c.g_key_file_set_string(file, group, "saved", &buf);
 
