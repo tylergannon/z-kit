@@ -173,6 +173,23 @@ pub const Stash = struct {
     }
 };
 
+/// The last entry or guide taken away, until the next change to any guide:
+/// what Undo puts back, where it stood, with its notes.
+pub const Undo = struct {
+    what: What,
+    /// Where it stood: among its guide's entries, or among the guides.
+    index: u8,
+    /// The guide an entry was in. For a guide, its own number.
+    guide: u32,
+    entry: Entry = undefined,
+    /// A whole guide, when that is what went.
+    whole: Guide = undefined,
+    /// The places that were let go with it because nothing else pointed at them.
+    places: s.Vec(world_mod.Saved, max_entries) = .{},
+
+    pub const What = enum { entry, guide };
+};
+
 pub const Notice = enum {
     none,
     /// No room for another guide.
@@ -191,9 +208,12 @@ pub const Guides = struct {
     notice: g.RwSignal(Notice) = undefined,
     /// The guide just made, whose name is waiting to be typed. Cleared once the name box has taken the keyboard.
     naming: g.RwSignal(?u32) = undefined,
+    /// What Undo would put back, if anything. Any other change to a guide forgets it.
+    undoable: g.RwSignal(?Undo) = undefined,
 
     pub fn init(self: *Guides, app: *App, owner: g.Owner) !void {
         self.* = .{ .app = app };
+        self.undoable = try .new(owner, null);
         self.store = try .new(owner, .{});
         self.open = try .new(owner, null);
         self.notice = try .new(owner, .none);
@@ -202,6 +222,89 @@ pub const Guides = struct {
 
     fn say(self: *Guides, notice: Notice) !void {
         if (try self.notice.getUntracked() != notice) try self.notice.set(notice);
+    }
+
+    /// A guide was changed some other way: the removal before it can no longer be taken back.
+    fn forget(self: *Guides) !void {
+        var guard = try self.undoable.readUntracked();
+        const any = guard.value.* != null;
+        guard.deinit();
+        if (any) try self.undoable.set(null);
+    }
+
+    /// What kind of thing Undo would put back, and its name. Tracked.
+    pub fn undoWhat(self: *Guides) !?Undo.What {
+        var guard = try self.undoable.read();
+        defer guard.deinit();
+        return if (guard.value.*) |*last| last.what else null;
+    }
+
+    /// Puts back the entry or guide last taken away: where it stood, with its
+    /// notes, once. Home and Work are left as they are now.
+    pub fn undo(self: *Guides) !bool {
+        const last = blk: {
+            var guard = try self.undoable.readUntracked();
+            defer guard.deinit();
+            break :blk guard.value.* orelse return false;
+        };
+        try self.app.rt.batch(.{ self, &last }, struct {
+            fn run(ctx: anytype) !void {
+                const guides, const was = ctx;
+                try guides.undoable.set(null);
+                var lib = try guides.store.getUntracked();
+                switch (was.what) {
+                    .entry => {
+                        const guide = lib.find(was.guide) orelse return;
+                        const ref = try guides.revive(was.entry.ref, &was.places) orelse return;
+                        if (guide.has(ref) != null or guide.entries.len == max_entries) return;
+                        var entry = was.entry;
+                        entry.ref = ref;
+                        try guide.entries.insert(@min(was.index, guide.entries.len), entry);
+                    },
+                    .guide => {
+                        if (lib.find(was.guide) != null or lib.list.len == max_guides) return;
+                        var guide = was.whole;
+                        var i: usize = 0;
+                        while (i < guide.entries.len) {
+                            const entry = &guide.entries.items()[i];
+                            if (try guides.revive(entry.ref, &was.places)) |ref| {
+                                entry.ref = ref;
+                                i += 1;
+                            } else _ = try guide.entries.orderedRemove(i);
+                        }
+                        try lib.list.insert(@min(was.index, lib.list.len), guide);
+                    },
+                }
+                try guides.store.patch(lib);
+            }
+        }.run);
+        return true;
+    }
+
+    /// The thing an entry pointed at, kept again if it was let go. Null when it cannot be.
+    fn revive(self: *Guides, ref: Ref, places: *const s.Vec(world_mod.Saved, max_entries)) !?Ref {
+        switch (ref.kind) {
+            .pin => return if (try self.app.tools.pinById(ref.id) != null) ref else null,
+            .save => {
+                if (try self.app.world.keptById(ref.id) != null) return ref;
+                for (places.slice()) |was| {
+                    if (was.id != ref.id) continue;
+                    const id = try self.app.world.putBack(was) orelse return null;
+                    return .{ .kind = .save, .id = id };
+                }
+                return null;
+            },
+        }
+    }
+
+    /// The kept place an entry points at, when taking the entry away would let it go.
+    fn wouldGo(self: *Guides, lib: *const Library, ref: Ref) !?world_mod.Saved {
+        if (ref.kind != .save) return null;
+        const kept = try self.app.world.keptById(ref.id) orelse return null;
+        if (kept.starred) return null;
+        const uses = lib.uses(ref);
+        // Counted before the removal: this entry is one of them.
+        return if (!uses.home and !uses.work and uses.guides <= 1) kept else null;
     }
 
     // ---- guides ----
@@ -221,6 +324,7 @@ pub const Guides = struct {
             guide.name.set(if (id == 1) "My Guide" else std.fmt.bufPrint(&buf, "My Guide {d}", .{id}) catch "My Guide");
         }
         try lib.list.append(guide);
+        try self.forget();
         try self.store.patch(lib);
         try self.say(.none);
         return id;
@@ -233,7 +337,57 @@ pub const Guides = struct {
         const now = try field.tryGet() orelse return;
         var next: Name = .{};
         next.set(trimmed);
-        if (!now.eql(&next)) try field.set(next);
+        if (now.eql(&next)) return;
+        try self.forget();
+        try field.set(next);
+    }
+
+    /// Gives a guide another symbol and colour, from the small sets there are.
+    pub fn setLook(self: *Guides, id: u32, symbol: u8, colour: u8) !void {
+        if (symbol >= symbols.len or colour >= colours.len) return;
+        const one = self.store.field(.list).atKey(id);
+        const now_symbol = try one.field(.symbol).tryGet() orelse return;
+        const now_colour = try one.field(.colour).getUntracked();
+        if (now_symbol == symbol and now_colour == colour) return;
+        try self.forget();
+        try self.app.rt.batch(.{ one, symbol, colour, now_symbol, now_colour }, struct {
+            fn run(ctx: anytype) !void {
+                const guide, const sym, const col, const was_sym, const was_col = ctx;
+                if (sym != was_sym) try guide.field(.symbol).set(sym);
+                if (col != was_col) try guide.field(.colour).set(col);
+            }
+        }.run);
+    }
+
+    /// Moves one entry of a guide to stand at `to`, counted among the entries as they will be.
+    pub fn move(self: *Guides, guide_id: u32, entry_id: u32, to: usize) !void {
+        var lib = try self.store.getUntracked();
+        const guide = lib.find(guide_id) orelse return;
+        const from = for (guide.entries.slice(), 0..) |entry, i| {
+            if (entry.id == entry_id) break i;
+        } else return;
+        const dest = @min(to, guide.entries.len - 1);
+        if (dest == from) return;
+        const entry = try guide.entries.orderedRemove(from);
+        try guide.entries.insert(dest, entry);
+        try self.forget();
+        try self.store.patch(lib);
+    }
+
+    /// Moves an entry one place up or down. At the end it stays.
+    pub fn nudge(self: *Guides, guide_id: u32, entry_id: u32, down: bool) !void {
+        var guard = try self.store.readUntracked();
+        const at_now: ?usize = blk: {
+            for (guard.value.list.slice()) |*guide| {
+                if (guide.id != guide_id) continue;
+                for (guide.entries.slice(), 0..) |entry, i| if (entry.id == entry_id) break :blk i;
+            }
+            break :blk null;
+        };
+        guard.deinit();
+        const i = at_now orelse return;
+        if (!down and i == 0) return;
+        try self.move(guide_id, entry_id, if (down) i + 1 else i - 1);
     }
 
     /// Takes a guide away, with its notes. The places in it stay kept if they
@@ -242,13 +396,20 @@ pub const Guides = struct {
         var lib = try self.store.getUntracked();
         for (lib.list.slice(), 0..) |guide, i| {
             if (guide.id != id) continue;
+            var last: Undo = .{ .what = .guide, .index = @intCast(i), .guide = id, .whole = guide };
+            {
+                var before = try self.store.readUntracked();
+                defer before.deinit();
+                for (guide.entries.slice()) |entry| if (try self.wouldGo(before.value, entry.ref)) |place| try last.places.append(place);
+            }
             _ = try lib.list.orderedRemove(i);
-            try self.app.rt.batch(.{ self, &lib, &guide, id }, struct {
+            try self.app.rt.batch(.{ self, &lib, &guide, id, &last }, struct {
                 fn run(ctx: anytype) !void {
-                    const guides, const next, const gone, const which = ctx;
+                    const guides, const next, const gone, const which, const undo_it = ctx;
                     if (try guides.open.getUntracked() == which) try guides.open.set(null);
                     try guides.store.patch(next.*);
                     for (gone.entries.slice()) |entry| try guides.let(entry.ref);
+                    try guides.undoable.set(undo_it.*);
                 }
             }.run);
             return;
@@ -436,6 +597,7 @@ pub const Guides = struct {
         const guide = lib.find(guide_id) orelse return false;
         try guide.entries.append(.{ .id = guide.next_entry, .ref = ref });
         guide.next_entry += 1;
+        try self.forget();
         try self.store.patch(lib);
         try self.say(.none);
         return true;
@@ -447,9 +609,17 @@ pub const Guides = struct {
         const guide = lib.find(guide_id) orelse return;
         for (guide.entries.slice(), 0..) |entry, i| {
             if (entry.id != entry_id) continue;
+            var last: Undo = .{ .what = .entry, .index = @intCast(i), .guide = guide_id, .entry = entry };
+            if (try self.wouldGo(&lib, entry.ref)) |place| try last.places.append(place);
             _ = try guide.entries.orderedRemove(i);
-            try self.store.patch(lib);
-            try self.let(entry.ref);
+            try self.app.rt.batch(.{ self, &lib, &entry, &last }, struct {
+                fn run(ctx: anytype) !void {
+                    const guides, const next, const gone, const undo_it = ctx;
+                    try guides.store.patch(next.*);
+                    try guides.let(gone.ref);
+                    try guides.undoable.set(undo_it.*);
+                }
+            }.run);
             if (try self.notice.getUntracked() == .guide_full) try self.say(.none);
             return;
         }
@@ -476,7 +646,9 @@ pub const Guides = struct {
         const now = try field.tryGet() orelse return;
         var next: Note = .{};
         next.set(text);
-        if (!now.eql(&next)) try field.set(next);
+        if (now.eql(&next)) return;
+        try self.forget();
+        try field.set(next);
     }
 
     // ---- Home and Work ----
@@ -545,6 +717,8 @@ pub const Guides = struct {
                 break;
             }
         }
+        // The thing itself is going: a removal that pointed at it cannot be taken back as it was.
+        try self.forget();
         if (stash.any()) try self.store.patch(lib);
         return stash;
     }
@@ -708,6 +882,161 @@ test "a kept place wears one mark: Home or Work before the star, the star before
     try t.expectEqual(2, pins.len);
     try t.expectEqual(.home, pins.items[0].kind);
     try t.expectEqual(.work, pins.items[1].kind);
+}
+
+test "an entry taken out comes back where it stood with its note, once, and a newer Home is left alone" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const w = &r.app.world;
+    const a = spotAt(48.858, 2.294, "Eiffel Tower", 5013364);
+    const b = spotAt(48.861, 2.336, "Louvre", 5013365);
+    const c3 = spotAt(48.853, 2.349, "Notre-Dame", 5013366);
+    const guide = (try guides.create("Paris")).?;
+    for ([_]world_mod.Place{ a, b, c3 }) |place| try t.expect(try guides.add(guide, .{ .place = place }));
+    var lib = try guides.store.getUntracked();
+    const second = lib.find(guide).?.entries.slice()[1];
+    try guides.setNote(guide, second.id, "\u{7F8E}\u{8853}\u{9928} \u{00B7} mus\u{00E9}e");
+    try t.expectEqual(null, try guides.undoWhat());
+
+    // Out: its note goes with it and the place, with nothing else pointing at it, is let go.
+    try guides.remove(guide, second.id);
+    try t.expectEqual(.entry, (try guides.undoWhat()).?);
+    try t.expectEqual(null, try w.keptById(second.ref.id));
+    // Home is set elsewhere meanwhile. That is not a change to a guide.
+    try t.expect(try guides.set(.home, .{ .place = c3 }));
+    try t.expectEqual(.entry, (try guides.undoWhat()).?);
+
+    try t.expect(try guides.undo());
+    lib = try guides.store.getUntracked();
+    const back = lib.find(guide).?.entries.slice();
+    try t.expectEqual(3, back.len);
+    try t.expectEqual(second.id, back[1].id);
+    try t.expectEqualStrings("\u{7F8E}\u{8853}\u{9928} \u{00B7} mus\u{00E9}e", back[1].note.text());
+    // The same kept place under the same number, still without a star.
+    try t.expectEqual(second.ref.id, back[1].ref.id);
+    try t.expectEqualStrings("Louvre", (try w.keptById(second.ref.id)).?.place.name.text());
+    try t.expect(!(try w.keptById(second.ref.id)).?.starred);
+    try t.expect(try guides.is(.home, .{ .place = c3 }));
+    // Once.
+    try t.expectEqual(null, try guides.undoWhat());
+    try t.expect(!try guides.undo());
+    try t.expectEqual(3, (try guides.store.getUntracked()).list.slice()[0].entries.len);
+
+    // Any other change to a guide forgets the removal.
+    try guides.remove(guide, second.id);
+    try guides.rename(guide, "Paris in May");
+    try t.expectEqual(null, try guides.undoWhat());
+    try t.expect(!try guides.undo());
+    try t.expectEqual(2, (try guides.store.getUntracked()).list.slice()[0].entries.len);
+
+    // Saved with a star between the removal and Undo: the place is the one kept now.
+    const first = (try guides.store.getUntracked()).list.slice()[0].entries.slice()[0];
+    try guides.remove(guide, first.id);
+    try w.open(a);
+    try t.expect(try w.toggleSaved());
+    const starred = (try w.keptAs(a.id())).?;
+    try t.expect(try guides.undo());
+    lib = try guides.store.getUntracked();
+    try t.expectEqual(starred, lib.find(guide).?.entries.slice()[0].ref.id);
+    try t.expectEqual(first.id, lib.find(guide).?.entries.slice()[0].id);
+}
+
+test "a deleted guide comes back whole in its place: name, look, order, notes and the places let go with it" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const w = &r.app.world;
+    const one = (try guides.create("One")).?;
+    const two = (try guides.create("Two")).?;
+    const three = (try guides.create("Three")).?;
+    const pin = (try r.app.tools.drop(.{ .lat = 1, .lon = 2 })).?;
+    const a = spotAt(48.858, 2.294, "Eiffel Tower", 5013364);
+    const b = spotAt(48.861, 2.336, "Louvre", 5013365);
+    try t.expect(try guides.add(two, .{ .place = a }));
+    try t.expect(try guides.add(two, .{ .pin = pin }));
+    try t.expect(try guides.add(two, .{ .place = b }));
+    // The Louvre is in another guide as well: deleting this one does not let it go.
+    try t.expect(try guides.add(three, .{ .place = b }));
+    try guides.setLook(two, 4, 2);
+    const before = (try guides.store.getUntracked()).list.slice()[1];
+    try guides.setNote(two, before.entries.slice()[0].id, "at dusk");
+    const whole = (try guides.store.getUntracked()).list.slice()[1];
+
+    try guides.delete(two);
+    try t.expectEqual(.guide, (try guides.undoWhat()).?);
+    try t.expectEqual(2, (try guides.store.getUntracked()).list.len);
+    try t.expectEqual(null, try w.keptAs(a.id()));
+    try t.expect(try w.keptAs(b.id()) != null);
+
+    try t.expect(try guides.undo());
+    const lib = try guides.store.getUntracked();
+    try t.expectEqual(3, lib.list.len);
+    try t.expectEqual(one, lib.list.slice()[0].id);
+    try t.expectEqual(three, lib.list.slice()[2].id);
+    const back = lib.list.slice()[1];
+    try t.expectEqual(two, back.id);
+    try t.expectEqualStrings("Two", back.name.text());
+    try t.expectEqual(4, back.symbol);
+    try t.expectEqual(2, back.colour);
+    try t.expectEqual(whole.next_entry, back.next_entry);
+    try t.expectEqual(3, back.entries.len);
+    for (back.entries.slice(), whole.entries.slice()) |now, was| {
+        try t.expectEqual(was.id, now.id);
+        try t.expect(now.ref.eql(was.ref));
+        try t.expectEqualStrings(was.note.text(), now.note.text());
+    }
+    try t.expectEqualStrings("Eiffel Tower", (try w.keptById(back.entries.slice()[0].ref.id)).?.place.name.text());
+    try t.expect(!try guides.undo());
+
+    // A guide made after a deletion: the deletion is not taken back over it.
+    try guides.delete(one);
+    _ = (try guides.create("Newer")).?;
+    try t.expect(!try guides.undo());
+    try t.expectEqual(3, (try guides.store.getUntracked()).list.len);
+}
+
+test "entries move by one or to a place, keep their numbers and notes, and stop at the ends" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const guide = (try guides.create("Walk")).?;
+    var ids: [4]u32 = undefined;
+    for (&ids, 0..) |*id, i| {
+        const pin = (try r.app.tools.drop(.{ .lat = @floatFromInt(i), .lon = 2 })).?;
+        try t.expect(try guides.add(guide, .{ .pin = pin }));
+        id.* = (try guides.store.getUntracked()).list.slice()[0].entries.slice()[i].id;
+    }
+    try guides.setNote(guide, ids[0], "first");
+    const order = struct {
+        fn order(all: *Guides) ![4]u32 {
+            var out: [4]u32 = undefined;
+            for ((try all.store.getUntracked()).list.slice()[0].entries.slice(), 0..) |entry, i| out[i] = entry.id;
+            return out;
+        }
+    }.order;
+    try guides.nudge(guide, ids[0], true);
+    try t.expectEqual([4]u32{ ids[1], ids[0], ids[2], ids[3] }, try order(guides));
+    try guides.nudge(guide, ids[1], false);
+    try t.expectEqual([4]u32{ ids[1], ids[0], ids[2], ids[3] }, try order(guides));
+    try guides.nudge(guide, ids[3], true);
+    try t.expectEqual([4]u32{ ids[1], ids[0], ids[2], ids[3] }, try order(guides));
+    try guides.move(guide, ids[0], 3);
+    try t.expectEqual([4]u32{ ids[1], ids[2], ids[3], ids[0] }, try order(guides));
+    try guides.move(guide, ids[0], 99);
+    try guides.move(guide, ids[3], 0);
+    try t.expectEqual([4]u32{ ids[3], ids[1], ids[2], ids[0] }, try order(guides));
+    try t.expectEqualStrings("first", (try guides.store.getUntracked()).list.slice()[0].entries.slice()[3].note.text());
+    // A look outside the small sets is not taken.
+    try guides.setLook(guide, 99, 0);
+    try guides.setLook(guide, 0, 99);
+    try t.expectEqual(0, (try guides.store.getUntracked()).list.slice()[0].symbol);
+    try guides.setLook(guide, 5, 3);
+    try t.expectEqual(5, (try guides.store.getUntracked()).list.slice()[0].symbol);
+    try t.expectEqual(3, (try guides.store.getUntracked()).list.slice()[0].colour);
 }
 
 test "a guide deleted lets go of its places, and its number is not given again" {

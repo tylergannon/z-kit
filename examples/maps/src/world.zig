@@ -1045,6 +1045,22 @@ pub const World = struct {
         }
     }
 
+    /// Puts back a kept place that `release` let go, under the number it had.
+    /// If the same place has been kept again since, that one is used. The
+    /// number it is kept under now, or null when there is no room.
+    pub fn putBack(world: *World, was: Saved) !?u32 {
+        if (try world.keptAs(was.place.id())) |id| return id;
+        var book = try world.book.getUntracked();
+        if (book.saved.len == max_saved) return null;
+        for (book.saved.slice()) |entry| if (entry.id == was.id) return null;
+        var entry = was;
+        entry.starred = false;
+        book.next_id = @max(book.next_id, was.id + 1);
+        try book.saved.append(entry);
+        try world.book.patch(book);
+        return entry.id;
+    }
+
     /// A kept place by its number.
     pub fn keptById(world: *World, id: u32) !?Saved {
         var guard = try world.book.field(.saved).read();
