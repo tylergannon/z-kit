@@ -620,6 +620,9 @@ const Sidebar = struct {
         if (searching) {
             ui.setText(self.empty_title, "Searching\u{2026}");
             ui.setText(self.empty_hint, "");
+        } else if (mode != .saved and try app.search_failed.get()) {
+            ui.setText(self.empty_title, "The search did not finish");
+            ui.setText(self.empty_hint, "Change the text to search again.");
         } else if (mode != .saved and (try app.streets.get()).len != 0) {
             ui.setTextFmt(self.empty_title, "No places match \u{201C}{s}\u{201D}", .{query.text()});
             ui.setText(self.empty_hint, "Streets with that name are listed above.");

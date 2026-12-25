@@ -75,6 +75,8 @@ pub const Regions = struct {
     status: [count]g.Memo(Status),
     /// At least one region is ready or failed, so "Clear finished" has something to do.
     any_finished: g.Memo(bool),
+    /// Regions whose parts could not all be started. Written only by `sync`.
+    refused: g.RwSignal([count]bool),
     slots: [count]Slot,
     /// What the watch last asked the MultiAction for. Touched only by `sync`.
     have: [count]Want = @splat(.{}),
@@ -89,6 +91,7 @@ pub const Regions = struct {
             .delay_ms = delay_ms,
             .jobs = try .new(owner, worker, pack),
             .wanted = try .new(owner, @splat(.{})),
+            .refused = try .new(owner, @splat(false)),
             .status = undefined,
             .any_finished = undefined,
             .slots = undefined,
@@ -118,16 +121,36 @@ pub const Regions = struct {
                 slot.* = null;
             }
             have.* = want;
-            if (!want.on) continue;
-            const whole = regions.rect(i);
-            const step = (whole.x1 - whole.x0) / strips;
-            for (subs, 0..) |*slot, n| {
-                const x0 = whole.x0 + step * @as(f32, @floatFromInt(n));
-                slot.* = try regions.jobs.dispatch(.{
-                    .map = regions.map,
-                    .rect = .{ .x0 = x0, .y0 = whole.y0, .x1 = x0 + step, .y1 = whole.y1 },
-                    .delay_ms = regions.delay_ms,
-                });
+            var refused = false;
+            if (want.on) {
+                const whole = regions.rect(i);
+                const step = (whole.x1 - whole.x0) / strips;
+                for (subs, 0..) |*slot, n| {
+                    const x0 = whole.x0 + step * @as(f32, @floatFromInt(n));
+                    slot.* = regions.jobs.dispatch(.{
+                        .map = regions.map,
+                        .rect = .{ .x0 = x0, .y0 = whole.y0, .x1 = x0 + step, .y1 = whole.y1 },
+                        .delay_ms = regions.delay_ms,
+                    }) catch |err| switch (err) {
+                        error.Disposed => return err,
+                        else => {
+                            refused = true;
+                            break;
+                        },
+                    };
+                }
+                // A pack that cannot start whole does not start at all: the parts that
+                // did get going are retired, and the region shows as failed, to try again.
+                if (refused) for (subs) |*slot| {
+                    if (slot.*) |sub| _ = try regions.jobs.remove(sub);
+                    slot.* = null;
+                };
+            }
+            if ((try regions.refused.getUntracked())[i] != refused) {
+                var guard = try regions.refused.write();
+                defer guard.deinit();
+                guard.value[i] = refused;
+                try guard.commit();
             }
         }
     }
@@ -143,12 +166,14 @@ pub const Regions = struct {
         const regions = slot.regions;
         const want = (try regions.wanted.get())[slot.index];
         if (!want.on) return .none;
+        const refused = (try regions.refused.get())[slot.index];
         // Tracks the history, so this runs again once the strips are dispatched.
         {
             var history = try regions.jobs.submissions.read();
             history.deinit();
         }
         if (!std.meta.eql(want, regions.have[slot.index])) return .{ .loading = .{ .done = 0, .total = strips } };
+        if (refused) return .failed;
         var done: u8 = 0;
         var total: Pack = .{};
         var failed = false;
@@ -307,4 +332,40 @@ test "regions pack side by side, cancel alone, and clearing keeps the history bo
     }
     try t.expectEqual(nodes, host.rt.stats.nodes);
     try t.expectEqual(owners, host.rt.stats.owners);
+}
+
+test "a pack whose parts cannot all start fails whole, and can be tried again" {
+    var map = try Map.load(t.allocator, Map.embedded);
+    defer map.deinit();
+    var host: testing.Host = undefined;
+    host.init();
+    defer host.deinit();
+    const owner = try g.Owner.new(&host.rt);
+    defer owner.deinit();
+    var regions: Regions = undefined;
+    try regions.init(owner, &host.worker, &map, 5);
+    try host.settle();
+
+    // The worker runs out of memory part-way through starting the six parts.
+    host.flaky.left.store(2, .monotonic);
+    try regions.download(0);
+    try regions.download(1);
+    try host.turn();
+    host.flaky.left.store(std.math.maxInt(i64), .monotonic);
+    try host.settle();
+    try t.expect(try regions.status[0].get() == .failed);
+    try t.expect(try regions.status[1].get() == .failed);
+    try t.expectEqual(0, host.worker.count);
+    {
+        var history = try regions.jobs.submissions.read();
+        defer history.deinit();
+        try t.expectEqual(0, history.value.slice().len);
+    }
+    // Another region is not held up, and Try Again works.
+    try regions.download(2);
+    try regions.download(0);
+    try host.settle();
+    try t.expect(try regions.status[2].get() == .ready);
+    try t.expect(try regions.status[0].get() == .ready);
+    try t.expect(try regions.status[1].get() == .failed);
 }

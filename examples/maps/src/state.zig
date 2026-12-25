@@ -200,6 +200,10 @@ pub const App = struct {
     streets: g.Memo(Streets),
     /// The answer on show is not yet the answer to what is typed.
     searching: g.Memo(bool),
+    /// The newest search could not be started. Written only by `runSearch`.
+    search_refused: g.RwSignal(bool),
+    /// The typed text has no answer and none is on its way.
+    search_failed: g.Memo(bool),
     /// Matching places inside the active pane's viewport.
     in_view: g.Memo(PlaceSet),
     /// What the sidebar lists: places in view while browsing (the best-known
@@ -239,6 +243,8 @@ pub const App = struct {
             .look_at = try .new(owner, null),
             .streets = undefined,
             .searching = undefined,
+            .search_refused = try .new(owner, false),
+            .search_failed = undefined,
             .trips = undefined,
             .regions = undefined,
             .trail = undefined,
@@ -253,6 +259,7 @@ pub const App = struct {
         app.matching = try .new(owner, app, computeMatching);
         app.streets = try .new(owner, app, computeStreets);
         app.searching = try .new(owner, app, computeSearching);
+        app.search_failed = try .new(owner, app, computeSearchFailed);
         _ = try g.watch(owner, app, queryOf, runSearch, true);
         app.in_view = try .new(owner, app, computeInView);
         app.listed = try .new(owner, app, computeListed);
@@ -307,7 +314,31 @@ pub const App = struct {
             app.search_ticket = null;
             return ticket.abort();
         }
-        app.search_ticket = try app.search.dispatch(.{ .map = app.map, .query = query, .delay_ms = app.config.search_delay.of(query) });
+        // A search that cannot start (out of memory, say) is a state to show, not a crash.
+        const ticket = app.search.dispatch(.{ .map = app.map, .query = query, .delay_ms = app.config.search_delay.of(query) }) catch |err| switch (err) {
+            error.Disposed => return err,
+            else => {
+                if (!try app.search_refused.getUntracked()) try app.search_refused.set(true);
+                return;
+            },
+        };
+        app.search_ticket = ticket;
+        if (try app.search_refused.getUntracked()) try app.search_refused.set(false);
+    }
+
+    const Answer = enum { none, current, waiting, failed };
+
+    /// Where the typed text stands: answered, on its way, or given up on. Older
+    /// searches still running do not count as "on its way" when the newest one
+    /// was refused.
+    fn answer(app: *App) !Answer {
+        const query = try app.query.get();
+        if (query.len == 0) return .none;
+        if (try app.found()) |results| {
+            if (std.mem.eql(u8, results.query.text(), query.text())) return .current;
+        }
+        if (try app.search_refused.get()) return .failed;
+        return if (try app.search.pending()) .waiting else .failed;
     }
 
     /// The newest published answer, copied out so no guard outlives this call.
@@ -324,7 +355,11 @@ pub const App = struct {
     fn computeMatching(app: *App) anyerror!PlaceSet {
         const query = try app.query.get();
         // Typed words look in every category; the chips only narrow browsing.
-        if (query.len != 0) return if (try app.found()) |results| results.places else .empty;
+        if (query.len != 0) {
+            // The old answer stays while the new one is on its way, but not once that failed.
+            if (try app.answer() == .failed) return .empty;
+            return if (try app.found()) |results| results.places else .empty;
+        }
         const categories = try app.categories.get();
         const any_category = categories.count() == 0;
         var set: PlaceSet = .empty;
@@ -336,7 +371,7 @@ pub const App = struct {
 
     fn computeStreets(app: *App) anyerror!Streets {
         var streets: Streets = .{};
-        if ((try app.query.get()).len == 0) return streets;
+        if ((try app.query.get()).len == 0 or try app.answer() == .failed) return streets;
         const results = try app.found() orelse return streets;
         for (results.streetList(), 0..) |street, i| streets.items[i] = street;
         streets.len = results.street_count;
@@ -344,10 +379,11 @@ pub const App = struct {
     }
 
     fn computeSearching(app: *App) anyerror!bool {
-        const query = try app.query.get();
-        if (query.len == 0) return false;
-        const results = try app.found() orelse return true;
-        return !std.mem.eql(u8, results.query.text(), query.text());
+        return try app.answer() == .waiting;
+    }
+
+    fn computeSearchFailed(app: *App) anyerror!bool {
+        return try app.answer() == .failed;
     }
 
     fn computeInView(app: *App) anyerror!PlaceSet {
@@ -557,4 +593,34 @@ test "overlapping searches: the newest text wins, and aborting it does not reviv
         try std.testing.expectEqual(map.places.len, (try app.matching.get()).count());
     }
     try std.testing.expectEqual(0, host.rt.stats.owners);
+}
+
+test "a search that cannot start says so instead of searching for ever" {
+    const gpa = std.testing.allocator;
+    var map = try Map.load(gpa, Map.embedded);
+    defer map.deinit();
+    var box: route.Box = .{};
+    defer box.deinit();
+    var host: testing.Host = undefined;
+    host.init();
+    defer host.deinit();
+    var app: App = undefined;
+    try app.init(&host.rt, &map, &host.worker, &box, .{});
+    defer app.deinit();
+    try host.settle();
+
+    host.flaky.left.store(0, .monotonic);
+    try app.query.set(.from("powell"));
+    try host.turn();
+    host.flaky.left.store(std.math.maxInt(i64), .monotonic);
+    try host.settle();
+    try std.testing.expect(!try app.searching.get());
+    try std.testing.expect(try app.search_failed.get());
+    try std.testing.expectEqual(0, (try app.matching.get()).count());
+    // Changing the text searches again.
+    try app.query.set(.from("powel"));
+    try host.settle();
+    try std.testing.expect(!try app.searching.get());
+    try std.testing.expect(!try app.search_failed.get());
+    try std.testing.expect((try app.matching.get()).count() > 0);
 }
