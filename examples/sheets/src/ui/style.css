@@ -1,0 +1,4 @@
+/* Owns GTK styling for changes to the sheet surface. */
+.sheet-grid {
+    background-color: @theme_base_color;
+}

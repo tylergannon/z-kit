@@ -480,7 +480,7 @@ the query and what was changed. Place details are copied from OSM tags; nothing 
 | `src/ground/landmarks.zig` | About eighty of the world's best-known sights, named from the city view on (the tiles do not say which sights are famous, and leave some out) |
 | `src/portland/render.zig`, `src/portland/pins.zig` | Cairo and Pango drawing; pin layout and hit-testing |
 | `src/portland/sprites.zig` | Ready-drawn pictures of labels and pins, bounded in memory |
-| `src/bridge.zig` | Runs the reactive executor and delivers finished background work from a GLib main-loop source |
+| [`../../hosts/gtk_support/bridge.zig`](../../hosts/gtk_support/bridge.zig) | Runs the reactive executor and delivers finished background work from a GLib main-loop source |
 | `src/portland/search.zig` | Search for places and streets, as background work |
 | `src/offline/areas.zig`, `src/offline/areas_ui.zig` | Offline areas: the list kept in step with the tile store, one download chain per area; the header list and the card for framing a new one |
 | `src/offline/overlay.zig` | The saved areas drawn over a map |
