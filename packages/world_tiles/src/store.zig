@@ -130,14 +130,14 @@ pub const Store = struct {
         if (!c.valid()) return false;
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
-        return s.cache.protectedVersion(c.source()) != 0;
+        return s.cache.usable(c.source());
     }
 
     pub fn regionCovers(s: *Store, id: u64, coord: Coord) bool {
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
         const idx = s.catalog.find(id) orelse return false;
-        return s.catalog.rows[idx].covers(coord);
+        return s.catalog.rows[idx].covers(coord) and s.cache.usable(coord.source());
     }
 
     const Run = struct {
@@ -218,7 +218,7 @@ pub const Store = struct {
         const row = s.catalog.rows[try job.index(s)];
         // Another area may have refreshed a shared tile while we waited.
         const progress = row.info(&s.cache, true).progress;
-        const i = row.next() orelse return progress;
+        const i = row.pending(&s.cache) orelse return progress;
         const c = regions.coordAt(row.spec, i);
         const revision = s.cache.protectedRevision(c);
         const generation = s.cache.generation;
@@ -240,6 +240,11 @@ pub const Store = struct {
         var remote: ?[]u8 = null;
         defer if (remote) |data| s.gpa.free(data);
         if (!good) {
+            if (!row.updating and revision != null) {
+                try s.mutex.lock(s.io);
+                defer s.mutex.unlock(s.io);
+                s.catalog.markDamaged(&s.cache, c, revision.?);
+            }
             try job.check();
             try s.http.check(job.cancel, job.epoch);
             if (progress.bytes >= regions.max_bytes) return error.RegionTooLarge;
@@ -256,7 +261,7 @@ pub const Store = struct {
         if (!good) try s.http.check(job.cancel, job.epoch);
         if (s.cache.protectedRevision(c) != revision) return error.StaleTile;
         const data = remote orelse local.?;
-        if (!row.updating and !good and revision != null) try s.cache.repair(c, revision.?, data);
+        if (!row.updating and !good and revision != null) try s.catalog.repair(&s.cache, c, revision.?, data);
         try s.catalog.accept(&s.cache, idx, i, data, !row.updating and revision != null);
         return s.catalog.rows[idx].info(&s.cache, true).progress;
     }
@@ -350,17 +355,25 @@ pub const Store = struct {
     pub fn loadCached(s: *Store, coord: Coord) !mvt.Tile {
         if (!coord.valid()) return error.InvalidCoord;
         const c = coord.source();
+        var revision: ?u64 = null;
         const data = blk: {
             try s.mutex.lock(s.io);
             defer s.mutex.unlock(s.io);
-            break :blk try s.cache.read(c);
+            revision = s.cache.protectedRevision(c);
+            break :blk s.cache.read(c) catch |err| {
+                if (err == error.Offline or err == error.Truncated) {
+                    if (revision) |rev| s.catalog.markDamaged(&s.cache, c, rev);
+                    return error.Offline;
+                }
+                return err;
+            };
         };
         defer s.gpa.free(data);
         return mvt.decodeForMap(s.gpa, data, s.language) catch |err| {
             if (err == error.OutOfMemory) return err;
             try s.mutex.lock(s.io);
             defer s.mutex.unlock(s.io);
-            try s.cache.remove(c);
+            if (revision) |rev| s.catalog.markDamaged(&s.cache, c, rev) else try s.cache.remove(c);
             return error.Offline;
         };
     }
@@ -500,7 +513,7 @@ pub const Store = struct {
         try s.http.check(cancel, epoch);
         // A full or read-only disk must not hide a good network response.
         if (repair) |revision| {
-            s.cache.repair(c, revision, data) catch {};
+            s.catalog.repair(&s.cache, c, revision, data) catch {};
         } else if (slot.generation == s.cache.generation) {
             s.cache.put(c, data) catch {};
         }
@@ -1151,4 +1164,186 @@ test "publishing a shared refresh invalidates older staged copies before resume"
     try testing.expect((try s.downloadRegion(a, .{})).complete());
     try testing.expectEqual(before + 2, r.requests.load(.monotonic));
     try testing.expectEqual(original.bytes, try s.protectedUsageBytes());
+}
+
+test "cache refuses a second owner before scanning or evicting and releases on close" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var id: u64 = undefined;
+    {
+        var a = try testStore(&tmp);
+        defer a.deinit();
+        id = try a.saveRegion("A", paris_spec);
+        try a.cache.put(paris, @embedFile("paris.pbf"));
+        _ = try a.downloadRegion(id, .{});
+        try a.cache.put(neighbor, @embedFile("tokyo.pbf"));
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const len = try tmp.dir.realPath(testing.io, &buf);
+        try testing.expectError(error.CacheInUse, Store.init(testing.allocator, testing.io, .{
+            .cache_dir = buf[0..len],
+            .max_bytes = 0,
+            .offline_only = true,
+        }));
+        var tile = try a.loadCached(neighbor);
+        defer tile.deinit();
+    }
+    var c = try testStore(&tmp);
+    defer c.deinit();
+    try testing.expect(c.regionCovers(id, paris));
+    try testing.expect(c.cached(neighbor));
+}
+
+test "corrupted stage over restart never replaces a good map" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var id: u64 = undefined;
+    {
+        var r = try Replay.init(&tmp);
+        defer r.store.deinit();
+        const s = &r.store;
+        id = try s.saveRegion("A", two_spec);
+        try s.cache.put(paris, @embedFile("tokyo.pbf"));
+        try s.cache.put(neighbor, @embedFile("tokyo.pbf"));
+        _ = try s.downloadRegion(id, .{});
+        try s.updateRegion(id);
+        s.setOffline(false);
+        r.proceed.set(testing.io);
+        const p = try s.downloadRegion(id, .{ .max_tiles = 1 });
+        var buf: [48]u8 = undefined;
+        const damaged = try testing.allocator.alloc(u8, @intCast(p.bytes));
+        defer testing.allocator.free(damaged);
+        @memset(damaged, 0xff);
+        try s.cache.protected.writeFile(s.io, .{ .sub_path = Cache.protectedName(&buf, paris, p.generation), .data = damaged });
+    }
+    var r = try Replay.init(&tmp);
+    defer r.store.deinit();
+    const s = &r.store;
+    var prior = try s.loadCached(paris);
+    defer prior.deinit();
+    try testing.expectEqual(6364, prior.layer("poi").?.features.len);
+    s.setOffline(false);
+    r.neighbor = true;
+    r.proceed.set(testing.io);
+    const done = try s.downloadRegion(id, .{});
+    try testing.expectEqual(2, r.requests.load(.monotonic));
+    try testing.expect(done.complete() and s.regionCovers(id, paris));
+    s.setOffline(true);
+    var now = try s.loadCached(paris);
+    defer now.deinit();
+}
+
+test "unresolved manifest references preserve the original tile for recovery" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var id: u64 = undefined;
+    {
+        var s = try testStore(&tmp);
+        defer s.deinit();
+        id = try s.saveRegion("Paris", paris_spec);
+        try s.cache.put(paris, @embedFile("paris.pbf"));
+        _ = try s.downloadRegion(id, .{});
+    }
+    const path = "protected/areas-v1.json";
+    const manifest = try tmp.dir.readFileAlloc(testing.io, path, testing.allocator, .limited(64000));
+    defer testing.allocator.free(manifest);
+    const start = std.mem.find(u8, manifest, "\"published\":[") orelse return error.Format;
+    const last = (std.mem.findScalarPos(u8, manifest, start, ']') orelse return error.Format) - 1;
+    const old = manifest[last];
+    manifest[last] = if (old == '9') '8' else old + 1;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = manifest });
+    {
+        var s = try testStore(&tmp);
+        defer s.deinit();
+        try testing.expect(!s.regionCovers(id, paris));
+    }
+    manifest[last] = old;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = manifest });
+    var s = try testStore(&tmp);
+    defer s.deinit();
+    try testing.expect(s.regionCovers(id, paris));
+    var tile = try s.loadCached(paris);
+    defer tile.deinit();
+}
+
+test "known damage invalidates every sharing area until a validated repair, even after restart" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var a: u64 = undefined;
+    var b: u64 = undefined;
+    {
+        var s = try testStore(&tmp);
+        defer s.deinit();
+        a = try s.saveRegion("A", paris_spec);
+        b = try s.saveRegion("B", paris_spec);
+        try s.cache.put(paris, @embedFile("paris.pbf"));
+        _ = try s.downloadRegion(a, .{});
+        _ = try s.downloadRegion(b, .{});
+        var buf: [48]u8 = undefined;
+        try s.cache.protected.writeFile(s.io, .{ .sub_path = Cache.protectedName(&buf, paris, a), .data = "bad" });
+    }
+    {
+        var s = try testStore(&tmp);
+        defer s.deinit();
+        try testing.expectError(error.Offline, s.loadCached(paris));
+        try testing.expect(!s.covers(paris.z, paris.x, paris.y));
+        try testing.expect(!s.regionCovers(a, paris) and !s.regionCovers(b, paris));
+        try testing.expectError(error.Offline, s.downloadRegion(a, .{}));
+        const rows = try s.listRegions(testing.allocator);
+        defer testing.allocator.free(rows);
+        for (rows) |row| {
+            try testing.expect(row.state == .failed);
+            try testing.expect(!row.progress.complete() and row.progress.bytes == 0);
+        }
+    }
+    {
+        var r = try Replay.init(&tmp);
+        defer r.store.deinit();
+        const s = &r.store;
+        try testing.expect(!s.regionCovers(a, paris) and !s.regionCovers(b, paris));
+        s.setOffline(false);
+        r.proceed.set(testing.io);
+        try testing.expect((try s.downloadRegion(b, .{})).complete());
+        try testing.expectEqual(1, r.requests.load(.monotonic));
+        try testing.expect(s.regionCovers(a, paris) and s.regionCovers(b, paris));
+    }
+    var s = try testStore(&tmp);
+    defer s.deinit();
+    try testing.expect(s.regionCovers(a, paris) and s.regionCovers(b, paris));
+    var tile = try s.loadCached(paris);
+    defer tile.deinit();
+}
+
+test "shared refresh and repair cannot push an overlapping area over its byte limit" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var r = try Replay.init(&tmp);
+    defer r.store.deinit();
+    const s = &r.store;
+    const a = try s.saveRegion("A", two_spec);
+    const b = try s.saveRegion("B", paris_spec);
+    const original = @embedFile("portland.pbf");
+    try s.cache.put(paris, original);
+    try s.cache.put(neighbor, original);
+    _ = try s.downloadRegion(a, .{});
+    _ = try s.downloadRegion(b, .{});
+    // Model the remainder of a full area in the size index without writing
+    // another 49 MB of fixtures. The replacement Paris PBF is larger.
+    s.cache.publish(neighbor, regions.max_bytes - original.len, a);
+    try testing.expectEqual(regions.max_bytes, try s.protectedUsageBytes());
+    try s.updateRegion(b);
+    r.proceed.set(testing.io);
+    s.setOffline(false);
+    try testing.expectError(error.RegionTooLarge, s.downloadRegion(b, .{}));
+    try testing.expectEqual(regions.max_bytes, try s.protectedUsageBytes());
+    const old = try s.cache.read(paris);
+    defer testing.allocator.free(old);
+    try testing.expectEqualSlices(u8, original, old);
+    try s.cancelRegion(b);
+    s.catalog.markDamaged(&s.cache, paris, s.cache.protectedRevision(paris).?);
+    try testing.expectError(error.RegionTooLarge, s.downloadRegion(b, .{}));
+    try testing.expectEqual(regions.max_bytes, try s.protectedUsageBytes());
+    try testing.expect(!s.regionCovers(b, paris));
+    try s.deleteRegion(a);
+    try testing.expect((try s.downloadRegion(b, .{})).complete());
+    try testing.expectEqual(@embedFile("paris.pbf").len, try s.protectedUsageBytes());
 }

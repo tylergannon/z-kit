@@ -32,8 +32,11 @@ if (tile.layer("poi")) |pois| {
   local, English and Latin names plus `Options.language` (default "en").
   Set it to null to retain every translation. Select a language explicitly
   with `feature.str("name:fr")` before falling back to `feature.name()`.
-- Use one Store per cache directory. Use a thread-safe allocator and concurrent
-  std.Io. Keep the Store at a stable address after first use. Join workers
+- Use one Store per cache directory. `Store.init` takes a nonblocking
+  exclusive lock before scanning. A second owner receives `error.CacheInUse`
+  until the first Store closes. Leave `owner.lock` in place between runs.
+  Use a thread-safe allocator and concurrent std.Io. Keep the Store at a
+  stable address after first use. Join workers
   before teardown. Initialization scans disk. Run loads and cache management
   off the UI thread, including `cached`. Pass a job's atomic cancellation
   flag to `load`. Concurrent misses for one source tile share the fetch
@@ -86,8 +89,10 @@ if (progress.complete()) {
   filesystem overhead affect actual storage. `regions.tiles(gpa, spec)`
   returns the ordered coordinates for frames up to 3,000 tiles.
   `saveRegion` rejects more than 3,000 tiles or an estimate over 50,000,000
-  bytes. Downloads also check actual payload bytes. Ask the user to shrink
-  oversized frames. Never split them into automatic downloads.
+  bytes. Downloads check actual payload bytes. Refreshes and repairs also
+  check the resulting published total for every sharing area. An oversized
+  replacement can render online without replacing protected bytes. Ask
+  the user to shrink oversized frames. Never split them automatically.
 - Keep all Store operations on workers. `saveRegion` persists a paused
   area. `listRegions(gpa)` returns snapshots with stable IDs, UTF-8 names
   (up to 160 bytes), state, progress and last complete Unix timestamp.
@@ -105,15 +110,21 @@ if (progress.complete()) {
   with `error.Canceled`. Progress survives a restart. `updateRegion(id)`
   prepares a refresh of a complete area. Read its new generation and call
   `downloadRegion` again. The original remains readable until all replacements
-  validate and the manifest switches atomically. Shared tiles update together.
+  validate and the manifest switches atomically. Previous staged files are
+  checked against their validated contents before publication. A damaged
+  file is fetched again on resume. Shared tiles update together.
   A concurrent refresh may need to refetch a superseded staged tile.
   `cancelRegion(id)` discards a partial initial download or just the pending
   update. `deleteRegion(id)` removes the area and releases unshared tiles.
 - `covers(z,x,y)` and `regionCovers(id, coord)` check published tile coverage,
   which may extend past the frame. Clear Cache leaves all protected data
   intact. `protectedUsageBytes()` includes pending updates. `listProtected`
-  lists published tiles only. Per-area progress counts shared payloads in
-  each area, so summing area sizes can overstate physical use.
+  lists published files. A failed protected decode removes that tile from
+  coverage and completed counts in every sharing area until a validated
+  repair. The damaged file still occupies disk space. Per-area progress
+  counts shared payloads in each area, so summing area sizes can overstate
+  physical use. On startup, an unresolved published reference suspends
+  orphan removal to preserve potentially recoverable files.
 - Debounce `searchOffline` and pass `.cancel` to stop superseded scans.
   Each query scans one published tile at a time for names of places, POIs
   and streets inside saved bounds. Set `.near` to favor nearby matches,
