@@ -547,7 +547,7 @@ pub const FrameCard = struct {
                 ok = true;
             } else {
                 // Not a refusal, but what Download will and will not do right now.
-                ui.setText(self.problem, if (try self.app.prefs.offline_only.get()) "Offline Only is on: the area is saved now, and its map is fetched once you switch that off and press Resume." else "");
+                ui.setText(self.problem, if (try self.app.prefs.offline_only.get()) "Offline Only is on: the area is saved now. What of its map is not on this computer yet is fetched once you switch that off and press Resume." else "");
                 ok = true;
             }
         }

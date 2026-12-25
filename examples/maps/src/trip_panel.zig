@@ -225,9 +225,12 @@ pub const TripPanel = struct {
 
     /// The recorded trail as a GPX file's bytes, the caller's to free. Null when there is no trail to write.
     fn trailBytes(self: *TripPanel) ?[]u8 {
+        // The trip's own name when it has one, and always what kind of trail this is.
         var name_buf: [64]u8 = undefined;
+        var title_buf: [96]u8 = undefined;
         const name = self.tripName(&name_buf);
-        return self.app.trail.gpx(self.gpa, if (name.len != 0) name else "Simulated GPS trail") catch null;
+        const title = if (name.len != 0) std.fmt.bufPrint(&title_buf, "{s} (Simulated GPS trail)", .{name}) catch name else "Simulated GPS trail";
+        return self.app.trail.gpx(self.gpa, title) catch null;
     }
 
     fn dropExport(self: *TripPanel) void {

@@ -218,6 +218,9 @@ pub const MapPane = struct {
         ui.addClass(self.notice, "map-notice");
         c.gtk_widget_set_halign(self.notice, c.GTK_ALIGN_CENTER);
         c.gtk_widget_set_valign(self.notice, c.GTK_ALIGN_END);
+        // A long notice takes a second line in a narrow map; it is never cut off at the window's edge.
+        c.gtk_label_set_wrap(@ptrCast(self.notice_text), 1);
+        c.gtk_label_set_max_width_chars(@ptrCast(self.notice_text), 90);
         ui.append(self.notice, self.notice_text);
         ui.addClass(self.notice_retry, "flat");
         self.signals.connect(self.notice_retry, "clicked", onRetry, self);
@@ -547,7 +550,7 @@ pub const MapPane = struct {
         const framing = self.state.index == 0 and try areas.framing.get();
         const text: ?[*:0]const u8 = switch (trouble) {
             .none => null,
-            .offline => if (kept and framing) null else if (kept and part) "Offline \u{2014} the map is saved inside the outlined areas, and only in part where one isn\u{2019}t whole yet" else if (kept) "Offline \u{2014} the map is only saved inside the outlined areas" else "This area isn\u{2019}t saved for offline use",
+            .offline => if (kept and framing) null else if (kept and part) "Offline \u{2014} the map is saved inside the outlined areas, in part where one isn\u{2019}t whole yet" else if (kept) "Offline \u{2014} the map is only saved inside the outlined areas" else "This area isn\u{2019}t saved for offline use",
             .offline_own => "Offline \u{2014} showing the Portland map that came with the app",
             .no_server => "Can\u{2019}t reach the map server \u{2014} showing what is saved",
         };

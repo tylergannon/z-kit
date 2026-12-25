@@ -1312,7 +1312,7 @@ fn findOnDisk(control: g.Control, store: *wt.store.Store, in: *const SearchInput
 }
 
 /// How close two things of one name on a downloaded map are taken for one thing: nobody can choose between them.
-const same_within_m = 600;
+const same_within_m = 250;
 
 fn sameNearby(kept: []const Place, place: *const Place) bool {
     for (kept) |*other| {

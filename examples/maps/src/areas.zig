@@ -1265,7 +1265,7 @@ test "offline, a name is found on the downloaded maps, said as such; with no are
     try t.expect(std.ascii.findIgnoreCase(first.name.text(), "eiffel") != null);
     // One name standing on the map several times over close by is one row: nobody could choose between them.
     for (rows.list(), 0..) |*a, i| for (rows.list()[i + 1 ..]) |*b| {
-        try t.expect(!std.ascii.eqlIgnoreCase(a.name.text(), b.name.text()) or @import("world.zig").metres(a.lat, a.lon, b.lat, b.lon) > 600);
+        try t.expect(!std.ascii.eqlIgnoreCase(a.name.text(), b.name.text()) or @import("world.zig").metres(a.lat, a.lon, b.lat, b.lon) > 250);
     };
     try t.expect(first.osm == null);
     try t.expect(inside(bounds, .{ .lat = first.lat, .lon = first.lon }));
