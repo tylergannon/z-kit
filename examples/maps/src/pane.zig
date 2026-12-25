@@ -50,6 +50,8 @@ pub const MapPane = struct {
     use_tiles: bool = true,
     /// Screen width on the left that a floating card covers; fly-to aims clear of it.
     covered_left: f32 = 0,
+    /// How far down the view that card can reach when it is at its tallest.
+    const card_reach = 560;
 
     pub fn create(gpa: std.mem.Allocator, app: *state.App, index: u8, camera: Camera, fonts: *const render.Fonts) !*MapPane {
         const self = try gpa.create(MapPane);
@@ -253,7 +255,8 @@ pub const MapPane = struct {
         const cam = try self.state.camera.getUntracked();
         const size = try self.state.size.getUntracked();
         const target = self.app.map.places[place].at;
-        const zoom = @max(cam.zoom, 1.9);
+        // Keep the zoom the user chose; only come closer from far out, where pins are dots.
+        const zoom: f32 = if (cam.zoom >= 1.0) cam.zoom else 1.9;
         // Aim for the part of the map no floating card covers: beside the card when
         // there is room, otherwise low in the view, under it.
         var dx: f32 = 0;
@@ -421,7 +424,11 @@ pub const MapPane = struct {
             _ = c.gtk_gesture_drag_get_start_point(gesture, &x, &y);
             const view = self.scene() catch return;
             const hit = pins.Layout.compute(view).hit(.{ .x = @floatCast(x + dx), .y = @floatCast(y + dy) });
-            ui.report(self.app.select(hit));
+            const place = hit orelse return ui.report(self.app.select(null));
+            // A pin whose card would open on top of it is brought out from under the card.
+            const at = view.cam.toScreen(view.size, self.app.map.places[place].at);
+            const hidden = self.covered_left > 0 and at.x < self.covered_left + 40 and at.y < card_reach;
+            ui.report(if (hidden) self.app.showOnMap(place) else self.app.select(place));
             return;
         }
         const idle = @as(f32, @floatFromInt(c.g_get_monotonic_time() - self.drag_time)) / 1e6;

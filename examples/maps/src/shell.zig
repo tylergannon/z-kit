@@ -259,6 +259,7 @@ const Sidebar = struct {
     root: *c.GtkWidget,
     search: *c.GtkWidget,
     chips: [Category.count]Chip,
+    chip_grid: *c.GtkWidget,
     in_view: *c.GtkWidget,
     saved: *c.GtkWidget,
     count: *c.GtkWidget,
@@ -280,7 +281,8 @@ const Sidebar = struct {
     row_hovered: ?PlaceIndex = null,
     /// Row waiting to be scrolled into view once GTK has laid the list out again.
     reveal_row: ?*c.GtkWidget = null,
-    reveal_idle: c.guint = 0,
+    reveal_tick: c.guint = 0,
+    reveal_wait: u8 = 0,
 
     const Row = struct { sidebar: *Sidebar, place: PlaceIndex, row: *c.GtkWidget, star: *c.GtkWidget, status: *c.GtkWidget, dist: *c.GtkWidget };
     const Chip = struct { sidebar: *Sidebar, category: Category, button: *c.GtkWidget };
@@ -300,6 +302,7 @@ const Sidebar = struct {
             .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
             .search = ui.widget(c.gtk_search_entry_new()),
             .chips = undefined,
+            .chip_grid = undefined,
             .in_view = ui.widget(c.gtk_toggle_button_new_with_label("On the map")),
             .saved = ui.widget(c.gtk_toggle_button_new_with_label("Saved")),
             .count = ui.label("", "count"),
@@ -326,6 +329,7 @@ const Sidebar = struct {
         // Category chips, four to a line. Each shows the badge its pins wear on the map.
         const grid = ui.widget(c.gtk_grid_new());
         ui.addClass(grid, "chips");
+        self.chip_grid = grid;
         c.gtk_grid_set_column_homogeneous(@ptrCast(grid), 1);
         c.gtk_grid_set_column_spacing(@ptrCast(grid), 5);
         c.gtk_grid_set_row_spacing(@ptrCast(grid), 5);
@@ -462,7 +466,7 @@ const Sidebar = struct {
     }
 
     fn deinit(self: *Sidebar, gpa: std.mem.Allocator) void {
-        if (self.reveal_idle != 0) _ = c.g_source_remove(self.reveal_idle);
+        // A pending reveal needs no cleanup: GTK drops a tick callback with its widget.
         gpa.free(self.rows);
         gpa.free(self.order);
         gpa.free(self.alphabetical);
@@ -493,12 +497,12 @@ const Sidebar = struct {
         return if (x < y) -1 else if (x > y) 1 else 0;
     }
 
-    /// The order the list is in, and the line that says so. With a place open
-    /// the list runs nearest first from it, and each row shows how far.
+    /// The order the list is in, and the line that says so. With a place open, or a
+    /// trip being planned, the list runs nearest first from it and each row shows how far.
     fn showOrder(self: *Sidebar) anyerror!void {
         const places = self.app.map.places;
         var buf: [16]u8 = undefined;
-        if (try self.app.selected.get()) |selected| {
+        if (try self.app.anchor.get()) |selected| {
             const from = places[selected].at;
             for (places, self.order, self.rows, 0..) |place, *slot, row, i| {
                 const metres = std.math.hypot(place.at.x - from.x, place.at.y - from.y);
@@ -513,6 +517,8 @@ const Sidebar = struct {
             ui.setText(self.sort_note, "A to Z");
         }
         c.gtk_list_box_invalidate_sort(@ptrCast(self.list));
+        // The selected row may have moved with the new order.
+        if (self.reveal_row) |row| self.reveal(row);
     }
 
     /// "Open · Closes 9 PM" on every row whose hours are fully understood.
@@ -559,7 +565,6 @@ const Sidebar = struct {
         const n = (try app.listed.get()).count();
         const mode = try app.list_mode.get();
         const query = try app.query.get();
-        const filtered = (try app.categories.get()).count() != 0;
         const noun: []const u8 = if (n == 1) "place" else "places";
         if (mode == .saved) {
             ui.setTextFmt(self.count, "{d} saved {s}", .{ n, noun });
@@ -580,7 +585,7 @@ const Sidebar = struct {
         if ((try app.matching.get()).count() == 0) {
             if (query.len != 0) {
                 ui.setTextFmt(self.empty_title, "Nothing matches \u{201C}{s}\u{201D}", .{query.text()});
-                ui.setText(self.empty_hint, if (filtered) "Try switching a category off, or another word." else "Try a name, a street, or a word like \u{201C}pizza\u{201D} or \u{201C}outdoor\u{201D}.");
+                ui.setText(self.empty_hint, "Try a name, a street, or a word like \u{201C}pizza\u{201D} or \u{201C}outdoor\u{201D}.");
             } else {
                 ui.setText(self.empty_title, "No places in these categories");
                 ui.setText(self.empty_hint, "Switch a category off to see more.");
@@ -605,30 +610,38 @@ const Sidebar = struct {
                 return;
             }
         }
+        self.reveal_row = null;
         c.gtk_list_box_unselect_all(list);
     }
 
     /// Scrolls the list just far enough that `row` is fully visible. Rows may have
-    /// just been shown or hidden, so this waits for the next layout before measuring.
+    /// just been shown, hidden or reordered, and a frame lays them out after its
+    /// tick callbacks run, so this measures on the second frame from now.
     fn reveal(self: *Sidebar, row: *c.GtkWidget) void {
         self.reveal_row = row;
-        if (self.reveal_idle == 0) self.reveal_idle = c.g_idle_add(onRevealIdle, self);
+        self.reveal_wait = 2;
+        if (self.reveal_tick == 0) self.reveal_tick = c.gtk_widget_add_tick_callback(self.list, onRevealTick, self, null);
     }
 
-    fn onRevealIdle(data: ?*anyopaque) callconv(.c) c.gboolean {
+    fn onRevealTick(_: [*c]c.GtkWidget, _: ?*c.GdkFrameClock, data: ?*anyopaque) callconv(.c) c.gboolean {
         const self = of(data);
-        self.reveal_idle = 0;
-        const row = self.reveal_row orelse return 0;
-        self.reveal_row = null;
+        self.reveal_wait -= 1;
+        if (self.reveal_wait != 0) return 1;
+        self.reveal_tick = 0;
+        self.bringIntoView();
+        return 0;
+    }
+
+    fn bringIntoView(self: *Sidebar) void {
+        const row = self.reveal_row orelse return;
         var box: c.graphene_rect_t = undefined;
-        if (c.gtk_widget_get_mapped(row) == 0 or c.gtk_widget_compute_bounds(row, self.list, &box) == 0) return 0;
+        if (c.gtk_widget_get_mapped(row) == 0 or c.gtk_widget_compute_bounds(row, self.list, &box) == 0) return;
         const scroll = c.gtk_scrolled_window_get_vadjustment(@ptrCast(self.scroller));
         const top = c.gtk_adjustment_get_value(scroll);
         const page = c.gtk_adjustment_get_page_size(scroll);
         const row_top: f64 = box.origin.y;
         const row_bottom: f64 = box.origin.y + box.size.height;
         if (row_top < top) c.gtk_adjustment_set_value(scroll, row_top) else if (row_bottom > top + page) c.gtk_adjustment_set_value(scroll, row_bottom - page);
-        return 0;
     }
 
     fn showStars(self: *Sidebar) anyerror!void {
@@ -644,6 +657,10 @@ const Sidebar = struct {
     fn showChips(self: *Sidebar) anyerror!void {
         const on = try self.app.categories.get();
         for (self.chips) |chip| c.gtk_toggle_button_set_active(@ptrCast(chip.button), @intFromBool(on.contains(chip.category)));
+        // Typed words search every category, so the chips step back while there are any.
+        const typing = (try self.app.query.get()).len != 0;
+        if (typing) c.gtk_widget_add_css_class(self.chip_grid, "resting") else c.gtk_widget_remove_css_class(self.chip_grid, "resting");
+        c.gtk_widget_set_tooltip_text(self.chip_grid, if (typing and on.count() != 0) "A typed search looks in every category" else null);
     }
 
     fn showHover(self: *Sidebar) anyerror!void {
@@ -1093,7 +1110,10 @@ fn formatHours(buf: []u8, raw: []const u8) []const u8 {
             buf[len + 1] = ' ';
             len += 2;
         } else if (raw[i] == '-') {
-            const dash = "\u{2013}";
+            // Between day names the dash gets hair spaces. GTK 4.24 with Adwaita Sans
+            // shaves the top pixel row off a whole line that has an en dash right before a "T".
+            const before_day = i + 1 < raw.len and std.ascii.isAlphabetic(raw[i + 1]);
+            const dash = if (before_day) "\u{200A}\u{2013}\u{200A}" else "\u{2013}";
             @memcpy(buf[len..][0..dash.len], dash);
             len += dash.len;
         } else {
@@ -1107,7 +1127,7 @@ fn formatHours(buf: []u8, raw: []const u8) []const u8 {
 
 test "opening hours read naturally" {
     var buf: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("Mon\u{2013}Fri 07:00\u{2013}17:00\nSat, Sun 08:00\u{2013}16:00", formatHours(&buf, "Mo-Fr 07:00-17:00; Sa,Su 08:00-16:00"));
+    try std.testing.expectEqualStrings("Mon\u{200A}\u{2013}\u{200A}Fri 07:00\u{2013}17:00\nSat, Sun 08:00\u{2013}16:00", formatHours(&buf, "Mo-Fr 07:00-17:00; Sa,Su 08:00-16:00"));
 }
 
 // ---------------------------------------------------------------------------

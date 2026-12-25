@@ -130,6 +130,12 @@ pub const TripPanel = struct {
             .saved => ui.setText(self.notice, "Saved"),
             .reopened => ui.setText(self.notice, "Reopened the saved trip"),
             .merged => |n| ui.setTextFmt(self.notice, "Merged: {d} kept, {d} added, {d} removed", .{ n.kept, n.added, n.removed }),
+            .confirm_new => |n| {
+                c.gtk_widget_add_css_class(self.notice, "problem");
+                ui.setTextFmt(self.notice, "Press New again to discard {s}. Save first to keep {s}.", .{
+                    if (n == 1) "this visit" else "these visits", if (n == 1) "it" else "them",
+                });
+            },
             .no_file, .unreadable, .not_a_trip, .failed => {
                 c.gtk_widget_add_css_class(self.notice, "problem");
                 ui.setText(self.notice, switch (notice) {
@@ -168,7 +174,14 @@ pub const TripPanel = struct {
     }
 
     fn onNew(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        ui.report(of(data).trips.open(.{}));
+        const self = of(data);
+        const trips = self.trips;
+        // A trip with visits in it is only thrown away on a second press, while the warning shows.
+        const visits = (trips.sequence.getUntracked() catch return).len;
+        const armed = (trips.notice.getUntracked() catch return) == .confirm_new;
+        if (visits != 0 and !armed) return self.say(.{ .confirm_new = visits });
+        trips.open(.{}) catch |err| return ui.report(err);
+        self.say(.none);
     }
 
     fn onSave(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
@@ -194,6 +207,18 @@ pub const TripPanel = struct {
         defer c.g_object_unref(dialog);
         c.gtk_file_dialog_set_title(dialog, "Merge a Copy of This Trip");
         c.gtk_file_dialog_set_modal(dialog, 1);
+        // Trip files first; "All files" stays one click away for a copy saved under another name.
+        const filters = c.g_list_store_new(c.gtk_file_filter_get_type());
+        defer c.g_object_unref(filters);
+        const kinds = [_]struct { [*:0]const u8, [*:0]const u8 }{ .{ "Trips (.zktrip)", "*.zktrip" }, .{ "All files", "*" } };
+        for (kinds) |kind| {
+            const filter = c.gtk_file_filter_new();
+            defer c.g_object_unref(filter);
+            c.gtk_file_filter_set_name(filter, kind[0]);
+            c.gtk_file_filter_add_pattern(filter, kind[1]);
+            c.g_list_store_append(filters, filter);
+        }
+        c.gtk_file_dialog_set_filters(dialog, @ptrCast(filters));
         if (self.file) |path| {
             const dir = c.g_path_get_dirname(path);
             defer c.g_free(dir);
@@ -410,6 +435,7 @@ const DocView = struct {
         ui.addClass(self.inspector, "inspector");
         ui.append(self.inspector, self.insp_head);
         c.gtk_label_set_ellipsize(@ptrCast(self.insp_title), c.PANGO_ELLIPSIZE_END);
+        narrow(self.insp_title);
         ui.append(self.inspector, self.insp_title);
         c.gtk_label_set_wrap(@ptrCast(self.insp_gone), 1);
         c.gtk_label_set_max_width_chars(@ptrCast(self.insp_gone), 34);
@@ -581,9 +607,12 @@ const DocView = struct {
             c.gtk_widget_set_hexpand(text, 1);
             const title = ui.label("", "row-name");
             if (place) |index| ui.setText(title, map.places[index].name) else ui.setText(title, "A place not on this map");
-            c.gtk_label_set_ellipsize(@ptrCast(title), c.PANGO_ELLIPSIZE_END);
+            // A long name is cut with an ellipsis; it must never widen the panel.
+            for ([_]*c.GtkWidget{ title, row.sub, row.leg }) |label| {
+                c.gtk_label_set_ellipsize(@ptrCast(label), c.PANGO_ELLIPSIZE_END);
+                narrow(label);
+            }
             ui.append(text, title);
-            c.gtk_label_set_ellipsize(@ptrCast(row.sub), c.PANGO_ELLIPSIZE_END);
             ui.append(text, row.sub);
             ui.append(line, text);
             const tools = [_]struct { [*:0]const u8, [*:0]const u8, *const fn (?*c.GtkButton, ?*anyopaque) callconv(.c) void, bool }{
@@ -610,6 +639,13 @@ const DocView = struct {
             _ = try g.RenderEffect.new(rows_owner, row, Row.showLeg);
             _ = try g.RenderEffect.new(rows_owner, row, Row.showInspected);
         }
+    }
+
+    /// Lets an ellipsized label ask for little and then fill the width it is given.
+    fn narrow(label: *c.GtkWidget) void {
+        c.gtk_label_set_max_width_chars(@ptrCast(label), 8);
+        c.gtk_label_set_xalign(@ptrCast(label), 0);
+        c.gtk_widget_set_halign(label, c.GTK_ALIGN_FILL);
     }
 
     /// The inspector follows one visit id for as long as it is set: through
@@ -658,13 +694,12 @@ const DocView = struct {
         const editor_owner = try self.owner.child();
         errdefer editor_owner.deinit();
         const row = try self.stops().atKey(id).attached();
-        self.editor = .{
-            .owner = editor_owner,
-            .id = id,
-            .note = try row.field(.note).erase(editor_owner),
-            .arrival = try row.field(.arrival).erase(editor_owner),
-        };
+        // Both fields are made before `editor` is touched: a failure part-way must not
+        // leave a half-built editor behind for the handlers to use.
+        const note = try row.field(.note).erase(editor_owner);
+        const arrival = try row.field(.arrival).erase(editor_owner);
         errdefer self.editor = null;
+        self.editor = .{ .owner = editor_owner, .id = id, .note = note, .arrival = arrival };
         _ = try g.RenderEffect.new(editor_owner, self, showNote);
         _ = try g.RenderEffect.new(editor_owner, self, showArrival);
     }
