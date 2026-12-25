@@ -10,19 +10,49 @@ const Sender = @import("channel.zig").Sender;
 
 pub const Observer = Arc(Node);
 const Edge = struct { source: Weak(Node), version: u64 };
+
+// One pair of membership bits per active computation, including reentrant
+// effects. A nested observer may read any of its caller's sources. Beyond
+// 32 levels keep using the ordered lists directly, with no depth limit.
+const Marks = struct {
+    old: u64 = 0,
+    next: u64 = 0,
+
+    fn current(rt: *Runtime) Marks {
+        const depth = rt.tracking_depth;
+        if (depth == 0 or depth > 32) return .{};
+        const old = @as(u64, 1) << @intCast(2 * (depth - 1));
+        return .{ .old = old, .next = old << 1 };
+    }
+};
+
 pub const SourceSet = struct {
     edges: std.ArrayList(Edge) = .empty,
 
-    fn contains(self: SourceSet, source: Observer) bool {
+    // For short lists a scan costs less than two extra walks over weak edges.
+    const mark_threshold = 8;
+
+    fn contains(self: SourceSet, source: Observer, bit: u64) bool {
+        if (bit != 0 and self.edges.items.len >= mark_threshold) return source.get().source_marks & bit != 0;
         for (self.edges.items) |e| if (e.source.block == source.block) return true;
         return false;
     }
 
-    fn clearExcept(self: *SourceSet, keep: SourceSet, sub: *Node) void {
+    fn mark(self: SourceSet, bits: u64, comptime set: bool) void {
+        if (bits == 0 or self.edges.items.len < mark_threshold) return;
+        for (self.edges.items) |e| {
+            const source = e.source.upgrade() orelse continue;
+            defer source.deinit();
+            if (set) source.get().source_marks |= bits else source.get().source_marks &= ~bits;
+        }
+    }
+
+    fn clearExcept(self: *SourceSet, keep: SourceSet, sub: *Node, discard_bit: u64, keep_bit: u64) void {
         for (self.edges.items) |e| {
             if (e.source.upgrade()) |source| {
                 defer source.deinit();
-                if (!keep.contains(source)) source.get().subscribers.remove(sub);
+                if (!keep.contains(source, keep_bit)) source.get().subscribers.remove(sub);
+                source.get().source_marks &= ~discard_bit;
             }
             e.source.deinit();
         }
@@ -59,6 +89,7 @@ pub const Node = struct {
     subscribers: SubscriberSet = .{},
     version: u64 = 0,
     last_push: u64 = 0,
+    source_marks: u64 = 0,
     state: enum { dirty, check, clean } = .dirty,
     running: bool = false,
     checking: bool = false,
@@ -106,8 +137,8 @@ pub const Node = struct {
     fn deinit(n: *Node) void {
         n.stop();
         const a = n.rt.allocator;
-        n.sources.clearExcept(.{}, n);
-        n.next.clearExcept(.{}, n);
+        n.sources.clearExcept(.{}, n, 0, 0);
+        n.next.clearExcept(.{}, n, 0, 0);
         n.sources.edges.deinit(a);
         n.next.edges.deinit(a);
         for (n.subscribers.edges.items) |w| w.deinit();
@@ -124,14 +155,21 @@ pub const Node = struct {
             return;
         };
         const sub = observer.get();
-        if (sub.next.contains(source)) return;
+        const marks = Marks.current(n.rt);
+        if (sub.next.contains(source, marks.next)) return;
         const a = n.rt.allocator;
         try sub.next.edges.ensureUnusedCapacity(a, 1);
-        if (!sub.sources.contains(source)) {
+        if (!sub.sources.contains(source, marks.old)) {
             try n.subscribers.edges.ensureUnusedCapacity(a, 1);
             n.subscribers.edges.appendAssumeCapacity(observer.downgrade());
         }
         sub.next.edges.appendAssumeCapacity(.{ .source = source.downgrade(), .version = n.version });
+        const len = sub.next.edges.items.len;
+        if (len == SourceSet.mark_threshold) {
+            sub.next.mark(marks.next, true);
+        } else if (len > SourceSet.mark_threshold) {
+            n.source_marks |= marks.next;
+        }
     }
 
     pub fn notify(n: *Node) void {
@@ -176,7 +214,8 @@ pub const Node = struct {
     }
 
     pub fn commitSources(n: *Node) void {
-        n.sources.clearExcept(n.next, n);
+        const marks = Marks.current(n.rt);
+        n.sources.clearExcept(n.next, n, marks.old, marks.next);
         std.mem.swap(SourceSet, &n.sources, &n.next);
     }
 
@@ -217,9 +256,16 @@ pub const Node = struct {
         if (n.stopped or scope.isDisposed()) return error.Disposed;
         rt.current_owner = scope;
         rt.observer = handle;
+        rt.tracking_depth += 1;
+        defer rt.tracking_depth -= 1;
+        const marks = Marks.current(rt);
+        n.sources.mark(marks.old, true);
+        // clearExcept releases the discarded list's marks. On either commit
+        // or rollback, sources now holds the surviving list.
+        defer n.sources.mark(marks.old | marks.next, false);
         n.state = .clean;
         const changed = n.compute.?(n) catch |err| {
-            n.next.clearExcept(n.sources, n);
+            n.next.clearExcept(n.sources, n, marks.next, marks.old);
             n.state = .dirty;
             return err;
         };
