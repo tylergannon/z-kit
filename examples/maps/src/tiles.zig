@@ -247,7 +247,7 @@ pub const Cache = struct {
     soft_frames: u64 = 0,
 
     const capacity = 320;
-    const max_flying = 4;
+    const max_flying = 6;
     const max_queue = 96;
     /// Most pixel memory one view's tiles may hold. Up to `max_flying` more tiles
     /// can be with the workers at any moment.
