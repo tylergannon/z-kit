@@ -10,4 +10,7 @@ test {
     _ = mvt;
     _ = store;
     _ = regions;
+    _ = @import("browse_test.zig");
+    _ = @import("region_test.zig");
+    _ = @import("repair_test.zig");
 }
