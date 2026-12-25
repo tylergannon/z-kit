@@ -1,0 +1,165 @@
+const std = @import("std");
+const services = @import("world_services");
+const geocode = services.geocode;
+const osrm = services.osrm;
+const overpass = services.overpass;
+const testing = std.testing;
+const a = testing.allocator;
+
+test "coordinate searches stay local with the strict network gate enabled" {
+    var client = services.Client.init(a, testing.io, .{ .offline_only = true });
+    defer client.deinit();
+    var tokyo = try geocode.search(&client, "35.6812, 139.7671", null, null);
+    defer tokyo.deinit();
+    try testing.expectEqual(@as(usize, 1), tokyo.places.len);
+    try testing.expectEqualStrings("coordinate", tokyo.places[0].category);
+    try testing.expectEqual(services.LatLon{ .lat = 35.6812, .lon = 139.7671 }, tokyo.places[0].position);
+    try testing.expectEqual(services.LatLon{ .lat = 48.8566, .lon = 2.3522 }, geocode.parseCoordinates("48.8566° N, 2.3522° E").?);
+    try testing.expectEqual(services.LatLon{ .lat = -34.4, .lon = -58.5 }, geocode.parseCoordinates("34.4° s, 58.5° w").?);
+    for ([_][]const u8{ "91, 2", "-90, -181", "nan, 4", "12e2, 9", "-1 N, 2", "1 E, 2 N", "1,2,3", "1, .", "1, 5_" }) |text| {
+        try testing.expect(geocode.parseCoordinates(text) == null);
+    }
+    try testing.expectError(error.Offline, geocode.search(&client, "Tokyo", null, null));
+    try testing.expectError(error.InvalidInput, geocode.search(&client, "91, 2", null, null));
+    try testing.expectError(error.Offline, geocode.reverse(&client, tokyo.places[0].position, null));
+    try testing.expectError(error.Offline, osrm.route(&client, .cycling, &paris, null));
+    try testing.expectError(error.Offline, overpass.lookup(&client, .{ .type = .way, .id = 5013364 }, null));
+    try testing.expectError(error.Offline, overpass.nearby(&client, .{ .south = 48.82, .west = 2.27, .north = 48.88, .east = 2.35 }, null));
+    try testing.expectError(error.InvalidInput, overpass.nearby(&client, .{ .south = -90, .west = -180, .north = 90, .east = 180 }, null));
+}
+
+test "Photon finds Tokyo across the Pacific and exposes its extent" {
+    var result = try geocode.parseResponse(a, @embedFile("photon_tokyo"), "Tokyo");
+    defer result.deinit();
+    const tokyo = result.places[0];
+    try testing.expectEqualStrings("東京都", tokyo.name);
+    try testing.expectEqualStrings("place", tokyo.osm_key);
+    try testing.expectEqualStrings("province", tokyo.osm_value);
+    try testing.expectEqualStrings("日本", tokyo.country);
+    try testing.expectEqual(services.OsmRef{ .type = .relation, .id = 1543125 }, tokyo.osm.?);
+    try testing.expectApproxEqAbs(139.7639, tokyo.position.lon, 0.0001);
+    try testing.expect(tokyo.extent.?.north > tokyo.position.lat);
+}
+
+test "Photon merges Shibuya entrances and the same-name bus stop" {
+    var result = try geocode.parseResponse(a, @embedFile("photon_shibuya"), "Shibuya Station");
+    defer result.deinit();
+    try testing.expectEqualStrings("Shibuya Station", result.places[0].name);
+    try testing.expectEqualStrings("subway_entrance", result.places[0].osm_value);
+    var matches: usize = 0;
+    for (result.places) |place| {
+        if (std.mem.eql(u8, place.name, "Shibuya Station")) matches += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), matches);
+}
+
+test "Photon reverse preserves Austin landmark and formats the address" {
+    const bytes = try a.dupe(u8, @embedFile("photon_austin_reverse"));
+    var result = geocode.parseResponse(a, bytes, null) catch |err| {
+        a.free(bytes);
+        return err;
+    };
+    @memset(bytes, 0);
+    a.free(bytes);
+    defer result.deinit();
+    const place = result.places[0];
+    try testing.expectEqualStrings("Goddess of Liberty", place.name);
+    try testing.expectEqualStrings("Austin", place.city);
+    try testing.expectEqualStrings("Downtown", place.locality);
+    try testing.expect(std.mem.find(u8, place.formatted_address, "Austin, TX") != null);
+    try testing.expectEqualStrings("United States", place.country);
+}
+
+const paris = [_]osrm.Stop{
+    .{ .position = .{ .lat = 48.858370, .lon = 2.294481 }, .name = "Eiffel Tower" },
+    .{ .position = .{ .lat = 48.860611, .lon = 2.337644 }, .name = "Louvre Museum" },
+};
+
+test "Paris routes provide honest estimates and mode-specific alternatives" {
+    const fixtures = [_][]const u8{ @embedFile("osrm_paris"), @embedFile("osrm_paris_cycle"), @embedFile("osrm_paris_walk") };
+    var previous_duration: f64 = 0;
+    for ([_]osrm.Mode{ .driving, .cycling, .walking }, fixtures) |mode, json| {
+        var result = try osrm.parseResponse(a, mode, &paris, json);
+        defer result.deinit();
+        try testing.expectEqual(mode, result.mode);
+        try testing.expect(result.routes.len > 1);
+        const route = result.routes[0];
+        try testing.expect(route.duration_s > previous_duration);
+        previous_duration = route.duration_s;
+        try testing.expect(route.distance_m > 3_000);
+        try testing.expect(route.geometry.len > 25);
+        try testing.expectApproxEqAbs(48.858, route.geometry[0].lat, 0.002);
+        const leg = route.legs[0];
+        try testing.expectEqual(route.distance_m, leg.distance_m);
+        try testing.expectEqual(route.duration_s, leg.duration_s);
+        try testing.expectEqualStrings(@tagName(mode), leg.steps[0].travel_mode);
+        try testing.expect(std.mem.startsWith(u8, leg.steps[0].instruction, "Head northeast on "));
+        if (mode == .driving) {
+            var has_named_turn = false;
+            for (leg.steps) |step| {
+                if (std.mem.eql(u8, step.instruction, "Turn right onto Rue de Rivoli")) has_named_turn = true;
+            }
+            try testing.expect(has_named_turn);
+        }
+        try testing.expectEqualStrings("Arrive at Louvre Museum", leg.steps[leg.steps.len - 1].instruction);
+    }
+    try testing.expectError(error.Unavailable, osrm.parseResponse(a, .walking, &paris, @embedFile("osrm_paris")));
+}
+
+test "a repeat stop stays in order and an ocean crossing reports NoRoute" {
+    const loop = paris ++ [_]osrm.Stop{paris[0]};
+    var result = try osrm.parseResponse(a, .driving, &loop, @embedFile("osrm_paris_multistop"));
+    defer result.deinit();
+    const legs = result.routes[0].legs;
+    try testing.expectEqual(@as(usize, 2), legs.len);
+    try testing.expectEqualStrings("Arrive at Louvre Museum", legs[0].steps[legs[0].steps.len - 1].instruction);
+    try testing.expectEqualStrings("Arrive at Eiffel Tower", legs[1].steps[legs[1].steps.len - 1].instruction);
+
+    const crossing = [_]osrm.Stop{
+        .{ .position = .{ .lat = 45.5152, .lon = -122.6784 } },
+        .{ .position = .{ .lat = 35.6812, .lon = 139.7671 } },
+    };
+    try testing.expectError(error.NoRoute, osrm.parseResponse(a, .driving, &crossing, @embedFile("osrm_no_route")));
+}
+
+test "polyline6 decodes signed values and rejects truncated or excessive values" {
+    const points = try osrm.decodePolyline6(a, "?A@C");
+    defer a.free(points);
+    try testing.expectEqualSlices(services.LatLon, &.{ .{ .lat = 0, .lon = 0.000001 }, .{ .lat = -0.000001, .lon = 0.000003 } }, points);
+    for ([_][]const u8{ "", "??A", "_", "??? ", "~~~~~~~~~~~??", "~~~~~^?" }) |invalid| {
+        try testing.expectError(error.InvalidResponse, osrm.decodePolyline6(a, invalid));
+    }
+}
+
+test "Overpass place enrichment preserves tags and reports a timed-out result" {
+    var result = try overpass.parseResponse(a, @embedFile("overpass_paris"));
+    defer result.deinit();
+    const eiffel = result.places[0];
+    try testing.expectEqual(services.OsmRef{ .type = .way, .id = 5013364 }, eiffel.osm);
+    try testing.expectEqualStrings("Tour Eiffel", eiffel.name);
+    try testing.expectEqualStrings("fr:Tour Eiffel", eiffel.wikipedia);
+    try testing.expectEqualStrings("limited", eiffel.wheelchair);
+    try testing.expectEqualStrings("5", eiffel.address.housenumber);
+    try testing.expectEqualStrings("Avenue Anatole France", eiffel.address.street);
+    try testing.expectEqualStrings("75007", eiffel.address.postcode);
+    try testing.expect(eiffel.address.tags.len >= 4);
+    try testing.expect(eiffel.website.len > 0 and eiffel.opening_hours.len > 0);
+    try testing.expect(eiffel.position.?.valid());
+    try testing.expectError(error.Timeout, overpass.parseResponse(a, "{\"elements\":[],\"remark\":\"runtime error: Query timed out\"}"));
+}
+
+test "Overpass nearby records node and area POIs with positions" {
+    var result = try overpass.parseResponse(a, @embedFile("overpass_austin_nearby"));
+    defer result.deinit();
+    var fountain = false;
+    var garden = false;
+    for (result.places) |place| {
+        try testing.expect(place.position.?.valid());
+        if (place.osm.type == .node and std.mem.eql(u8, place.name, "East Drinking Fountain")) {
+            try testing.expectEqualStrings("fountain", place.category);
+            fountain = true;
+        }
+        if (place.osm.type == .way and place.osm.id == 269074930) garden = true;
+    }
+    try testing.expect(fountain and garden);
+}
