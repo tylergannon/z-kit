@@ -14,7 +14,7 @@ Z-Kit is a unified Zig application ecosystem spanning **Web**, **Terminal (TUI)*
 - **Optional headless WASM only for shared domain logic.** Pure-Zig validators, parsers, and sync/CRDT engines can compile to `wasm32-freestanding` for reuse inside SvelteKit clients while SvelteJS renders the UI.
 
 ### 2. Z-Kit Native — Svelte 5 Reactivity in Zero-JS Zig
-- **Push-pull, glitch-free signals without a GC or JS runtime.** `$state`, `$derived`, and `$effect` compile into idiomatic Zig backed by a host-owned generational `SignalStore` and deterministic hierarchical `EffectScope` teardown — zero Virtual DOM, zero GC pauses.
+- **Push-pull, glitch-free signals without a GC or JS runtime.** `$state`, `$derived`, and `$effect` compile into idiomatic Zig backed by the in-repo reactive runtime, [`packages/reactive_graph`](packages/reactive_graph/README.md) and [`packages/reactive_stores`](packages/reactive_stores/README.md): generational handles in a caller-owned `Runtime` and deterministic hierarchical `Owner` scope teardown — zero Virtual DOM, zero GC pauses.
 - **Native build-step compiler.** Components use `.zui`. Standalone Zig modules can opt into transformation with `.zui.zig`. The [headless proof](research/proofs/028-binding-baseline/README.md) exercises both input paths separately.
 - **Batched 2-Tier C-ABI Renderer SDK (`zvelte_sdk.h`).**
   - **Tier 1 (`ZvOp`)**: Optional semantic retained-node stream for native widget hosts.
@@ -37,9 +37,10 @@ Z-Kit uses a **two-phase hybrid HMR** architecture so native development feels l
 | Document | Contents |
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Unified ecosystem diagram, Shared Zig Core, Z-Kit Web, Native `.zui -> .zig` compiler & non-GC signals, and the batched 2-tier `zvelte_sdk.h` C-ABI. |
-| [Signal runtime proposal](docs/architecture/signal-runtime.md) | Shared behavior for generated Zig and the native UI, including batching, ownership and teardown. |
+| [Signal runtime proposal](docs/architecture/signal-runtime.md) | Historical proposal that preceded `packages/reactive_graph` and `packages/reactive_stores`. Kept for its reasoning on batching, ownership and teardown. |
 | [`docs/COMPILER_AND_HMR.md`](docs/COMPILER_AND_HMR.md) | 2-Phase "Vite for Native Apps" HMR flow, Darwin `dyld`/AMFI rules, companion `--hmr-host` Delta Patch contract, `$ZKIT_HMR_SOCK` IPC, and why Rosetta 2 / premature `MachO2` were rejected. |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | Phase 0–3 execution plan and contract-first multi-model engineering delegation matrix. |
+| [`docs/PARTITIONING.md`](docs/PARTITIONING.md) | How the code is divided for parallel worktrees: factoring rules, lane map and acceptance test. No file-size or line-count rules. |
 | [Native UI research ledger](research/README.md) | Preliminary proposals, runnable Zig experiments, counterexamples and independent reviews. |
 
 ---

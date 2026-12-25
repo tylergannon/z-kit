@@ -72,13 +72,15 @@ The native Zig tool runs through `Step.Run` and `addOutputFileArg` under `zig bu
   ```zig
   // Emitted structure (conceptual)
   pub const State = struct {
-      count: zv.SignalId(i32),
-      doubled: zv.DerivedId(i32),
+      count: g.RwSignal(i32),
+      doubled: g.Memo(i32),
   };
 
   pub fn mount(ctx: *zv.MountCtx, s: *State) void { ... }
   pub fn effect_0(ctx: *zv.EffectCtx, s: *const State) void { ... }
   ```
+  Here `g` is `reactive_graph`. The handle types are real; the emitted shape is a sketch until the compiler exists.
+
   Zig's `Zcu.PerThread.updateZirRefs` (`Zcu.mapOldZirToNew`) hashes each top-level declaration individually (`getAssociatedSrcHash`). Editing markup, styling, or an event handler only changes the hash of one function—`State`'s `src_hash` stays untouched, avoiding `type_layout` invalidation and parent-component cascades, and feeding directly into single-function Delta Patch HMR (see [COMPILER_AND_HMR.md](./COMPILER_AND_HMR.md)).
 
 ### 3.2 Why NOT a `comptime` `.svelte` String Parser
@@ -91,21 +93,30 @@ We audited Zig's compiler internals (`HEAD a9e3188c`) and explicitly rejected pa
 4. **Generic type captures cascade invalidations**: Passing an `@embedFile` value into a generic type constructor (`const Foo = Svelte(@embedFile(...))`) alters `declared.captures`, minting a brand-new `struct_type` identity on every 1-character edit and cascading `type_layout` invalidations through every parent component.
 
 **What Zig `comptime` DOES power instead** (where it excels):
-- Strongly typed `Signal(T)` / `Derived(T)` handles and zero-cost `SignalStore` slot accessors.
+- Strongly typed `RwSignal(T)` / `Memo(T)` handles and typed `reactive_stores` field projections.
 - Static slot layout computation and compile-time prop/style validation.
 - `@typeInfo` recursive schema generation for automatic HMR state migration (Phase 1 & Phase 2 fallback).
 
 ### 3.3 Non-GC Push-Pull Signals Runtime
 
-The [signal runtime proposal](architecture/signal-runtime.md) defines the behavior to test for two shared structures.
+The official Z-Kit Native reactive runtime is two packages in this repository. Generated code, the native UI, and applications use their public APIs. Nothing builds a second signal store beside them.
 
-1. **Generational Slot-Map `SignalStore`** (host-owned):
-   - Stores `$state` sources and `$derived` computations in dense, cache-friendly generational arrays addressed by lightweight typed `SignalId(T)` / `DerivedId(T)` handles rather than heap pointers.
-   - Implements Svelte 5's **push-pull glitch-free** algorithm (`CLEAN` / `MAYBE_DIRTY` / `DIRTY`): writes push dirty flags down subscriber lists without recomputing; reads lazily pull and validate dependencies, guaranteeing diamond-graph consistency and zero wasted computation for unread deriveds.
-   - Because reactive state lives in the host-owned `SignalStore` keyed by stable `(component_id, slot_name)` identifiers, hot-reloading compiled template functions preserves live state naturally.
-2. **Hierarchical `EffectScope` Ownership Tree**:
-   - Every `$effect`, template binding effect, `{#if}` branch, and `{#each}` item belongs to a parent `EffectScope` node.
-   - Tearing down a branch or list item walks its `EffectScope` subtree and deterministically unsubscribes all child reactions, frees child signal slots, and removes child UI nodes—zero reference cycles, zero GC pauses, zero leaked subscriptions.
+1. **[`packages/reactive_graph`](../packages/reactive_graph/README.md)** — the graph and its scheduling:
+   - A single-threaded, allocator-explicit port of the synchronous graph and UI task model from Leptos `reactive_graph`. The caller owns one `Runtime`, pins it, and releases it last.
+   - `RwSignal(T)`, `Memo(T)`, `Effect`, `RenderEffect`, and the rest are copyable generational handles into the runtime's arena rather than heap pointers held by application code. A stale handle reports `error.Disposed`; it never reaches a reused slot.
+   - **Push-pull and glitch-free** (`dirty` / `check` / `clean`): a write pushes a possible change down subscriber lists without recomputing; a read pulls and validates sources in read order, so diamond graphs stay consistent and an unread memo costs nothing.
+   - Edges between nodes are weak in both directions, so the graph holds no reference cycles. Shared `Arc` handles are counted on the UI thread and released explicitly.
+2. **[`packages/reactive_stores`](../packages/reactive_stores/README.md)** — structured state on that graph:
+   - By-value stores with typed field, index, and keyed projections. A projection is a copyable description, never a retained interior pointer.
+   - `patch` reconciles a new value against keyed rows, so an editor attached to a row follows it when it moves.
+
+**Hierarchical `Owner` scopes give deterministic teardown.** This is the role earlier documents called `EffectScope`.
+
+- Every signal, memo, effect, store, `{#if}` branch, and `{#each}` item belongs to an `Owner` scope with a parent.
+- Closing a scope closes its child scopes, runs cleanup callbacks in registration order, stops its effects synchronously, and drops its arena items — zero reference cycles, zero GC pauses, zero leaked subscriptions.
+- External resources are released through `onCleanup`. Test suites prove teardown under `std.testing.allocator`.
+
+> **Historical note.** Earlier drafts of this section, and the [signal runtime proposal](architecture/signal-runtime.md), described a host-owned generational slot map named `SignalStore` addressed by `SignalId(T)` / `DerivedId(T)`. That design was not built. The two packages above replaced it, and they keep its invariants: no GC, generational handles that reject stale use, and deterministic scope teardown. [COMPILER_AND_HMR.md](./COMPILER_AND_HMR.md) still describes hot-reload state preservation in the older terms, keyed by `(component_id, slot_name)`. How live state survives a reload on the current runtime is not yet specified.
 
 ---
 
@@ -125,7 +136,7 @@ A naive question is whether the renderer boundary should be a pure-Zig `comptime
 
 ```mermaid
 flowchart LR
-    Signals["Native Signals & Compiled Templates<br/>(Zig comptime + SignalStore)"]
+    Signals["Native Signals & Compiled Templates<br/>(Zig comptime + reactive_graph)"]
     Signals --> T1["Tier 1: ZvOp Stream<br/>CREATE_ELEMENT / INSERT / REMOVE / SET_TEXT / SET_PROP"]
     T1 -.->|"Optional direct consumer"| NativeWidgets["Native Widget Hosts<br/>(AppKit / GTK4 / etc.)"]
     T1 --> Retained["Pure-Zig Retained Node Tree<br/>+ Shared Flexbox Layout Engine"]
@@ -180,3 +191,4 @@ We design upfront for the places where a single UI abstraction genuinely leaks:
 
 - [COMPILER_AND_HMR.md](./COMPILER_AND_HMR.md) — The 2-Phase "Vite for Native Apps" HMR design, companion Zig compiler contract, and rejected alternatives.
 - [ROADMAP.md](./ROADMAP.md) — Phased implementation plan and multi-model engineering delegation split.
+- [PARTITIONING.md](./PARTITIONING.md) — Factoring rules, parallel lane map, and the two-worktree acceptance test. No file-size or line-count rules.
