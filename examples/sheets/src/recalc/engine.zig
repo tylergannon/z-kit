@@ -2,8 +2,8 @@
 //!
 //! The Grid is the only copy of the inputs. The engine adds graph nodes around it:
 //! - Ordinary reads track a tile trigger for 64 rows of one column, even
-//!   for blank cells. Sparse reductions track the column (or entire sheet
-//!   for wide selections) so they can skip gaps without missing insertions.
+//!   for blank cells. Sparse reductions track tiles, a column, or the entire
+//!   sheet so they can skip gaps without missing insertions.
 //!   An edit reruns direct readers and equal results stop there.
 //! - A formula is a memo, made when something first reads the cell. Replacing
 //!   the input closes the memo. Its readers rerun because their tile changed.
@@ -268,6 +268,10 @@ const State = struct {
     fn trackRange(self: *State, range: t.Range) !void {
         if (!self.rt.isTracking()) return;
         const key = rangeKey(range.sheet, if (range.first.col == range.last.col) range.first.col else null);
+        try self.trackTile(key);
+    }
+
+    fn trackTile(self: *State, key: u64) !void {
         const tile = self.tiles.get(key) orelse try self.addTile(key);
         try tile.trigger.track();
     }
@@ -536,10 +540,12 @@ const Formula = struct {
 };
 
 /// A direct one-column reduction has the same read order with absent blanks
-/// omitted. One column trigger covers literal edits and gap insertions.
+/// omitted. Tile or column triggers cover literal edits and gap insertions.
 /// Formula inputs still go through the ordinary reader or cycle walk.
 /// Other functions need the original shape and stay with eval.evaluate.
 const ColumnFold = struct {
+    const max_local_tiles = 8;
+
     reducer: Reducer,
     data: *anyopaque,
     read: *const fn (*anyopaque, t.Address) anyerror!t.Value,
@@ -554,14 +560,22 @@ const ColumnFold = struct {
             .bound => |id| id,
             else => return null,
         };
-        if (formula.state.grid.sheetName(sheet) == null) return null;
+        const state = formula.state;
+        if (state.grid.sheetName(sheet) == null) return null;
         const range = t.Range.init(sheet, refs.first.cell, refs.last.cell);
-        // A short sliding window can cross a tile boundary. Keep ordinary
-        // tile dependencies so a distant edit doesn't wake every window.
-        if ((range.last.row >> 6) - (range.first.row >> 6) <= 1) return null;
+        const first_tile = Place.of(.{ .sheet = sheet, .cell = range.first }).tile;
+        const last_tile = Place.of(.{ .sheet = sheet, .cell = range.last }).tile;
+        const tile_count: usize = @intCast(last_tile - first_tile + 1);
+        if (tile_count <= 2) return null;
         var fold: ColumnFold = .{ .reducer = Reducer.init(call.function, .simd) catch return null, .data = data, .read = read };
-        try formula.state.trackRange(range);
-        try formula.state.grid.forEachInRange(range, &fold, add);
+        // Sliding ranges can skip blanks while keeping edits local. A long
+        // range uses one column trigger to bound the number of subscriptions.
+        if (tile_count > max_local_tiles) {
+            try state.trackRange(range);
+        } else if (state.rt.isTracking()) {
+            for (0..tile_count) |offset| try state.trackTile(first_tile + offset);
+        }
+        try state.grid.forEachInRange(range, &fold, add);
         var result = fold.reducer.finish();
         if (result == .err and result.err.origin == null) result.err.origin = formula.at;
         return result;
