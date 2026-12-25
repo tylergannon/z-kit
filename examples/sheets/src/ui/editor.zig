@@ -7,7 +7,9 @@ const t = @import("../types.zig");
 const Grid = @import("../model/grid.zig").Grid;
 const History = @import("../model/history.zig").History;
 const Engine = @import("../recalc/engine.zig").Engine;
-const Lexer = @import("../formula/lexer.zig").Lexer;
+const lexing = @import("../formula/lexer.zig");
+const Lexer = lexing.Lexer;
+const Token = lexing.Token;
 
 pub const Mode = enum { navigating, editing };
 
@@ -19,30 +21,49 @@ pub const Entry = enum {
     in_place,
 };
 
+/// A step that took hold. `failure` is set when the workbook did change but
+/// something reacting to the change then failed, so what is on screen may lag.
+pub const Landed = struct { failure: ?anyerror = null };
+
+/// An undo or redo that took hold. The delta borrows history storage until the next edit.
+pub const Stepped = struct { delta: t.EditDelta, failure: ?anyerror = null };
+
 /// The three workbook parts one committed step passes through, in order.
 pub const Document = struct {
     grid: *Grid,
     history: *History,
     engine: *Engine,
 
-    /// One undo step. A refusal from history or the grid leaves everything as it was.
-    pub fn submit(self: Document, delta: t.EditDelta) !void {
-        if (delta.changes.len == 0) return;
+    /// One undo step. An error is a refusal from history or the grid, and
+    /// leaves everything as it was. Once the step is in, a failure while the
+    /// engine and its readers catch up is reported in the result instead: the
+    /// edit stands and can be undone.
+    pub fn submit(self: Document, delta: t.EditDelta) !Landed {
+        if (delta.changes.len == 0) return .{};
         try self.history.commit(self.grid, delta);
-        try self.engine.invalidate(delta.changes);
+        self.engine.invalidate(delta.changes) catch |err| return .{ .failure = err };
+        return .{};
     }
 
-    /// The returned delta borrows history storage until the next edit.
-    pub fn undo(self: Document) !?t.EditDelta {
+    pub fn undo(self: Document) !?Stepped {
         const delta = try self.history.undo(self.grid) orelse return null;
-        try self.engine.invalidate(delta.changes);
-        return delta;
+        self.engine.invalidate(delta.changes) catch |err| return .{ .delta = delta, .failure = err };
+        return .{ .delta = delta };
     }
 
-    pub fn redo(self: Document) !?t.EditDelta {
+    pub fn redo(self: Document) !?Stepped {
         const delta = try self.history.redo(self.grid) orelse return null;
-        try self.engine.invalidate(delta.changes);
-        return delta;
+        self.engine.invalidate(delta.changes) catch |err| return .{ .delta = delta, .failure = err };
+        return .{ .delta = delta };
+    }
+
+    /// Reads History's own links, because it does not yet answer this itself.
+    pub fn canUndo(self: Document) bool {
+        return self.history.cursor != null;
+    }
+
+    pub fn canRedo(self: Document) bool {
+        return if (self.history.cursor) |step| step.next != null else self.history.oldest != null;
     }
 };
 
@@ -60,6 +81,29 @@ pub fn refusal(buf: []u8, action: []const u8, err: anyerror) []const u8 {
         else => @errorName(err),
     };
     return std.fmt.bufPrint(buf, "{s} was not applied: {s}. Nothing was changed.", .{ action, reason }) catch buf[0..0];
+}
+
+/// Says in plain words why a formula could not be read.
+pub fn syntaxMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.ExpectedClosingParen => "a closing parenthesis is missing",
+        error.ExpectedExpression => "a value, cell or function is missing",
+        error.UnexpectedToken => "there is something extra after the end of the formula",
+        error.InvalidToken => "it holds a character formulas cannot use",
+        error.InvalidNumber => "a number is not written correctly",
+        error.NumberOutOfRange => "a number is too large",
+        error.UnterminatedQuote => "a quote is not closed",
+        error.BareDate => "a date has to be written as DATE(year, month, day)",
+        error.NestingLimit, error.FormulaTooDeep => "it is nested too deeply",
+        error.ExpectedSheetSeparator => "a sheet name in quotes must be followed by !",
+        error.ExpectedSheetName => "a sheet name is empty",
+        error.InvalidReference => "a cell reference is not written correctly",
+        error.ExpectedReference => "a cell reference is missing after ! or :",
+        error.OutOfBounds => "a cell reference is off the sheet",
+        error.InvalidUtf8 => "it holds bytes that are not text",
+        error.Unsupported => "it uses something this build cannot calculate yet",
+        else => @errorName(err),
+    };
 }
 
 // Recognizing typed text
@@ -354,6 +398,8 @@ pub const Committed = struct {
     /// False when the text gave back the cell it started with, so no undo step was made.
     changed: bool,
     kept: ?Kept,
+    /// The step is in, but something reacting to it failed. See `Landed`.
+    failure: ?anyerror = null,
 };
 
 pub const Editor = struct {
@@ -402,19 +448,17 @@ pub const Editor = struct {
             if (after.format.number == .general) after.format.number = format;
         }
         const changed = !cellEql(before, after);
-        if (changed) try doc.submit(.{
+        const landed: Landed = if (changed) try doc.submit(.{
             .changes = &.{.{ .address = at, .before = before, .after = after }},
             .selection_before = selection_before,
             .selection_after = selection_after,
-        });
+        }) else .{};
         self.editing = null;
-        return .{ .changed = changed, .kept = recognized.kept };
+        return .{ .changed = changed, .kept = recognized.kept, .failure = landed.failure };
     }
 };
 
 // Formulas that move
-
-const Shifted = union(enum) { cell: t.CellCoord, off_sheet };
 
 /// Rewrites a formula for a copy `d_row` down and `d_col` right: each
 /// reference moves on the axes that are not locked with '$'. A reference
@@ -428,7 +472,8 @@ pub fn shiftFormula(arena: std.mem.Allocator, source: []const u8, d_row: i64, d_
     while (token.kind != .end) {
         const following = lexer.next();
         defer token = following;
-        if (token.kind != .word or following.kind == .left_paren) continue;
+        // A word before '(' is a function and one before '!' is a sheet's name.
+        if (token.kind != .word or following.kind == .left_paren or following.kind == .bang) continue;
         const ref = parseRef(source[token.start..token.end]) orelse continue;
         try out.appendSlice(arena, source[copied..token.start]);
         copied = token.end;
@@ -438,23 +483,135 @@ pub fn shiftFormula(arena: std.mem.Allocator, source: []const u8, d_row: i64, d_
             try out.appendSlice(arena, "#REF!");
             continue;
         }
-        if (ref.lock_col) try out.append(arena, '$');
-        var n: u32 = @intCast(col + 1);
-        var letters: [3]u8 = undefined;
-        var at: usize = letters.len;
-        while (n > 0) {
-            n -= 1;
-            at -= 1;
-            letters[at] = 'A' + @as(u8, @intCast(n % 26));
-            n /= 26;
-        }
-        try out.appendSlice(arena, letters[at..]);
-        if (ref.lock_row) try out.append(arena, '$');
-        try out.print(arena, "{d}", .{row + 1});
+        try writeRef(arena, &out, .{ .row = @intCast(row), .col = @intCast(col), .lock_row = ref.lock_row, .lock_col = ref.lock_col });
     }
     if (copied == 0) return source;
     try out.appendSlice(arena, source[copied..]);
     return out.items;
+}
+
+/// What a cut and paste moved, and how far.
+pub const Move = struct {
+    from: t.Range,
+    d_row: i64,
+    d_col: i64,
+
+    fn holds(self: Move, ref: Ref) bool {
+        return ref.row >= self.from.first.row and ref.row <= self.from.last.row and
+            ref.col >= self.from.first.col and ref.col <= self.from.last.col;
+    }
+
+    fn moved(self: Move, ref: Ref) Ref {
+        var out = ref;
+        out.row = @intCast(@as(i64, ref.row) + self.d_row);
+        out.col = @intCast(@as(i64, ref.col) + self.d_col);
+        return out;
+    }
+};
+
+/// Rewrites a formula after cells have moved, so it still means the cells it
+/// meant before. A reference to a moved cell names the cell's new place, and
+/// so does a range whose two corners both moved. Every other reference is
+/// left exactly as written, including a range only partly inside the move.
+/// A '$' does not hold a reference back: it locks against copying, and a
+/// move is not a copy.
+///
+/// `home` is the sheet the formula sits on, which is where a reference with
+/// no sheet name points. `bound` holds the sheets its named references were
+/// bound to when it was stored, in the order they are written; a name with no
+/// binding is looked up in `grid`. The caller keeps the destination on the
+/// sheet, so a moved reference cannot fall off it.
+pub fn retargetFormula(arena: std.mem.Allocator, source: []const u8, home: t.SheetId, bound: []const t.SheetId, grid: *const Grid, move: Move) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    var names: usize = 0;
+    var ahead: Ahead = .init(source);
+    while (ahead.tokens[0].kind != .end) {
+        var at: usize = 0;
+        var sheet: ?t.SheetId = home;
+        const opener = ahead.tokens[0];
+        const named = (opener.kind == .word or opener.kind == .quoted_sheet) and ahead.tokens[1].kind == .bang;
+        if (named) {
+            const spelling = source[opener.start..opener.end];
+            sheet = if (names < bound.len and @backingInt(bound[names]) != 0)
+                bound[names]
+            else if (opener.kind == .word)
+                grid.sheetByName(spelling)
+            else
+                grid.sheetByName(try unquoteSheet(arena, spelling));
+            names += 1;
+            at = 2;
+        }
+        const token = ahead.tokens[at];
+        // A word before '(' is a function, not a cell.
+        const first: ?Ref = if (token.kind == .word and (named or ahead.tokens[at + 1].kind != .left_paren))
+            parseRef(source[token.start..token.end])
+        else
+            null;
+        if (first == null) {
+            ahead.drop(if (named) 2 else 1);
+            continue;
+        }
+        const corner = ahead.tokens[at + 2];
+        const last: ?Ref = if (ahead.tokens[at + 1].kind == .colon and corner.kind == .word)
+            parseRef(source[corner.start..corner.end])
+        else
+            null;
+        ahead.drop(at + @as(usize, if (last == null) 1 else 3));
+        if (sheet == null or sheet.? != move.from.sheet) continue;
+        if (!move.holds(first.?) or (last != null and !move.holds(last.?))) continue;
+        try out.appendSlice(arena, source[copied..token.start]);
+        try writeRef(arena, &out, move.moved(first.?));
+        copied = token.end;
+        if (last) |end| {
+            try out.appendSlice(arena, source[copied..corner.start]);
+            try writeRef(arena, &out, move.moved(end));
+            copied = corner.end;
+        }
+    }
+    if (copied == 0) return source;
+    try out.appendSlice(arena, source[copied..]);
+    return out.items;
+}
+
+/// The next five tokens of a formula, so a reference can be told from a
+/// function or a sheet name without storing the whole formula's tokens.
+const Ahead = struct {
+    lexer: Lexer,
+    tokens: [5]Token,
+
+    fn init(source: []const u8) Ahead {
+        var self: Ahead = .{ .lexer = .{ .source = source }, .tokens = undefined };
+        for (&self.tokens) |*token| token.* = self.lexer.next();
+        return self;
+    }
+
+    fn drop(self: *Ahead, count: usize) void {
+        std.mem.copyForwards(Token, self.tokens[0 .. self.tokens.len - count], self.tokens[count..]);
+        for (self.tokens[self.tokens.len - count ..]) |*token| token.* = self.lexer.next();
+    }
+};
+
+/// The name inside 'quoted sheet', with each doubled quote read as one.
+fn unquoteSheet(arena: std.mem.Allocator, spelling: []const u8) ![]const u8 {
+    const inner = spelling[1 .. spelling.len - 1];
+    return std.mem.replaceOwned(u8, arena, inner, "''", "'");
+}
+
+fn writeRef(arena: std.mem.Allocator, out: *std.ArrayList(u8), ref: Ref) !void {
+    if (ref.lock_col) try out.append(arena, '$');
+    var n: u32 = ref.col + 1;
+    var letters: [3]u8 = undefined;
+    var at: usize = letters.len;
+    while (n > 0) {
+        n -= 1;
+        at -= 1;
+        letters[at] = 'A' + @as(u8, @intCast(n % 26));
+        n /= 26;
+    }
+    try out.appendSlice(arena, letters[at..]);
+    if (ref.lock_row) try out.append(arena, '$');
+    try out.print(arena, "{d}", .{@as(u64, ref.row) + 1});
 }
 
 const Ref = struct { row: u32, col: u32, lock_row: bool, lock_col: bool };
@@ -481,6 +638,131 @@ fn parseRef(word: []const u8) ?Ref {
     }
     if (row == 0 or row > t.WorkbookLimits.rows or col > t.WorkbookLimits.columns) return null;
     return .{ .row = row - 1, .col = col - 1, .lock_row = lock_row, .lock_col = lock_col };
+}
+
+// Pointing at cells while a formula is typed
+
+/// Whether a click on a cell should add its name to the formula being typed
+/// rather than finish the edit: the text is a formula, and the caret sits
+/// where a reference can begin and nothing is in its way.
+pub fn takesReference(text: []const u8, caret: usize) bool {
+    if (text.len == 0 or text[0] != '=' or caret == 0 or caret > text.len) return false;
+    // Inside "quoted text" a click is not a reference.
+    if (std.mem.count(u8, text[0..caret], "\"") % 2 == 1) return false;
+    var before = caret;
+    while (before > 0 and text[before - 1] == ' ') before -= 1;
+    if (before == 0 or std.mem.indexOfScalar(u8, "=(,+-*/^&<>:", text[before - 1]) == null) return false;
+    var after = caret;
+    while (after < text.len and text[after] == ' ') after += 1;
+    return after == text.len or std.mem.indexOfScalar(u8, "),+-*/^&<>=:", text[after]) != null;
+}
+
+/// The bytes of the edit text that the last click or drag put there.
+pub const Pointed = struct {
+    start: usize,
+    len: usize,
+
+    pub fn end(self: Pointed) usize {
+        return self.start + self.len;
+    }
+};
+
+pub const Pointing = struct { text: []const u8, span: Pointed };
+
+/// The edit text with `label` pointed into it at `caret`, or null when a
+/// click there does not mean a reference. A caret still at the end of the
+/// reference pointed last replaces that reference, so a drag grows it and a
+/// second click corrects it.
+pub fn pointAt(arena: std.mem.Allocator, text: []const u8, caret: usize, previous: ?Pointed, label: []const u8) !?Pointing {
+    const replaces = if (previous) |last| last.end() <= text.len and last.end() == caret else false;
+    if (!replaces and !takesReference(text, caret)) return null;
+    const start = if (replaces) previous.?.start else caret;
+    const joined = try std.mem.concat(arena, u8, &.{ text[0..start], label, text[caret..] });
+    return .{ .text = joined, .span = .{ .start = start, .len = label.len } };
+}
+
+// Filling a series
+
+/// What a run of source cells continues as when the fill handle is dragged.
+pub const Series = union(enum) {
+    /// The cells repeat as they are, formulas shifting as a copy would.
+    repeat,
+    /// Two or more numbers a constant step apart.
+    numbers: struct { first: f64, step: f64 },
+    /// Text that ends in a whole number, such as "Week 1".
+    labels: struct { prefix: []const u8, first: i64, step: i64, width: usize },
+};
+
+const Label = struct { prefix: []const u8, number: i64, width: usize };
+
+/// Splits "Week 07" into "Week ", 7 and a width of 2. Text that is only
+/// digits is an identifier and is not split.
+fn splitLabel(text: []const u8) ?Label {
+    var start = text.len;
+    while (start > 0 and std.ascii.isDigit(text[start - 1])) start -= 1;
+    const digits = text[start..];
+    if (start == 0 or digits.len == 0 or digits.len > shown_digits) return null;
+    return .{
+        .prefix = text[0..start],
+        .number = std.fmt.parseInt(i64, digits, 10) catch return null,
+        .width = if (digits.len > 1 and digits[0] == '0') digits.len else 0,
+    };
+}
+
+/// Reads the source cells along the fill, first to last. One number alone
+/// repeats, as does anything mixed or uneven; a formula is never a series.
+pub fn seriesOf(cells: []const t.Cell) Series {
+    if (cells.len == 0) return .repeat;
+    for (cells) |cell| if (cell.content != .literal) return .repeat;
+    switch (cells[0].content.literal) {
+        .number => |first| {
+            if (cells.len < 2) return .repeat;
+            for (cells) |cell| {
+                if (cell.content.literal != .number or !std.math.isFinite(cell.content.literal.number)) return .repeat;
+            }
+            const step = cells[1].content.literal.number - first;
+            const slack = 1e-9 * @max(1, @abs(step));
+            for (cells[1..], 1..) |cell, i| {
+                const gap = cell.content.literal.number - cells[i - 1].content.literal.number;
+                if (@abs(gap - step) > slack) return .repeat;
+            }
+            return .{ .numbers = .{ .first = first, .step = step } };
+        },
+        .text => |text| {
+            const first = splitLabel(text) orelse return .repeat;
+            var step: i64 = 1;
+            var previous = first.number;
+            for (cells[1..], 1..) |cell, i| {
+                if (cell.content.literal != .text) return .repeat;
+                const next = splitLabel(cell.content.literal.text) orelse return .repeat;
+                if (!std.mem.eql(u8, next.prefix, first.prefix)) return .repeat;
+                if (i == 1) step = next.number - previous else if (next.number - previous != step) return .repeat;
+                previous = next.number;
+            }
+            return .{ .labels = .{ .prefix = first.prefix, .first = first.number, .step = step, .width = first.width } };
+        },
+        else => return .repeat,
+    }
+}
+
+/// The content `index` places along a series, where 0 is its first source
+/// cell and a negative index fills backwards. Null for `.repeat`.
+pub fn seriesContent(arena: std.mem.Allocator, series: Series, index: i64) !?t.CellContent {
+    switch (series) {
+        .repeat => return null,
+        .numbers => |run| return .{ .literal = .{ .number = run.first + run.step * @as(f64, @floatFromInt(index)) } },
+        .labels => |run| {
+            // A label has no sign of its own, so counting down past zero counts back up.
+            const number = @abs(run.first +| run.step *| index);
+            var digits: [24]u8 = undefined;
+            const plain = std.fmt.bufPrint(&digits, "{d}", .{number}) catch unreachable;
+            var out: std.ArrayList(u8) = .empty;
+            try out.appendSlice(arena, run.prefix);
+            if (plain.len < run.width) try out.appendNTimes(arena, '0', run.width - plain.len);
+            try out.appendSlice(arena, plain);
+            return .{ .literal = .{ .text = out.items } };
+        },
+    }
 }
 
 // Tab-separated text

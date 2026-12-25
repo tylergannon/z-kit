@@ -12,6 +12,9 @@
 //!   and all belong to `owner`.
 //! - `syncing` is set while the view writes to a widget, so the widget's own
 //!   change handler does not answer back.
+//! - `scratch` belongs to the one user action in progress, from `borrow` to
+//!   `giveBack`. Effects run on the executor's schedule, not the action's,
+//!   so they never use it.
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
@@ -29,7 +32,14 @@ const log = std.log.scoped(.sheets);
 /// The most cells one action may touch or one selection may total. Larger
 /// requests are refused whole, with a notice, before anything is read.
 const bulk_cells = 1_000_000;
-const totals_cells = 100_000;
+/// Up to this many selected cells, formatting gives every cell the format,
+/// empty ones included. Past it only cells that hold something are formatted:
+/// one whole column of formatted blanks would be half of what a workbook holds.
+const format_every = 100_000;
+/// What `scratch` keeps between actions. A huge paste gives the rest back.
+const scratch_keep = 64 * 1024;
+/// What a formula shows when the engine failed to calculate it at all.
+const failed_label = "#ERROR!";
 /// A cell shows at most this much of a long text. The full text stays in the workbook.
 const shown_bytes = 1024;
 /// The longest text the edit fields take. GTK's own text buffer stops a little
@@ -143,34 +153,19 @@ fn civilFromDays(days: i64) Civil {
     };
 }
 
-/// What the status bar says about the selection.
+/// What the status bar says about the selection, as the engine summed it.
 pub const Totals = struct {
-    total: f64 = 0,
-    /// The low-order part a plain running sum would have dropped.
-    carry: f64 = 0,
+    sum: f64 = 0,
+    average: ?f64 = null,
+    /// Cells that hold a number.
     numbers: u64 = 0,
+    /// Cells that hold anything.
     filled: u64 = 0,
     cells: u64 = 0,
-    /// The selection was too large to read, so only its size is known.
-    unread: bool = false,
-
-    pub fn add(self: *Totals, value: t.Value) void {
-        if (value != .blank) self.filled += 1;
-        if (value != .number) return;
-        const x = value.number;
-        const next = self.total + x;
-        self.carry += if (@abs(self.total) >= @abs(x)) (self.total - next) + x else (x - next) + self.total;
-        self.total = next;
-        self.numbers += 1;
-    }
-
-    pub fn sum(self: Totals) f64 {
-        return self.total + self.carry;
-    }
-
-    pub fn average(self: Totals) ?f64 {
-        return if (self.numbers == 0) null else self.sum() / @as(f64, @floatFromInt(self.numbers));
-    }
+    /// A selected cell shows an error. It is counted as filled and left out of the sum.
+    has_error: bool = false,
+    /// The engine could not read the selection, so only its size is known.
+    failed: ?anyerror = null,
 };
 
 // Colours the canvas is drawn with. The chrome takes the same ones from style.css.
@@ -187,6 +182,8 @@ const Palette = struct {
     on_accent: u24,
     bad: u24,
     bad_fill: u24,
+    /// The cells a formula being typed is pointed at.
+    point: u24,
 
     const light: Palette = .{
         .base = 0xffffff,
@@ -200,6 +197,7 @@ const Palette = struct {
         .on_accent = 0xffffff,
         .bad = 0xb42318,
         .bad_fill = 0xfdecea,
+        .point = 0x188038,
     };
     const dark: Palette = .{
         .base = 0x1c1e22,
@@ -213,6 +211,7 @@ const Palette = struct {
         .on_accent = 0x0f1115,
         .bad = 0xff8f85,
         .bad_fill = 0x4b2522,
+        .point = 0x81c995,
     };
 };
 
@@ -228,9 +227,11 @@ const Shown = struct {
     text: []const u8,
     kind: Kind,
     format: t.Format,
-    err: ?t.ErrorCode = null,
-    origin: ?t.Address = null,
 };
+
+/// What a cell shows. `failure` is set when the engine could not calculate a
+/// formula at all, which is not one of the workbook's own error values.
+const Read = struct { value: t.Value, failure: ?anyerror = null };
 
 /// Built by the frame effect and drawn as it stands, so a paint never mixes
 /// two states of the workbook.
@@ -297,6 +298,8 @@ const Drag = union(enum) {
     resize_col: struct { col: u16, size: f64 },
     resize_row: struct { row: u32, size: f64 },
     fill: t.Range,
+    /// Pointing a formula being typed at cells, from this first cell.
+    point: t.CellCoord,
 };
 
 const Notice = struct {
@@ -315,6 +318,9 @@ const Widgets = struct {
     formula: *c.GtkWidget,
     hbar: *c.GtkAdjustment,
     vbar: *c.GtkAdjustment,
+    undo: *c.GtkWidget,
+    redo: *c.GtkWidget,
+    menu: *c.GtkWidget,
     bold: *c.GtkWidget,
     italic: *c.GtkWidget,
     underline: *c.GtkWidget,
@@ -365,6 +371,62 @@ fn has(state: c.GdkModifierType, mask: c_uint) bool {
     return (state & mask) != 0;
 }
 
+const name_tip = "Go to a cell or range, such as B7 or A1:C10";
+
+const MenuItem = enum { cut, copy, paste, paste_values, clear, fit };
+
+/// The context menu, top to bottom. A new section starts where `rule` is set.
+const menu_items = [_]struct { item: MenuItem, label: [*:0]const u8, action: [:0]const u8, rule: bool = false }{
+    .{ .item = .cut, .label = "Cut", .action = "cut" },
+    .{ .item = .copy, .label = "Copy", .action = "copy" },
+    .{ .item = .paste, .label = "Paste", .action = "paste" },
+    .{ .item = .paste_values, .label = "Paste Values Only", .action = "paste-values" },
+    .{ .item = .clear, .label = "Clear Contents", .action = "clear", .rule = true },
+    .{ .item = .fit, .label = "Auto-Fit Column", .action = "fit", .rule = true },
+};
+
+/// One change made to every selected cell in a single step.
+const Edit = union(enum) {
+    clear,
+    style: struct { flag: GridView.StyleFlag, on: bool },
+    number: t.NumberFormat,
+
+    /// The cell after the change, or null when it would be no different.
+    fn of(self: Edit, before: t.Cell) ?t.Cell {
+        var after = before;
+        switch (self) {
+            .clear => {
+                if (before.content == .literal and before.content.literal == .blank) return null;
+                after = .{ .format = before.format };
+            },
+            .style => |style| switch (style.flag) {
+                .bold => after.format.style.bold = style.on,
+                .italic => after.format.style.italic = style.on,
+                .underline => after.format.style.underline = style.on,
+            },
+            .number => |number| {
+                if (before.format.number == number) return null;
+                after.format.number = number;
+                after.format.decimals = null;
+            },
+        }
+        return if (ed.cellEql(before, after)) null else after;
+    }
+};
+
+/// Gathers the change for each filled cell `Grid.forEachInRange` visits.
+const Gather = struct {
+    arena: std.mem.Allocator,
+    edit: Edit,
+    changes: std.ArrayList(t.EditDelta.Change) = .empty,
+
+    fn visit(self: *Gather, at: t.Address, before: t.Cell) !void {
+        const after = self.edit.of(before) orelse return;
+        if (self.changes.items.len == bulk_cells) return error.TooLarge;
+        try self.changes.append(self.arena, .{ .address = at, .before = before, .after = after });
+    }
+};
+
 const number_formats = [_]struct { format: t.NumberFormat, label: [*:0]const u8 }{
     .{ .format = .general, .label = "General" },
     .{ .format = .decimal, .label = "Number  0.00" },
@@ -395,7 +457,7 @@ pub const GridView = struct {
     dark: g.RwSignal(bool),
     totals: ?g.Memo(Totals) = null,
 
-    /// Lives for one user action.
+    /// Lives for one user action. See `borrow`.
     scratch: std.heap.ArenaAllocator,
     frame: Frame,
     clip: ?Clip = null,
@@ -411,6 +473,18 @@ pub const GridView = struct {
     fill_to: ?t.Range = null,
     tick: c_uint = 0,
     syncing: bool = false,
+    /// The reference the last click or drag put into the formula being typed,
+    /// as bytes of the edit text and as cells. Typing anything ends both.
+    pointed: ?ed.Pointed = null,
+    point_range: ?t.Range = null,
+    /// The open edit is being typed in the formula bar, not in the cell.
+    typing_in_bar: bool = false,
+    /// A double-click already answered this press, so the drag it also starts is ignored.
+    press_answered: bool = false,
+    /// How many undo steps history had dropped when the view last said so.
+    dropped_seen: usize = 0,
+    /// The last engine failure written to the log, so one stuck cell is not logged on every frame.
+    logged: ?struct { at: t.Address, err: anyerror } = null,
     /// The text the open edit began with, when it began with the cell's content.
     edit_offered: std.ArrayList(u8) = .empty,
     edit_has_offer: bool = false,
@@ -464,6 +538,8 @@ pub const GridView = struct {
         self.stopTick();
         self.cancelPaste();
         c.gtk_drawing_area_set_draw_func(@ptrCast(w.area), null, null, null);
+        // The canvas must not be finalized with the menu still its child.
+        c.gtk_widget_unparent(w.menu);
         self.connections.disconnectAll();
         self.widgets = null;
     }
@@ -501,6 +577,33 @@ pub const GridView = struct {
         self.touch(self.status);
     }
 
+    /// The last word on a step that is in the workbook: that something failed
+    /// after it, that history dropped old steps to hold it, or nothing.
+    fn landed(self: *GridView, action: []const u8, failure: ?anyerror) void {
+        const dropped = self.history.droppedSteps();
+        defer self.dropped_seen = dropped;
+        if (failure) |err| {
+            log.warn("{s} was applied, but the update after it failed: {t}", .{ action, err });
+            self.say(true, "{s} was applied, but the sheet could not finish updating ({t}). Some values may be out of date. Undo still works.", .{ action, err });
+            if (self.widgets) |w| c.gtk_widget_error_bell(w.area);
+        } else if (dropped > self.dropped_seen) {
+            const gone = dropped - self.dropped_seen;
+            self.say(false, "Undo history is full: the oldest {d} step{s} dropped to make room and can no longer be undone.", .{ gone, if (gone == 1) " was" else "s were" });
+        } else self.quiet();
+    }
+
+    /// The arena for the user action now starting. Every borrow is paired with `giveBack`.
+    fn borrow(self: *GridView) std.mem.Allocator {
+        self.giveBack();
+        return self.scratch.allocator();
+    }
+
+    /// Empties the action's arena and returns all but a little of it, so one
+    /// huge paste does not stay in memory after it is done.
+    fn giveBack(self: *GridView) void {
+        _ = self.scratch.reset(.{ .retain_with_limit = scratch_keep });
+    }
+
     // Building the widgets
 
     fn build(self: *GridView, window: *c.GtkWindow) void {
@@ -524,10 +627,10 @@ pub const GridView = struct {
         c.gtk_widget_set_focus_on_click(number_format, 0);
         const spacer = widget(c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0));
         c.gtk_widget_set_hexpand(spacer, 1);
-        const theme = widget(c.gtk_button_new_with_label("Dark"));
+        // The label and tooltip are written by `themeEffect`, which knows which look is on.
+        const theme = widget(c.gtk_button_new_with_label(""));
         c.gtk_widget_add_css_class(theme, "sheet-theme");
         c.gtk_widget_set_focus_on_click(theme, 0);
-        c.gtk_widget_set_tooltip_text(theme, "Switch between the light and dark look");
         for ([_]*c.GtkWidget{ undo, redo, separator(), bold, italic, underline, separator(), number_format, spacer, theme }) |child| {
             c.gtk_box_append(@ptrCast(bar), child);
         }
@@ -537,9 +640,10 @@ pub const GridView = struct {
         c.gtk_widget_add_css_class(row, "sheet-formula-row");
         const name = widget(c.gtk_entry_new());
         c.gtk_widget_add_css_class(name, "sheet-name");
-        c.gtk_editable_set_width_chars(@ptrCast(name), 11);
-        c.gtk_editable_set_max_width_chars(@ptrCast(name), 11);
-        c.gtk_widget_set_tooltip_text(name, "Go to a cell or range, such as B7 or A1:C10");
+        // Wide enough for the whole sheet's name, A1:XFD1000000, with a little air.
+        c.gtk_editable_set_width_chars(@ptrCast(name), 15);
+        c.gtk_editable_set_max_width_chars(@ptrCast(name), 15);
+        c.gtk_widget_set_tooltip_text(name, name_tip);
         c.gtk_accessible_update_property(@ptrCast(name), c.GTK_ACCESSIBLE_PROPERTY_LABEL, "Go to cell", @as(c_int, -1));
         const fx = widget(c.gtk_label_new("fx"));
         c.gtk_widget_add_css_class(fx, "sheet-fx");
@@ -600,6 +704,33 @@ pub const GridView = struct {
         for ([_]*c.GtkWidget{ bar, row, body, status }) |child| c.gtk_box_append(@ptrCast(root), child);
         c.gtk_window_set_child(window, root);
 
+        // Context menu. Its actions live on the canvas under the name "sheet".
+        const actions = c.g_simple_action_group_new();
+        defer c.g_object_unref(actions);
+        const model = c.g_menu_new();
+        defer c.g_object_unref(model);
+        var section = c.g_menu_new();
+        inline for (menu_items) |entry| {
+            if (entry.rule) {
+                c.g_menu_append_section(model, null, @ptrCast(@alignCast(section)));
+                c.g_object_unref(section);
+                section = c.g_menu_new();
+            }
+            const action = c.g_simple_action_new(entry.action.ptr, null);
+            defer c.g_object_unref(action);
+            self.connections.connect(action, "activate", menuHandler(entry.item), self);
+            c.g_action_map_add_action(@ptrCast(actions), @ptrCast(action));
+            c.g_menu_append(section, entry.label, "sheet." ++ entry.action);
+        }
+        c.g_menu_append_section(model, null, @ptrCast(@alignCast(section)));
+        c.g_object_unref(section);
+        c.gtk_widget_insert_action_group(area, "sheet", @ptrCast(actions));
+        const menu = widget(c.gtk_popover_menu_new_from_model(@ptrCast(@alignCast(model))));
+        c.gtk_widget_add_css_class(menu, "sheet-menu");
+        c.gtk_popover_set_has_arrow(@ptrCast(menu), 0);
+        c.gtk_widget_set_halign(menu, c.GTK_ALIGN_START);
+        c.gtk_widget_set_parent(menu, area);
+
         self.widgets = .{
             .window = window,
             .root = root,
@@ -610,6 +741,9 @@ pub const GridView = struct {
             .formula = formula,
             .hbar = hbar,
             .vbar = vbar,
+            .undo = undo,
+            .redo = redo,
+            .menu = menu,
             .bold = bold,
             .italic = italic,
             .underline = underline,
@@ -658,7 +792,13 @@ pub const GridView = struct {
         const click = c.gtk_gesture_click_new();
         c.gtk_gesture_single_set_button(@ptrCast(click), 1);
         on.connect(click, "pressed", onPressed, self);
+        on.connect(click, "released", onReleased, self);
         c.gtk_widget_add_controller(area, @ptrCast(click));
+
+        const right = c.gtk_gesture_click_new();
+        c.gtk_gesture_single_set_button(@ptrCast(right), 3);
+        on.connect(right, "pressed", onMenuPress, self);
+        c.gtk_widget_add_controller(area, @ptrCast(right));
 
         const motion = c.gtk_event_controller_motion_new();
         on.connect(motion, "motion", onMotion, self);
@@ -682,6 +822,13 @@ pub const GridView = struct {
         const bar_focus = c.gtk_event_controller_focus_new();
         on.connect(bar_focus, "enter", onFormulaFocus, self);
         c.gtk_widget_add_controller(formula, bar_focus);
+        const cell_focus = c.gtk_event_controller_focus_new();
+        on.connect(cell_focus, "enter", onCellFocus, self);
+        c.gtk_widget_add_controller(cell_text, cell_focus);
+        // The name box explains itself when the pointer arrives, not while it is typed in.
+        const name_hover = c.gtk_event_controller_motion_new();
+        on.connect(name_hover, "enter", onNameHover, self);
+        c.gtk_widget_add_controller(name, name_hover);
 
         // Follow the desktop's light or dark preference until the user chooses.
         self.dark.set(systemDark()) catch {};
@@ -753,34 +900,73 @@ pub const GridView = struct {
         _ = try g.RenderEffect.new(self.owner, self, themeEffect);
     }
 
-    /// The value the engine publishes, or the cell's own content when the
-    /// engine cannot give one yet.
-    fn valueOf(self: *GridView, at: t.Address, cell: t.Cell) t.Value {
-        return self.engine.value(at) catch switch (cell.content) {
-            .literal => |literal| literal,
-            .formula => |source| .{ .text = source },
+    /// What a cell shows. A literal is its own value whatever the engine
+    /// says. A formula the engine failed on shows an explicit failure, never
+    /// its own source text passed off as a result.
+    fn readValue(self: *GridView, at: t.Address, cell: t.Cell) Read {
+        const value = self.engine.value(at) catch |err| {
+            const repeat = if (self.logged) |last| std.meta.eql(last.at, at) and last.err == err else false;
+            if (!repeat) {
+                var name: [vp.max_cell_label]u8 = undefined;
+                log.warn("the engine could not give a value for {s}: {t}", .{ vp.cellLabel(&name, at.cell), err });
+                self.logged = .{ .at = at, .err = err };
+            }
+            return switch (cell.content) {
+                .literal => |literal| .{ .value = literal },
+                .formula => .{ .value = .{ .err = .{ .code = .value } }, .failure = err },
+            };
+        };
+        return .{ .value = value };
+    }
+
+    /// What the tooltip and the screen reader say about the error a cell
+    /// shows, or null when it shows none. A formula that could not be read is
+    /// said to be just that, not a value of the wrong type.
+    pub fn errorNote(self: *GridView, buf: []u8, at: t.CellCoord) ?[:0]const u8 {
+        const where = self.address(at);
+        const cell = self.grid.read(where) catch return null;
+        const read = self.readValue(where, cell);
+        if (read.failure) |err| {
+            return std.fmt.bufPrintSentinel(buf, failed_label ++ "  This cell could not be calculated ({t}). Its formula is unchanged.", .{err}, 0) catch null;
+        }
+        if (read.value != .err) return null;
+        const code = read.value.err.code;
+        if (cell.content == .formula) {
+            if (self.engine.syntaxError(where) catch null) |err| {
+                return std.fmt.bufPrintSentinel(buf, "{s}  This formula could not be read: {s}.", .{ code.label(), ed.syntaxMessage(err) }, 0) catch null;
+            }
+        }
+        var name: [vp.max_cell_label]u8 = undefined;
+        if (read.value.err.origin) |origin| {
+            if (!std.meta.eql(origin, where)) {
+                return std.fmt.bufPrintSentinel(buf, "{s}  {s}\nIt starts in cell {s}.", .{ code.label(), code.explanation(), vp.cellLabel(&name, origin.cell) }, 0) catch null;
+            }
+        }
+        return std.fmt.bufPrintSentinel(buf, "{s}  {s}", .{ code.label(), code.explanation() }, 0) catch null;
+    }
+
+    /// Sum, Average and Count for the selection, however large: the engine
+    /// walks only the cells that hold something.
+    pub fn selectionTotals(self: *GridView) Totals {
+        const range = self.viewport.selection.range(self.viewport.sheet);
+        const summary = self.engine.rangeSummary(range) catch |err| {
+            log.warn("the selection could not be totalled: {t}", .{err});
+            return .{ .cells = range.count(), .failed = err };
+        };
+        return .{
+            .sum = summary.sum,
+            .average = summary.average,
+            .numbers = summary.numeric_count,
+            .filled = summary.count,
+            .cells = range.count(),
+            .has_error = summary.has_error,
         };
     }
 
     fn computeTotals(self: *GridView) anyerror!Totals {
         try self.selected.track();
         try self.document.track();
-        const range = self.viewport.selection.range(self.viewport.sheet);
-        var totals: Totals = .{ .cells = range.count() };
-        if (totals.cells > totals_cells) {
-            totals.unread = true;
-            return totals;
-        }
-        var row = range.first.row;
-        while (row <= range.last.row) : (row += 1) {
-            var col: u32 = range.first.col;
-            while (col <= range.last.col) : (col += 1) {
-                const at = self.address(.{ .row = row, .col = @intCast(col) });
-                const cell = self.grid.read(at) catch continue;
-                totals.add(self.valueOf(at, cell));
-            }
-        }
-        return totals;
+        return self.selectionTotals();
     }
 
     fn frameEffect(self: *GridView) anyerror!void {
@@ -811,9 +997,10 @@ pub const GridView = struct {
             for (cols.items, 0..) |col, ci| {
                 const at = self.address(.{ .row = row.index, .col = @intCast(col.index) });
                 const cell = self.grid.read(at) catch continue;
-                const value = self.valueOf(at, cell);
+                const read = self.readValue(at, cell);
+                const value = read.value;
                 if (value == .blank and std.meta.eql(cell.format, t.Format{})) continue;
-                var text = ed.prefix(displayText(&buf, value, cell.format), shown_bytes);
+                var text = if (read.failure != null) failed_label else ed.prefix(displayText(&buf, value, cell.format), shown_bytes);
                 // Bytes that are not text would make Pango complain on every frame.
                 if (!std.unicode.utf8ValidateSlice(text)) text = "\u{FFFD}";
                 try cells.append(arena, .{
@@ -829,8 +1016,6 @@ pub const GridView = struct {
                         .blank, .text => .text,
                     },
                     .format = cell.format,
-                    .err = if (value == .err) value.err.code else null,
-                    .origin = if (value == .err) value.err.origin else null,
                 });
             }
         }
@@ -842,8 +1027,16 @@ pub const GridView = struct {
         defer self.syncing = false;
         const page_w = v.pageWidth();
         const page_h = v.pageHeight();
-        c.gtk_adjustment_configure(w.hbar, v.scroll_x, 0, @max(v.contentWidth(), page_w), @floatFromInt(v.metrics.col_width), @max(page_w - 104, 104), page_w);
-        c.gtk_adjustment_configure(w.vbar, v.scroll_y, 0, @max(v.contentHeight(), page_h), @floatFromInt(v.metrics.row_height), @max(page_h - 26, 26), page_h);
+        // The scrollbars span what has been filled or reached plus one more
+        // page, not all sixteen thousand columns and a million rows. Over the
+        // whole sheet the thumb shrinks to a stub that reads as a stray mark
+        // and cannot be aimed. Scrolling to the end of the bar reaches further.
+        const used_w = @as(f64, @floatFromInt(v.cols.offset(@as(u32, self.extent.col) + 1))) - @as(f64, @floatFromInt(v.cols.offset(v.frozen_cols)));
+        const used_h = @as(f64, @floatFromInt(v.rows.offset(self.extent.row + 1))) - @as(f64, @floatFromInt(v.rows.offset(v.frozen_rows)));
+        const reach_w = @min(v.contentWidth(), @max(used_w, v.scroll_x + page_w) + page_w);
+        const reach_h = @min(v.contentHeight(), @max(used_h, v.scroll_y + page_h) + page_h);
+        c.gtk_adjustment_configure(w.hbar, v.scroll_x, 0, @max(reach_w, page_w), @floatFromInt(v.metrics.col_width), @max(page_w - 104, 104), page_w);
+        c.gtk_adjustment_configure(w.vbar, v.scroll_y, 0, @max(reach_h, page_h), @floatFromInt(v.metrics.row_height), @max(page_h - 26, 26), page_h);
         if (self.editor.editing != null) c.gtk_widget_queue_allocate(w.overlay);
         c.gtk_widget_queue_draw(w.area);
     }
@@ -860,12 +1053,18 @@ pub const GridView = struct {
         const shown = vp.rangeLabel(label[0 .. 2 * vp.max_cell_label + 1], sel.range(self.viewport.sheet));
         label[shown.len] = 0;
         c.gtk_editable_set_text(@ptrCast(w.name), @ptrCast(shown.ptr));
+        // A name too long for the box shows its beginning.
+        c.gtk_editable_set_position(@ptrCast(w.name), 0);
         c.gtk_widget_remove_css_class(w.name, "error");
+        c.gtk_widget_set_sensitive(w.undo, @intFromBool(self.doc().canUndo()));
+        c.gtk_widget_set_sensitive(w.redo, @intFromBool(self.doc().canRedo()));
 
         const at = self.address(sel.active);
         const cell = self.grid.read(at) catch t.Cell{};
-        _ = self.scratch.reset(.retain_capacity);
-        const arena = self.scratch.allocator();
+        // Its own arena: `scratch` belongs to user actions.
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
         if (self.editor.editing == null) {
             // Display only. Editing reads the cell again and refuses what it cannot hold whole.
             const source = ed.sourceText(arena, cell) catch "";
@@ -881,10 +1080,12 @@ pub const GridView = struct {
         // What a screen reader hears: the address, what the cell shows, and its formula.
         var name: [vp.max_cell_label]u8 = undefined;
         var buf: [display_max]u8 = undefined;
-        const text = displayText(&buf, self.valueOf(at, cell), cell.format);
+        var note_buf: [320]u8 = undefined;
+        const note: ?[:0]const u8 = self.errorNote(&note_buf, sel.active);
+        const text = displayText(&buf, self.readValue(at, cell).value, cell.format);
         const spoken = std.fmt.allocPrintSentinel(arena, "{s}, {s}{s}{s}", .{
             vp.cellLabel(&name, sel.active),
-            if (text.len == 0) "blank" else ed.prefix(text, 200),
+            if (note) |said| said else if (text.len == 0) "blank" else ed.prefix(text, 200),
             if (cell.content == .formula) ", formula " else "",
             if (cell.content == .formula) ed.prefix(cell.content.formula, 200) else "",
         }, 0) catch "";
@@ -910,20 +1111,21 @@ pub const GridView = struct {
 
         // Totals appear once there is something to total: more than one cell, with a number among them.
         const several = totals.cells > 1;
-        const numeric = several and !totals.unread and totals.numbers > 0;
+        const numeric = several and totals.failed == null and totals.numbers > 0;
         var digits: [display_max]u8 = undefined;
         if (numeric) {
-            setStat(w.sum, "Sum", grouped(&digits, totals.sum()));
-            setStat(w.average, "Average", grouped(&digits, totals.average().?));
+            setStat(w.sum, if (totals.has_error) "Sum without errors" else "Sum", grouped(&digits, totals.sum));
+            setStat(w.average, "Average", grouped(&digits, totals.average orelse 0));
             setStat(w.count, "Count", grouped(&digits, @floatFromInt(totals.numbers)));
         }
         c.gtk_widget_set_visible(w.sum, @intFromBool(numeric));
         c.gtk_widget_set_visible(w.average, @intFromBool(numeric));
         c.gtk_widget_set_visible(w.count, @intFromBool(numeric));
+        c.gtk_widget_set_tooltip_text(w.sum, if (totals.has_error) "Cells that show an error are left out of the sum and the average." else null);
         c.gtk_widget_set_tooltip_text(w.count, "How many of the selected cells hold a number");
         if (several) setStat(w.size, "Cells", grouped(&digits, @floatFromInt(totals.cells)));
         c.gtk_widget_set_visible(w.size, @intFromBool(several));
-        c.gtk_widget_set_tooltip_text(w.size, if (totals.unread) "Sum, Average and Count are shown for selections of up to 100,000 cells." else null);
+        c.gtk_widget_set_tooltip_text(w.size, if (totals.failed != null) "Sum, Average and Count could not be worked out for this selection." else null);
     }
 
     fn setStat(label: *c.GtkWidget, caption: []const u8, value: []const u8) void {
@@ -973,7 +1175,11 @@ pub const GridView = struct {
                 c.g_object_set(settings, prefer_dark, @as(c.gboolean, @intFromBool(dark)), @as(?*anyopaque, null));
             }
         }
-        c.gtk_button_set_label(@ptrCast(w.theme), if (dark) "Light" else "Dark");
+        // The button names the look that is on, and the tooltip says what a click does.
+        c.gtk_button_set_label(@ptrCast(w.theme), if (dark) "\u{263E}  Dark theme" else "\u{2600}  Light theme");
+        const tip: [*:0]const u8 = if (dark) "The dark theme is on. Click to switch to the light theme." else "The light theme is on. Click to switch to the dark theme.";
+        c.gtk_widget_set_tooltip_text(w.theme, tip);
+        c.gtk_accessible_update_property(@ptrCast(w.theme), c.GTK_ACCESSIBLE_PROPERTY_LABEL, tip, @as(c_int, -1));
         c.gtk_widget_queue_draw(w.area);
     }
 
@@ -1028,8 +1234,8 @@ pub const GridView = struct {
         if (self.editor.editing != null) return;
         self.cancelPaste();
         const at = self.address(self.viewport.selection.active);
-        _ = self.scratch.reset(.retain_capacity);
-        const arena = self.scratch.allocator();
+        const arena = self.borrow();
+        defer self.giveBack();
         const cell = self.grid.read(at) catch |err| return self.declineEdit(from_bar, err);
         const offered: []const u8 = if (entry == .replace) "" else ed.sourceText(arena, cell) catch |err| return self.declineEdit(from_bar, err);
         if (!fitsField(offered)) return self.declineEdit(from_bar, error.TooLongToEdit);
@@ -1038,6 +1244,8 @@ pub const GridView = struct {
         self.edit_offered.appendSlice(self.gpa, offered) catch |err| return self.declineEdit(from_bar, err);
         self.edit_has_offer = entry == .in_place;
         self.editor.beginAs(at, entry) catch return;
+        self.typing_in_bar = from_bar;
+        self.endPointing();
         {
             self.syncing = true;
             defer self.syncing = false;
@@ -1081,13 +1289,14 @@ pub const GridView = struct {
 
     fn closeEditor(self: *GridView) void {
         const w = self.widgets orelse return;
+        self.endPointing();
         c.gtk_widget_set_visible(w.cell_text, 0);
         _ = c.gtk_widget_grab_focus(w.area);
         self.touch(self.status);
         self.touch(self.selected);
     }
 
-    fn cancelEdit(self: *GridView) void {
+    pub fn cancelEdit(self: *GridView) void {
         if (self.editor.editing == null) return;
         self.editor.cancel();
         self.closeEditor();
@@ -1105,12 +1314,68 @@ pub const GridView = struct {
             return false;
         };
         self.grow(at.cell);
-        if (done.kept) |kept| self.say(false, "{s}", .{kept.message()}) else self.quiet();
         self.closeEditor();
         if (done.changed) {
             self.staleCut();
             self.touch(self.document);
         }
+        self.landed("Edit", done.failure);
+        if (self.notice.len == 0) {
+            // A formula that cannot be read is stored as typed. Say what is wrong with it now.
+            if (self.engine.syntaxError(at) catch null) |err| {
+                self.say(true, "This formula could not be read: {s}. The cell shows #VALUE! until it is corrected.", .{ed.syntaxMessage(err)});
+            } else if (done.kept) |kept| self.say(false, "{s}", .{kept.message()});
+        }
+        return true;
+    }
+
+    // Pointing a formula at cells
+
+    /// The field the open edit is being typed in.
+    fn editField(self: *GridView, w: Widgets) *c.GtkEditable {
+        return @ptrCast(if (self.typing_in_bar) w.formula else w.cell_text);
+    }
+
+    fn endPointing(self: *GridView) void {
+        if (self.point_range != null) {
+            if (self.widgets) |w| c.gtk_widget_queue_draw(w.area);
+        }
+        self.pointed = null;
+        self.point_range = null;
+    }
+
+    /// Puts the name of the cells `from`..`to` into the formula being typed,
+    /// at the caret, in place of the reference pointed last if the caret
+    /// still follows it. False when no formula is waiting for a reference
+    /// there, and then nothing is touched. The selection never moves.
+    pub fn pointAt(self: *GridView, from: t.CellCoord, to: t.CellCoord) bool {
+        const w = self.widgets orelse return false;
+        if (self.editor.editing == null) return false;
+        const field = self.editField(w);
+        const raw: [*:0]const u8 = c.gtk_editable_get_text(field);
+        const text = std.mem.span(raw);
+        const caret = @intFromPtr(c.g_utf8_offset_to_pointer(raw, c.gtk_editable_get_position(field))) - @intFromPtr(raw);
+        const range = t.Range.init(self.viewport.sheet, from, to);
+        var label: [2 * vp.max_cell_label + 1]u8 = undefined;
+        const arena = self.borrow();
+        defer self.giveBack();
+        const made = (ed.pointAt(arena, text, caret, self.pointed, vp.rangeLabel(&label, range)) catch return false) orelse return false;
+        if (made.text.len > edit_bytes) {
+            self.say(true, "A cell holds at most {d} bytes here, so nothing was added.", .{edit_bytes});
+            return true;
+        }
+        const z = arena.dupeSentinel(u8, made.text, 0) catch return false;
+        {
+            self.syncing = true;
+            defer self.syncing = false;
+            c.gtk_editable_set_text(@ptrCast(w.cell_text), z.ptr);
+            c.gtk_editable_set_text(@ptrCast(w.formula), z.ptr);
+        }
+        c.gtk_editable_set_position(field, @intCast(c.g_utf8_pointer_to_offset(z.ptr, z.ptr + made.span.end())));
+        self.pointed = made.span;
+        self.point_range = range;
+        c.gtk_widget_queue_allocate(w.overlay);
+        c.gtk_widget_queue_draw(w.area);
         return true;
     }
 
@@ -1122,10 +1387,12 @@ pub const GridView = struct {
     // Whole-step changes
 
     /// Submits one undo step and selects `after`. False when it was refused.
+    /// The notice afterwards is the step's own: see `landed`.
     fn apply(self: *GridView, action: []const u8, changes: []const t.EditDelta.Change, after: vp.Selection) bool {
         const before = self.viewport.selection.range(self.viewport.sheet);
+        var failure: ?anyerror = null;
         if (changes.len > 0) {
-            self.doc().submit(.{
+            const step = self.doc().submit(.{
                 .changes = changes,
                 .selection_before = before,
                 .selection_after = after.range(self.viewport.sheet),
@@ -1133,6 +1400,7 @@ pub const GridView = struct {
                 self.refuse(action, err);
                 return false;
             };
+            failure = step.failure;
             for (changes) |change| {
                 if (!ed.cellEql(change.after, .{})) self.grow(change.address.cell);
             }
@@ -1141,54 +1409,50 @@ pub const GridView = struct {
         }
         self.viewport.select(after);
         self.touch(self.selected);
+        self.landed(action, failure);
         return true;
     }
 
-    /// The selection as a range, or null with a notice when it is too large to act on.
-    fn actionRange(self: *GridView, action: []const u8) ?t.Range {
+    /// Makes one change to every selected cell as one undo step.
+    ///
+    /// Clearing touches only cells that hold something, so it takes a whole
+    /// column or the whole sheet. So does formatting once the selection is
+    /// too large to give every empty cell a format of its own: then the
+    /// filled cells are formatted, and the notice says that is what happened.
+    fn editCells(self: *GridView, action: []const u8, edit: Edit) void {
         const range = self.viewport.selection.range(self.viewport.sheet);
-        if (range.count() > bulk_cells) {
-            self.refuse(action, error.TooLarge);
-            return null;
+        const arena = self.borrow();
+        defer self.giveBack();
+        var gather: Gather = .{ .arena = arena, .edit = edit };
+        const every = edit != .clear and range.count() <= format_every;
+        if (every) {
+            var cells = Cells.over(range);
+            while (cells.next()) |at| {
+                const before = self.grid.read(self.address(at)) catch continue;
+                gather.visit(self.address(at), before) catch |err| return self.refuse(action, err);
+            }
+        } else {
+            self.grid.forEachInRange(range, &gather, Gather.visit) catch |err| return self.refuse(action, err);
         }
-        return range;
+        if (!self.apply(action, gather.changes.items, self.viewport.selection)) return;
+        if (every or edit == .clear or self.notice.len != 0) return;
+        if (gather.changes.items.len == 0) {
+            self.say(false, "No filled cells to format. In a selection this large, empty cells keep their format.", .{});
+        } else {
+            var digits: [display_max]u8 = undefined;
+            self.say(false, "Formatted the {s} filled cells. In a selection this large, empty cells keep their format.", .{grouped(&digits, @floatFromInt(gather.changes.items.len))});
+        }
     }
 
     /// Delete: empties the selected cells and keeps their formats.
     pub fn clearContents(self: *GridView) void {
-        const range = self.actionRange("Delete") orelse return;
-        _ = self.scratch.reset(.retain_capacity);
-        const arena = self.scratch.allocator();
-        var changes: std.ArrayList(t.EditDelta.Change) = .empty;
-        var cells = Cells.over(range);
-        while (cells.next()) |at| {
-            const before = self.grid.read(self.address(at)) catch continue;
-            if (before.content == .literal and before.content.literal == .blank) continue;
-            changes.append(arena, .{ .address = self.address(at), .before = before, .after = .{ .format = before.format } }) catch return self.refuse("Delete", error.OutOfMemory);
-        }
-        if (self.apply("Delete", changes.items, self.viewport.selection)) self.quiet();
+        self.editCells("Delete", .clear);
     }
 
-    const StyleFlag = enum { bold, italic, underline };
+    pub const StyleFlag = enum { bold, italic, underline };
 
-    fn setStyle(self: *GridView, flag: StyleFlag, on: bool) void {
-        const range = self.actionRange("Format") orelse return;
-        _ = self.scratch.reset(.retain_capacity);
-        const arena = self.scratch.allocator();
-        var changes: std.ArrayList(t.EditDelta.Change) = .empty;
-        var cells = Cells.over(range);
-        while (cells.next()) |at| {
-            const before = self.grid.read(self.address(at)) catch continue;
-            var after = before;
-            switch (flag) {
-                .bold => after.format.style.bold = on,
-                .italic => after.format.style.italic = on,
-                .underline => after.format.style.underline = on,
-            }
-            if (ed.cellEql(before, after)) continue;
-            changes.append(arena, .{ .address = self.address(at), .before = before, .after = after }) catch return self.refuse("Format", error.OutOfMemory);
-        }
-        if (self.apply("Format", changes.items, self.viewport.selection)) self.quiet();
+    pub fn setStyle(self: *GridView, flag: StyleFlag, on: bool) void {
+        self.editCells("Format", .{ .style = .{ .flag = flag, .on = on } });
         // A refusal leaves the button showing the cell as it still is.
         self.touch(self.selected);
     }
@@ -1205,36 +1469,23 @@ pub const GridView = struct {
     }
 
     fn setNumberFormat(self: *GridView, number: t.NumberFormat) void {
-        const range = self.actionRange("Format") orelse return;
-        _ = self.scratch.reset(.retain_capacity);
-        const arena = self.scratch.allocator();
-        var changes: std.ArrayList(t.EditDelta.Change) = .empty;
-        var cells = Cells.over(range);
-        while (cells.next()) |at| {
-            const before = self.grid.read(self.address(at)) catch continue;
-            if (before.format.number == number) continue;
-            var after = before;
-            after.format.number = number;
-            after.format.decimals = null;
-            changes.append(arena, .{ .address = self.address(at), .before = before, .after = after }) catch return self.refuse("Format", error.OutOfMemory);
-        }
-        if (self.apply("Format", changes.items, self.viewport.selection)) self.quiet();
+        self.editCells("Format", .{ .number = number });
         self.touch(self.selected);
     }
 
     fn stepHistory(self: *GridView, forward: bool) void {
         if (!self.commitEdit()) return;
         const action: []const u8 = if (forward) "Redo" else "Undo";
-        const delta = (if (forward) self.doc().redo() else self.doc().undo()) catch |err| return self.refuse(action, err);
-        const step = delta orelse return self.say(false, "Nothing to {s}.", .{if (forward) "redo" else "undo"});
-        const range = if (forward) step.selection_after else step.selection_before;
+        const stepped = (if (forward) self.doc().redo() else self.doc().undo()) catch |err| return self.refuse(action, err);
+        const step = stepped orelse return self.say(false, "Nothing to {s}.", .{if (forward) "redo" else "undo"});
+        const range = if (forward) step.delta.selection_after else step.delta.selection_before;
         self.viewport.select(.span(range.first, range.last));
         self.viewport.ensureVisible(range.first);
         self.staleCut();
-        self.quiet();
         self.touch(self.document);
         self.touch(self.selected);
         self.touch(self.layout);
+        self.landed(action, step.failure);
     }
 
     // Clipboard
@@ -1264,7 +1515,10 @@ pub const GridView = struct {
                 const at = self.address(.{ .row = row, .col = @intCast(col) });
                 const cell = try self.grid.read(at);
                 if (ed.cellEql(cell, .{})) continue;
-                const value = self.valueOf(at, cell);
+                // A formula the engine failed on has no value to copy.
+                const read = self.readValue(at, cell);
+                if (read.failure) |err| return err;
+                const value = read.value;
                 try ed.appendTsvField(arena, &text, displayText(&buf, value, cell.format));
                 try offsets.append(arena, offset);
                 try cells.append(arena, try dupeCell(arena, cell));
@@ -1391,16 +1645,21 @@ pub const GridView = struct {
     fn reveal(self: *GridView, after: vp.Selection) void {
         self.viewport.ensureVisible(after.cursor);
         self.viewport.ensureVisible(after.anchor);
-        self.quiet();
         self.touch(self.layout);
     }
 
     /// Pastes this view's own copy at the selection: contents, formulas and
-    /// formats, or values alone. A cut moves the cells in the same undo step.
+    /// formats, or values alone.
+    ///
+    /// A copy shifts each formula's unlocked references by the distance
+    /// pasted. A cut is a move, and a move changes no formula's meaning: the
+    /// moved formulas keep their references, and every formula in the
+    /// workbook that referred to a moved cell now names its new place. The
+    /// paste, the emptied source and those rewritten formulas are one undo step.
     pub fn pasteOwn(self: *GridView, values_only: bool) !void {
         const clip = if (self.clip) |*held| held else return error.NothingCopied;
-        _ = self.scratch.reset(.retain_capacity);
-        const arena = self.scratch.allocator();
+        const arena = self.borrow();
+        defer self.giveBack();
         const target = self.viewport.selection.range(self.viewport.sheet);
         const rows: u64 = clip.range.last.row - clip.range.first.row + 1;
         const cols: u64 = clip.range.last.col - clip.range.first.col + 1;
@@ -1412,7 +1671,7 @@ pub const GridView = struct {
             while (source.next()) |at| {
                 const entry = walker.find(at.row - clip.range.first.row, at.col - clip.range.first.col);
                 const expected: t.Cell = if (entry) |i| clip.cells[i] else .{};
-                if (!ed.cellEql(try self.grid.read(self.address(at)), expected)) {
+                if (!ed.cellEql(try self.grid.read(.{ .sheet = clip.range.sheet, .cell = at }), expected)) {
                     self.forgetClip();
                     return error.CutChanged;
                 }
@@ -1428,6 +1687,15 @@ pub const GridView = struct {
         const last = try t.CellCoord.init(target.first.row + out_rows - 1, target.first.col + out_cols - 1);
         if (out_rows * out_cols > bulk_cells) return error.TooLarge;
         const dest = t.Range.init(target.sheet, target.first, last);
+        // References follow a move within one sheet. Across sheets they would
+        // need a sheet name they do not have, and a paste back onto the cut
+        // cells moves nothing.
+        const d_row = @as(i64, dest.first.row) - clip.range.first.row;
+        const d_col = @as(i64, dest.first.col) - clip.range.first.col;
+        const shift: ?ed.Move = if (clip.cut and clip.range.sheet == dest.sheet and (d_row != 0 or d_col != 0))
+            .{ .from = clip.range, .d_row = d_row, .d_col = d_col }
+        else
+            null;
 
         var changes: std.ArrayList(t.EditDelta.Change) = .empty;
         var walker: ClipWalker = .{ .offsets = clip.offsets, .cols = cols };
@@ -1442,9 +1710,14 @@ pub const GridView = struct {
                 if (values_only) {
                     cell = .{ .content = .{ .literal = if (entry) |i| clip.values[i] else .blank }, .format = before.format };
                 } else if (cell.content == .formula) {
-                    const d_row = @as(i64, at.cell.row) - @as(i64, @intCast(clip.range.first.row + r % rows));
-                    const d_col = @as(i64, at.cell.col) - @as(i64, @intCast(clip.range.first.col + col % cols));
-                    cell.content = .{ .formula = try ed.shiftFormula(arena, cell.content.formula, d_row, d_col) };
+                    const from: t.Address = .{ .sheet = clip.range.sheet, .cell = .{
+                        .row = @intCast(clip.range.first.row + r % rows),
+                        .col = @intCast(clip.range.first.col + col % cols),
+                    } };
+                    cell.content = .{ .formula = if (clip.cut)
+                        (if (shift) |by| try ed.retargetFormula(arena, cell.content.formula, from.sheet, self.grid.sheetBindings(from), self.grid, by) else cell.content.formula)
+                    else
+                        try ed.shiftFormula(arena, cell.content.formula, @as(i64, at.cell.row) - from.cell.row, @as(i64, at.cell.col) - from.cell.col) };
                 }
                 if (!ed.cellEql(before, cell)) try changes.append(arena, .{ .address = at, .before = before, .after = cell });
             }
@@ -1457,9 +1730,23 @@ pub const GridView = struct {
         // The move is one step: the source empties only if the paste lands.
         var source = Cells.over(clip.range);
         while (source.next()) |at| {
-            if (at.row >= dest.first.row and at.row <= dest.last.row and at.col >= dest.first.col and at.col <= dest.last.col) continue;
-            const before = try self.grid.read(self.address(at));
-            if (!ed.cellEql(before, .{})) try changes.append(arena, .{ .address = self.address(at), .before = before, .after = .{} });
+            if (clip.range.sheet == dest.sheet and inside(dest, at)) continue;
+            const before = try self.grid.read(.{ .sheet = clip.range.sheet, .cell = at });
+            if (!ed.cellEql(before, .{})) try changes.append(arena, .{ .address = .{ .sheet = clip.range.sheet, .cell = at }, .before = before, .after = .{} });
+        }
+        // Every other formula that referred to a moved cell follows it. Those
+        // inside the source moved with it above, and those under the paste are gone.
+        if (shift) |by| {
+            for (self.grid.populatedAddresses()) |at| {
+                const before = try self.grid.read(at);
+                if (before.content != .formula) continue;
+                if (at.sheet == dest.sheet and inside(dest, at.cell)) continue;
+                if (at.sheet == clip.range.sheet and inside(clip.range, at.cell)) continue;
+                const written = before.content.formula;
+                const rewritten = try ed.retargetFormula(arena, written, at.sheet, self.grid.sheetBindings(at), self.grid, by);
+                if (rewritten.ptr == written.ptr) continue;
+                try changes.append(arena, .{ .address = at, .before = before, .after = .{ .content = .{ .formula = rewritten }, .format = before.format } });
+            }
         }
         // The changes borrow the clip, so it is set aside rather than freed until they are applied.
         var taken = self.clip.?;
@@ -1476,8 +1763,8 @@ pub const GridView = struct {
     /// Pastes text from elsewhere with its top-left cell at `target`. Every
     /// field is a literal: nothing from outside becomes a formula.
     pub fn pasteForeign(self: *GridView, text: []const u8, target: t.Range) !void {
-        _ = self.scratch.reset(.retain_capacity);
-        const arena = self.scratch.allocator();
+        const arena = self.borrow();
+        defer self.giveBack();
         const rows = try ed.splitTsv(arena, text);
         if (rows.len == 0) return self.say(true, "Nothing was pasted: the clipboard holds no text.", .{});
         var width: usize = 0;
@@ -1522,24 +1809,37 @@ pub const GridView = struct {
         return out;
     }
 
-    fn fill(self: *GridView, source: t.Range, target: t.Range) void {
+    /// Fills `target` from `source`, which it contains. Along the direction
+    /// of the fill, numbers a constant step apart carry on (1, 2 gives 3, 4,
+    /// 5) and so does text ending in a number (Week 1 gives Week 2). Anything
+    /// else repeats, a formula shifting its references as a copy would.
+    pub fn fill(self: *GridView, source: t.Range, target: t.Range) void {
         if (target.count() == source.count()) return;
         if (target.count() > bulk_cells) return self.refuse("Fill", error.TooLarge);
-        _ = self.scratch.reset(.retain_capacity);
-        const arena = self.scratch.allocator();
+        const arena = self.borrow();
+        defer self.giveBack();
         const rows: i64 = source.last.row - source.first.row + 1;
         const cols: i64 = source.last.col - source.first.col + 1;
+        const down = target.first.row != source.first.row or target.last.row != source.last.row;
+        // One series for each source column of a fill down, or each source row of a fill across.
+        const lines = arena.alloc(?ed.Series, @intCast(if (down) cols else rows)) catch return self.refuse("Fill", error.OutOfMemory);
+        @memset(lines, null);
         var changes: std.ArrayList(t.EditDelta.Change) = .empty;
         var cells = Cells.over(target);
         while (cells.next()) |at| {
-            if (at.row >= source.first.row and at.row <= source.last.row and at.col >= source.first.col and at.col <= source.last.col) continue;
+            if (inside(source, at)) continue;
             const from: t.CellCoord = .{
                 .row = @intCast(source.first.row + @mod(@as(i64, at.row) - source.first.row, rows)),
                 .col = @intCast(source.first.col + @mod(@as(i64, at.col) - source.first.col, cols)),
             };
+            const line: usize = if (down) at.col - source.first.col else at.row - source.first.row;
+            if (lines[line] == null) lines[line] = self.seriesAlong(arena, source, down, line) catch return self.refuse("Fill", error.OutOfMemory);
+            const index: i64 = if (down) @as(i64, at.row) - source.first.row else @as(i64, at.col) - source.first.col;
             // The source cell is read into the arena first: a later read may move the grid's own copy.
             var cell = dupeCell(arena, self.grid.read(self.address(from)) catch continue) catch return self.refuse("Fill", error.OutOfMemory);
-            if (cell.content == .formula) {
+            if (ed.seriesContent(arena, lines[line].?, index) catch return self.refuse("Fill", error.OutOfMemory)) |content| {
+                cell.content = content;
+            } else if (cell.content == .formula) {
                 cell.content = .{ .formula = ed.shiftFormula(arena, cell.content.formula, @as(i64, at.row) - from.row, @as(i64, at.col) - from.col) catch return self.refuse("Fill", error.OutOfMemory) };
             }
             const before = self.grid.read(self.address(at)) catch continue;
@@ -1548,7 +1848,23 @@ pub const GridView = struct {
         }
         var after: vp.Selection = .span(target.first, target.last);
         after.active = self.viewport.selection.active;
-        if (self.apply("Fill", changes.items, after)) self.quiet();
+        _ = self.apply("Fill", changes.items, after);
+    }
+
+    /// The series one line of the fill's source continues as. A source longer
+    /// than this along the fill is repeated rather than read for a pattern.
+    fn seriesAlong(self: *GridView, arena: std.mem.Allocator, source: t.Range, down: bool, line: usize) !ed.Series {
+        const count: usize = if (down) source.last.row - source.first.row + 1 else @as(usize, source.last.col - source.first.col) + 1;
+        if (count > 4096) return .repeat;
+        const cells = try arena.alloc(t.Cell, count);
+        for (cells, 0..) |*cell, i| {
+            const at: t.CellCoord = if (down)
+                .{ .row = @intCast(source.first.row + i), .col = @intCast(source.first.col + line) }
+            else
+                .{ .row = @intCast(source.first.row + line), .col = @intCast(source.first.col + i) };
+            cell.* = try dupeCell(arena, self.grid.read(self.address(at)) catch t.Cell{});
+        }
+        return ed.seriesOf(cells);
     }
 
     // Keyboard
@@ -1682,16 +1998,21 @@ pub const GridView = struct {
                 self.moved();
             },
             c.GDK_KEY_Tab, c.GDK_KEY_KP_Tab => {
-                v.advance(.right);
+                v.tab(.right);
                 self.moved();
             },
             c.GDK_KEY_ISO_Left_Tab => {
-                v.advance(.left);
+                v.tab(.left);
                 self.moved();
             },
             c.GDK_KEY_Return, c.GDK_KEY_KP_Enter => {
-                v.advance(if (shift) .up else .down);
+                v.enter(if (shift) .up else .down);
                 self.moved();
+            },
+            c.GDK_KEY_Menu => self.openMenuAtActive(),
+            c.GDK_KEY_F10 => {
+                if (!shift) return 0;
+                self.openMenuAtActive();
             },
             c.GDK_KEY_Delete, c.GDK_KEY_KP_Delete, c.GDK_KEY_BackSpace => self.clearContents(),
             c.GDK_KEY_F2 => self.editInPlace(),
@@ -1768,7 +2089,10 @@ pub const GridView = struct {
             .down => v.moveActive(1, 0),
             .left => v.moveActive(0, -1),
             .right => v.moveActive(0, 1),
-        } else v.advance(direction);
+        } else switch (direction) {
+            .left, .right => v.tab(direction),
+            .up, .down => v.enter(direction),
+        }
         self.moved();
         return 1;
     }
@@ -1841,24 +2165,42 @@ pub const GridView = struct {
         self.viewport.ensureVisible(target.from);
         self.quiet();
         self.moved();
+        // The hint has done its work. It comes back when the pointer next arrives.
+        c.gtk_widget_set_tooltip_text(w.name, null);
         _ = c.gtk_widget_grab_focus(w.area);
     }
 
     fn onNameChanged(_: ?*c.GtkEditable, data: ?*anyopaque) callconv(.c) void {
         const self: *GridView = @ptrCast(@alignCast(data));
         const w = self.widgets orelse return;
-        if (!self.syncing) c.gtk_widget_remove_css_class(w.name, "error");
+        if (self.syncing) return;
+        c.gtk_widget_remove_css_class(w.name, "error");
+        // Typing has begun, so the hint steps out of the way.
+        c.gtk_widget_set_tooltip_text(w.name, null);
+    }
+
+    fn onNameHover(_: ?*c.GtkEventControllerMotion, _: f64, _: f64, data: ?*anyopaque) callconv(.c) void {
+        const self: *GridView = @ptrCast(@alignCast(data));
+        if (self.widgets) |w| c.gtk_widget_set_tooltip_text(w.name, name_tip);
     }
 
     fn onFormulaFocus(_: ?*c.GtkEventController, data: ?*anyopaque) callconv(.c) void {
         const self: *GridView = @ptrCast(@alignCast(data));
+        self.typing_in_bar = true;
         if (self.editor.editing == null) self.beginEdit(.in_place, true);
+    }
+
+    fn onCellFocus(_: ?*c.GtkEventController, data: ?*anyopaque) callconv(.c) void {
+        const self: *GridView = @ptrCast(@alignCast(data));
+        self.typing_in_bar = false;
     }
 
     fn onFormulaChanged(editable: ?*c.GtkEditable, data: ?*anyopaque) callconv(.c) void {
         const self: *GridView = @ptrCast(@alignCast(data));
         const w = self.widgets orelse return;
         if (self.syncing or self.editor.editing == null) return;
+        // Typed text is the user's own: the next click starts a new reference.
+        self.endPointing();
         self.syncing = true;
         defer self.syncing = false;
         c.gtk_editable_set_text(@ptrCast(w.cell_text), c.gtk_editable_get_text(editable));
@@ -1869,6 +2211,8 @@ pub const GridView = struct {
         const self: *GridView = @ptrCast(@alignCast(data));
         const w = self.widgets orelse return;
         if (self.syncing or self.editor.editing == null) return;
+        // Typed text is the user's own: the next click starts a new reference.
+        self.endPointing();
         self.syncing = true;
         defer self.syncing = false;
         c.gtk_editable_set_text(@ptrCast(w.formula), c.gtk_editable_get_text(editable));
@@ -1972,22 +2316,96 @@ pub const GridView = struct {
             .cell => |cell| cell,
             else => return 0,
         };
-        for (self.frame.cells) |shown| {
-            if (shown.at.row != at.row or shown.at.col != at.col) continue;
-            const code = shown.err orelse return 0;
-            var buf: [320]u8 = undefined;
-            var name: [vp.max_cell_label]u8 = undefined;
-            const text = if (shown.origin) |origin|
-                std.fmt.bufPrintSentinel(&buf, "{s}  {s}\nIt starts in cell {s}.", .{ code.label(), code.explanation(), vp.cellLabel(&name, origin.cell) }, 0) catch return 0
-            else
-                std.fmt.bufPrintSentinel(&buf, "{s}  {s}", .{ code.label(), code.explanation() }, 0) catch return 0;
-            c.gtk_tooltip_set_text(tooltip, text.ptr);
-            const rect = v.cellRect(at);
-            const tip: c.GdkRectangle = .{ .x = @intFromFloat(rect.x), .y = @intFromFloat(rect.y), .width = @intFromFloat(rect.w), .height = @intFromFloat(rect.h) };
-            c.gtk_tooltip_set_tip_area(tooltip, &tip);
-            return 1;
+        var buf: [320]u8 = undefined;
+        const text = self.errorNote(&buf, at) orelse return 0;
+        c.gtk_tooltip_set_text(tooltip, text.ptr);
+        const rect = v.cellRect(at);
+        const tip: c.GdkRectangle = .{ .x = @intFromFloat(rect.x), .y = @intFromFloat(rect.y), .width = @intFromFloat(rect.w), .height = @intFromFloat(rect.h) };
+        c.gtk_tooltip_set_tip_area(tooltip, &tip);
+        return 1;
+    }
+
+    // Context menu
+
+    fn menuHandler(comptime item: MenuItem) fn (?*c.GSimpleAction, ?*c.GVariant, ?*anyopaque) callconv(.c) void {
+        return struct {
+            fn activate(_: ?*c.GSimpleAction, _: ?*c.GVariant, data: ?*anyopaque) callconv(.c) void {
+                const self: *GridView = @ptrCast(@alignCast(data));
+                self.choose(item);
+            }
+        }.activate;
+    }
+
+    pub fn choose(self: *GridView, item: MenuItem) void {
+        if (self.widgets == null) return;
+        self.quiet();
+        switch (item) {
+            .cut => self.copy(true),
+            .copy => self.copy(false),
+            .paste => self.paste(false),
+            .paste_values => self.paste(true),
+            .clear => self.clearContents(),
+            .fit => self.fitSelectedColumns(),
         }
-        return 0;
+    }
+
+    fn onMenuPress(_: ?*c.GtkGestureClick, _: c_int, x: f64, y: f64, data: ?*anyopaque) callconv(.c) void {
+        const self: *GridView = @ptrCast(@alignCast(data));
+        self.openMenu(x, y);
+    }
+
+    /// Right-click: a click outside the selection selects what was clicked,
+    /// so the menu always acts on what the pointer is over. A click inside
+    /// keeps the selection. False when there is nothing there to act on, or
+    /// an open edit could not be finished first.
+    pub fn aim(self: *GridView, x: f64, y: f64) bool {
+        if (!self.commitEdit()) return false;
+        const v = &self.viewport;
+        const sel = v.selection;
+        switch (v.hit(x, y)) {
+            .outside => return false,
+            .corner => v.select(.all(sel.active)),
+            .cell => |at| if (!sel.contains(at)) v.select(.single(at)),
+            .col_header, .col_resize => |col| {
+                if (!((sel.kind == .columns or sel.kind == .all) and sel.hasCol(col))) v.select(.columns(col, col));
+            },
+            .row_header, .row_resize => |row| {
+                if (!((sel.kind == .rows or sel.kind == .all) and sel.hasRow(row))) v.select(.rows(row, row));
+            },
+            .fill_handle => {},
+        }
+        self.quiet();
+        self.touch(self.selected);
+        return true;
+    }
+
+    fn openMenu(self: *GridView, x: f64, y: f64) void {
+        const w = self.widgets orelse return;
+        if (!self.aim(x, y)) return;
+        _ = c.gtk_widget_grab_focus(w.area);
+        const at: c.GdkRectangle = .{ .x = @intFromFloat(x), .y = @intFromFloat(y), .width = 1, .height = 1 };
+        c.gtk_popover_set_pointing_to(@ptrCast(w.menu), &at);
+        c.gtk_popover_popup(@ptrCast(w.menu));
+    }
+
+    /// The Menu key and Shift+F10 open the menu on the active cell.
+    fn openMenuAtActive(self: *GridView) void {
+        const rect = self.viewport.cellRect(self.viewport.selection.active);
+        self.openMenu(rect.x + rect.w / 2, rect.y + rect.h / 2);
+    }
+
+    /// Fits each selected column that is on screen to its widest cell on screen.
+    fn fitSelectedColumns(self: *GridView) void {
+        const sel = self.viewport.selection;
+        // Fitting one column moves the ones after it, so the list is taken first.
+        var cols: [max_spans]u16 = undefined;
+        var count: usize = 0;
+        for (self.frame.cols) |col| {
+            if (!sel.hasCol(col.index)) continue;
+            cols[count] = @intCast(col.index);
+            count += 1;
+        }
+        for (cols[0..count]) |col| self.fitColumn(col);
     }
 
     // Pointer
@@ -2011,13 +2429,30 @@ pub const GridView = struct {
         if (presses != 2) return;
         switch (self.viewport.hit(x, y)) {
             .cell => if (self.editor.editing == null) self.beginEdit(.in_place, false),
-            .col_resize => |col| self.fitColumn(col),
+            .col_resize => |col| {
+                self.fitColumn(col);
+                self.answerPress();
+            },
             .row_resize => |row| {
                 self.viewport.resizeRow(self.gpa, row, @floatFromInt(self.viewport.metrics.row_height)) catch {};
                 self.touch(self.layout);
+                self.answerPress();
             },
             else => {},
         }
+    }
+
+    /// A double-click on a divider moves the divider out from under the
+    /// pointer. The same press also starts a drag, before or after this, and
+    /// that drag must neither resize again nor select the header now there.
+    fn answerPress(self: *GridView) void {
+        self.drag = .none;
+        self.press_answered = true;
+    }
+
+    fn onReleased(_: ?*c.GtkGestureClick, _: c_int, _: f64, _: f64, data: ?*anyopaque) callconv(.c) void {
+        const self: *GridView = @ptrCast(@alignCast(data));
+        self.press_answered = false;
     }
 
     /// Double-click on a divider: as wide as the widest cell now on screen in that column.
@@ -2049,9 +2484,19 @@ pub const GridView = struct {
         self.drag_y = y;
         self.drag_start_x = x;
         self.drag_start_y = y;
+        if (self.press_answered) {
+            self.press_answered = false;
+            return;
+        }
         const target = v.hit(x, y);
-        // A click on another cell finishes the edit first. A refused edit stays open.
-        if (self.editor.editing != null) {
+        const finishes_edit = self.editor.editing != null;
+        if (finishes_edit) {
+            // A formula waiting for a reference takes the clicked cell's name and stays open.
+            if (target == .cell and self.pointAt(target.cell, target.cell)) {
+                self.drag = .{ .point = target.cell };
+                return;
+            }
+            // Otherwise a click on another cell finishes the edit first. A refused edit stays open.
             if (target == .cell and std.meta.eql(target.cell, self.editor.editing.?.cell)) return;
             if (!self.commitEdit()) return;
         }
@@ -2077,7 +2522,8 @@ pub const GridView = struct {
             .row_resize => |row| self.drag = .{ .resize_row = .{ .row = row, .size = @floatFromInt(v.rows.size(row)) } },
             .fill_handle => self.drag = .{ .fill = v.selection.range(v.sheet) },
         }
-        self.quiet();
+        // What the finished edit had to say stays up: it is about the cell just left.
+        if (!finishes_edit) self.quiet();
         self.moved();
     }
 
@@ -2093,7 +2539,7 @@ pub const GridView = struct {
         const v = &self.viewport;
         const page = v.pageRect();
         const outside = self.drag_x < page.x or self.drag_y < page.y or self.drag_x > v.width or self.drag_y > v.height;
-        const scrolls = self.drag == .cells or self.drag == .rows or self.drag == .columns or self.drag == .fill;
+        const scrolls = self.drag == .cells or self.drag == .rows or self.drag == .columns or self.drag == .fill or self.drag == .point;
         if (outside and scrolls) self.startTick() else self.stopTick();
     }
 
@@ -2108,6 +2554,8 @@ pub const GridView = struct {
                 self.fill_to = fillTarget(source, v.nearestCell(x, y));
                 v.ensureVisible(v.nearestCell(x, y));
             },
+            // The reference grows with the drag, live in the formula and on the grid.
+            .point => |from| _ = self.pointAt(from, v.nearestCell(x, y)),
         }
         self.moved();
     }
@@ -2155,6 +2603,10 @@ pub const GridView = struct {
         return 1;
     }
 };
+
+fn inside(range: t.Range, at: t.CellCoord) bool {
+    return at.row >= range.first.row and at.row <= range.last.row and at.col >= range.first.col and at.col <= range.last.col;
+}
 
 /// Every cell of a range, row by row.
 const Cells = struct {
@@ -2426,6 +2878,20 @@ const Painter = struct {
             self.color(p.accent, if (self.focused) 1 else 0.55);
             c.cairo_set_line_width(self.cr, 2);
             c.cairo_stroke(self.cr);
+        }
+
+        // The cells the formula being typed is pointed at.
+        if (view.point_range) |pointed| {
+            const at = v.rangeRect(pointed);
+            const shade = self.clipped(at, pane);
+            self.rect(p.point, 0.12, shade.x, shade.y, shade.w, shade.h);
+            const dashes = [_]f64{ 5, 3 };
+            c.cairo_set_dash(self.cr, &dashes, dashes.len, 0);
+            c.cairo_rectangle(self.cr, at.x, at.y, at.w - 1, at.h - 1);
+            self.color(p.point, 1);
+            c.cairo_set_line_width(self.cr, 2);
+            c.cairo_stroke(self.cr);
+            c.cairo_set_dash(self.cr, null, 0, 0);
         }
 
         // Where a fill would land.

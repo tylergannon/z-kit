@@ -457,6 +457,55 @@ fn expectText(text: []const u8, kept: ?ed.Kept) !void {
     try expectEqual(kept, got.kept);
 }
 
+test "enter after tabbing along a row returns to the column where the row began" {
+    var v = sized(1000, 700);
+    v.goTo(cell(4, 2));
+    v.tab(.right);
+    v.tab(.right);
+    v.tab(.right);
+    try expectEqual(cell(4, 5), v.selection.active);
+    v.enter(.down);
+    try expectEqual(cell(5, 2), v.selection.active);
+    try expect(v.selection.isSingle());
+    // The next row works the same way, and Shift+Tab is part of the run.
+    v.tab(.right);
+    v.tab(.right);
+    v.tab(.left);
+    v.enter(.down);
+    try expectEqual(cell(6, 2), v.selection.active);
+
+    // With no tabs before it, Enter just moves down.
+    v.enter(.down);
+    try expectEqual(cell(7, 2), v.selection.active);
+    // Moving any other way ends the run.
+    v.tab(.right);
+    v.moveActive(1, 0);
+    v.enter(.down);
+    try expectEqual(cell(9, 3), v.selection.active);
+    v.tab(.right);
+    v.goTo(cell(0, 0));
+    v.goTo(cell(8, 4));
+    v.enter(.down);
+    try expectEqual(cell(9, 4), v.selection.active);
+    // Shift+Enter goes up from where it is.
+    v.tab(.right);
+    v.enter(.up);
+    try expectEqual(cell(8, 5), v.selection.active);
+    // On the last row there is no next row to go to.
+    v.goTo(cell(vp.row_count - 1, 3));
+    v.tab(.right);
+    v.enter(.down);
+    try expectEqual(cell(vp.row_count - 1, 3), v.selection.active);
+
+    // Inside a multi-cell selection both keys still walk the rectangle.
+    v.select(.span(cell(1, 1), cell(2, 2)));
+    v.tab(.right);
+    try expectEqual(cell(1, 2), v.selection.active);
+    v.enter(.down);
+    try expectEqual(cell(2, 2), v.selection.active);
+    try expect(!v.selection.isSingle());
+}
+
 test "plain dot-decimal numbers convert" {
     try expectNumber(0, "0");
     try expectNumber(42, "42");
@@ -734,16 +783,34 @@ const Workbook = struct {
     }
 
     fn set(self: *Workbook, coord: t.CellCoord, after: t.Cell) !void {
-        const range = t.Range.init(.first, coord, coord);
-        self.doc().submit(.{
-            .changes = &.{.{ .address = self.at(coord), .before = try self.grid.read(self.at(coord)), .after = after }},
+        return self.setOn(.first, coord, after);
+    }
+
+    /// As `put`, on any sheet.
+    fn putOn(self: *Workbook, sheet: t.SheetId, coord: t.CellCoord, text: []const u8) !void {
+        try self.setOn(sheet, coord, .{ .content = ed.recognize(text).content });
+    }
+
+    fn setOn(self: *Workbook, sheet: t.SheetId, coord: t.CellCoord, after: t.Cell) !void {
+        const range = t.Range.init(sheet, coord, coord);
+        const address: t.Address = .{ .sheet = sheet, .cell = coord };
+        _ = self.doc().submit(.{
+            .changes = &.{.{ .address = address, .before = try self.grid.read(address), .after = after }},
             .selection_before = range,
             .selection_after = range,
         }) catch |err| return if (err == error.Unsupported) error.SkipZigTest else err;
     }
 
     fn textAt(self: *Workbook, coord: t.CellCoord) ![]const u8 {
-        return switch ((try self.grid.read(self.at(coord))).content) {
+        return self.textOn(.first, coord);
+    }
+
+    fn numberAt(self: *Workbook, coord: t.CellCoord) !f64 {
+        return (try self.engine.value(self.at(coord))).number;
+    }
+
+    fn textOn(self: *Workbook, sheet: t.SheetId, coord: t.CellCoord) ![]const u8 {
+        return switch ((try self.grid.read(.{ .sheet = sheet, .cell = coord })).content) {
             .formula => |source| source,
             .literal => |value| switch (value) {
                 .text => |text| text,
@@ -813,7 +880,7 @@ test "an edit left untouched keeps the cell exactly, even when its text would re
         try expect(!done.changed and done.kept == null);
         try expectEqual(ed.Mode.navigating, editor.mode());
     }
-    const nothing: ?t.EditDelta = try book.doc().undo();
+    const nothing = try book.doc().undo();
     try expect(nothing == null);
 }
 
@@ -861,7 +928,7 @@ test "committing text that changes nothing ends the edit without an undo step" {
     const done = try editor.commit(book.doc(), "", null, range, range);
     try expect(!done.changed);
     try expectEqual(ed.Mode.navigating, editor.mode());
-    const nothing: ?t.EditDelta = try book.doc().undo();
+    const nothing = try book.doc().undo();
     try expect(nothing == null);
 }
 
@@ -929,6 +996,18 @@ const Sheet = struct {
     fn select(self: *Sheet, from: t.CellCoord, to: t.CellCoord) void {
         self.gv.viewport.select(.span(from, to));
     }
+
+    /// Cuts `from`..`to` and pastes it with its top-left cell at `onto`.
+    fn move(self: *Sheet, from: t.CellCoord, to: t.CellCoord, onto: t.CellCoord) !void {
+        self.select(from, to);
+        try self.gv.snapshotSelection(true);
+        self.select(onto, onto);
+        try self.gv.pasteOwn(false);
+    }
+
+    fn notice(self: *Sheet) []const u8 {
+        return self.gv.notice.buf[0..self.gv.notice.len];
+    }
 };
 
 test "cells edited after a cut are not deleted by the paste" {
@@ -990,10 +1069,160 @@ test "a cut and paste moves the cells in one undo step" {
     try expectEqual(cell(3, 1), sheet.gv.viewport.selection.range(.first).first);
     try expectEqual(cell(3, 2), sheet.gv.viewport.selection.range(.first).last);
 
-    const undone = (try sheet.book.doc().undo()).?;
+    const undone = (try sheet.book.doc().undo()).?.delta;
     try expectEqual(4, undone.changes.len);
     try expectEqualStrings("left", try sheet.book.textAt(cell(0, 0)));
     try expectEqualStrings("", try sheet.book.textAt(cell(3, 1)));
+}
+
+// A cut is a move, and a move changes no formula's meaning
+
+test "a cut formula keeps its references when it is pasted somewhere else" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    try sheet.book.put(cell(0, 0), "21");
+    try sheet.book.put(cell(0, 1), "=A1");
+    try sheet.book.put(cell(1, 1), "=$A1+A$1");
+    try sheet.move(cell(0, 1), cell(1, 1), cell(4, 3));
+    // A copy would have made these =C5 and =$A6+C$1.
+    try expectEqualStrings("=A1", try sheet.book.textAt(cell(4, 3)));
+    try expectEqualStrings("=$A1+A$1", try sheet.book.textAt(cell(5, 3)));
+    try expectEqual(21, try sheet.book.numberAt(cell(4, 3)));
+    try expectEqual(42, try sheet.book.numberAt(cell(5, 3)));
+    try expectEqualStrings("", try sheet.book.textAt(cell(0, 1)));
+
+    _ = (try sheet.book.doc().undo()).?;
+    try expectEqualStrings("=A1", try sheet.book.textAt(cell(0, 1)));
+    try expectEqualStrings("=$A1+A$1", try sheet.book.textAt(cell(1, 1)));
+    try expectEqualStrings("", try sheet.book.textAt(cell(4, 3)));
+}
+
+test "moving an input retargets every formula that read it, and one undo puts it all back" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    try sheet.book.put(cell(0, 0), "21");
+    try sheet.book.put(cell(0, 2), "=A1*2");
+    try sheet.book.put(cell(1, 2), "=$A$1+B1");
+    try sheet.book.put(cell(2, 2), "=\"A1\"&A2");
+    try expectEqual(42, try sheet.book.numberAt(cell(0, 2)));
+
+    try sheet.move(cell(0, 0), cell(0, 0), cell(8, 1));
+    try expectEqualStrings("", try sheet.book.textAt(cell(0, 0)));
+    try expectEqual(21, (try sheet.book.grid.read(sheet.book.at(cell(8, 1)))).content.literal.number);
+    try expectEqualStrings("=B9*2", try sheet.book.textAt(cell(0, 2)));
+    // A dollar sign locks a reference against copying. The cell it means still moved.
+    try expectEqualStrings("=$B$9+B1", try sheet.book.textAt(cell(1, 2)));
+    // Quoted text that looks like a cell, and a reference to a cell that stayed, are left alone.
+    try expectEqualStrings("=\"A1\"&A2", try sheet.book.textAt(cell(2, 2)));
+    try expectEqual(42, try sheet.book.numberAt(cell(0, 2)));
+    try expectEqual(21, try sheet.book.numberAt(cell(1, 2)));
+
+    // The paste, the emptied source and both rewritten formulas are one step.
+    const undone = (try sheet.book.doc().undo()).?.delta;
+    try expectEqual(4, undone.changes.len);
+    try expectEqual(21, (try sheet.book.grid.read(sheet.book.at(cell(0, 0)))).content.literal.number);
+    try expectEqualStrings("", try sheet.book.textAt(cell(8, 1)));
+    try expectEqualStrings("=A1*2", try sheet.book.textAt(cell(0, 2)));
+    try expectEqualStrings("=$A$1+B1", try sheet.book.textAt(cell(1, 2)));
+    try expectEqual(42, try sheet.book.numberAt(cell(0, 2)));
+
+    _ = (try sheet.book.doc().redo()).?;
+    try expectEqualStrings("=B9*2", try sheet.book.textAt(cell(0, 2)));
+    try expectEqual(42, try sheet.book.numberAt(cell(0, 2)));
+}
+
+test "a range follows a move only when all of it moved" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    for (0..5) |row| try sheet.book.put(cell(@intCast(row), 0), "10");
+    try sheet.book.put(cell(0, 4), "=SUM(A1:A3)");
+    try sheet.book.put(cell(1, 4), "=SUM(A1:A5)");
+    try sheet.book.put(cell(2, 4), "=SUM(a3:A1)+A2");
+    // Inside the moved block, a formula that reads its own block moves with it.
+    try sheet.book.put(cell(2, 0), "=A1+A2");
+
+    try sheet.move(cell(0, 0), cell(2, 0), cell(0, 2));
+    try expectEqualStrings("=SUM(C1:C3)", try sheet.book.textAt(cell(0, 4)));
+    // Only part of this range moved, so it still names the cells it named.
+    try expectEqualStrings("=SUM(A1:A5)", try sheet.book.textAt(cell(1, 4)));
+    try expectEqualStrings("=SUM(C3:C1)+C2", try sheet.book.textAt(cell(2, 4)));
+    try expectEqualStrings("=C1+C2", try sheet.book.textAt(cell(2, 2)));
+    try expectEqual(40, try sheet.book.numberAt(cell(0, 4)));
+    try expectEqual(20, try sheet.book.numberAt(cell(1, 4)));
+
+    _ = (try sheet.book.doc().undo()).?;
+    try expectEqualStrings("=SUM(A1:A3)", try sheet.book.textAt(cell(0, 4)));
+    try expectEqualStrings("=SUM(a3:A1)+A2", try sheet.book.textAt(cell(2, 4)));
+    try expectEqualStrings("=A1+A2", try sheet.book.textAt(cell(2, 0)));
+    try expectEqualStrings("", try sheet.book.textAt(cell(0, 2)));
+}
+
+test "a move on one sheet leaves references to other sheets alone and is followed from them" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    const other = try sheet.book.grid.addSheetNamed("Other Data");
+    try sheet.book.put(cell(0, 0), "5");
+    try sheet.book.put(cell(0, 3), "='Other Data'!A1+A1");
+    try sheet.book.putOn(other, cell(0, 0), "7");
+    // The other sheet's own A1, which did not move.
+    try sheet.book.putOn(other, cell(0, 1), "=A1+1");
+    try sheet.book.putOn(other, cell(1, 1), "=Sheet1!A1+A1");
+    try sheet.book.putOn(other, cell(2, 1), "=SUM(sheet1!A1:A1)");
+
+    try sheet.move(cell(0, 0), cell(0, 0), cell(8, 1));
+    try expectEqualStrings("='Other Data'!A1+B9", try sheet.book.textAt(cell(0, 3)));
+    try expectEqualStrings("=A1+1", try sheet.book.textOn(other, cell(0, 1)));
+    try expectEqualStrings("=Sheet1!B9+A1", try sheet.book.textOn(other, cell(1, 1)));
+    try expectEqualStrings("=SUM(sheet1!B9:B9)", try sheet.book.textOn(other, cell(2, 1)));
+    try expectEqual(12, try sheet.book.numberAt(cell(0, 3)));
+    try expectEqual(12, (try sheet.book.engine.value(.{ .sheet = other, .cell = cell(1, 1) })).number);
+
+    _ = (try sheet.book.doc().undo()).?;
+    try expectEqualStrings("='Other Data'!A1+A1", try sheet.book.textAt(cell(0, 3)));
+    try expectEqualStrings("=Sheet1!A1+A1", try sheet.book.textOn(other, cell(1, 1)));
+    try expectEqualStrings("=SUM(sheet1!A1:A1)", try sheet.book.textOn(other, cell(2, 1)));
+    try expectEqual(12, (try sheet.book.engine.value(.{ .sheet = other, .cell = cell(1, 1) })).number);
+}
+
+test "a formula is retargeted by reference, never by a function or sheet name that looks like one" {
+    var book: Workbook = undefined;
+    try book.init();
+    defer book.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ab1 = try book.grid.addSheetNamed("AB1");
+    const move: ed.Move = .{ .from = t.Range.init(.first, cell(0, 0), cell(1, 1)), .d_row = 10, .d_col = 2 };
+    const cases = [_][2][]const u8{
+        .{ "=A1", "=C11" },
+        .{ "=a1+$B$2*B$1", "=C11+$D$12*D$11" },
+        .{ "=SUM(A1:B2,A1:C2,C1)", "=SUM(C11:D12,A1:C2,C1)" },
+        // LOG10 is a function here and AB1 a sheet: neither is the cell of that name.
+        .{ "=LOG10(A2)", "=LOG10(C12)" },
+        .{ "=AB1!A1+A1", "=AB1!A1+C11" },
+        .{ "=Sheet1!A1+'Sheet1'!B2", "=Sheet1!C11+'Sheet1'!D12" },
+        .{ "=\"A1\"&A1", "=\"A1\"&C11" },
+        .{ "=C3+1", "=C3+1" },
+        // What cannot be read is still followed where a reference is plain.
+        .{ "=SUM(A1,", "=SUM(C11," },
+    };
+    for (cases) |case| {
+        try expectEqualStrings(case[1], try ed.retargetFormula(arena, case[0], .first, &.{}, &book.grid, move));
+    }
+    // The same text on another sheet means that sheet's own cells.
+    try expectEqualStrings("=A1+Sheet1!C11", try ed.retargetFormula(arena, "=A1+Sheet1!A1", ab1, &.{}, &book.grid, move));
+    // A name bound when the formula was stored wins over what the name means now.
+    try expectEqualStrings("=Gone!C11", try ed.retargetFormula(arena, "=Gone!A1", ab1, &.{.first}, &book.grid, move));
+    try expectEqualStrings("=Gone!A1", try ed.retargetFormula(arena, "=Gone!A1", ab1, &.{}, &book.grid, move));
+    // Untouched text comes back as the same slice, so a caller can tell nothing changed.
+    const same = "=C3+1";
+    try expect((try ed.retargetFormula(arena, same, .first, &.{}, &book.grid, move)).ptr == same.ptr);
+    // A copy leaves a sheet's name alone too, even one spelled like a cell.
+    try expectEqualStrings("=AB1!B2+B2", try ed.shiftFormula(arena, "=AB1!A1+A1", 1, 1));
 }
 
 test "a copy pasted over a larger selection fills it with whole copies and shifts each formula" {
@@ -1065,18 +1294,411 @@ test "values display by their number format without changing the stored number" 
     try expectEqualStrings("1E+300", view.displayText(&buf, .{ .number = 1e300 }, .{ .number = .thousands }));
 }
 
-test "the status bar totals count numbers only and average what they counted" {
-    var totals: view.Totals = .{};
-    for ([_]t.Value{ .{ .number = 1 }, .{ .number = 2.5 }, .{ .text = "x" }, .blank, .{ .boolean = true }, .{ .number = 1e16 }, .{ .number = -1e16 } }) |value| {
-        totals.add(value);
-    }
-    try expectEqual(3.5, totals.sum());
-    // Count in the status bar is this: the cells that hold a number.
+test "a whole column and the whole sheet are totalled exactly, with no limit on their size" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    try sheet.book.put(cell(0, 1), "1");
+    try sheet.book.put(cell(1, 1), "2.5");
+    try sheet.book.put(cell(2, 1), "label");
+    try sheet.book.put(cell(3, 1), "TRUE");
+    try sheet.book.put(cell(999_999, 1), "=B1+B2");
+    try sheet.book.put(cell(500_000, 7), "100");
+
+    // Clicking the header of column B.
+    sheet.gv.viewport.select(.columns(1, 1));
+    var totals = sheet.gv.selectionTotals();
+    try expectEqual(1_000_000, totals.cells);
+    try expectEqual(7, totals.sum);
+    // Count in the status bar is the cells that hold a number.
+    try expectEqual(3, totals.numbers);
+    try expectEqual(5, totals.filled);
+    try expectEqual(7.0 / 3.0, totals.average.?);
+    try expect(totals.failed == null and !totals.has_error);
+
+    // Ctrl+A.
+    sheet.gv.viewport.select(.all(cell(0, 0)));
+    totals = sheet.gv.selectionTotals();
+    try expectEqual(16_384_000_000, totals.cells);
+    try expectEqual(107, totals.sum);
     try expectEqual(4, totals.numbers);
+
+    // An empty column has a size and nothing to average.
+    sheet.gv.viewport.select(.columns(3, 3));
+    totals = sheet.gv.selectionTotals();
+    try expectEqual(0, totals.numbers);
+    try expect(totals.average == null);
+
+    // A cell showing an error is counted, left out of the sum, and flagged.
+    try sheet.book.put(cell(5, 1), "=1/0");
+    sheet.gv.viewport.select(.columns(1, 1));
+    totals = sheet.gv.selectionTotals();
+    try expect(totals.has_error);
+    try expectEqual(7, totals.sum);
     try expectEqual(6, totals.filled);
-    try expectEqual(0.875, totals.average().?);
-    const none: view.Totals = .{};
-    try expect(none.average() == null);
+}
+
+test "delete and formatting on a whole column touch only the cells that hold something" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    try sheet.book.put(cell(0, 1), "1");
+    try sheet.book.put(cell(700_000, 1), "far");
+    try sheet.book.put(cell(3, 2), "beside");
+
+    // A million-cell column: the two filled cells go bold, and the notice says only they did.
+    sheet.gv.viewport.select(.columns(1, 1));
+    sheet.gv.setStyle(.bold, true);
+    try expect((try sheet.book.grid.read(sheet.book.at(cell(0, 1)))).format.style.bold);
+    try expect((try sheet.book.grid.read(sheet.book.at(cell(700_000, 1)))).format.style.bold);
+    try expect(!(try sheet.book.grid.read(sheet.book.at(cell(3, 2)))).format.style.bold);
+    try expectEqual(3, sheet.book.grid.cellCount());
+    try expect(std.mem.indexOf(u8, sheet.notice(), "Formatted the 2 filled cells") != null);
+
+    // Delete empties them in one step and keeps the format.
+    sheet.gv.clearContents();
+    try expectEqualStrings("", try sheet.book.textAt(cell(0, 1)));
+    try expectEqualStrings("", try sheet.book.textAt(cell(700_000, 1)));
+    try expect((try sheet.book.grid.read(sheet.book.at(cell(700_000, 1)))).format.style.bold);
+    try expectEqualStrings("beside", try sheet.book.textAt(cell(3, 2)));
+    try expectEqualStrings("", sheet.notice());
+    try expectEqual(2, (try sheet.book.doc().undo()).?.delta.changes.len);
+    try expectEqualStrings("far", try sheet.book.textAt(cell(700_000, 1)));
+
+    // The whole sheet takes Delete too.
+    sheet.gv.viewport.select(.all(cell(0, 0)));
+    sheet.gv.clearContents();
+    try expectEqualStrings("", try sheet.book.textAt(cell(3, 2)));
+    try expectEqualStrings("", try sheet.book.textAt(cell(0, 1)));
+
+    // A selection small enough to format cell by cell still formats its empty cells.
+    sheet.select(cell(10, 0), cell(11, 1));
+    sheet.gv.setStyle(.italic, true);
+    try expect((try sheet.book.grid.read(sheet.book.at(cell(11, 1)))).format.style.italic);
+    try expectEqualStrings("", sheet.notice());
+}
+
+test "a large paste does not stay in memory once it is done" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    // 60,000 one-digit rows: megabytes of changes while the paste is being put together.
+    const text = try std.testing.allocator.alloc(u8, 120_000);
+    defer std.testing.allocator.free(text);
+    for (0..60_000) |i| text[2 * i ..][0..2].* = "7\n".*;
+    try sheet.gv.pasteForeign(text, t.Range.init(.first, cell(0, 0), cell(0, 0)));
+    try expectEqual(60_000, sheet.book.grid.cellCount());
+    try expect(sheet.gv.scratch.queryCapacity() <= 64 * 1024);
+
+    sheet.gv.viewport.select(.columns(0, 0));
+    sheet.gv.clearContents();
+    try expectEqual(0, sheet.book.grid.cellCount());
+    try expect(sheet.gv.scratch.queryCapacity() <= 64 * 1024);
+}
+
+// Saying what really happened
+
+test "a formula that cannot be read says so, and is never called a value of the wrong type" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    try sheet.book.put(cell(0, 0), "=SUM(1,");
+    try sheet.book.put(cell(1, 0), "=(1+2");
+    try sheet.book.put(cell(2, 0), "=\"text\"*2");
+    try sheet.book.put(cell(3, 0), "=1/0");
+    try sheet.book.put(cell(4, 0), "=A4+1");
+    try sheet.book.put(cell(5, 0), "plain");
+
+    var buf: [320]u8 = undefined;
+    var note = sheet.gv.errorNote(&buf, cell(0, 0)).?;
+    try expectEqualStrings("#VALUE!  This formula could not be read: a value, cell or function is missing.", note);
+    try expect(std.mem.indexOf(u8, note, "wrong type") == null);
+    note = sheet.gv.errorNote(&buf, cell(1, 0)).?;
+    try expectEqualStrings("#VALUE!  This formula could not be read: a closing parenthesis is missing.", note);
+    // A formula that reads fine and then meets the wrong type is still told so.
+    note = sheet.gv.errorNote(&buf, cell(2, 0)).?;
+    try expectEqualStrings("#VALUE!  A value has the wrong type for this calculation.", note);
+    note = sheet.gv.errorNote(&buf, cell(3, 0)).?;
+    try expect(std.mem.startsWith(u8, note, "#DIV/0!  The divisor is zero"));
+    // An error carried in from another cell names where it began.
+    note = sheet.gv.errorNote(&buf, cell(4, 0)).?;
+    try expect(std.mem.endsWith(u8, note, "It starts in cell A4."));
+    try expect(sheet.gv.errorNote(&buf, cell(5, 0)) == null);
+    try expect(sheet.gv.errorNote(&buf, cell(9, 9)) == null);
+
+    // Every way the parser can refuse has plain words, not an error's name.
+    for ([_]anyerror{
+        error.ExpectedClosingParen, error.ExpectedExpression, error.UnexpectedToken,        error.InvalidToken,
+        error.InvalidNumber,        error.NumberOutOfRange,   error.UnterminatedQuote,      error.BareDate,
+        error.NestingLimit,         error.FormulaTooDeep,     error.ExpectedSheetSeparator, error.ExpectedSheetName,
+        error.InvalidReference,     error.ExpectedReference,  error.OutOfBounds,            error.InvalidUtf8,
+        error.Unsupported,
+    }) |err| {
+        try expect(std.mem.indexOfScalar(u8, ed.syntaxMessage(err), ' ') != null);
+    }
+}
+
+test "the view says when history dropped old steps to make room for a new one" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    const a1 = t.Range.init(.first, cell(0, 0), cell(0, 0));
+    try sheet.gv.pasteForeign("first", a1);
+    try expectEqualStrings("", sheet.notice());
+    // Room for one such step and a half, so the next one pushes this one out.
+    const one = sheet.book.history.retainedBytes();
+    sheet.book.history.deinit();
+    sheet.book.history = try History.init(std.testing.allocator, one + one / 2);
+    try sheet.gv.pasteForeign("again", a1);
+    try expectEqualStrings("", sheet.notice());
+
+    try sheet.gv.pasteForeign("third", a1);
+    try expectEqual(1, sheet.book.history.droppedSteps());
+    try expectEqualStrings("Undo history is full: the oldest 1 step was dropped to make room and can no longer be undone.", sheet.notice());
+    try expectEqualStrings("third", try sheet.book.textAt(cell(0, 0)));
+    // Said once. A step that drops nothing more is quiet again.
+    sheet.select(cell(0, 0), cell(0, 0));
+    sheet.gv.setStyle(.bold, true);
+    try expectEqual(2, sheet.book.history.droppedSteps());
+    try expect(std.mem.startsWith(u8, sheet.notice(), "Undo history is full: the oldest 1 step was"));
+    sheet.gv.setStyle(.bold, true);
+    try expectEqualStrings("", sheet.notice());
+}
+
+const Watcher = struct {
+    book: *Workbook,
+    fail: bool = false,
+    runs: usize = 0,
+
+    fn watch(self: *Watcher) anyerror!void {
+        _ = try self.book.engine.value(self.book.at(cell(0, 0)));
+        self.runs += 1;
+        if (self.fail) return error.WatcherFailed;
+    }
+};
+
+test "a step that is in but whose readers failed is reported as applied, not as refused" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    // The view logs each such failure. This test causes them on purpose.
+    std.testing.log_level = .err;
+    defer std.testing.log_level = .warn;
+    var watcher: Watcher = .{ .book = &sheet.book };
+    _ = try g.ImmediateEffect.new(sheet.book.owner, &watcher, Watcher.watch);
+    try sheet.book.put(cell(0, 0), "1");
+    const runs = watcher.runs;
+    try expect(runs > 0);
+
+    // Something watching the cell fails as it reacts to the edit. The edit itself is in.
+    watcher.fail = true;
+    const range = t.Range.init(.first, cell(0, 0), cell(0, 0));
+    const before = try sheet.book.grid.read(sheet.book.at(cell(0, 0)));
+    const landed = try sheet.book.doc().submit(.{
+        .changes = &.{.{ .address = sheet.book.at(cell(0, 0)), .before = before, .after = .{ .content = .{ .literal = .{ .number = 2 } } } }},
+        .selection_before = range,
+        .selection_after = range,
+    });
+    try expectEqual(error.WatcherFailed, landed.failure.?);
+    try expect(watcher.runs > runs);
+    try expectEqual(2, (try sheet.book.grid.read(sheet.book.at(cell(0, 0)))).content.literal.number);
+
+    // Through the view the notice says applied, and never "nothing was changed".
+    try sheet.gv.pasteForeign("3", range);
+    try expectEqual(3, (try sheet.book.grid.read(sheet.book.at(cell(0, 0)))).content.literal.number);
+    try expect(std.mem.startsWith(u8, sheet.notice(), "Paste was applied, but the sheet could not finish updating (WatcherFailed)."));
+    try expect(std.mem.indexOf(u8, sheet.notice(), "Nothing was changed") == null);
+
+    // An edit commits and closes rather than staying open as if it had been refused.
+    var editor: ed.Editor = .{};
+    try editor.begin(sheet.book.at(cell(0, 0)));
+    const done = try editor.commit(sheet.book.doc(), "4", null, range, range);
+    try expect(done.changed);
+    try expectEqual(error.WatcherFailed, done.failure.?);
+    try expectEqual(ed.Mode.navigating, editor.mode());
+
+    // Undo reports the same way, and the step really was undone.
+    const undone = (try sheet.book.doc().undo()).?;
+    try expectEqual(error.WatcherFailed, undone.failure.?);
+    try expectEqual(3, (try sheet.book.grid.read(sheet.book.at(cell(0, 0)))).content.literal.number);
+
+    // A refusal before the step is still an error, with nothing changed.
+    watcher.fail = false;
+    sheet.book.history.deinit();
+    sheet.book.history = try History.init(std.testing.allocator, 0);
+    try sheet.gv.pasteForeign("5", range);
+    try expectEqualStrings("Paste was not applied: it is too large to undo. Nothing was changed.", sheet.notice());
+    try expectEqual(3, (try sheet.book.grid.read(sheet.book.at(cell(0, 0)))).content.literal.number);
+}
+
+test "undo and redo are on offer exactly when there is a step to take" {
+    var book: Workbook = undefined;
+    try book.init();
+    defer book.deinit();
+    try expect(!book.doc().canUndo() and !book.doc().canRedo());
+    try book.put(cell(0, 0), "one");
+    try book.put(cell(0, 0), "two");
+    try expect(book.doc().canUndo() and !book.doc().canRedo());
+    _ = try book.doc().undo();
+    try expect(book.doc().canUndo() and book.doc().canRedo());
+    _ = try book.doc().undo();
+    try expect(!book.doc().canUndo() and book.doc().canRedo());
+    _ = try book.doc().redo();
+    try expect(book.doc().canUndo() and book.doc().canRedo());
+    // A new edit ends the redo branch.
+    try book.put(cell(0, 0), "three");
+    try expect(book.doc().canUndo() and !book.doc().canRedo());
+}
+
+// Pointing a formula at cells
+
+test "a click is a reference only where the formula being typed can take one" {
+    const yes = [_]struct { []const u8, usize }{
+        .{ "=", 1 },       .{ "=SUM(", 5 },      .{ "=SUM(A1,", 8 }, .{ "=A1+", 4 },
+        .{ "=A1 * ", 6 },  .{ "=SUM()", 5 },     .{ "=A1&", 4 },     .{ "=A1:", 4 },
+        .{ "=IF(A1>", 7 }, .{ "=SUM( ,B2)", 5 }, .{ "=-", 2 },
+    };
+    for (yes) |case| try expect(ed.takesReference(case[0], case[1]));
+    const no = [_]struct { []const u8, usize }{
+        // Not a formula, a finished reference, the middle of a word, or inside quoted text.
+        .{ "", 0 },         .{ "hello", 5 },    .{ "=A1", 3 },    .{ "=SUM(A1)", 8 },
+        .{ "=SUM(A1)", 7 }, .{ "=SUM(A1)", 5 }, .{ "=SU", 3 },    .{ "=\"a,", 4 },
+        .{ "=12", 3 },      .{ "=", 0 },        .{ "'=SUM(", 6 },
+    };
+    for (no) |case| try expect(!ed.takesReference(case[0], case[1]));
+}
+
+test "pointing puts a reference at the caret, and a drag or second click replaces it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Click D2 after "=SUM(".
+    const first = (try ed.pointAt(arena, "=SUM(", 5, null, "D2")).?;
+    try expectEqualStrings("=SUM(D2", first.text);
+    try expectEqual(ed.Pointed{ .start = 5, .len = 2 }, first.span);
+    // Drag on to D5: the same reference grows instead of a second one being added.
+    const dragged = (try ed.pointAt(arena, first.text, first.span.end(), first.span, "D2:D5")).?;
+    try expectEqualStrings("=SUM(D2:D5", dragged.text);
+    // A second click elsewhere corrects it.
+    const again = (try ed.pointAt(arena, dragged.text, dragged.span.end(), dragged.span, "F9")).?;
+    try expectEqualStrings("=SUM(F9", again.text);
+    // In the middle of a formula the rest of the text stays where it is.
+    const middle = (try ed.pointAt(arena, "=SUM(,B2)", 5, null, "A1:A3")).?;
+    try expectEqualStrings("=SUM(A1:A3,B2)", middle.text);
+    // After a comma the next click starts a new reference.
+    const second = (try ed.pointAt(arena, "=SUM(D2:D5,", 11, null, "E1")).?;
+    try expectEqualStrings("=SUM(D2:D5,E1", second.text);
+    // A finished formula, or one the caret has moved away in, takes no reference: the click ends the edit.
+    try expect(try ed.pointAt(arena, "=SUM(D2:D5)", 11, null, "E1") == null);
+    try expect(try ed.pointAt(arena, "=SUM(D2", 4, .{ .start = 5, .len = 2 }, "E1") == null);
+    try expect(try ed.pointAt(arena, "total", 5, null, "E1") == null);
+}
+
+// Filling a series
+
+fn literal(value: t.Value) t.Cell {
+    return .{ .content = .{ .literal = value } };
+}
+
+test "numbers a constant step apart and text ending in a number carry on, and anything else repeats" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const up = ed.seriesOf(&.{ literal(.{ .number = 1 }), literal(.{ .number = 2 }) });
+    try expectEqual(3, (try ed.seriesContent(arena, up, 2)).?.literal.number);
+    try expectEqual(5, (try ed.seriesContent(arena, up, 4)).?.literal.number);
+    // Filling up or left runs the same series backwards.
+    try expectEqual(-1, (try ed.seriesContent(arena, up, -2)).?.literal.number);
+    const tens = ed.seriesOf(&.{ literal(.{ .number = 30 }), literal(.{ .number = 20 }), literal(.{ .number = 10 }) });
+    try expectEqual(-10, (try ed.seriesContent(arena, tens, 4)).?.literal.number);
+    const halves = ed.seriesOf(&.{ literal(.{ .number = 0.5 }), literal(.{ .number = 1 }) });
+    try expectEqual(1.5, (try ed.seriesContent(arena, halves, 2)).?.literal.number);
+
+    const week = ed.seriesOf(&.{literal(.{ .text = "Week 1" })});
+    try expectEqualStrings("Week 2", (try ed.seriesContent(arena, week, 1)).?.literal.text);
+    try expectEqualStrings("Week 10", (try ed.seriesContent(arena, week, 9)).?.literal.text);
+    const odd = ed.seriesOf(&.{ literal(.{ .text = "Q1" }), literal(.{ .text = "Q3" }) });
+    try expectEqualStrings("Q5", (try ed.seriesContent(arena, odd, 2)).?.literal.text);
+    const padded = ed.seriesOf(&.{literal(.{ .text = "INV-0099" })});
+    try expectEqualStrings("INV-0100", (try ed.seriesContent(arena, padded, 1)).?.literal.text);
+
+    // One number alone, uneven steps, mixed kinds, bare digits kept as text and formulas all repeat.
+    const repeats = [_][]const t.Cell{
+        &.{literal(.{ .number = 7 })},
+        &.{ literal(.{ .number = 1 }), literal(.{ .number = 2 }), literal(.{ .number = 4 }) },
+        &.{ literal(.{ .number = 1 }), literal(.{ .text = "Week 2" }) },
+        &.{ literal(.{ .text = "Week 1" }), literal(.{ .text = "Day 2" }) },
+        &.{literal(.{ .text = "007" })},
+        &.{literal(.{ .text = "plain" })},
+        &.{literal(.{ .boolean = true })},
+        &.{.{ .content = .{ .formula = "=A1" } }},
+        &.{ literal(.{ .number = 1 }), .{ .content = .{ .formula = "=A1+1" } } },
+        &.{},
+    };
+    for (repeats) |cells| {
+        try expectEqual(ed.Series.repeat, ed.seriesOf(cells));
+    }
+    try expect(try ed.seriesContent(arena, .repeat, 3) == null);
+}
+
+test "the fill handle continues 1, 2 as 3, 4, 5 and Week 1 as Week 2, and still shifts a formula" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    try sheet.book.put(cell(0, 0), "1");
+    try sheet.book.put(cell(1, 0), "2");
+    try sheet.book.put(cell(0, 1), "Week 1");
+    try sheet.book.put(cell(1, 1), "Week 2");
+    try sheet.book.put(cell(0, 2), "=A1*10");
+    try sheet.book.put(cell(1, 2), "=A2*10");
+    try sheet.book.put(cell(0, 3), "x");
+    try sheet.book.put(cell(1, 3), "y");
+
+    // Dragged down three rows, each column carries on in its own way.
+    const source = t.Range.init(.first, cell(0, 0), cell(1, 3));
+    sheet.select(source.first, source.last);
+    sheet.gv.fill(source, t.Range.init(.first, cell(0, 0), cell(4, 3)));
+    for ([_]f64{ 3, 4, 5 }, 2..) |want, row| {
+        try expectEqual(want, (try sheet.book.grid.read(sheet.book.at(cell(@intCast(row), 0)))).content.literal.number);
+        try expectEqual(want * 10, try sheet.book.numberAt(cell(@intCast(row), 2)));
+    }
+    try expectEqualStrings("Week 3", try sheet.book.textAt(cell(2, 1)));
+    try expectEqualStrings("Week 5", try sheet.book.textAt(cell(4, 1)));
+    try expectEqualStrings("=A5*10", try sheet.book.textAt(cell(4, 2)));
+    try expectEqualStrings("x", try sheet.book.textAt(cell(2, 3)));
+    try expectEqualStrings("y", try sheet.book.textAt(cell(3, 3)));
+    try expectEqual(cell(4, 3), sheet.gv.viewport.selection.range(.first).last);
+    // One step: undo takes the whole fill back.
+    try expectEqual(12, (try sheet.book.doc().undo()).?.delta.changes.len);
+    try expectEqualStrings("", try sheet.book.textAt(cell(2, 1)));
+
+    // A single label counts up; a single number and a single formula are copied, the formula shifting.
+    try sheet.book.put(cell(9, 0), "Week 1");
+    sheet.select(cell(9, 0), cell(9, 0));
+    sheet.gv.fill(t.Range.init(.first, cell(9, 0), cell(9, 0)), t.Range.init(.first, cell(9, 0), cell(9, 2)));
+    try expectEqualStrings("Week 2", try sheet.book.textAt(cell(9, 1)));
+    try expectEqualStrings("Week 3", try sheet.book.textAt(cell(9, 2)));
+    try sheet.book.put(cell(11, 0), "5");
+    try sheet.book.put(cell(11, 1), "=A12+1");
+    sheet.select(cell(11, 0), cell(11, 1));
+    sheet.gv.fill(t.Range.init(.first, cell(11, 0), cell(11, 1)), t.Range.init(.first, cell(11, 0), cell(13, 1)));
+    try expectEqual(5, (try sheet.book.grid.read(sheet.book.at(cell(13, 0)))).content.literal.number);
+    try expectEqualStrings("=A14+1", try sheet.book.textAt(cell(13, 1)));
+
+    // Across a row, and backwards up a column.
+    try sheet.book.put(cell(20, 4), "10");
+    try sheet.book.put(cell(20, 5), "20");
+    sheet.select(cell(20, 4), cell(20, 5));
+    sheet.gv.fill(t.Range.init(.first, cell(20, 4), cell(20, 5)), t.Range.init(.first, cell(20, 4), cell(20, 7)));
+    try expectEqual(40, (try sheet.book.grid.read(sheet.book.at(cell(20, 7)))).content.literal.number);
+    try sheet.book.put(cell(30, 0), "5");
+    try sheet.book.put(cell(31, 0), "6");
+    sheet.select(cell(30, 0), cell(31, 0));
+    sheet.gv.fill(t.Range.init(.first, cell(30, 0), cell(31, 0)), t.Range.init(.first, cell(28, 0), cell(31, 0)));
+    try expectEqual(3, (try sheet.book.grid.read(sheet.book.at(cell(28, 0)))).content.literal.number);
+    try expectEqual(4, (try sheet.book.grid.read(sheet.book.at(cell(29, 0)))).content.literal.number);
 }
 
 // The widget tree
@@ -1188,4 +1810,190 @@ test "a cell too long for the edit field is not opened, and an untouched edit ch
     try expectEqual(before.guards, book.rt.stats.guards);
     try expectEqual(before.tasks, book.rt.stats.tasks);
     try book.close();
+}
+
+/// A mounted view over a workbook, torn down in the order the app uses.
+const Mounted = struct {
+    book: Workbook,
+    gv: view.GridView,
+    window: *@import("c").GtkWindow,
+    open: bool,
+
+    fn init(self: *Mounted) !void {
+        const c = @import("c");
+        try self.book.init();
+        self.gv = try view.GridView.init(self.book.owner, &self.book.grid, &self.book.history, &self.book.engine);
+        self.window = @ptrCast(c.gtk_window_new());
+        self.open = true;
+        self.gv.mount(self.window);
+        // The size a shown window would give the canvas.
+        self.gv.viewport.setSize(1000, 700);
+        try self.gv.layout.notify();
+        try self.settle();
+    }
+
+    fn settle(self: *Mounted) !void {
+        try self.book.rt.executor.runUntilIdle();
+    }
+
+    /// Closes the window, the view and then the workbook, which proves that
+    /// nothing reactive is left once the engine has gone too.
+    fn close(self: *Mounted) !void {
+        const c = @import("c");
+        if (!self.open) return;
+        self.open = false;
+        self.settle() catch {};
+        c.gtk_window_destroy(self.window);
+        self.gv.deinit();
+        try self.settle();
+        try self.book.close();
+    }
+
+    fn deinit(self: *Mounted) void {
+        self.close() catch {};
+        self.book.deinit();
+    }
+
+    fn fieldText(self: *Mounted) []const u8 {
+        const c = @import("c");
+        return std.mem.span(@as([*:0]const u8, c.gtk_editable_get_text(@ptrCast(self.gv.widgets.?.cell_text))));
+    }
+
+    /// Types at the end of the in-cell editor, as the keyboard would.
+    fn typeText(self: *Mounted, text: [:0]const u8) void {
+        const c = @import("c");
+        const field: *c.GtkEditable = @ptrCast(self.gv.widgets.?.cell_text);
+        var position: c_int = -1;
+        c.gtk_editable_insert_text(field, text.ptr, -1, &position);
+        c.gtk_editable_set_position(field, -1);
+    }
+
+    fn middle(self: *Mounted, at: t.CellCoord) struct { x: f64, y: f64 } {
+        const rect = self.gv.viewport.cellRect(at);
+        return .{ .x = rect.x + rect.w / 2, .y = rect.y + rect.h / 2 };
+    }
+};
+
+test "clicking and dragging cells while a formula is typed names them in it and moves nothing" {
+    const c = @import("c");
+    if (!gtkReady()) return error.SkipZigTest;
+    var m: Mounted = undefined;
+    try m.init();
+    defer m.deinit();
+    try m.book.put(cell(0, 2), "keep");
+    const d2 = cell(1, 3);
+    const d5 = cell(4, 3);
+
+    m.gv.viewport.select(.single(cell(0, 1)));
+    m.gv.editInPlace();
+    m.typeText("=SUM(");
+    // The click on D2, then the drag down to D5 with the reference growing under it.
+    try expect(m.gv.pointAt(d2, d2));
+    try expectEqualStrings("=SUM(D2", m.fieldText());
+    try expect(m.gv.pointAt(d2, cell(2, 3)));
+    try expectEqualStrings("=SUM(D2:D3", m.fieldText());
+    try expect(m.gv.pointAt(d2, d5));
+    try expectEqualStrings("=SUM(D2:D5", m.fieldText());
+    // The formula bar shows the same text, the cells pointed at are marked, and nothing else moved.
+    try expectEqualStrings("=SUM(D2:D5", std.mem.span(@as([*:0]const u8, c.gtk_editable_get_text(@ptrCast(m.gv.widgets.?.formula)))));
+    try expectEqual(t.Range.init(.first, d2, d5), m.gv.point_range.?);
+    try expectEqual(ed.Mode.editing, m.gv.editor.mode());
+    try expectEqual(cell(0, 1), m.gv.viewport.selection.active);
+    try expect(m.gv.viewport.selection.isSingle());
+    try expectEqualStrings("", try m.book.textAt(cell(0, 1)));
+
+    // Typing ends the pointing, a comma takes the next click as a second reference, and Enter commits.
+    m.typeText(",");
+    try expect(m.gv.point_range == null);
+    try expect(m.gv.pointAt(cell(0, 5), cell(0, 5)));
+    m.typeText(")");
+    try expectEqualStrings("=SUM(D2:D5,F1)", m.fieldText());
+    // A finished formula takes no reference: that click ends the edit as it always did.
+    try expect(!m.gv.pointAt(cell(7, 7), cell(7, 7)));
+    try expectEqualStrings("=SUM(D2:D5,F1)", m.fieldText());
+    try expect(m.gv.commitEdit());
+    try expectEqualStrings("=SUM(D2:D5,F1)", try m.book.textAt(cell(0, 1)));
+    try expectEqual(ed.Mode.navigating, m.gv.editor.mode());
+
+    // Esc after pointing leaves the cell exactly as it was.
+    m.gv.viewport.select(.single(cell(0, 2)));
+    m.gv.editInPlace();
+    try expect(!m.gv.pointAt(d2, d2));
+    c.gtk_editable_set_text(@ptrCast(m.gv.widgets.?.cell_text), "=");
+    c.gtk_editable_set_position(@ptrCast(m.gv.widgets.?.cell_text), -1);
+    try expect(m.gv.pointAt(d2, d5));
+    try expectEqualStrings("=D2:D5", m.fieldText());
+    m.gv.cancelEdit();
+    try expectEqual(ed.Mode.navigating, m.gv.editor.mode());
+    try expect(m.gv.point_range == null);
+    try expectEqualStrings("keep", try m.book.textAt(cell(0, 2)));
+    // With no edit open a click is just a click.
+    try expect(!m.gv.pointAt(d2, d2));
+    try m.close();
+}
+
+test "the toolbar, name box and context menu each say and do what they show" {
+    const c = @import("c");
+    if (!gtkReady()) return error.SkipZigTest;
+    var m: Mounted = undefined;
+    try m.init();
+    defer m.deinit();
+    const w = m.gv.widgets.?;
+
+    // Undo and Redo are greyed out until there is a step to take.
+    try expect(c.gtk_widget_get_sensitive(w.undo) == 0 and c.gtk_widget_get_sensitive(w.redo) == 0);
+    try m.gv.pasteForeign("a rather long piece of text for one column\t2", t.Range.init(.first, cell(0, 0), cell(0, 0)));
+    try m.settle();
+    try expect(c.gtk_widget_get_sensitive(w.undo) != 0 and c.gtk_widget_get_sensitive(w.redo) == 0);
+    c.g_signal_emit_by_name(@ptrCast(w.undo), "clicked");
+    try m.settle();
+    try expect(c.gtk_widget_get_sensitive(w.undo) == 0 and c.gtk_widget_get_sensitive(w.redo) != 0);
+    c.g_signal_emit_by_name(@ptrCast(w.redo), "clicked");
+    try m.settle();
+    try expect(c.gtk_widget_get_sensitive(w.undo) != 0 and c.gtk_widget_get_sensitive(w.redo) == 0);
+
+    // The theme button names the look that is on, and its tooltip says what a click does.
+    const dark = try m.gv.dark.getUntracked();
+    const label = std.mem.span(@as([*:0]const u8, c.gtk_button_get_label(@ptrCast(w.theme))));
+    try expect(std.mem.endsWith(u8, label, if (dark) "Dark theme" else "Light theme"));
+    const tip = std.mem.span(@as([*:0]const u8, c.gtk_widget_get_tooltip_text(w.theme)));
+    try expect(std.mem.endsWith(u8, tip, if (dark) "switch to the light theme." else "switch to the dark theme."));
+
+    // The whole sheet's name fits the name box from its first character.
+    m.gv.viewport.select(.all(cell(0, 0)));
+    try m.gv.selected.notify();
+    try m.settle();
+    try expectEqualStrings("A1:XFD1000000", std.mem.span(@as([*:0]const u8, c.gtk_editable_get_text(@ptrCast(w.name)))));
+    try expectEqual(0, c.gtk_editable_get_position(@ptrCast(w.name)));
+    try expect(c.gtk_editable_get_width_chars(@ptrCast(w.name)) >= "A1:XFD1000000".len);
+
+    // A right-click outside the selection selects the cell under it. Inside, the selection stays.
+    m.gv.viewport.select(.span(cell(0, 0), cell(1, 1)));
+    const outside = m.middle(cell(3, 3));
+    try expect(m.gv.aim(outside.x, outside.y));
+    try expectEqual(cell(3, 3), m.gv.viewport.selection.active);
+    try expect(m.gv.viewport.selection.isSingle());
+    m.gv.viewport.select(.span(cell(0, 0), cell(4, 4)));
+    const within = m.middle(cell(2, 2));
+    try expect(m.gv.aim(within.x, within.y));
+    try expectEqual(t.Range.init(.first, cell(0, 0), cell(4, 4)), m.gv.viewport.selection.range(.first));
+    // On a column header it selects that column, and off the sheet there is nothing to open.
+    try expect(m.gv.aim(m.middle(cell(0, 6)).x, 5));
+    try expectEqual(vp.Selection.Kind.columns, m.gv.viewport.selection.kind);
+    try expect(m.gv.viewport.selection.hasCol(6) and !m.gv.viewport.selection.hasCol(5));
+    try expect(!m.gv.aim(-5, -5));
+
+    // Each menu entry does what the same key does.
+    m.gv.viewport.select(.single(cell(0, 0)));
+    const narrow = m.gv.viewport.cols.size(0);
+    m.gv.choose(.fit);
+    try expect(m.gv.viewport.cols.size(0) > narrow + 100);
+    try expectEqual(narrow, m.gv.viewport.cols.size(1));
+    m.gv.viewport.select(.single(cell(0, 1)));
+    m.gv.choose(.cut);
+    try expect(m.gv.hasPendingCut());
+    m.gv.choose(.clear);
+    try expect((try m.book.grid.read(m.book.at(cell(0, 1)))).content.literal == .blank);
+    try expect(!m.gv.hasPendingCut());
+    try m.close();
 }
