@@ -349,6 +349,7 @@ pub const MapPane = struct {
             .size = try self.state.size.getUntracked(),
             .shown = try self.app.matching.getUntracked(),
             .focused = try self.app.focused.getUntracked(),
+            .riding = (try self.app.look_shown.getUntracked()).style == .transit,
             .selected = try self.app.selected.getUntracked(),
             .hovered = try self.app.hovered.getUntracked(),
             .saved = try self.app.saved.getUntracked(),

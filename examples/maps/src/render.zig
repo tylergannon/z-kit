@@ -427,6 +427,11 @@ fn drawTripRoute(cr: *c.cairo_t, view: View, map: *const Map, planned: TripOverl
             c.cairo_set_source_rgba(cr, 1, 1, 1, 0.9 * strength);
             c.cairo_stroke_preserve(cr);
             if (legs.mode == .walking) {
+                // A pale band of the route's own colour under the dots: the way on
+                // foot is one unbroken line to the eye, stronger than any line it crosses.
+                c.cairo_set_line_width(cr, 6.5);
+                color(cr, palette.route, 0.38 * strength);
+                c.cairo_stroke_preserve(cr);
                 const dots = [_]f64{ 0.1, 8.5 };
                 c.cairo_set_dash(cr, &dots, dots.len, 0);
                 c.cairo_set_line_width(cr, 5);

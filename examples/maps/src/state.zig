@@ -139,6 +139,7 @@ pub const Pane = struct {
             .size = try pane.size.get(),
             .shown = try app.matching.get(),
             .focused = try app.focused.get(),
+            .riding = (try app.look_shown.get()).style == .transit,
             .selected = try app.selected.get(),
             .saved = try app.saved.get(),
             .in_trip = (try app.trips.sequence.get()).places(),

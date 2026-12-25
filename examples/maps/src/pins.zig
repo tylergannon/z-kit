@@ -27,6 +27,9 @@ pub const View = struct {
     shown: PlaceSet,
     /// A search or category filter is active: every match may be a badge.
     focused: bool = false,
+    /// The transit look is on: from the neighbourhood view in, every stop is
+    /// something the user came to see, as a search's matches are.
+    riding: bool = false,
     selected: ?PlaceIndex = null,
     hovered: ?PlaceIndex = null,
     saved: PlaceSet = .empty,
@@ -63,13 +66,14 @@ pub const Layout = struct {
         var may_badge: PlaceSet = .empty;
         var keep: PlaceSet = .empty;
         var badges: usize = 0;
+        const stops = view.riding and view.map.world.level(view.cam.zoom) >= 15;
         for (places, 0..) |place, i| {
             out.at[i] = view.cam.toScreen(view.size, place.at);
             // Your own places stay on the map whatever the search and chips say:
             // you are usually choosing something else near them.
             const mine = view.saved.isSet(i) or view.in_trip.isSet(i) or (view.selected != null and view.selected.? == i);
             if (!(view.shown.isSet(i) or mine) or !screen.contains(out.at[i])) continue;
-            const kept = mine or view.focused;
+            const kept = mine or view.focused or (stops and place.category == .transit);
             if (kept) keep.set(i);
             if (kept or place.rank <= limit.badge) {
                 out.kind[i] = .dot;
@@ -178,4 +182,37 @@ test "far out only the best-known places are badges, and a filter lifts that" {
         drawn += 1;
     };
     try std.testing.expect(drawn >= wanted and wanted > 100);
+}
+
+test "in the transit look every stop in view is on the map from the neighbourhood view in, and not from further out" {
+    var map = try mapdata.Map.load(std.testing.allocator, mapdata.Map.embedded);
+    defer map.deinit();
+    const size: geo.Size = .{ .w = 960, .h = 760 };
+    const on_screen: geo.Rect = .{ .x0 = 0, .y0 = 0, .x1 = size.w, .y1 = size.h };
+    const Count = struct {
+        fn stops(view: View) [2]usize {
+            const layout: Layout = .compute(view);
+            var there: usize = 0;
+            var drawn: usize = 0;
+            for (view.map.places, 0..) |place, i| {
+                if (place.category != .transit or !on_screen.contains(view.cam.toScreen(view.size, place.at))) continue;
+                there += 1;
+                if (layout.kind[i] != .hidden) drawn += 1;
+            }
+            return .{ there, drawn };
+        }
+    };
+    var view: View = .{ .map = &map, .cam = .{ .x = 0, .y = 0, .zoom = map.world.zoomOf(16) }, .size = size, .shown = .full };
+    const plain = Count.stops(view);
+    view.riding = true;
+    const riding = Count.stops(view);
+    // Downtown has stops in view, the plain map leaves most of them out, the transit look none.
+    try std.testing.expect(riding[0] >= 5);
+    try std.testing.expectEqual(riding[0], riding[1]);
+    try std.testing.expect(plain[1] < riding[1]);
+    // Further out than the neighbourhood view the look asks for nothing more than the plain map.
+    view.cam.zoom = map.world.zoomOf(14);
+    const far_riding = Count.stops(view);
+    view.riding = false;
+    try std.testing.expectEqual(Count.stops(view)[1], far_riding[1]);
 }
