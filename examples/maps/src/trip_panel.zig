@@ -34,6 +34,8 @@ pub const TripPanel = struct {
     /// Where the open trip's view sits.
     holder: *c.GtkWidget,
     notice: *c.GtkWidget,
+    /// "New", or "Discard" while its warning shows.
+    new_button: ?*c.GtkWidget = null,
     trail_status: *c.GtkWidget,
     trail_record: *c.GtkWidget,
     trail_export: *c.GtkWidget,
@@ -93,6 +95,7 @@ pub const TripPanel = struct {
             const button = ui.widget(c.gtk_button_new_with_label(spec[0]));
             c.gtk_widget_set_tooltip_text(button, spec[1]);
             self.signals.connect(button, "clicked", spec[2], self);
+            if (self.new_button == null) self.new_button = button;
             ui.append(files, button);
         }
         ui.append(self.root, files);
@@ -245,6 +248,8 @@ pub const TripPanel = struct {
         const notice = try self.trips.notice.get();
         c.gtk_widget_set_visible(self.notice, @intFromBool(notice != .none));
         c.gtk_widget_remove_css_class(self.notice, "problem");
+        // The button says what a press does now: once the warning has gone it starts a new trip again.
+        if (self.new_button) |button| c.gtk_button_set_label(@ptrCast(button), if (notice == .confirm_new) "Discard" else "New");
         switch (notice) {
             .none => {},
             .saved => ui.setText(self.notice, "Saved"),
@@ -253,7 +258,7 @@ pub const TripPanel = struct {
             .merged => |n| ui.setTextFmt(self.notice, "Merged: {d} kept, {d} added, {d} removed", .{ n.kept, n.added, n.removed }),
             .confirm_new => |n| {
                 c.gtk_widget_add_css_class(self.notice, "problem");
-                ui.setTextFmt(self.notice, "Press New again to discard {s}. Save first to keep {s}.", .{
+                ui.setTextFmt(self.notice, "Press Discard to throw away {s}. Save first to keep {s}.", .{
                     if (n == 1) "this visit" else "these visits", if (n == 1) "it" else "them",
                 });
             },
@@ -303,7 +308,11 @@ pub const TripPanel = struct {
         const trips = self.trips;
         // A trip with visits in it is only thrown away on a second press, while the warning shows.
         const visits = (trips.sequence.getUntracked() catch return).len;
-        const armed = (trips.notice.getUntracked() catch return) == .confirm_new;
+        // The warning is for the visits it counted: a trip changed since is asked about afresh.
+        const armed = switch (trips.notice.getUntracked() catch return) {
+            .confirm_new => |counted| counted == visits,
+            else => false,
+        };
         if (visits != 0 and !armed) return self.say(.{ .confirm_new = visits });
         trips.open(.{}) catch |err| return ui.report(err);
         self.say(.none);
@@ -635,7 +644,10 @@ const DocView = struct {
         c.gtk_widget_set_tooltip_text(self.swap, "The first visit and the last change places. The visits between stay in order.");
         self.signals.connect(self.reverse, "clicked", onReverse, self);
         self.signals.connect(self.swap, "clicked", onSwap, self);
-        c.gtk_widget_set_halign(self.reorder, c.GTK_ALIGN_START);
+        ui.addClass(self.reorder, "trip-reorder");
+        const end_drop = c.gtk_drop_target_new(type_uint, c.GDK_ACTION_MOVE);
+        self.signals.connect(end_drop, "drop", onEndDrop, self);
+        c.gtk_widget_add_controller(self.reorder, @ptrCast(end_drop));
         ui.append(self.reorder, self.reverse);
         ui.append(self.reorder, self.swap);
         ui.append(body, self.reorder);
@@ -1355,15 +1367,27 @@ const DocView = struct {
         c.gtk_drag_source_set_icon(source, picture, 24, 16);
     }
 
-    /// Let go on this row: the dragged visit takes this row's place, in one step.
+    /// Let go on this row: the dragged visit goes just before it, in one step.
     fn onRowDrop(_: ?*c.GtkDropTarget, value: ?*const c.GValue, _: f64, _: f64, data: ?*anyopaque) callconv(.c) c.gboolean {
         const row = rowOf(data);
         const id: VisitId = c.g_value_get_uint(value orelse return 0);
         if (id == row.id) return 0;
         const seq = row.view.trips.sequence.getUntracked() catch return 0;
-        const to = seq.indexOf(row.id) orelse return 0;
+        const from = seq.indexOf(id) orelse return 0;
+        const before = seq.indexOf(row.id) orelse return 0;
+        // The line shows above this row, and that is where the visit lands: just before it.
         // The rows are rebuilt by this; nothing of this row is touched after.
-        ui.report(row.view.trips.moveTo(id, to));
+        ui.report(row.view.trips.moveTo(id, if (from < before) before - 1 else before));
+        return 1;
+    }
+
+    /// Let go below the last row: the dragged visit becomes the last.
+    fn onEndDrop(_: ?*c.GtkDropTarget, value: ?*const c.GValue, _: f64, _: f64, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = of(data);
+        const id: VisitId = c.g_value_get_uint(value orelse return 0);
+        const seq = self.trips.sequence.getUntracked() catch return 0;
+        if (seq.len == 0) return 0;
+        ui.report(self.trips.moveTo(id, seq.len - 1));
         return 1;
     }
 
