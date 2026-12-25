@@ -915,3 +915,20 @@ test "short sums including windows crossing a tile boundary ignore distant edits
     try b.expectNumber("B1", 4);
     try b.expectNumber("B2", 7);
 }
+
+test "a 200-row sum ignores distant edits in its input column" {
+    var b: Book = undefined;
+    try b.init(std.testing.allocator);
+    defer b.deinit();
+    // Starting near the end of a tile makes this window span five tiles.
+    try b.set("B1", "=SUM(A62:A261)");
+    try b.expectNumber("B1", 0);
+
+    const before = b.rt.push_id;
+    try b.set("A1000", "9");
+    try expectEqual(before, b.rt.push_id);
+    try b.expectNumber("B1", 0);
+
+    try b.set("A261", "7");
+    try b.expectNumber("B1", 7);
+}
