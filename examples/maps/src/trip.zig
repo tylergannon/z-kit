@@ -240,15 +240,20 @@ pub const Trips = struct {
         var seq: Sequence = .{};
         const open_doc = try trips.current.get() orelse return seq;
         const stops = open_doc.stops();
-        // Membership wakes this on add, remove and reorder, and on nothing else.
+        // Membership wakes this on add, remove and reorder. Each visit's place is
+        // tracked too: a merged revision may keep a visit's id and move it to
+        // another place. Notes and times are not read, so they never wake this.
         try stops.trackMembership();
-        var guard = try stops.readUntracked();
-        defer guard.deinit();
-        for (guard.value.slice(), 0..) |stop, i| {
-            seq.id[i] = stop.id;
-            seq.place[i] = trips.map.find(stop.place);
+        {
+            var guard = try stops.readUntracked();
+            defer guard.deinit();
+            for (guard.value.slice(), 0..) |stop, i| seq.id[i] = stop.id;
+            seq.len = @intCast(guard.value.len);
         }
-        seq.len = @intCast(guard.value.len);
+        for (seq.id[0..seq.len], seq.place[0..seq.len]) |id, *place| {
+            const key = try stops.atKey(id).field(.place).tryGet() orelse continue;
+            place.* = trips.map.find(key);
+        }
         return seq;
     }
 
@@ -638,6 +643,18 @@ test "merging a revision keeps the trip, its owner and an open editor; reopening
     try note.set(text(Note, "table for five"));
     try t.expectEqualStrings("table for five", (try stops.atIndex(1).field(.note).get()).slice());
     try t.expect(try trips.addStop(powells) >= 10);
+
+    // A revision may keep a visit's id and order but send it somewhere else.
+    // The sequence and the directions must follow; a note alone must not.
+    var moved = try doc.store.getUntracked();
+    const before = try trips.legs.get();
+    moved.stops.items()[1].note = text(Note, "same place, new note");
+    _ = try trips.merge(moved);
+    try t.expectEqual(before.generation, (try trips.legs.get()).generation);
+    moved.stops.items()[1].place = rig.map.places[powells].key;
+    _ = try trips.merge(moved);
+    try t.expectEqual(powells, (try trips.sequence.get()).place[1].?);
+    try t.expect((try trips.legs.get()).generation != before.generation);
 
     // Reopening is a new trip: new Owner, new Store, and the old editor is gone.
     const nodes_before = rig.rt.stats.nodes;
