@@ -139,6 +139,7 @@ pub const MapPane = struct {
         _ = try g.watch(owner, self, wantedPlace, flyToPlace, false);
         _ = try g.watch(owner, self, wantedSpot, flyToSpot, false);
         _ = try g.watch(owner, self, wantedArea, flyToArea, false);
+        _ = try g.watch(owner, self, wantedJump, flyToJump, false);
         return self;
     }
 
@@ -340,12 +341,13 @@ pub const MapPane = struct {
         c.gtk_widget_set_visible(self.notice_retry, @intFromBool(trouble == .no_server));
     }
 
-    fn offlineWanted(self: *MapPane) anyerror!bool {
-        return self.app.prefs.offline_only.get();
+    fn offlineWanted(self: *MapPane) anyerror!u32 {
+        return self.app.net_epoch.get();
     }
 
-    /// Going online or offline changes what can be had: ask again for what was refused.
-    fn offlineChanged(self: *MapPane, _: bool, _: ?bool) anyerror!void {
+    /// The store has gone online or offline, which changes what can be had: ask
+    /// again for what was refused.
+    fn offlineChanged(self: *MapPane, _: u32, _: ?u32) anyerror!void {
         try self.world.retry();
     }
 
@@ -435,6 +437,19 @@ pub const MapPane = struct {
         const card_open = try self.app.selected.getUntracked() != null;
         const dx: f32 = if (card_open and self.covered_left > 0 and size.w > self.covered_left + 360) self.covered_left / 2 else 0;
         self.flyTo(.{ .x = at.x - dx / zoom, .y = at.y, .zoom = zoom });
+    }
+
+    fn wantedJump(self: *MapPane) anyerror!?state.Jump {
+        return self.app.jump.get();
+    }
+
+    /// A city or typed coordinates, anywhere on the planet.
+    fn flyToJump(self: *MapPane, wanted: ?state.Jump, _: ??state.Jump) anyerror!void {
+        const to = wanted orelse return;
+        if (try self.app.active_pane.getUntracked() != self.state.index) return;
+        const world = self.app.map.world;
+        const at = world.fromLatLon(.{ .lat = to.lat, .lon = to.lon });
+        self.flyTo(.{ .x = at.x, .y = at.y, .zoom = world.zoomOf(to.level) });
     }
 
     fn wantedArea(self: *MapPane) anyerror!?state.Area {
@@ -701,7 +716,7 @@ pub const MapPane = struct {
             .trail = self.app.trail.points.items,
             .street = self.app.marked_street.getUntracked() catch null,
             .inspected = trips.inspected.getUntracked() catch null,
-        }, true, .{ .sprites = if (self.use_sprites) &self.sprites else null, .scale = scale, .base_names = own_base or ownNames(view.cam) });
+        }, true, .{ .sprites = if (self.use_sprites) &self.sprites else null, .scale = scale, .base_names = own_base or ownNames(view.cam), .dark = !own_base and (self.app.prefs.dark.getUntracked() catch false) });
     }
 
     /// Where this view's corner sits on the window's surface, in window units.

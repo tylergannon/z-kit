@@ -876,11 +876,21 @@ const Names = struct { text: []const u8, local: []const u8 };
 
 /// The name to show: the user's language, else a Latin-script name, else the
 /// local one. `local` is the name in its own script when that is different.
+/// Whether a name is written outside the Latin alphabet (Greek onwards in Unicode).
+fn otherScript(name: []const u8) bool {
+    var it: std.unicode.Utf8Iterator = .{ .bytes = name, .i = 0 };
+    while (it.nextCodepoint()) |cp| if (cp >= 0x370) return true;
+    return false;
+}
+
 fn namesOf(feature: mvt.Feature, lang: *const Language) Names {
     var text = feature.str(lang.key());
     if (text.len == 0) text = feature.str("name:en");
     if (text.len == 0) text = feature.str("name:latin");
-    const own = feature.str("name:nonlatin");
+    var own = feature.str("name:nonlatin");
+    // The tile store keeps only the local name and the user's language, so the
+    // local name stands in when it is written in another script.
+    if (own.len == 0 and otherScript(feature.str("name"))) own = feature.str("name");
     if (text.len == 0) text = feature.str("name");
     return .{ .text = text, .local = if (own.len != 0 and !std.mem.eql(u8, own, text)) own else "" };
 }

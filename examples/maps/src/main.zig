@@ -12,6 +12,7 @@ const worldview = @import("worldview.zig");
 const Bridge = @import("bridge.zig").Bridge;
 const Clock = @import("clock.zig").Clock;
 const Session = @import("persist.zig").Session;
+const Net = @import("netctl.zig").Net;
 const Shell = @import("shell.zig").Shell;
 const trip_file = @import("trip_file.zig");
 
@@ -120,6 +121,11 @@ pub fn main() !void {
     defer if (app_open) app.deinit();
     var session = Session.init(&app);
     const camera = try session.restore();
+    var net: Net = undefined;
+    if (store) |*open| {
+        try net.start(&app, open);
+        app.net = &net;
+    }
     // The saved trip, if there is one, is what you were planning last time.
     if (trip_file.defaultPath()) |path| {
         defer c.g_free(path);
@@ -162,6 +168,9 @@ pub fn main() !void {
 test {
     _ = @import("geo.zig");
     _ = @import("prefs.zig");
+    _ = @import("netctl.zig");
+    _ = @import("jump.zig");
+    _ = @import("header.zig");
     _ = @import("carto.zig");
     _ = @import("worldview.zig");
     _ = @import("hours.zig");

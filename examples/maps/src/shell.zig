@@ -13,6 +13,10 @@ const MapPane = @import("pane.zig").MapPane;
 const TripPanel = @import("trip_panel.zig").TripPanel;
 const hours = @import("hours.zig");
 const search = @import("search.zig");
+const jump = @import("jump.zig");
+const prefs = @import("prefs.zig");
+const Header = @import("header.zig").Header;
+const PrefsDialog = @import("prefs_dialog.zig").PrefsDialog;
 const RegionsPanel = @import("regions_panel.zig").RegionsPanel;
 const trip = @import("trip.zig");
 const App = state.App;
@@ -30,14 +34,11 @@ pub const Shell = struct {
     overview: ?*Overview = null,
     trip: ?*TripPanel = null,
     body: *c.GtkWidget,
-    trip_switch: *c.GtkWidget,
-    header: *c.GtkWidget = undefined,
+    header: Header = undefined,
+    prefs_dialog: PrefsDialog = undefined,
     regions: RegionsPanel = undefined,
     sidebar: Sidebar = undefined,
     details: Details = undefined,
-    readout_switch: *c.GtkWidget,
-    overview_switch: *c.GtkWidget,
-    compare_switch: *c.GtkWidget,
 
     pub fn create(gpa: std.mem.Allocator, app: *App, camera: geo.Camera) !*Shell {
         const self = try gpa.create(Shell);
@@ -50,33 +51,17 @@ pub const Shell = struct {
             .paned = ui.widget(c.gtk_paned_new(c.GTK_ORIENTATION_HORIZONTAL)),
             .main = undefined,
             .body = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0),
-            .trip_switch = ui.widget(c.gtk_toggle_button_new_with_label("Trip")),
-            .readout_switch = ui.widget(c.gtk_toggle_button_new_with_label("Coordinates")),
-            .overview_switch = ui.widget(c.gtk_toggle_button_new_with_label("Overview")),
-            .compare_switch = ui.widget(c.gtk_toggle_button_new_with_label("Compare")),
         };
         errdefer self.fonts.deinit();
         errdefer c.gtk_window_destroy(@ptrCast(self.window));
         loadStyle();
 
         const window: *c.GtkWindow = @ptrCast(self.window);
-        c.gtk_window_set_title(window, "Maps \u{2014} Downtown Portland");
+        c.gtk_window_set_title(window, "Maps");
         c.gtk_window_set_default_size(window, 1280, 800);
-        const header = ui.widget(c.gtk_header_bar_new());
-        c.gtk_widget_set_tooltip_text(self.readout_switch, "Show or hide the coordinate readout");
-        c.gtk_widget_set_tooltip_text(self.overview_switch, "Show or hide the overview map");
-        c.gtk_widget_set_tooltip_text(self.compare_switch, "Open a second map beside this one");
-        c.gtk_widget_set_tooltip_text(self.trip_switch, "Plan a trip: visits in order, with directions");
-        c.gtk_header_bar_pack_end(@ptrCast(header), self.trip_switch);
-        c.gtk_header_bar_pack_end(@ptrCast(header), self.compare_switch);
-        c.gtk_header_bar_pack_end(@ptrCast(header), self.overview_switch);
-        c.gtk_header_bar_pack_end(@ptrCast(header), self.readout_switch);
-        c.gtk_window_set_titlebar(window, header);
-        self.header = header;
-        ui.connect(self.readout_switch, "toggled", onSwitch, &app.show_readout);
-        ui.connect(self.overview_switch, "toggled", onSwitch, &app.show_overview);
-        ui.connect(self.compare_switch, "toggled", onSwitch, &app.show_compare);
-        ui.connect(self.trip_switch, "toggled", onSwitch, &app.trips.show);
+        try self.header.build(app, self, openPrefs);
+        c.gtk_window_set_titlebar(window, self.header.bar);
+        self.prefs_dialog = .init(app, self.window);
 
         const body = self.body;
         c.gtk_window_set_child(window, body);
@@ -103,14 +88,21 @@ pub const Shell = struct {
         c.gtk_widget_add_controller(self.window, keys);
 
         const owner = app.owner;
-        _ = try g.RenderEffect.new(owner, self, showSwitches);
+        _ = try g.RenderEffect.new(owner, self, showSidebar);
+        _ = try g.RenderEffect.new(owner, self, showDark);
+        _ = try g.watch(owner, self, themeOf, applyTheme, true);
+        const settings = c.gtk_settings_get_default();
+        ui.connect(settings, "notify::gtk-interface-color-scheme", onSystemChanged, self);
+        ui.connect(settings, "notify::gtk-enable-animations", onSystemChanged, self);
+        self.readSystem();
         _ = try g.RenderEffect.new(owner, self, showOverview);
         _ = try g.RenderEffect.new(owner, self, showCompare);
         _ = try g.RenderEffect.new(owner, self, showTrip);
         try self.sidebar.watch();
         try self.details.watch();
         try self.regions.build(owner, &app.regions);
-        c.gtk_header_bar_pack_end(@ptrCast(self.header), self.regions.button);
+        c.gtk_header_bar_pack_end(@ptrCast(self.header.bar), self.regions.button);
+        _ = try g.RenderEffect.new(owner, self, showRegions);
         return self;
     }
 
@@ -121,6 +113,9 @@ pub const Shell = struct {
             self.main.printStats("main map");
             if (self.compare) |compare| compare.printStats("comparison map");
         }
+        self.prefs_dialog.close();
+        const settings = c.gtk_settings_get_default();
+        _ = c.g_signal_handlers_disconnect_matched(settings, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
         self.details.deinit();
         if (self.trip) |panel| {
             c.gtk_box_remove(@ptrCast(self.body), panel.root);
@@ -148,13 +143,55 @@ pub const Shell = struct {
     }
 
     fn loadStyle() void {
-        // The map is drawn in a light palette, so the window around it stays light too.
-        c.g_object_set(c.gtk_settings_get_default(), "gtk-interface-color-scheme", @as(c_int, c.GTK_INTERFACE_COLOR_SCHEME_LIGHT), "gtk-theme-name", "Default", @as(?*anyopaque, null));
+        // One plain theme everywhere, so the window looks the same on every desktop;
+        // light or dark is chosen in `applyTheme`.
+        c.g_object_set(c.gtk_settings_get_default(), "gtk-theme-name", "Default", @as(?*anyopaque, null));
         const provider = c.gtk_css_provider_new();
         defer c.g_object_unref(provider);
         const css = @embedFile("style.css");
         c.gtk_css_provider_load_from_string(provider, css);
         c.gtk_style_context_add_provider_for_display(c.gdk_display_get_default(), @ptrCast(provider), c.GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+
+    fn openPrefs(ctx: *anyopaque) void {
+        const self: *Shell = @ptrCast(@alignCast(ctx));
+        ui.report(self.prefs_dialog.open());
+    }
+
+    // ---- the desktop's own settings ----
+
+    fn themeOf(self: *Shell) anyerror!prefs.Theme {
+        return self.app.prefs.theme.get();
+    }
+
+    /// Tells GTK which colours its own widgets wear. Under "System" the setting
+    /// is handed back to the desktop, and what it says is read into the app.
+    fn applyTheme(self: *Shell, theme: prefs.Theme, _: ?prefs.Theme) anyerror!void {
+        const settings = c.gtk_settings_get_default();
+        switch (theme) {
+            .system => c.gtk_settings_reset_property(settings, "gtk-interface-color-scheme"),
+            .light => c.g_object_set(settings, "gtk-interface-color-scheme", @as(c_int, c.GTK_INTERFACE_COLOR_SCHEME_LIGHT), @as(?*anyopaque, null)),
+            .dark => c.g_object_set(settings, "gtk-interface-color-scheme", @as(c_int, c.GTK_INTERFACE_COLOR_SCHEME_DARK), @as(?*anyopaque, null)),
+        }
+        self.readSystem();
+    }
+
+    /// What the desktop asks for: dark colours, and no animations. The colour
+    /// scheme is only the desktop's while the app's theme is "System".
+    fn readSystem(self: *Shell) void {
+        const settings = c.gtk_settings_get_default();
+        const p = &self.app.prefs;
+        var animate: c.gboolean = 1;
+        c.g_object_get(settings, "gtk-enable-animations", &animate, @as(?*anyopaque, null));
+        ui.report(prefs.Prefs.choose(p.system_calm, animate == 0));
+        if ((p.theme.getUntracked() catch .system) != .system) return;
+        var scheme: c_int = 0;
+        c.g_object_get(settings, "gtk-interface-color-scheme", &scheme, @as(?*anyopaque, null));
+        ui.report(prefs.Prefs.choose(p.system_dark, scheme == c.GTK_INTERFACE_COLOR_SCHEME_DARK));
+    }
+
+    fn onSystemChanged(_: ?*c.GtkSettings, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
+        of(data).readSystem();
     }
 
     fn of(data: ?*anyopaque) *Shell {
@@ -163,11 +200,17 @@ pub const Shell = struct {
 
     // ---- effects ----
 
-    fn showSwitches(self: *Shell) anyerror!void {
-        c.gtk_toggle_button_set_active(@ptrCast(self.readout_switch), @intFromBool(try self.app.show_readout.get()));
-        c.gtk_toggle_button_set_active(@ptrCast(self.overview_switch), @intFromBool(try self.app.show_overview.get()));
-        c.gtk_toggle_button_set_active(@ptrCast(self.compare_switch), @intFromBool(try self.app.show_compare.get()));
-        c.gtk_toggle_button_set_active(@ptrCast(self.trip_switch), @intFromBool(try self.app.trips.show.get()));
+    fn showSidebar(self: *Shell) anyerror!void {
+        c.gtk_widget_set_visible(self.sidebar.root, @intFromBool(try self.app.show_sidebar.get()));
+    }
+
+    /// The window's own colours follow the map's: `style.css` keys them on this class.
+    fn showDark(self: *Shell) anyerror!void {
+        if (try self.app.prefs.dark.get()) c.gtk_widget_add_css_class(self.window, "dark") else c.gtk_widget_remove_css_class(self.window, "dark");
+    }
+
+    fn showRegions(self: *Shell) anyerror!void {
+        c.gtk_widget_set_visible(self.regions.button, @intFromBool(try self.app.show_regions.get()));
     }
 
     /// Mounts the trip panel while its switch is on. The trip itself lives in
@@ -226,12 +269,6 @@ pub const Shell = struct {
 
     // ---- handlers ----
 
-    fn onSwitch(button: ?*c.GtkToggleButton, data: ?*anyopaque) callconv(.c) void {
-        const signal: *g.RwSignal(bool) = @ptrCast(@alignCast(data.?));
-        const on = c.gtk_toggle_button_get_active(button) != 0;
-        if ((signal.getUntracked() catch return) != on) ui.report(signal.set(on));
-    }
-
     fn onCloseCompare(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
         ui.report(of(data).app.show_compare.set(false));
     }
@@ -241,6 +278,10 @@ pub const Shell = struct {
         const ctrl = mods & c.GDK_CONTROL_MASK != 0;
         if ((ctrl and keyval == c.GDK_KEY_f) or (!ctrl and keyval == c.GDK_KEY_slash)) {
             _ = c.gtk_widget_grab_focus(self.sidebar.search);
+            return 1;
+        }
+        if (ctrl and keyval == c.GDK_KEY_comma) {
+            ui.report(self.prefs_dialog.open());
             return 1;
         }
         if (ctrl and keyval == c.GDK_KEY_q) {
@@ -270,6 +311,13 @@ const Sidebar = struct {
     saved: *c.GtkWidget,
     count: *c.GtkWidget,
     sort_note: *c.GtkWidget,
+    /// Cities and typed coordinates the search text names, right under the box.
+    /// Choosing one flies the map there, anywhere on the planet.
+    jumps: *c.GtkWidget,
+    jump_rows: [jump.max_hits]JumpRow = undefined,
+    jump_hits: [jump.max_hits]jump.Hit = undefined,
+    jump_count: usize = 0,
+    jump_buf: [64]u8 = undefined,
     /// Streets the search found, above the places. Choosing one moves the map there.
     streets: *c.GtkWidget,
     street_rows: [search.max_streets]*c.GtkWidget = undefined,
@@ -298,6 +346,7 @@ const Sidebar = struct {
 
     const Row = struct { sidebar: *Sidebar, place: PlaceIndex, row: *c.GtkWidget, star: *c.GtkWidget, status: *c.GtkWidget, dist: *c.GtkWidget };
     const Chip = struct { sidebar: *Sidebar, category: Category, button: *c.GtkWidget };
+    const JumpRow = struct { button: *c.GtkWidget, title: *c.GtkWidget, note: *c.GtkWidget };
 
     fn build(self: *Sidebar, shell: *Shell) !void {
         const app = shell.app;
@@ -320,6 +369,7 @@ const Sidebar = struct {
             .count = ui.label("", "count"),
             .sort_note = ui.label("", "sort-note"),
             .streets = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
+            .jumps = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
             .list = ui.widget(c.gtk_list_box_new()),
             .scroller = ui.widget(c.gtk_scrolled_window_new()),
             .empty = ui.box(c.GTK_ORIENTATION_VERTICAL, 6),
@@ -332,12 +382,30 @@ const Sidebar = struct {
         ui.addClass(self.root, "sidebar");
         c.gtk_widget_set_size_request(self.root, 312, -1);
 
-        c.gtk_search_entry_set_placeholder_text(@ptrCast(self.search), "Search places");
+        c.gtk_search_entry_set_placeholder_text(@ptrCast(self.search), "Search places, cities or coordinates");
         c.gtk_search_entry_set_search_delay(@ptrCast(self.search), 0);
         ui.a11yName(self.search, "Search places");
         ui.connect(self.search, "search-changed", onSearch, self);
         ui.connect(self.search, "stop-search", onStopSearch, self);
+        ui.connect(self.search, "activate", onSearchEnter, self);
         ui.append(self.root, self.search);
+        ui.addClass(self.jumps, "jump-row");
+        for (&self.jump_rows, 0..) |*row, i| {
+            row.* = .{ .button = ui.widget(c.gtk_button_new()), .title = ui.label("", "jump-title"), .note = ui.label("", "dim") };
+            const line = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 9);
+            const arrow = ui.label("\u{279C}", "dim");
+            ui.append(line, arrow);
+            const text = ui.box(c.GTK_ORIENTATION_VERTICAL, 1);
+            ui.append(text, row.title);
+            ui.append(text, row.note);
+            ui.append(line, text);
+            c.gtk_button_set_child(@ptrCast(row.button), line);
+            c.g_object_set_data(@ptrCast(row.button), "zk-jump", @ptrFromInt(i + 1));
+            ui.connect(row.button, "clicked", onJump, self);
+            ui.append(self.jumps, row.button);
+        }
+        c.gtk_widget_set_visible(self.jumps, 0);
+        ui.append(self.root, self.jumps);
 
         // Category chips, four to a line. Each shows the badge its pins wear on the map.
         const grid = ui.widget(c.gtk_grid_new());
@@ -519,6 +587,7 @@ const Sidebar = struct {
         _ = try g.RenderEffect.new(owner, self, showOrder);
         _ = try g.RenderEffect.new(owner, self, showOpen);
         _ = try g.RenderEffect.new(owner, self, showStreets);
+        _ = try g.RenderEffect.new(owner, self, showJumps);
         _ = try g.watch(owner, self, filterOf, scrollToTop, false);
     }
 
@@ -641,8 +710,16 @@ const Sidebar = struct {
             ui.setText(self.empty_title, if (query.len != 0) "No saved places match" else "No saved places yet");
             ui.setText(self.empty_hint, if (query.len != 0) "Clear the search to see everything you saved." else "Open a place and choose Save to keep it here.");
         } else {
-            ui.setText(self.empty_title, "Nothing here in this part of the map");
-            ui.setText(self.empty_hint, "Zoom out or move the map to see more.");
+            // Listed places come from the map that ships with the app, which is downtown Portland.
+            const pane = try app.panes[try app.active_pane.get()].get() orelse try app.panes[0].get();
+            const near = if (pane) |view| (try view.camera.get()).viewport(try view.size.get()).overlaps(app.map.bounds) else true;
+            if (near) {
+                ui.setText(self.empty_title, "Nothing here in this part of the map");
+                ui.setText(self.empty_hint, "Zoom out or move the map to see more.");
+            } else {
+                ui.setText(self.empty_title, "Places are listed for Portland");
+                ui.setText(self.empty_hint, "The map covers the whole world. Type a city or coordinates above to go there; places to browse and save are in downtown Portland for now.");
+            }
         }
     }
 
@@ -657,6 +734,36 @@ const Sidebar = struct {
             self.street_at[i] = found.items[i];
             ui.setText(ui.widget(c.gtk_button_get_child(@ptrCast(button))), self.app.map.lines[found.items[i].line].name);
         }
+    }
+
+    /// Cities and coordinates named by the search text. A lookup in a built-in
+    /// list, so it is done here and now, with no worker and no network.
+    fn showJumps(self: *Sidebar) anyerror!void {
+        const query = try self.app.query.get();
+        const hits = jump.find(query.text(), &self.jump_buf, &self.jump_hits);
+        self.jump_count = hits.len;
+        for (&self.jump_rows, 0..) |row, i| {
+            c.gtk_widget_set_visible(row.button, @intFromBool(i < hits.len));
+            if (i >= hits.len) continue;
+            ui.setText(row.title, hits[i].title);
+            ui.setText(row.note, hits[i].note);
+        }
+        c.gtk_widget_set_visible(self.jumps, @intFromBool(hits.len != 0));
+    }
+
+    fn goJump(self: *Sidebar, index: usize) void {
+        if (index >= self.jump_count) return;
+        const hit = self.jump_hits[index];
+        ui.report(self.app.jumpTo(hit.at.lat, hit.at.lon, hit.level));
+    }
+
+    fn onJump(button: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        of(data).goJump(@intFromPtr(c.g_object_get_data(@ptrCast(button), "zk-jump")) - 1);
+    }
+
+    /// Enter in the search box takes the first city or the typed coordinates.
+    fn onSearchEnter(_: ?*c.GtkSearchEntry, data: ?*anyopaque) callconv(.c) void {
+        of(data).goJump(0);
     }
 
     fn onStreet(button: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {

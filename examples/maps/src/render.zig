@@ -252,7 +252,7 @@ pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View, overlay: ?
 
     const layout: *c.PangoLayout = c.pango_cairo_create_layout(cr).?;
     defer c.g_object_unref(layout);
-    var pen: Ink = .{ .layout = layout, .sprites = stamps.sprites, .scale = stamps.scale };
+    var pen: Ink = .{ .layout = layout, .sprites = stamps.sprites, .scale = stamps.scale, .dark = stamps.dark };
     const ink = &pen;
 
     const pin_layout: pins.Layout = .compute(scene);
@@ -547,6 +547,8 @@ pub const Stamps = struct {
     /// Street and park names from the bundled map. Off when the world's map,
     /// which brings its own names, is the ground on show.
     base_names: bool = true,
+    /// The ground underneath is dark: names are drawn light, with a dark outline.
+    dark: bool = false,
 };
 
 /// The text being measured and drawn. `measure` names it; the Pango layout is
@@ -555,6 +557,7 @@ const Ink = struct {
     layout: *c.PangoLayout,
     sprites: ?*Sprites,
     scale: f64,
+    dark: bool = false,
     font: *const c.PangoFontDescription = undefined,
     text: []const u8 = "",
     hash: u64 = 0,
@@ -575,20 +578,21 @@ fn haloText(cr: *c.cairo_t, ink: *Ink, x: f64, y: f64, rgb: Rgb, halo: f64) void
         if (textSprite(cr, ink, sprites, rgb, halo)) |sprite| return stamp(cr, sprite, ink.scale, x, y);
     }
     ink.load();
-    haloDirect(cr, ink.layout, x, y, rgb, halo);
+    haloDirect(cr, ink.layout, x, y, rgb, halo, ink.dark);
 }
 
-fn haloDirect(cr: *c.cairo_t, layout: *c.PangoLayout, x: f64, y: f64, rgb: Rgb, halo: f64) void {
+/// On dark ground the outline is dark and the text is the same hue, lifted towards white.
+fn haloDirect(cr: *c.cairo_t, layout: *c.PangoLayout, x: f64, y: f64, rgb: Rgb, halo: f64, dark: bool) void {
     const r = halo * 0.45;
     const d = r * 0.7071;
     const ring = [_][2]f64{ .{ r, 0 }, .{ -r, 0 }, .{ 0, r }, .{ 0, -r }, .{ d, d }, .{ -d, d }, .{ d, -d }, .{ -d, -d } };
-    c.cairo_set_source_rgba(cr, 1, 1, 1, 0.9);
+    if (dark) c.cairo_set_source_rgba(cr, 0.07, 0.08, 0.11, 0.9) else c.cairo_set_source_rgba(cr, 1, 1, 1, 0.9);
     for (ring) |offset| {
         c.cairo_move_to(cr, x + offset[0], y + offset[1]);
         c.pango_cairo_show_layout(cr, layout);
     }
     c.cairo_move_to(cr, x, y);
-    color(cr, rgb, 1);
+    if (dark) c.cairo_set_source_rgba(cr, rgb.r + (1 - rgb.r) * 0.62, rgb.g + (1 - rgb.g) * 0.62, rgb.b + (1 - rgb.b) * 0.62, 1) else color(cr, rgb, 1);
     c.pango_cairo_show_layout(cr, layout);
     // Leave no current point behind, or the next arc would draw a line from here.
     c.cairo_new_path(cr);
@@ -643,7 +647,8 @@ fn textSprite(cr: *c.cairo_t, ink: *Ink, sprites: *Sprites, rgb: Rgb, halo: f64)
         .hash = ink.hash,
         .len = @intCast(ink.text.len),
         .font = @intFromPtr(ink.font),
-        .rgb = packRgb(rgb),
+        // The top bit tells a dark-ground picture from a light one of the same colour.
+        .rgb = packRgb(rgb) | (@as(u32, @intFromBool(ink.dark)) << 31),
         .halo = @intFromFloat(@round(halo * 10)),
         .turn = turn,
         .scale = scaleCode(ink.scale),
@@ -676,7 +681,7 @@ fn textSprite(cr: *c.cairo_t, ink: *Ink, sprites: *Sprites, rgb: Rgb, halo: f64)
     c.cairo_rotate(into, angle);
     ink.load();
     c.pango_cairo_update_layout(into, ink.layout);
-    haloDirect(into, ink.layout, 0, 0, rgb, halo);
+    haloDirect(into, ink.layout, 0, 0, rgb, halo, ink.dark);
     c.pango_cairo_update_layout(cr, ink.layout);
     return sprites.put(key, .{ .surface = surface, .dx = @intFromFloat(x0), .dy = @intFromFloat(y0) });
 }

@@ -26,6 +26,8 @@ const Camera = geo.Camera;
 pub const Query = search.Query;
 
 /// Test knobs read from the environment by `main`; all zero in normal use.
+/// `serial` makes asking for the same spot twice a new request.
+pub const Jump = struct { lat: f64, lon: f64, level: f32, serial: u32 };
 pub const Area = struct { rect: geo.Rect, serial: u32 };
 
 pub const Config = struct {
@@ -201,6 +203,19 @@ pub const App = struct {
     tile_hub: ?*@import("tiles.zig").Hub = null,
     /// Where map views get the world's ground from. Set by `main`.
     world_hub: ?*@import("worldview.zig").Hub = null,
+    /// Carries the offline switch and the cache limit to the tile store. Set by
+    /// `main` when there is a store.
+    net: ?*@import("netctl.zig").Net = null,
+    /// Bytes of disk the temporary map cache holds, as last measured.
+    cache_used: g.RwSignal(u64),
+    /// Counts each time the tile store has finished going online or offline.
+    net_epoch: g.RwSignal(u32),
+    /// Somewhere on the planet to fly the active map to: a typed city or coordinates.
+    jump: g.RwSignal(?Jump),
+    /// The header shows the Offline Regions button.
+    show_regions: g.RwSignal(bool),
+    /// The sidebar is open.
+    show_sidebar: g.RwSignal(bool),
     /// Offline region packs.
     regions: regions.Regions,
 
@@ -258,6 +273,11 @@ pub const App = struct {
             .show_readout = try .new(owner, false),
             .show_overview = try .new(owner, false),
             .show_compare = try .new(owner, false),
+            .cache_used = try .new(owner, 0),
+            .net_epoch = try .new(owner, 0),
+            .jump = try .new(owner, null),
+            .show_regions = try .new(owner, false),
+            .show_sidebar = try .new(owner, true),
             .active_pane = try .new(owner, 0),
             .panes = .{ try .new(owner, null), try .new(owner, null) },
             .goto = try .new(owner, null),
@@ -465,6 +485,12 @@ pub const App = struct {
     }
 
     // ---- what event handlers are allowed to do: write inputs ----
+
+    /// Flies the active map to a spot anywhere on the planet.
+    pub fn jumpTo(app: *App, lat: f64, lon: f64, level: f32) !void {
+        const serial = if (try app.jump.getUntracked()) |last| last.serial +% 1 else 0;
+        try app.jump.set(.{ .lat = lat, .lon = lon, .level = level, .serial = serial });
+    }
 
     pub fn select(app: *App, place: ?PlaceIndex) !void {
         if (try app.selected.getUntracked() != place) try app.selected.set(place);

@@ -60,6 +60,21 @@ pub const Session = struct {
             try self.app.show_overview.set(c.g_key_file_get_boolean(file, group, "overview", null) != 0);
         if (c.g_key_file_has_key(file, group, "trip", null) != 0)
             try self.app.trips.show.set(c.g_key_file_get_boolean(file, group, "trip", null) != 0);
+        const p = &self.app.prefs;
+        if (choice(prefs.Theme, file, "theme")) |v| try p.theme.set(v);
+        if (choice(prefs.MapStyle, file, "map_style")) |v| try p.style.set(v);
+        if (choice(prefs.Units, file, "units")) |v| try p.units.set(v);
+        if (choice(prefs.Wheel, file, "wheel")) |v| try p.wheel.set(v);
+        if (c.g_key_file_has_key(file, group, "reduced_motion", null) != 0)
+            try p.reduced_motion.set(c.g_key_file_get_boolean(file, group, "reduced_motion", null) != 0);
+        if (c.g_key_file_has_key(file, group, "offline_only", null) != 0)
+            try p.offline_only.set(c.g_key_file_get_boolean(file, group, "offline_only", null) != 0);
+        if (c.g_key_file_has_key(file, group, "cache_mb", null) != 0)
+            try p.setCacheCap(@intCast(std.math.clamp(c.g_key_file_get_integer(file, group, "cache_mb", null), 0, prefs.Prefs.max_cache_mb)));
+        if (c.g_key_file_has_key(file, group, "sidebar", null) != 0)
+            try self.app.show_sidebar.set(c.g_key_file_get_boolean(file, group, "sidebar", null) != 0);
+        if (c.g_key_file_has_key(file, group, "regions", null) != 0)
+            try self.app.show_regions.set(c.g_key_file_get_boolean(file, group, "regions", null) != 0);
         const saved = c.g_key_file_get_string(file, group, "saved", null);
         if (saved != null) {
             defer c.g_free(saved);
@@ -78,6 +93,14 @@ pub const Session = struct {
             try self.app.saved.set(set);
         }
         return camera;
+    }
+
+    /// A named choice from the file, if it is there and still one this app knows.
+    fn choice(comptime E: type, file: ?*c.GKeyFile, key: [*:0]const u8) ?E {
+        const text = c.g_key_file_get_string(file, group, key, null);
+        if (text == null) return null;
+        defer c.g_free(text);
+        return std.meta.stringToEnum(E, std.mem.span(text));
     }
 
     fn resolve(self: *Session, text: []const u8) ?mapdata.PlaceIndex {
@@ -102,6 +125,15 @@ pub const Session = struct {
         overview: bool,
         trip: bool,
         camera: ?geo.Camera,
+        theme: prefs.Theme,
+        style: prefs.MapStyle,
+        units: prefs.Units,
+        wheel: prefs.Wheel,
+        reduced_motion: bool,
+        offline_only: bool,
+        cache_mb: u32,
+        sidebar: bool,
+        regions: bool,
     };
 
     /// Starts watching. Call once the main pane exists.
@@ -118,6 +150,15 @@ pub const Session = struct {
             .overview = try app.show_overview.get(),
             .trip = try app.trips.show.get(),
             .camera = if (try app.panes[0].get()) |pane| try pane.camera.get() else null,
+            .theme = try app.prefs.theme.get(),
+            .style = try app.prefs.style.get(),
+            .units = try app.prefs.units.get(),
+            .wheel = try app.prefs.wheel.get(),
+            .reduced_motion = try app.prefs.reduced_motion.get(),
+            .offline_only = try app.prefs.offline_only.get(),
+            .cache_mb = try app.prefs.cache_cap_mb.get(),
+            .sidebar = try app.show_sidebar.get(),
+            .regions = try app.show_regions.get(),
         };
     }
 
@@ -147,6 +188,16 @@ pub const Session = struct {
         c.g_key_file_set_boolean(file, group, "readout", @intFromBool(app.show_readout.getUntracked() catch true));
         c.g_key_file_set_boolean(file, group, "overview", @intFromBool(app.show_overview.getUntracked() catch true));
         c.g_key_file_set_boolean(file, group, "trip", @intFromBool(app.trips.show.getUntracked() catch false));
+        const p = &app.prefs;
+        c.g_key_file_set_string(file, group, "theme", @tagName(p.theme.getUntracked() catch .system));
+        c.g_key_file_set_string(file, group, "map_style", @tagName(p.style.getUntracked() catch .explore));
+        c.g_key_file_set_string(file, group, "units", @tagName(p.units.getUntracked() catch .km));
+        c.g_key_file_set_string(file, group, "wheel", @tagName(p.wheel.getUntracked() catch .zoom));
+        c.g_key_file_set_boolean(file, group, "reduced_motion", @intFromBool(p.reduced_motion.getUntracked() catch false));
+        c.g_key_file_set_boolean(file, group, "offline_only", @intFromBool(p.offline_only.getUntracked() catch false));
+        c.g_key_file_set_integer(file, group, "cache_mb", @intCast(p.cache_cap_mb.getUntracked() catch prefs.Prefs.default_cache_mb));
+        c.g_key_file_set_boolean(file, group, "sidebar", @intFromBool(app.show_sidebar.getUntracked() catch true));
+        c.g_key_file_set_boolean(file, group, "regions", @intFromBool(app.show_regions.getUntracked() catch false));
         const saved = app.saved.getUntracked() catch return;
         var buf: [mapdata.max_places * 22 + 1025]u8 = undefined;
         var len: usize = 0;
@@ -175,3 +226,4 @@ pub const Session = struct {
 };
 
 const geo = @import("geo.zig");
+const prefs = @import("prefs.zig");
