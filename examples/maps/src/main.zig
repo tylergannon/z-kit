@@ -217,5 +217,6 @@ test {
     _ = @import("world.zig");
     _ = @import("tools.zig");
     _ = @import("guides.zig");
+    _ = @import("guide_file.zig");
     _ = g;
 }

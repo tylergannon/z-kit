@@ -24,6 +24,7 @@ const world_mod = @import("world.zig");
 const tools_mod = @import("tools.zig");
 const trip = @import("trip.zig");
 const geo = @import("geo.zig");
+const guide_file = @import("guide_file.zig");
 const App = state.App;
 
 pub const max_guides = 12;
@@ -202,6 +203,42 @@ pub const TripAsk = struct {
     fits: u8,
 };
 
+/// A guide read from a file, waiting for a yes or a no because taking it in
+/// is not the plain thing it might look.
+pub const Incoming = struct {
+    staged: guide_file.Staged,
+    /// A guide of this name is here already. The new one would be a second guide, named apart.
+    name_taken: bool,
+    /// Places of the file that are kept here already. They would be shared, not copied.
+    known: u8,
+};
+
+/// What the last export or import came to.
+pub const Said = union(enum) {
+    none,
+    exported,
+    not_written,
+    /// A guide came in, with this many places.
+    imported: u8,
+    problem: guide_file.Problem,
+    guides_full,
+    places_full,
+    pins_full,
+
+    pub fn words(said: Said, buf: []u8) []const u8 {
+        return switch (said) {
+            .none => "",
+            .exported => "Guide exported.",
+            .not_written => "The file could not be written there. Your guide is unchanged.",
+            .imported => |n| std.fmt.bufPrint(buf, "Guide imported, with {d} {s}.", .{ n, if (n == 1) "place" else "places" }) catch "Guide imported.",
+            .problem => |why| why.words(),
+            .guides_full => "There is no room for another guide. Delete one you no longer need, then import again. Nothing was changed.",
+            .places_full => "That guide has more new places than there is room to keep. Nothing was changed.",
+            .pins_full => "That guide has more new pins than there is room to keep. Nothing was changed.",
+        };
+    }
+};
+
 pub const Notice = enum {
     none,
     /// No room for another guide.
@@ -224,11 +261,16 @@ pub const Guides = struct {
     undoable: g.RwSignal(?Undo) = undefined,
     /// Start Trip is waiting for a yes or a no.
     trip_ask: g.RwSignal(?TripAsk) = undefined,
+    /// A guide from a file that is waiting to be asked about.
+    incoming: g.RwSignal(?Incoming) = undefined,
+    said: g.RwSignal(Said) = undefined,
 
     pub fn init(self: *Guides, app: *App, owner: g.Owner) !void {
         self.* = .{ .app = app };
         self.undoable = try .new(owner, null);
         self.trip_ask = try .new(owner, null);
+        self.incoming = try .new(owner, null);
+        self.said = try .new(owner, .none);
         self.store = try .new(owner, .{});
         self.open = try .new(owner, null);
         self.notice = try .new(owner, .none);
@@ -683,6 +725,193 @@ pub const Guides = struct {
         try app.trips.setShown(true);
     }
 
+    // ---- a guide as a file ----
+
+    /// A guide as it would be written: every place with what is known of it.
+    pub fn asFile(self: *Guides, guide_id: u32) !?guide_file.Staged {
+        const guide = blk: {
+            var guard = try self.store.readUntracked();
+            defer guard.deinit();
+            for (guard.value.list.slice()) |*one| if (one.id == guide_id) break :blk one.*;
+            return null;
+        };
+        var out: guide_file.Staged = .{ .name = guide.name, .symbol = guide.symbol, .colour = guide.colour };
+        for (guide.entries.slice()) |entry| {
+            var item: guide_file.Item = .{ .note = entry.note, .what = undefined };
+            switch (entry.ref.kind) {
+                .pin => {
+                    var pin = try self.app.tools.pinById(entry.ref.id) orelse continue;
+                    pin.id = 0;
+                    item.what = .{ .pin = pin };
+                },
+                .save => {
+                    var kept = try self.app.world.keptById(entry.ref.id) orelse continue;
+                    kept.id = 0;
+                    kept.starred = false;
+                    item.what = .{ .place = kept };
+                },
+            }
+            out.items[out.len] = item;
+            out.len += 1;
+        }
+        return out;
+    }
+
+    /// Writes one guide, and only that guide, to a file. Nothing here changes.
+    pub fn exportTo(self: *Guides, guide_id: u32, path: [*:0]const u8) !void {
+        const staged = try self.asFile(guide_id) orelse return;
+        try self.said.set(if (guide_file.write(&staged, path)) .exported else .not_written);
+    }
+
+    /// Reads a guide from a file. A file that cannot be taken whole changes
+    /// nothing and says why. One that can, and raises no question, comes in.
+    pub fn importFrom(self: *Guides, path: [*:0]const u8) !void {
+        switch (guide_file.read(path)) {
+            .problem => |why| {
+                try self.cancelImport();
+                try self.said.set(.{ .problem = why });
+            },
+            .ok => |*staged| try self.take(staged),
+        }
+    }
+
+    const Room = struct { known: u8 = 0, places: usize = 0, pins: usize = 0 };
+
+    /// How a staged guide stands against what is kept: what is here already and what would be new.
+    fn room(self: *Guides, staged: *const guide_file.Staged) !Room {
+        var out: Room = .{};
+        var pins = try self.app.tools.pins.readUntracked();
+        defer pins.deinit();
+        for (staged.list()) |*item| switch (item.what) {
+            .place => |*saved| if (try self.app.world.keptAs(saved.place.id()) != null) {
+                out.known += 1;
+            } else {
+                out.places += 1;
+            },
+            .pin => |*pin| {
+                const here = for (pins.value.list.slice()) |*mine| {
+                    if (guide_file.samePin(mine, pin)) break true;
+                } else false;
+                if (here) out.known += 1 else out.pins += 1;
+            },
+        };
+        return out;
+    }
+
+    /// Takes in a guide that was read whole: checked against the room there
+    /// is before anything changes, and asked about first when it shares a
+    /// name or places with what is here.
+    pub fn take(self: *Guides, staged: *const guide_file.Staged) !void {
+        try self.cancelImport();
+        const need = try self.room(staged);
+        const lib_len, const name_taken = blk: {
+            var guard = try self.store.readUntracked();
+            defer guard.deinit();
+            const taken = for (guard.value.list.slice()) |*one| {
+                if (one.name.eql(&staged.name)) break true;
+            } else false;
+            break :blk .{ guard.value.list.len, taken };
+        };
+        const kept = (try self.app.world.book.getUntracked()).saved.len;
+        const dropped = (try self.app.tools.pins.getUntracked()).list.len;
+        if (lib_len == max_guides) return self.said.set(.guides_full);
+        if (need.places > world_mod.max_saved - kept) return self.said.set(.places_full);
+        if (need.pins > tools_mod.max_pins - dropped) return self.said.set(.pins_full);
+        if (name_taken or need.known != 0) {
+            try self.said.set(.none);
+            return self.incoming.set(.{ .staged = staged.*, .name_taken = name_taken, .known = need.known });
+        }
+        try self.bringIn(staged);
+    }
+
+    /// Yes to the guide that is waiting.
+    pub fn confirmImport(self: *Guides) !void {
+        const waiting = blk: {
+            var guard = try self.incoming.readUntracked();
+            defer guard.deinit();
+            break :blk (guard.value.* orelse return).staged;
+        };
+        // Through the same door again: what is kept may have changed while the question stood.
+        try self.incoming.set(null);
+        const need = try self.room(&waiting);
+        const lib = try self.store.getUntracked();
+        if (lib.list.len == max_guides) return self.said.set(.guides_full);
+        if (need.places > world_mod.max_saved - (try self.app.world.book.getUntracked()).saved.len) return self.said.set(.places_full);
+        if (need.pins > tools_mod.max_pins - (try self.app.tools.pins.getUntracked()).list.len) return self.said.set(.pins_full);
+        try self.bringIn(&waiting);
+    }
+
+    /// No: nothing of the file is kept.
+    pub fn cancelImport(self: *Guides) !void {
+        var guard = try self.incoming.readUntracked();
+        const any = guard.value.* != null;
+        guard.deinit();
+        if (any) try self.incoming.set(null);
+    }
+
+    /// Everything of a staged guide at once: its new places and pins are kept,
+    /// the ones here already are shared, and the guide is added last in the list.
+    fn bringIn(self: *Guides, staged: *const guide_file.Staged) !void {
+        const app = self.app;
+        var lib = try self.store.getUntracked();
+        var book = try app.world.book.getUntracked();
+        var pins = try app.tools.pins.getUntracked();
+        const id = lib.next_id;
+        lib.next_id += 1;
+        var guide: Guide = .{ .id = id, .symbol = staged.symbol, .colour = staged.colour, .name = staged.name };
+        // A second guide of one name is told apart by a number, as a second copy of a file is.
+        var n: u32 = 2;
+        while (for (lib.list.slice()) |*one| {
+            if (one.name.eql(&guide.name)) break true;
+        } else false) : (n += 1) {
+            var buf: [120]u8 = undefined;
+            const base = staged.name.text();
+            var cut = @min(base.len, guide.name.bytes.len - 8);
+            while (cut != 0 and cut < base.len and (base[cut] & 0xC0) == 0x80) cut -= 1;
+            guide.name.set(std.fmt.bufPrint(&buf, "{s} {d}", .{ base[0..cut], n }) catch base);
+        }
+        for (staged.list()) |*item| {
+            const ref: Ref = switch (item.what) {
+                .place => |*saved| blk: {
+                    for (book.saved.slice()) |*mine| if (mine.place.id() == saved.place.id()) break :blk .{ .kind = .save, .id = mine.id };
+                    var fresh = saved.*;
+                    fresh.id = book.take();
+                    fresh.starred = false;
+                    try book.saved.append(fresh);
+                    break :blk .{ .kind = .save, .id = fresh.id };
+                },
+                .pin => |*pin| blk: {
+                    for (pins.list.items()) |*mine| if (guide_file.samePin(mine, pin)) {
+                        // In a guide now, so it is kept between runs.
+                        mine.saved = true;
+                        break :blk .{ .kind = .pin, .id = mine.id };
+                    };
+                    var fresh = pin.*;
+                    fresh.id = pins.next_id;
+                    pins.next_id += 1;
+                    fresh.saved = true;
+                    try pins.list.append(fresh);
+                    break :blk .{ .kind = .pin, .id = fresh.id };
+                },
+            };
+            if (guide.has(ref) != null) continue;
+            try guide.entries.append(.{ .id = guide.next_entry, .ref = ref, .note = item.note });
+            guide.next_entry += 1;
+        }
+        try lib.list.append(guide);
+        try app.rt.batch(.{ self, &lib, &book, &pins, &guide }, struct {
+            fn run(ctx: anytype) !void {
+                const guides, const next, const places, const dropped, const made = ctx;
+                try guides.forget();
+                try guides.app.world.book.patch(places.*);
+                try guides.app.tools.pins.patch(dropped.*);
+                try guides.store.patch(next.*);
+                try guides.open.set(made.id);
+                try guides.said.set(.{ .imported = @intCast(made.entries.len) });
+            }
+        }.run);
+    }
+
     // ---- entries ----
 
     /// Whether the subject is in a guide. Tracked.
@@ -862,6 +1091,7 @@ pub const Guides = struct {
 };
 
 const t = std.testing;
+const c = @import("c");
 
 fn spotAt(lat: f64, lon: f64, name: []const u8, osm: ?u64) world_mod.Place {
     var place: world_mod.Place = .{ .lat = lat, .lon = lon };
@@ -1261,6 +1491,186 @@ test "Start Trip copies a guide's order once, asks before it replaces a trip or 
     try guides.startTrip(empty);
     try t.expectEqual(null, try guides.trip_ask.getUntracked());
     try t.expectEqual(trip.max_stops, (try trips.sequence.getUntracked()).len);
+}
+
+fn tourist(r: *world_mod.TestRig) !u32 {
+    const guides = &r.app.guides;
+    const guide = (try guides.create("\u{6771}\u{4EAC} \u{00B7} Tokyo")).?;
+    const pin = (try r.app.tools.drop(.{ .lat = 35.659, .lon = 139.7001 })).?;
+    try r.app.tools.rename(pin, "Bench");
+    try r.app.tools.setNote(pin, "the pin's own note");
+    var tower = spotAt(35.6586, 139.7454, "\u{6771}\u{4EAC}\u{30BF}\u{30EF}\u{30FC}", 66101);
+    tower.kind.set("Attraction");
+    tower.address.set("4-2-8 Shibakoen");
+    try t.expect(try guides.add(guide, .{ .place = tower }));
+    try t.expect(try guides.add(guide, .{ .pin = pin }));
+    try t.expect(try guides.add(guide, .{ .place = .fromCoordinates(-33.85, 151.21) }));
+    try guides.setLook(guide, 3, 4);
+    const entries = (try guides.store.getUntracked()).list.slice()[0].entries;
+    try guides.setNote(guide, entries.slice()[0].id, "\u{5915}\u{66AE}\u{308C}\u{306B} \u{2014} at dusk");
+    try guides.setNote(guide, entries.slice()[1].id, "\u{0645}\u{0633}\u{0627}\u{0621}");
+    // Last becomes first: the file must carry the order as it stands, not as it was made.
+    try guides.move(guide, entries.slice()[2].id, 0);
+    return guide;
+}
+
+test "a guide exported and imported on a fresh profile is the same guide: name, look, places, order, notes" {
+    const dir = c.g_dir_make_tmp("maps-guide-XXXXXX", null) orelse return error.SkipZigTest;
+    defer c.g_free(dir);
+    const path = c.g_build_filename(dir, "tokyo.zkguide", @as(?[*:0]const u8, null));
+    defer c.g_free(path);
+    defer _ = std.c.rmdir(dir);
+    defer _ = std.c.unlink(path);
+    {
+        var r: world_mod.TestRig = undefined;
+        try r.start();
+        defer r.stop() catch unreachable;
+        const guide = try tourist(&r);
+        // Another guide, and a place only it has: neither is in the file.
+        const other = (try r.app.guides.create("Private")).?;
+        try t.expect(try r.app.guides.add(other, .{ .place = spotAt(1, 1, "Elsewhere", 77) }));
+        const before = try r.app.guides.store.getUntracked();
+        try r.app.guides.exportTo(guide, path);
+        try t.expectEqual(.exported, std.meta.activeTag(try r.app.guides.said.getUntracked()));
+        // Exporting changes nothing here.
+        try t.expect(std.meta.eql(before, try r.app.guides.store.getUntracked()));
+    }
+    var bytes: [*c]u8 = null;
+    var len: c.gsize = 0;
+    try t.expect(c.g_file_get_contents(path, &bytes, &len, null) != 0);
+    defer c.g_free(bytes);
+    try t.expect(std.mem.indexOf(u8, bytes[0..len], "Private") == null);
+    try t.expect(std.mem.indexOf(u8, bytes[0..len], "Elsewhere") == null);
+
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    try guides.importFrom(path);
+    // Nothing to ask on a fresh profile: it is in, and on show.
+    {
+        var guard = try guides.incoming.readUntracked();
+        defer guard.deinit();
+        try t.expect(guard.value.* == null);
+    }
+    try t.expectEqual(3, (try guides.said.getUntracked()).imported);
+    const lib = try guides.store.getUntracked();
+    try t.expectEqual(1, lib.list.len);
+    const back = lib.list.slice()[0];
+    try t.expectEqual(back.id, (try guides.open.getUntracked()).?);
+    try t.expectEqualStrings("\u{6771}\u{4EAC} \u{00B7} Tokyo", back.name.text());
+    try t.expectEqual(3, back.symbol);
+    try t.expectEqual(4, back.colour);
+    try t.expectEqual(3, back.entries.len);
+    const first = (try guides.shown(back.entries.slice()[0].ref)).?;
+    try t.expectEqual(-33.85, first.lat);
+    const tower = (try r.app.world.keptById(back.entries.slice()[1].ref.id)).?;
+    try t.expectEqualStrings("\u{6771}\u{4EAC}\u{30BF}\u{30EF}\u{30FC}", tower.place.name.text());
+    try t.expectEqualStrings("4-2-8 Shibakoen", tower.place.address.text());
+    try t.expect(!tower.starred);
+    try t.expectEqualStrings("\u{5915}\u{66AE}\u{308C}\u{306B} \u{2014} at dusk", back.entries.slice()[1].note.text());
+    const pin = (try r.app.tools.pinById(back.entries.slice()[2].ref.id)).?;
+    try t.expectEqualStrings("Bench", pin.name.text());
+    try t.expectEqualStrings("the pin's own note", pin.note.text());
+    try t.expect(pin.saved);
+    try t.expectEqual(35.659, pin.lat);
+    try t.expectEqualStrings("\u{0645}\u{0633}\u{0627}\u{0621}", back.entries.slice()[2].note.text());
+    // Nothing of it is under Saved: these are the guide's places.
+    for ((try r.app.world.book.getUntracked()).saved.slice()) |kept| try t.expect(!kept.starred);
+
+    // The same file again: it shares a name and every place, so it asks, and No changes nothing.
+    const before = .{ try guides.store.getUntracked(), try r.app.world.book.getUntracked(), try r.app.tools.pins.getUntracked() };
+    try guides.importFrom(path);
+    {
+        var guard = try guides.incoming.readUntracked();
+        defer guard.deinit();
+        try t.expect(guard.value.*.?.name_taken);
+        try t.expectEqual(3, guard.value.*.?.known);
+    }
+    try t.expect(std.meta.eql(before[0], try guides.store.getUntracked()));
+    try guides.cancelImport();
+    try t.expect(std.meta.eql(before[0], try guides.store.getUntracked()));
+    try t.expect(std.meta.eql(before[1], try r.app.world.book.getUntracked()));
+    try t.expect(std.meta.eql(before[2], try r.app.tools.pins.getUntracked()));
+    // Yes: a second guide, named apart, sharing the places and the pin, with notes of its own.
+    try guides.importFrom(path);
+    try guides.confirmImport();
+    const both = try guides.store.getUntracked();
+    try t.expectEqual(2, both.list.len);
+    try t.expectEqualStrings("\u{6771}\u{4EAC} \u{00B7} Tokyo 2", both.list.slice()[1].name.text());
+    try t.expectEqual(before[1].saved.len, (try r.app.world.book.getUntracked()).saved.len);
+    try t.expectEqual(before[2].list.len, (try r.app.tools.pins.getUntracked()).list.len);
+    for (both.list.slice()[0].entries.slice(), both.list.slice()[1].entries.slice()) |a, b| {
+        try t.expect(a.ref.eql(b.ref));
+        try t.expectEqualStrings(a.note.text(), b.note.text());
+    }
+    try guides.setNote(both.list.slice()[1].id, both.list.slice()[1].entries.slice()[0].id, "second guide's own");
+    try t.expectEqualStrings("", (try guides.store.getUntracked()).list.slice()[0].entries.slice()[0].note.text());
+}
+
+test "a guide file that cannot be taken changes nothing: broken, no room for the guide, its places or its pins" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const guide = try tourist(&r);
+    const staged = (try guides.asFile(guide)).?;
+    try guides.delete(guide);
+    _ = try r.app.tools.remove((try r.app.tools.pins.getUntracked()).list.slice()[0].id);
+    const Kept = struct { guides: Library, book: world_mod.Book, pins: tools_mod.Pins };
+    const now = struct {
+        fn now(rig: *world_mod.TestRig) !Kept {
+            return .{ .guides = try rig.app.guides.store.getUntracked(), .book = try rig.app.world.book.getUntracked(), .pins = try rig.app.tools.pins.getUntracked() };
+        }
+    }.now;
+
+    // A file that is not there, and one that is not a guide.
+    var before = try now(&r);
+    try guides.importFrom("/nonexistent/z-kit-maps/none.zkguide");
+    try t.expectEqual(guide_file.Problem.unreadable, (try guides.said.getUntracked()).problem);
+    try t.expect(std.meta.eql(before, try now(&r)));
+
+    // No room for another guide.
+    for (0..max_guides) |_| _ = (try guides.create("")).?;
+    before = try now(&r);
+    try guides.take(&staged);
+    try t.expectEqual(.guides_full, std.meta.activeTag(try guides.said.getUntracked()));
+    try t.expect(std.meta.eql(before, try now(&r)));
+    try guides.delete((try guides.store.getUntracked()).list.slice()[0].id);
+
+    // No room for its pin: one pin short.
+    while ((try r.app.tools.pins.getUntracked()).list.len < tools_mod.max_pins) {
+        const n = (try r.app.tools.pins.getUntracked()).list.len;
+        _ = (try r.app.tools.drop(.{ .lat = 60, .lon = @floatFromInt(n) })).?;
+    }
+    try r.app.tools.closeCard();
+    before = try now(&r);
+    try guides.take(&staged);
+    try t.expectEqual(.pins_full, std.meta.activeTag(try guides.said.getUntracked()));
+    try t.expect(std.meta.eql(before, try now(&r)));
+    try r.app.tools.remove((try r.app.tools.pins.getUntracked()).list.slice()[0].id);
+
+    // No room for its places: room for one, and it brings two.
+    var book = try r.app.world.book.getUntracked();
+    while (book.saved.len < world_mod.max_saved - 1) {
+        try book.saved.append(.{ .id = book.take(), .place = spotAt(-60, @floatFromInt(book.saved.len), "Filler", 500000 + book.saved.len) });
+    }
+    try r.app.world.book.patch(book);
+    before = try now(&r);
+    try guides.take(&staged);
+    try t.expectEqual(.places_full, std.meta.activeTag(try guides.said.getUntracked()));
+    try t.expect(std.meta.eql(before, try now(&r)));
+
+    // One more place of room and it comes in whole.
+    book = try r.app.world.book.getUntracked();
+    _ = try book.saved.orderedRemove(0);
+    try r.app.world.book.patch(book);
+    try guides.take(&staged);
+    try t.expectEqual(3, (try guides.said.getUntracked()).imported);
+    const lib = try guides.store.getUntracked();
+    try t.expectEqual(3, lib.list.slice()[lib.list.len - 1].entries.len);
+    try t.expectEqual(world_mod.max_saved, (try r.app.world.book.getUntracked()).saved.len);
+    try t.expectEqual(tools_mod.max_pins, (try r.app.tools.pins.getUntracked()).list.len);
 }
 
 test "a guide deleted lets go of its places, and its number is not given again" {
