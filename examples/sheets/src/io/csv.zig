@@ -72,15 +72,26 @@ fn decodeImpl(
     errdefer freeText(arena, row.items);
 
     var cells_left = limits.max_cells;
+    var content_left = limits.max_content_bytes;
     var skip_row = options.header;
     while (parser.offset < bytes.len) {
+        if (rows.items.len == t.WorkbookLimits.rows) return parser.fail(error.OutOfBounds, parser.offset);
+        var column: usize = 0;
         while (true) {
+            if (column == t.WorkbookLimits.columns) return parser.fail(error.OutOfBounds, parser.offset);
+            column += 1;
             if (cells_left == 0) return parser.fail(error.CellLimit, parser.offset);
             cells_left -= 1;
+            const start = parser.offset;
             const field = try parser.readField(limits.max_cell_bytes);
             if (!skip_row) {
                 try row.ensureUnusedCapacity(arena, 1);
-                row.appendAssumeCapacity(try field.value(arena, options));
+                const value = try field.value(arena, options);
+                row.appendAssumeCapacity(value);
+                if (value == .text) {
+                    if (value.text.len > content_left) return parser.fail(error.CellLimit, start);
+                    content_left -= value.text.len;
+                }
             }
             if (field.end != .delimiter) break;
         }

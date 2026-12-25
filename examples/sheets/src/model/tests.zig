@@ -52,6 +52,7 @@ const Workbook = struct {
         self.grid = try Grid.init(self.owner, .{
             .max_cells = cells,
             .max_cell_bytes = bytes,
+            .max_content_bytes = bytes,
             .max_history_bytes = history_bytes,
             .max_import_bytes = 0,
         });
@@ -359,4 +360,104 @@ fn allocationFailures(allocator: std.mem.Allocator) !void {
     try w.expectUsage(32, 6);
     try testing.expectEqualStrings("new", (try grid.read(address(1, 0))).content.literal.text);
     try testing.expectEqual(number(31), try grid.read(address(31, 0)));
+}
+
+test "per-cell and workbook text limits apply independently across sheets" {
+    var w: Workbook = undefined;
+    try w.init(testing.allocator, 6, 7, 1024);
+    defer w.deinit();
+    w.grid.limits.max_cell_bytes = 4;
+    const other: t.Address = .{ .sheet = try w.grid.addSheet(), .cell = a.cell };
+    try testing.expectError(error.CellLimit, w.grid.apply(&.{change(a, .{}, text("12345"))}));
+    try w.grid.apply(&.{ change(a, .{}, text("1234")), change(other, .{}, formula("=42")) });
+    try testing.expectError(error.CellLimit, w.grid.apply(&.{change(b, .{}, text("x"))}));
+    try w.expectUsage(2, 7);
+    try w.grid.apply(&.{ change(b, .{}, text("x")), change(other, .{}, formula("=1")) });
+    try w.expectUsage(3, 7);
+}
+
+test "sheet names are owned, unique and independent of stable IDs" {
+    var w: Workbook = undefined;
+    try w.init(testing.allocator, 1, 1, 0);
+    defer w.deinit();
+    const grid = &w.grid;
+    try testing.expectEqualStrings("Sheet1", grid.sheetName(.first).?);
+    const second = try grid.addSheet();
+    try testing.expectEqualStrings("Sheet2", grid.sheetName(second).?);
+    var label = "Old".*;
+    const third = try grid.addSheetNamed(&label);
+    @memset(&label, 'x');
+    try testing.expectEqual(third, grid.sheetByName("old").?);
+    try testing.expectError(error.DuplicateSheetName, grid.renameSheet(third, "SHEET2"));
+    try testing.expectError(error.InvalidSheetName, grid.addSheetNamed("  "));
+    try grid.renameSheet(third, "Sheet4");
+    try testing.expectEqual(null, grid.sheetByName("Old"));
+    const fourth = try grid.addSheet();
+    try testing.expectEqualStrings("Sheet5", grid.sheetName(fourth).?);
+    try testing.expectEqual(third, grid.sheets()[2].id);
+}
+
+test "sparse row bounds and range visits stay exact through deletion, undo and redo" {
+    var w: Workbook = undefined;
+    try w.init(testing.allocator, 10, 100, 8192);
+    defer w.deinit();
+    const grid = &w.grid;
+    const other: t.Address = .{ .sheet = try grid.addSheet(), .cell = last.cell };
+    const mid = address(64, 0);
+    const far = address(999_999, 0);
+    const styled: t.Cell = .{ .format = .{ .style = .{ .bold = true } } };
+    try w.commit(&.{
+        change(far, .{}, number(4)), change(mid, .{}, number(3)),         change(other, .{}, number(5)),
+        change(a, .{}, number(1)),   change(address(63, 0), .{}, styled), change(address(7, 1), .{}, number(2)),
+    });
+    const Extent = @import("grid.zig").Extent;
+    try testing.expectEqual(Extent{ .min_row = 0, .max_row = 999_999, .count = 5 }, grid.sheetExtent(.first).?);
+    try testing.expectEqual(Extent{ .min_row = 0, .max_row = 999_999, .count = 4 }, grid.colExtent(.first, 0).?);
+    var seen: std.ArrayList(t.Address) = .empty;
+    defer seen.deinit(testing.allocator);
+    try grid.forEachInRange(.init(.first, address(1, 0).cell, mid.cell), &seen, struct {
+        fn visit(list: *std.ArrayList(t.Address), at: t.Address, _: t.Cell) !void {
+            try list.append(testing.allocator, at);
+        }
+    }.visit);
+    try testing.expectEqualSlices(t.Address, &.{ address(63, 0), mid }, seen.items);
+    try w.commit(&.{ change(a, number(1), .{}), change(far, number(4), .{}), change(mid, number(3), number(8)) });
+    const smaller: Extent = .{ .min_row = 7, .max_row = 64, .count = 3 };
+    try testing.expectEqual(smaller, grid.sheetExtent(.first).?);
+    try testing.expectEqual(Extent{ .min_row = 63, .max_row = 64, .count = 2 }, grid.colExtent(.first, 0).?);
+    _ = try w.history.undo(grid);
+    try testing.expectEqual(5, grid.sheetExtent(.first).?.count);
+    _ = try w.history.redo(grid);
+    try testing.expectEqual(smaller, grid.sheetExtent(.first).?);
+    try grid.apply(&.{change(other, .{}, .{})});
+    try testing.expectEqual(null, grid.sheetExtent(other.sheet));
+    try testing.expectEqual(null, grid.colExtent(other.sheet, last.cell.col));
+}
+
+test "a refused edit rolls back staged column blocks and sheet bindings" {
+    try testing.checkAllAllocationFailures(testing.allocator, bindingFailures, .{});
+}
+
+fn bindingFailures(allocator: std.mem.Allocator) !void {
+    var w: Workbook = undefined;
+    try w.init(allocator, 10, 128, 0);
+    defer w.deinit();
+    const grid = &w.grid;
+    const second = try grid.addSheetNamed("Other");
+    try grid.apply(&.{change(a, .{}, formula("=Other!A1"))});
+    try grid.renameSheet(second, "Moved");
+    grid.apply(&.{
+        change(a, .{}, formula("=Sheet1!A2")),
+        change(last, .{}, formula("=Moved!A2")),
+        change(b, .{}, number(8)),
+    }) catch |err| {
+        try testing.expectEqual(1, grid.sheetExtent(.first).?.count);
+        try testing.expectEqual(0, grid.sheetExtent(.first).?.max_row);
+        try testing.expectEqual(null, grid.colExtent(.first, last.cell.col));
+        try testing.expectEqualSlices(t.SheetId, &.{second}, grid.sheetBindings(a));
+        try testing.expectEqual(0, grid.sheetBindings(last).len);
+        return err;
+    };
+    try testing.expectEqualSlices(t.SheetId, &.{.first}, grid.sheetBindings(a));
+    try testing.expectEqualSlices(t.SheetId, &.{second}, grid.sheetBindings(last));
 }

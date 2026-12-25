@@ -6,6 +6,7 @@ const t = @import("../types.zig");
 const limits: t.WorkbookLimits = .{
     .max_cells = 128,
     .max_cell_bytes = 1024,
+    .max_content_bytes = 8192,
     .max_history_bytes = 0,
     .max_import_bytes = 8192,
 };
@@ -351,4 +352,37 @@ fn allocationCase(allocator: std.mem.Allocator) !void {
 
 test "CSV releases partially decoded records at every allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationCase, .{});
+}
+
+test "CSV charges only retained decoded text against the workbook budget" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var small = limits;
+    small.max_cell_bytes = 4;
+    small.max_content_bytes = 5;
+    const options: csv.Options = .{ .mode = .infer, .header = true };
+    const table = try csv.decode(arena.allocator(), "head\n1234,\"a\"\"b\",é", options, small);
+    try std.testing.expectEqual(1234, table[0][0].number);
+    try std.testing.expectEqualStrings("a\"b", table[0][1].text);
+    try expectDiagnostic(error.CellLimit, "head\n1234,abc\nxyz", options, small, .{ .line = 3, .column = 1, .byte_offset = 14 });
+}
+
+test "CSV locates the first column or output row outside the sheet" {
+    var large = limits;
+    large.max_cells = t.WorkbookLimits.rows + 2;
+    large.max_import_bytes = large.max_cells;
+    const columns = t.WorkbookLimits.columns;
+    const wide: [columns]u8 = @splat(',');
+    try expectDiagnostic(error.OutOfBounds, &wide, .{ .header = true }, large, .{
+        .line = 1,
+        .column = columns + 1,
+        .byte_offset = columns,
+    });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const lines = try arena.allocator().alloc(u8, large.max_import_bytes);
+    @memset(lines, '\n');
+    var diagnostic: ?csv.Diagnostic = null;
+    try std.testing.expectError(error.OutOfBounds, csv.decodeWithDiagnostics(arena.allocator(), lines, .{ .header = true }, large, &diagnostic));
+    try std.testing.expectEqual(csv.Diagnostic{ .line = lines.len, .column = 1, .byte_offset = lines.len - 1 }, diagnostic.?);
 }

@@ -29,7 +29,7 @@ const Book = struct {
             fn wake(_: *anyopaque) void {}
         }.wake };
         errdefer self.worker.deinit();
-        self.grid = try .init(self.owner, .{ .max_cells = 1 << 22, .max_cell_bytes = 1 << 26, .max_history_bytes = 1 << 20, .max_import_bytes = 0 });
+        self.grid = try .init(self.owner, .{ .max_cells = 1 << 22, .max_cell_bytes = 1 << 26, .max_content_bytes = 1 << 26, .max_history_bytes = 1 << 20, .max_import_bytes = 0 });
         errdefer self.grid.deinit();
         self.engine = try .init(self.owner, &self.worker, &self.grid);
     }
@@ -769,4 +769,149 @@ test "a newer job replaces the running one, whose result never lands" {
     }
     try expectEqual(20, landed);
     jobs.cancel(); // Its token expired on delivery.
+}
+
+test "sheet qualifiers bind at entry and survive rename, name reuse and formula eviction" {
+    var b: Book = undefined;
+    try b.init(std.testing.allocator);
+    defer b.deinit();
+    const old = try b.grid.addSheetNamed("Old");
+    const input: t.Address = .{ .sheet = old, .cell = address("A1").cell };
+    try b.put(input, typed("5"));
+    try b.set("A1", "=Old!A1");
+    try b.set("A2", "=SUM('Old'!A1:A2)+Old!A1");
+    try b.set("A3", "=Absent!A1");
+    try b.expectNumber("A1", 5);
+    try b.grid.renameSheet(old, "New");
+    const replacement = try b.grid.addSheetNamed("Old");
+    try b.put(.{ .sheet = replacement, .cell = input.cell }, typed("99"));
+    _ = try b.grid.addSheetNamed("Absent");
+    try b.expectNumber("A1", 5);
+    try b.expectNumber("A2", 10); // First read only after the rename.
+    try b.expectError("A3", .ref);
+    const at = address("A1");
+    const before = try b.grid.read(at);
+    var after = before;
+    after.format.style.bold = true;
+    try b.apply(&.{.{ .address = at, .before = before, .after = after }});
+    try expect((try b.grid.read(at)).format.style.bold);
+    try b.expectNumber("A1", 5);
+    try b.put(input, typed("8"));
+    try b.expectNumber("A1", 8);
+    try b.expectNumber("A2", 16);
+    try b.set("A1", "=Old!A1+1");
+    try b.expectNumber("A1", 100);
+    try b.set("A2", "=New!A1+Old!A1");
+    try b.expectNumber("A2", 107);
+}
+
+test "a sparse million-row reduction tracks gaps, errors, cycles and boundary changes" {
+    var b: Book = undefined;
+    try b.init(std.testing.allocator);
+    defer b.deinit();
+    const idle = b.rt.stats.nodes;
+    try b.set("B1", "=SUM(A1:A1000000)");
+    try b.set("B2", "=AVERAGE(A1000000:A1)");
+    try b.set("B3", "=COUNT(A1:A1000000)");
+    try b.expectNumber("B1", 0);
+    try b.expectError("B2", .div_zero);
+    try expectEqual(address("B2"), (try b.get("B2")).err.origin.?);
+    try b.set("A1000000", "8");
+    try b.expectNumber("B1", 8);
+    try b.set("A1", "2");
+    try b.expectNumber("B2", 5);
+    try b.set("A500000", "=A1+3");
+    try b.expectNumber("B1", 15);
+    try b.expectNumber("B3", 3);
+    try expect(b.rt.stats.nodes < idle + 32);
+    try b.set("A1", "");
+    try b.expectNumber("B1", 11);
+    try b.set("A500000", "=B1");
+    try b.expectMember("B1");
+    try b.expectMember("A500000");
+    try b.set("A500000", "=1/0");
+    try b.expectError("B1", .div_zero);
+    try expectEqual(address("A500000"), (try b.get("B1")).err.origin.?);
+    try b.set("A1000000", "=1+");
+    try expect(try b.engine.syntaxError(address("A1000000")) != null);
+    try expectEqual(address("A500000"), (try b.get("B2")).err.origin.?);
+    try b.set("A500000", "");
+    try b.expectError("B1", .value);
+    try b.set("A1000000", "");
+    try b.expectNumber("B1", 0);
+}
+
+test "whole-sheet summaries track new cells, count nonblanks and keep numeric totals on errors" {
+    var b: Book = undefined;
+    try b.init(std.testing.allocator);
+    defer b.deinit();
+    const all = t.Range.init(.first, cell(0, 0).cell, cell(999_999, 16_383).cell);
+    const Observer = struct {
+        engine: *Engine,
+        range: t.Range,
+        result: @import("engine.zig").RangeSummary = .{},
+
+        fn run(self: *@This()) anyerror!void {
+            self.result = try self.engine.rangeSummary(self.range);
+        }
+    };
+    var watch: Observer = .{ .engine = &b.engine, .range = all };
+    _ = try g.ImmediateEffect.new(b.owner, &watch, Observer.run);
+    try expectEqual(null, watch.result.average);
+    try b.set("A1", "2");
+    try b.set("A999999", "=A1*3");
+    try b.set("B1", "note");
+    try b.put(cell(999_999, 16_383), typed("=1/0"));
+    try b.apply(&.{.{ .address = address("B2"), .before = .{}, .after = .{ .format = .{ .style = .{ .italic = true } } } }});
+    try expectEqual(4, watch.result.count);
+    try expectEqual(2, watch.result.numeric_count);
+    try expectEqual(8, watch.result.sum);
+    try expectEqual(4, watch.result.average.?);
+    try expect(watch.result.has_error);
+    try b.set("A1", "3");
+    try expectEqual(12, watch.result.sum);
+    const column = try b.engine.rangeSummary(.init(.first, cell(0, 0).cell, cell(999_999, 0).cell));
+    try expectEqual(2, column.count);
+    try expect(!column.has_error);
+    try expectEqual(6, column.average.?);
+}
+
+test "retyping repairs missing qualifiers without redirecting already bound names" {
+    var b: Book = undefined;
+    try b.init(std.testing.allocator);
+    defer b.deinit();
+    const old = try b.grid.addSheetNamed("Old");
+    try b.put(.{ .sheet = old, .cell = address("A1").cell }, typed("5"));
+    const mixed = "=Old!A1+Budget!A1";
+    try b.set("A1", mixed);
+    try b.set("A2", "=Budget!A1");
+    try b.expectError("A1", .ref);
+    try b.expectError("A2", .ref);
+    try b.grid.renameSheet(old, "New");
+    _ = try b.grid.addSheetNamed("Old");
+    const budget = try b.grid.addSheetNamed("Budget");
+    try b.put(.{ .sheet = budget, .cell = address("A1").cell }, typed("7"));
+    try b.set("A1", mixed);
+    try b.set("A2", "=Budget!A1");
+    try b.expectNumber("A1", 12);
+    try b.expectNumber("A2", 7);
+}
+
+test "short sums including windows crossing a tile boundary ignore distant edits" {
+    var b: Book = undefined;
+    try b.init(std.testing.allocator);
+    defer b.deinit();
+    try b.set("B1", "=SUM(A1:A10)");
+    try b.set("B2", "=SUM(A70:A61)");
+    try b.expectNumber("B1", 0);
+    try b.expectNumber("B2", 0);
+    // No trigger at all should publish for this edit. An equal result
+    // alone would not distinguish a skipped run from a redundant one.
+    const before = b.rt.push_id;
+    try b.set("A1000", "9");
+    try expectEqual(before, b.rt.push_id);
+    try b.set("A10", "4");
+    try b.set("A65", "7");
+    try b.expectNumber("B1", 4);
+    try b.expectNumber("B2", 7);
 }
