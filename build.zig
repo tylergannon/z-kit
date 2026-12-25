@@ -39,10 +39,12 @@ pub fn build(b: *std.Build) void {
     abi.addCSourceFile(.{ .file = b.path("tests/native/abi.c"), .flags = &.{ "-std=c11", "-ffreestanding", "-Wall", "-Wextra", "-Werror" } });
     portable.dependOn(&b.addObject(.{ .name = "zvelte-abi", .root_module = abi }).step);
 
-    // Portable standalone Leptos reactive packages + Portland street router.
+    // Portable standalone Leptos reactive packages, Portland router, and worldwide OSM packages.
     const reactive_graph = b.dependency("reactive_graph", .{ .target = target, .optimize = optimize }).module("reactive_graph");
     const reactive_stores = b.dependency("reactive_stores", .{ .target = target, .optimize = optimize }).module("reactive_stores");
     const maps_routing = b.dependency("maps_routing", .{ .target = target, .optimize = optimize }).module("maps_routing");
+    const world_tiles = b.dependency("world_tiles", .{ .target = target, .optimize = optimize }).module("world_tiles");
+    const world_services = b.dependency("world_services", .{ .target = target, .optimize = optimize }).module("world_services");
 
     portable.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = reactive_graph })).step);
     portable.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = reactive_stores })).step);
@@ -74,6 +76,38 @@ pub fn build(b: *std.Build) void {
     routing_drawing.addImport("maps_routing", maps_routing);
     routing_drawing.addAnonymousImport("portland.zkmap", .{ .root_source_file = b.path("examples/maps/data/portland.zkmap") });
     portable.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = routing_drawing })).step);
+
+    const world_tiles_tests = b.createModule(.{
+        .root_source_file = b.path("packages/world_tiles/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    for ([_][]const u8{ "world", "tokyo", "paris", "portland" }) |name| {
+        const file = b.fmt("{s}.pbf", .{name});
+        world_tiles_tests.addAnonymousImport(file, .{
+            .root_source_file = b.path(b.fmt("packages/world_tiles/testdata/{s}", .{file})),
+        });
+    }
+    portable.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = world_tiles_tests })).step);
+
+    portable.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = world_services })).step);
+    const world_services_fixtures = b.createModule(.{
+        .root_source_file = b.path("packages/world_services/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    world_services_fixtures.addImport("world_services", world_services);
+    for ([_][]const u8{
+        "photon_tokyo",           "photon_shibuya",  "photon_austin_reverse",
+        "osrm_paris",             "osrm_paris_walk", "osrm_paris_cycle",
+        "osrm_paris_multistop",   "osrm_no_route",   "overpass_paris",
+        "overpass_austin_nearby",
+    }) |fixture| {
+        world_services_fixtures.addAnonymousImport(fixture, .{
+            .root_source_file = b.path(b.fmt("packages/world_services/testdata/{s}.json", .{fixture})),
+        });
+    }
+    portable.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = world_services_fixtures })).step);
 
     const run = b.step("run-todo", "Open the interactive GTK 4 todo window");
     const run_maps = b.step("run-maps", "Open the interactive GTK 4 Portland Maps window");
@@ -158,6 +192,8 @@ pub fn build(b: *std.Build) void {
     maps_mod.addImport("reactive_graph", reactive_graph);
     maps_mod.addImport("reactive_stores", reactive_stores);
     maps_mod.addImport("maps_routing", maps_routing);
+    maps_mod.addImport("world_tiles", world_tiles);
+    maps_mod.addImport("world_services", world_services);
     maps_mod.addAnonymousImport("portland.zkmap", .{ .root_source_file = b.path("examples/maps/data/portland.zkmap") });
     maps_mod.linkSystemLibrary("gtk4", .{ .use_pkg_config = .yes });
 
