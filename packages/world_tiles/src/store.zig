@@ -94,6 +94,13 @@ pub const Store = struct {
         try s.cache.protect(coord.source());
     }
 
+    /// Sum of protected payload sizes. No directory walk.
+    pub fn protectedUsageBytes(s: *Store) !u64 {
+        try s.mutex.lock(s.io);
+        defer s.mutex.unlock(s.io);
+        return s.cache.offline_bytes;
+    }
+
     /// Caller owns the returned list. Offline regions share source tiles.
     pub fn listProtected(s: *Store, gpa: std.mem.Allocator) ![]ProtectedTile {
         try s.mutex.lock(s.io);
@@ -145,6 +152,7 @@ pub const Store = struct {
         coord: ?Coord = null,
         epoch: u64 = 0,
         generation: u64 = 0,
+        protected_revision: ?u64 = null,
         users: usize = 0,
         abort: std.atomic.Value(bool) = .init(false),
         task: Io.Future(void) = undefined,
@@ -166,7 +174,13 @@ pub const Store = struct {
                 } else available = slot;
             }
             if (available) |slot| {
-                slot.* = .{ .coord = c, .users = 1, .epoch = epoch, .generation = s.cache.generation };
+                slot.* = .{
+                    .coord = c,
+                    .users = 1,
+                    .epoch = epoch,
+                    .generation = s.cache.generation,
+                    .protected_revision = s.cache.protectedRevision(c),
+                };
                 errdefer slot.coord = null;
                 slot.task = try s.io.concurrent(run, .{ s, slot });
                 return slot;
@@ -218,7 +232,7 @@ pub const Store = struct {
         };
         if (fetched) |t| {
             s.template = t;
-            if (generation == s.cache.generation and s.cache.cap != 0) s.cache.atomicWrite("template", t.text()) catch {};
+            if (generation == s.cache.generation and s.cache.cap != 0) s.cache.atomicWrite(s.cache.temporary, "template", t.text()) catch {};
             return t;
         } else |err| {
             if (err == error.Offline or err == error.Canceled or err == error.OutOfMemory) return err;
@@ -241,8 +255,13 @@ pub const Store = struct {
         const cancel = &slot.abort;
         const epoch = slot.epoch;
         // A previous load may have committed while this job waited for a slot.
+        var repair: ?u64 = null;
         if (s.cached(c)) {
-            if (s.loadCached(c)) |tile| return tile else |err| if (err == error.OutOfMemory) return err;
+            if (s.loadCached(c)) |tile| return tile else |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                error.Offline => repair = slot.protected_revision,
+                else => {},
+            }
         }
         const template = try s.resolve(cancel, epoch, slot.generation);
         var buf: [288]u8 = undefined;
@@ -255,7 +274,11 @@ pub const Store = struct {
         defer s.mutex.unlock(s.io);
         try s.http.check(cancel, epoch);
         // A full or read-only disk must not hide a good network response.
-        if (slot.generation == s.cache.generation) s.cache.put(c, data) catch {};
+        if (repair) |revision| {
+            s.cache.repair(c, revision, data) catch {};
+        } else if (slot.generation == s.cache.generation) {
+            s.cache.put(c, data) catch {};
+        }
         return tile;
     }
 
@@ -520,5 +543,74 @@ test "failed atomic cache replace still delivers a valid map" {
     var it = r.store.cache.temporary.iterate();
     while (try it.next(testing.io)) |file| {
         if (file.kind == .file) try testing.expectEqualStrings("template", file.name);
+    }
+}
+
+test "protected corruption survives an offline miss, then repairs atomically with no temporary budget" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var s = try testStore(&tmp);
+        defer s.deinit();
+        try s.cache.put(paris, "broken");
+        try s.protect(paris);
+        try testing.expectEqual(6, try s.protectedUsageBytes());
+    }
+    {
+        var r = try Replay.init(&tmp);
+        defer r.store.deinit();
+        try r.store.setMaxBytes(0);
+        try testing.expectError(error.Offline, r.start(null));
+        try testing.expectEqual(0, r.metadata.load(.monotonic));
+        try testing.expectEqual(6, try r.store.protectedUsageBytes());
+        r.proceed.set(testing.io);
+        r.store.setOffline(false);
+        try r.start(null);
+        try testing.expectEqual(1, r.requests.load(.monotonic));
+        try testing.expectEqual(@embedFile("paris.pbf").len, try r.store.protectedUsageBytes());
+        try testing.expectEqual(0, try r.store.diskUsageBytes());
+        try r.store.clearTemporaryCache();
+    }
+    var r = try Replay.init(&tmp);
+    defer r.store.deinit();
+    try r.start(null);
+    try testing.expectEqual(0, r.requests.load(.monotonic));
+    const saved = try r.store.listProtected(testing.allocator);
+    defer testing.allocator.free(saved);
+    try testing.expectEqual(1, saved.len);
+    try testing.expectEqual(@embedFile("paris.pbf").len, saved[0].bytes);
+    try testing.expectEqual(saved[0].bytes, try r.store.protectedUsageBytes());
+    try r.store.removeProtected(paris);
+    try testing.expectEqual(0, try r.store.protectedUsageBytes());
+}
+
+test "late repair cannot resurrect a removed region or replace a newer protected copy" {
+    for ([_]bool{ false, true }) |replace| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var r = try Replay.init(&tmp);
+        defer r.store.deinit();
+        try r.store.cache.put(paris, "invalid");
+        try r.store.protect(paris);
+        r.store.setOffline(false);
+        var job = try testing.io.concurrent(Replay.start, .{ &r, null });
+        defer job.cancel(testing.io) catch {};
+        try r.waitStarted();
+        try r.store.removeProtected(paris);
+        if (replace) {
+            // A different payload makes stale overwrites observable.
+            try r.store.cache.put(paris, @embedFile("tokyo.pbf"));
+            try r.store.protect(paris);
+        }
+        r.proceed.set(testing.io);
+        try job.await(testing.io);
+        try testing.expectEqual(replace, r.store.cached(paris));
+        if (replace) {
+            var tile = try r.store.loadCached(paris);
+            defer tile.deinit();
+            try testing.expectEqual(6364, tile.layer("poi").?.features.len);
+        } else {
+            try testing.expectEqual(0, try r.store.protectedUsageBytes());
+        }
     }
 }
