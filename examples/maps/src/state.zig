@@ -111,10 +111,17 @@ pub const Pane = struct {
         return (try pane.camera.get()).viewport(try pane.size.get());
     }
 
+    /// Portland's pins and routes show from the city view inwards; farther out
+    /// they would be one smudge on the planet.
+    pub fn pinsVisible(world: geo.World, camera: Camera) bool {
+        return world.level(camera.zoom) >= 12.5;
+    }
+
     fn computePinHover(pane: *Pane) anyerror!?PlaceIndex {
         const pointer = try pane.pointer.get() orelse return null;
         if (try pane.dragging.get()) return null;
         const app = pane.app;
+        if (!pinsVisible(app.map.world, try pane.camera.get())) return null;
         const layout: pins.Layout = .compute(.{
             .map = app.map,
             .cam = try pane.camera.get(),
@@ -192,6 +199,8 @@ pub const App = struct {
     trail: Trail,
     /// Where map views get their worker-drawn tiles. Set by `main`; without it views draw directly.
     tile_hub: ?*@import("tiles.zig").Hub = null,
+    /// Where map views get the world's ground from. Set by `main`.
+    world_hub: ?*@import("worldview.zig").Hub = null,
     /// Offline region packs.
     regions: regions.Regions,
 

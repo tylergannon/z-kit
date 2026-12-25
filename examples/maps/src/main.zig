@@ -6,6 +6,9 @@ const mapdata = @import("mapdata.zig");
 const state = @import("state.zig");
 const route = @import("route.zig");
 const tiles = @import("tiles.zig");
+const wt = @import("world_tiles");
+const carto = @import("carto.zig");
+const worldview = @import("worldview.zig");
 const Bridge = @import("bridge.zig").Bridge;
 const Clock = @import("clock.zig").Clock;
 const Session = @import("persist.zig").Session;
@@ -34,6 +37,37 @@ fn config() state.Config {
     return cfg;
 }
 
+/// The folder the world's tiles are kept in: `ZKIT_MAPS_CACHE`, else the user's cache folder.
+fn openStore(gpa: std.mem.Allocator, io: std.Io) ?wt.store.Store {
+    const override = c.g_getenv("ZKIT_MAPS_CACHE");
+    if (override != null and std.mem.eql(u8, std.mem.span(override), "none")) return null;
+    const path: [*:0]u8 = if (override != null) c.g_strdup(override) else c.g_build_filename(c.g_get_user_cache_dir(), "z-kit-maps", "tiles", @as(?*anyopaque, null));
+    defer c.g_free(path);
+    return wt.store.Store.init(gpa, io, .{ .cache_dir = std.mem.span(path) }) catch |err| {
+        std.log.warn("the map cache at {s} could not be opened ({t}); showing the bundled map only", .{ path, err });
+        return null;
+    };
+}
+
+/// The language place names are shown in: the desktop's.
+fn language() carto.Language {
+    const names = c.g_get_language_names();
+    if (names == null or names[0] == null) return .en;
+    return .from(std.mem.span(names[0]));
+}
+
+/// `ZKIT_MAPS_AT="35.68,139.77,14"` opens the map at that latitude, longitude
+/// and zoom level instead of where it was left, for screenshots and tests.
+fn startAt(map: *const mapdata.Map) ?@import("geo.zig").Camera {
+    const raw = c.g_getenv("ZKIT_MAPS_AT") orelse return null;
+    var parts = std.mem.tokenizeAny(u8, std.mem.span(raw), ", ");
+    const lat = std.fmt.parseFloat(f64, parts.next() orelse return null) catch return null;
+    const lon = std.fmt.parseFloat(f64, parts.next() orelse return null) catch return null;
+    const level = std.fmt.parseFloat(f64, parts.next() orelse "12") catch return null;
+    const at = map.world.fromLatLon(.{ .lat = lat, .lon = lon });
+    return .{ .x = at.x, .y = at.y, .zoom = map.world.zoomOf(level) };
+}
+
 /// How many background jobs run at once.
 const worker_limit = 8;
 
@@ -58,8 +92,15 @@ pub fn main() !void {
     // Where worker-drawn map tiles come back to. It outlives the worker for the same reason.
     var tile_hub: tiles.Hub = .{};
     defer tile_hub.deinit();
+    // Where the world's ground comes back to. It outlives the worker too.
+    var world_hub: worldview.Hub = .{};
+    defer world_hub.deinit();
     var pool = std.Io.Threaded.init(gpa, .{ .concurrent_limit = .unlimited });
     defer pool.deinit();
+    // The world's vector tiles: fetched from OpenFreeMap, kept on disk. Without a
+    // cache folder the app still runs, on the bundled map alone.
+    var store: ?wt.store.Store = openStore(gpa, pool.io());
+    defer if (store) |*open| open.deinit();
     var rt = g.Runtime.init(gpa);
     defer rt.deinit();
     var bridge: Bridge = undefined;
@@ -71,8 +112,10 @@ pub fn main() !void {
 
     var app: state.App = undefined;
     tile_hub.open(&worker, &map, envNumber("ZKIT_MAPS_TILE_DELAY_MS"));
+    world_hub.open(&worker, if (store) |*open| open else null, language(), envNumber("ZKIT_MAPS_TILE_DELAY_MS"));
     try app.init(&rt, &map, &worker, &box, config());
     app.tile_hub = &tile_hub;
+    app.world_hub = &world_hub;
     var app_open = true;
     defer if (app_open) app.deinit();
     var session = Session.init(&app);
@@ -88,7 +131,7 @@ pub fn main() !void {
     var clock: Clock = undefined;
     try clock.start(&app);
 
-    const shell = try Shell.create(gpa, &app, camera);
+    const shell = try Shell.create(gpa, &app, startAt(&map) orelse camera);
     try session.watch();
 
     const loop = c.g_main_loop_new(null, 0);
@@ -120,6 +163,7 @@ test {
     _ = @import("geo.zig");
     _ = @import("prefs.zig");
     _ = @import("carto.zig");
+    _ = @import("worldview.zig");
     _ = @import("hours.zig");
     _ = @import("clock.zig");
     _ = @import("mapdata.zig");

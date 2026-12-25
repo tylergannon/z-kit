@@ -117,13 +117,14 @@ pub const World = struct {
         return .{ .x = at.x * w.width() + w.left(), .y = at.y * w.width() + w.top() };
     }
 
-    /// The web-map zoom level (256-pixel tiles) for this many pixels per unit.
+    /// The map zoom level as vector web maps count it (the planet is 512 pixels
+    /// wide at level 0) for this many pixels per unit.
     pub fn level(w: World, zoom: f32) f64 {
-        return @log2(@as(f64, zoom) * w.width() / 256.0);
+        return @log2(@as(f64, zoom) * w.width() / 512.0);
     }
 
     pub fn zoomOf(w: World, lvl: f64) f32 {
-        return @floatCast(256.0 * std.math.pow(f64, 2, lvl) / w.width());
+        return @floatCast(512.0 * std.math.pow(f64, 2, lvl) / w.width());
     }
 
     /// Ground metres per window pixel at this latitude and zoom.

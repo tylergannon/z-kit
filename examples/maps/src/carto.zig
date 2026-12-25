@@ -102,13 +102,13 @@ pub const Palette = struct {
         .building_shade = .hex(0xC4BCAC),
         .road = .hex(0xFFFFFF),
         .road_casing = .hex(0xD3CCBF),
-        .arterial = .hex(0xFFE9A3),
-        .arterial_casing = .hex(0xE3C25F),
+        .arterial = .hex(0xFFF0BD),
+        .arterial_casing = .hex(0xE6CD85),
         .highway = .hex(0xFBCB6B),
         .highway_casing = .hex(0xD79F3C),
         .path = .hex(0xD9CFBC),
-        .rail = .hex(0xB4AEA3),
-        .transit = .hex(0x8A93B8),
+        .rail = .hex(0xC6C1B8),
+        .transit = .hex(0x9AA3C4),
         .border = .hex(0x9A8FA6),
         .border_minor = .hex(0xB9B1C2),
         .arrow = .hex(0xA59F93),
@@ -682,7 +682,7 @@ fn drawBuildings(cr: *c.cairo_t, layer: mvt.Layer, spec: Spec, pal: *const Palet
             c.cairo_save(cr);
             c.cairo_translate(cr, lift * 0.55, lift);
             for (feature.paths) |ring| f.trace(ring, true);
-            set(cr, pal.building_shade, 0.55);
+            set(cr, pal.building_shade, 0.38);
             c.cairo_fill(cr);
             c.cairo_restore(cr);
         }
@@ -922,7 +922,7 @@ pub fn labels(gpa: std.mem.Allocator, tile: *const mvt.Tile, source: wt.mercator
         if (feature.kind != .point or feature.paths.len == 0 or feature.paths[0].len == 0) continue;
         const class = feature.str("class");
         const rank: f64 = feature.number("rank") orelse 99;
-        const kind: LabelKind = if (is(class, .{"continent"})) (if (z < 2.5) .continent else continue) else if (is(class, .{"country"})) (if (z <= 7.5 and rank <= z + 1.5) .country else continue) else if (is(class, .{ "state", "province" })) (if (z >= 4 and z <= 8.5 and rank <= z - 1) .state else continue) else if (is(class, .{"city"})) .city else if (is(class, .{"town"})) .town else if (is(class, .{ "village", "hamlet", "isolated_dwelling" })) (if (z >= 11) .village else continue) else if (is(class, .{ "suburb", "quarter", "neighbourhood" })) (if (z >= 12 and (z >= 14 or !is(class, .{"neighbourhood"}))) .suburb else continue) else if (is(class, .{ "island", "islet" })) (if (z >= 9) .village else continue) else continue;
+        const kind: LabelKind = if (is(class, .{"continent"})) (if (z < 1.5) .continent else continue) else if (is(class, .{"country"})) (if (z <= 7.5 and rank <= z + 1.5) .country else continue) else if (is(class, .{ "state", "province" })) (if (z >= 4 and z <= 8.5 and rank <= z - 1) .state else continue) else if (is(class, .{"city"})) .city else if (is(class, .{"town"})) .town else if (is(class, .{ "village", "hamlet", "isolated_dwelling" })) (if (z >= 11) .village else continue) else if (is(class, .{ "suburb", "quarter", "neighbourhood" })) (if (z >= 12 and (z >= 14 or !is(class, .{"neighbourhood"}))) .suburb else continue) else if (is(class, .{ "island", "islet" })) (if (z >= 9) .village else continue) else continue;
         const at = spot.inside(feature.paths[0][0], layer.extent) orelse continue;
         const names = namesOf(feature, lang);
         if (names.text.len == 0) continue;
@@ -978,8 +978,14 @@ pub fn labels(gpa: std.mem.Allocator, tile: *const mvt.Tile, source: wt.mercator
         const rank: f64 = feature.number("rank") orelse 99;
         const station = is(class, .{"railway"}) and is(subclass, .{ "station", "subway", "halt", "tram_stop", "light_rail" });
         if (station) {
-            // Tram stops and entrances only close in; stations from the metro view.
-            if (is(subclass, .{ "tram_stop", "halt" }) and z < 15) continue;
+            // Main stations from the metro view, the metro from the neighbourhood
+            // view, tram stops only close in. The transit look names them a step sooner.
+            const early: f32 = if (transit_style) 1 else 0;
+            const main = is(subclass, .{"station"});
+            if (main and z + early < 13 and rank > 3) continue;
+            if (!main and z + early < 14) continue;
+            if (!main and z + early < 15 and rank > 12) continue;
+            if (is(subclass, .{ "tram_stop", "halt" }) and z + early < 16) continue;
         } else {
             // Few places, chosen well: the best-known first, more with each zoom.
             const limit: f64 = if (z < 14) 0 else if (z < 15) 4 else if (z < 16) 12 else if (z < 17) 40 else if (z < 18) 120 else 999;

@@ -1,0 +1,1299 @@
+//! The world under one map view: pictures of the ground kept as GPU textures,
+//! and the names placed over them.
+//!
+//! The ground is cut into square pictures, 256 window pixels a side, at whole
+//! zoom steps. Each is drawn once by a worker thread (fetch or read the vector
+//! tile, draw it with Cairo, pick out its names) and handed back as plain
+//! memory; this thread wraps it in a `GdkTexture` and from then on a frame only
+//! tells the GPU where each picture goes. Nothing is drawn with Cairo per frame.
+//!
+//! Where a picture is not here yet, the same ground is shown from the nearest
+//! coarser picture that is, stretched, and from finer ones left over from
+//! zooming out. A two-by-two picture of the whole planet is kept for good, so
+//! once it has arrived there is always something to show.
+//!
+//! Orders belong to the view's owner (`Worker.submitScoped`): closing the view
+//! cancels them and nothing is delivered late. A view asks for what it shows
+//! now, or while it is flying somewhere, for where it will land.
+const std = @import("std");
+const c = @import("c");
+const g = @import("reactive_graph");
+const wt = @import("world_tiles");
+const geo = @import("geo.zig");
+const carto = @import("carto.zig");
+const prefs = @import("prefs.zig");
+const Look = prefs.Look;
+const Camera = geo.Camera;
+const TileCoord = wt.mercator.TileCoord;
+
+/// Side of one picture in window units.
+pub const edge = 256;
+
+/// What reaching the map server looks like right now.
+pub const Trouble = enum {
+    none,
+    /// Offline-only is on and some of this ground was never saved.
+    offline,
+    /// The server could not be reached, or asked us to slow down.
+    no_server,
+};
+
+/// Shared by every view: where the vector tiles come from and which language names are in.
+pub const Hub = struct {
+    worker: ?*g.Worker = null,
+    store: ?*wt.store.Store = null,
+    lang: carto.Language = .en,
+    /// A made-up wait per picture, for seeing the stand-ins (`ZKIT_MAPS_TILE_DELAY_MS`).
+    delay_ms: u32 = 0,
+    /// Vector tiles decoded lately, shared between the workers: close in, dozens
+    /// of pictures are cut from the same tile, and decoding it once is enough.
+    mutex: std.Io.Mutex = .init,
+    recent: [recent_max]?Recent = @splat(null),
+    recent_clock: u64 = 0,
+
+    const recent_max = 6;
+    /// Most decoded-tile memory kept between jobs. One tile is always allowed.
+    const recent_budget = 24 << 20;
+    const Recent = struct { coord: TileCoord, tile: wt.mvt.Tile, used: u64 };
+
+    pub fn open(hub: *Hub, worker: *g.Worker, store: ?*wt.store.Store, lang: carto.Language, delay_ms: u32) void {
+        hub.worker = worker;
+        hub.store = store;
+        hub.lang = lang;
+        hub.delay_ms = delay_ms;
+    }
+
+    /// Call after `Worker.deinit`: no job is left to hold a tile.
+    pub fn deinit(hub: *Hub) void {
+        for (&hub.recent) |*slot| if (slot.*) |*recent| {
+            recent.tile.deinit();
+            slot.* = null;
+        };
+        hub.worker = null;
+        hub.store = null;
+    }
+
+    /// Worker threads. The caller owns the returned handle.
+    fn tile(hub: *Hub, io: std.Io, source: TileCoord, flag: *const std.atomic.Value(bool)) !wt.mvt.Tile {
+        {
+            hub.mutex.lockUncancelable(io);
+            defer hub.mutex.unlock(io);
+            for (&hub.recent) |*slot| if (slot.*) |*recent| {
+                if (std.meta.eql(recent.coord, source)) {
+                    hub.recent_clock += 1;
+                    recent.used = hub.recent_clock;
+                    return recent.tile.retain();
+                }
+            };
+        }
+        const store = hub.store orelse return error.Offline;
+        var loaded = try store.load(source, flag);
+        errdefer loaded.deinit();
+        hub.mutex.lockUncancelable(io);
+        defer hub.mutex.unlock(io);
+        hub.remember(source, loaded);
+        return loaded;
+    }
+
+    /// Keeps a handle on `loaded`, letting go of the least recently used to stay in budget.
+    fn remember(hub: *Hub, source: TileCoord, loaded: wt.mvt.Tile) void {
+        var total: usize = loaded.byteSize();
+        var free: ?*?Recent = null;
+        var oldest: ?*?Recent = null;
+        for (&hub.recent) |*slot| {
+            if (slot.*) |*recent| {
+                if (std.meta.eql(recent.coord, source)) return;
+                total += recent.tile.byteSize();
+                if (oldest == null or recent.used < oldest.?.*.?.used) oldest = slot;
+            } else if (free == null) free = slot;
+        }
+        while (total > recent_budget or free == null) {
+            const victim = oldest orelse break;
+            total -= victim.*.?.tile.byteSize();
+            victim.*.?.tile.deinit();
+            victim.* = null;
+            free = victim;
+            oldest = null;
+            for (&hub.recent) |*slot| if (slot.*) |*recent| {
+                if (oldest == null or recent.used < oldest.?.*.?.used) oldest = slot;
+            };
+        }
+        const slot = free orelse return;
+        hub.recent_clock += 1;
+        slot.* = .{ .coord = source, .tile = loaded.retain(), .used = hub.recent_clock };
+    }
+};
+
+/// One picture: which square of ground, at which step, in which look and sharpness.
+pub const Key = struct {
+    /// The step: the planet is `2^rank` pictures across.
+    rank: u8,
+    x: u32,
+    y: u32,
+    look: u8,
+    /// The picture's side in device pixels.
+    device: u16,
+
+    fn ground(a: Key, b: Key) bool {
+        return a.rank == b.rank and a.x == b.x and a.y == b.y;
+    }
+
+    fn eql(a: Key, b: Key) bool {
+        return a.ground(b) and a.look == b.look and a.device == b.device;
+    }
+
+    /// The vector tile this picture is cut from, and which part of it.
+    fn source(key: Key) struct { coord: TileCoord, fx: f64, fy: f64, frac: f64 } {
+        // A picture is half a vector tile's side at the tile's own zoom.
+        const z: u8 = @min(wt.mercator.source_zoom, key.rank -| 1);
+        const shift: u5 = @intCast(key.rank - z);
+        const per: f64 = @floatFromInt(@as(u32, 1) << shift);
+        return .{
+            .coord = .{ .z = z, .x = key.x >> shift, .y = key.y >> shift },
+            .fx = @as(f64, @floatFromInt(key.x & ((@as(u32, 1) << shift) - 1))) / per,
+            .fy = @as(f64, @floatFromInt(key.y & ((@as(u32, 1) << shift) - 1))) / per,
+            .frac = 1 / per,
+        };
+    }
+
+    fn parent(key: Key) ?Key {
+        if (key.rank <= base_rank) return null;
+        return .{ .rank = key.rank - 1, .x = key.x >> 1, .y = key.y >> 1, .look = key.look, .device = key.device };
+    }
+};
+
+fn lookCode(look: Look) u8 {
+    return @as(u8, @intFromEnum(look.style)) * 2 + @intFromBool(look.dark);
+}
+
+fn lookOf(code: u8) Look {
+    return .{ .style = @enumFromInt(code / 2), .dark = code % 2 == 1 };
+}
+
+/// The whole planet in four pictures. Kept for good as the stand-in of last resort.
+const base_rank = 1;
+const max_rank = 20;
+/// Up to this step (country scale), a flight orders the ground it passes over.
+const passing_rank = 7;
+
+const Order = struct {
+    hub: *Hub,
+    key: Key,
+};
+
+/// A finished picture as plain memory, with its names. Owned by whoever holds it.
+pub const Drawn = struct {
+    /// From `g_malloc`, so GDK can take it over without a copy.
+    pixels: [*]u8,
+    side: u32,
+    names: carto.Labels,
+
+    pub fn deinit(d: *Drawn) void {
+        c.g_free(d.pixels);
+        d.names.deinit();
+    }
+};
+
+/// Runs on a worker thread. Touches only its order, the hub's shared tiles and memory it allocated.
+fn work(control: g.Control, order: *const Order) anyerror!Drawn {
+    const hub = order.hub;
+    var waited: u32 = 0;
+    while (waited < hub.delay_ms) : (waited += 10) {
+        try control.check();
+        try control.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try control.check();
+    const key = order.key;
+    const src = key.source();
+    var tile = try hub.tile(control.io, src.coord, control.flag);
+    defer tile.deinit();
+    try control.check();
+    const spec: carto.Spec = .{
+        .zoom = @floatFromInt(key.rank - 1),
+        .fx = src.fx,
+        .fy = src.fy,
+        .frac = src.frac,
+        .side = edge,
+        .look = lookOf(key.look),
+    };
+    var names = try carto.labels(control.gpa, &tile, src.coord, spec, &hub.lang);
+    errdefer names.deinit();
+    const side: c_int = key.device;
+    const stride = side * 4;
+    const raw = c.g_try_malloc(@intCast(stride * side)) orelse return error.OutOfMemory;
+    const pixels: [*]u8 = @ptrCast(raw);
+    errdefer c.g_free(pixels);
+    const surface = c.cairo_image_surface_create_for_data(pixels, c.CAIRO_FORMAT_RGB24, side, side, stride) orelse return error.OutOfMemory;
+    defer c.cairo_surface_destroy(surface);
+    if (c.cairo_surface_status(surface) != c.CAIRO_STATUS_SUCCESS) return error.OutOfMemory;
+    {
+        const cr = c.cairo_create(surface) orelse return error.OutOfMemory;
+        defer c.cairo_destroy(cr);
+        const sharp = @as(f64, @floatFromInt(side)) / edge;
+        c.cairo_scale(cr, sharp, sharp);
+        carto.draw(cr, &tile, spec);
+        if (c.cairo_status(cr) != c.CAIRO_STATUS_SUCCESS) return error.OutOfMemory;
+    }
+    c.cairo_surface_flush(surface);
+    try control.check();
+    return .{ .pixels = pixels, .side = @intCast(side), .names = names };
+}
+
+/// A view's window onto the world: the camera, in the numbers pictures are laid out with.
+const Sight = struct {
+    /// The planet's width in window pixels at this zoom.
+    span: f64,
+    /// The window's top-left corner, as fractions of the planet.
+    u0: f64,
+    v0: f64,
+    w: f64,
+    h: f64,
+    /// Device pixels per window unit.
+    sharp: f64,
+
+    fn of(world: geo.World, cam: Camera, size: geo.Size, sharp: f64) Sight {
+        const span = @as(f64, cam.zoom) * world.width();
+        const centre = world.unit(.{ .x = cam.x, .y = cam.y });
+        return .{ .span = span, .u0 = centre.x - size.w / 2 / span, .v0 = centre.y - size.h / 2 / span, .w = size.w, .h = size.h, .sharp = sharp };
+    }
+
+    /// The map zoom as web maps count it.
+    fn zoom(s: Sight) f64 {
+        return @log2(s.span / 512.0);
+    }
+
+    /// The step whose pictures are nearest their natural size at this zoom.
+    fn rank(s: Sight) u8 {
+        return @intFromFloat(std.math.clamp(@floor(s.zoom() + 0.5) + 1, base_rank, max_rank));
+    }
+
+    /// Where line `i` of the picture grid at `r` falls, in whole device pixels.
+    /// Neighbours share the rounded line, so they meet exactly: no gap, no overlap.
+    fn lineX(s: Sight, r: u8, i: i64) f64 {
+        const n: f64 = @floatFromInt(@as(u64, 1) << @intCast(r));
+        return @round((@as(f64, @floatFromInt(i)) / n - s.u0) * s.span * s.sharp);
+    }
+
+    fn lineY(s: Sight, r: u8, i: i64) f64 {
+        const n: f64 = @floatFromInt(@as(u64, 1) << @intCast(r));
+        return @round((@as(f64, @floatFromInt(i)) / n - s.v0) * s.span * s.sharp);
+    }
+
+    const Range = struct {
+        rank: u8,
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+
+        fn count(r: Range) usize {
+            if (r.x1 < r.x0 or r.y1 < r.y0) return 0;
+            return @intCast((r.x1 - r.x0 + 1) * (r.y1 - r.y0 + 1));
+        }
+
+        /// The column, wrapped round the planet.
+        fn column(r: Range, x: i64) u32 {
+            return @intCast(@mod(x, @as(i64, 1) << @intCast(r.rank)));
+        }
+
+        fn has(r: Range, key: Key) bool {
+            if (key.rank != r.rank or key.y < r.y0 or key.y > r.y1) return false;
+            const n = @as(i64, 1) << @intCast(r.rank);
+            if (r.x1 - r.x0 + 1 >= n) return true;
+            const first = @mod(r.x0, n);
+            const last = @mod(r.x1, n);
+            return if (first <= last) key.x >= first and key.x <= last else key.x >= first or key.x <= last;
+        }
+
+        fn grown(r: Range, by: i64) Range {
+            const n = @as(i64, 1) << @intCast(r.rank);
+            return .{ .rank = r.rank, .x0 = r.x0 - by, .y0 = @max(0, r.y0 - by), .x1 = r.x1 + by, .y1 = @min(n - 1, r.y1 + by) };
+        }
+    };
+
+    /// The pictures at step `r` that the window touches. Columns run on past the
+    /// date line; rows stop at the poles.
+    fn range(s: Sight, r: u8) Range {
+        const n: f64 = @floatFromInt(@as(u64, 1) << @intCast(r));
+        const last: i64 = @intFromFloat(n - 1);
+        return .{
+            .rank = r,
+            .x0 = @intFromFloat(@floor(s.u0 * n)),
+            .y0 = std.math.clamp(@as(i64, @intFromFloat(@floor(s.v0 * n))), 0, last),
+            .x1 = @intFromFloat(@floor((s.u0 + (s.w - 0.01) / s.span) * n)),
+            .y1 = std.math.clamp(@as(i64, @intFromFloat(@floor((s.v0 + (s.h - 0.01) / s.span) * n))), 0, last),
+        };
+    }
+};
+
+/// One map view's pictures and names. UI thread only.
+pub const Layer = struct {
+    gpa: std.mem.Allocator,
+    hub: ?*Hub = null,
+    owner: g.Owner = undefined,
+    world: geo.World,
+    /// Fires when something new is ready to show. The view's repaint effect tracks it.
+    arrived: g.Trigger = undefined,
+    /// Whether the map server can be reached, for the view's notice.
+    trouble: g.RwSignal(Trouble) = undefined,
+
+    slots: [capacity]?Tile = @splat(null),
+    held: usize = 0,
+    frame: u32 = 0,
+    flying: [max_flying]?Flight = @splat(null),
+    flying_count: usize = 0,
+    /// Pictures that could not be had, and when to try again.
+    misses: [max_misses]?Miss = @splat(null),
+    /// Bumped whenever the set of pictures changes, so names are placed afresh.
+    generation: u64 = 0,
+
+    names: Names,
+    /// The look and sharpness of the last frame.
+    look: u8 = 0,
+    device: u16 = edge,
+
+    // Counters for the stats line and the tests.
+    rendered: u64 = 0,
+    soft_frames: u64 = 0,
+    frames: u64 = 0,
+    canceled: u64 = 0,
+    announced: u64 = 0,
+
+    const capacity = 384;
+    const max_flying = 6;
+    const max_misses = 48;
+    /// Most pixel memory one view's pictures may hold. Up to `max_flying` more
+    /// can be with the workers at any moment. The GPU keeps its own copy.
+    pub const budget = 64 << 20;
+
+    const Tile = struct {
+        key: Key,
+        texture: *c.GdkTexture,
+        bytes: usize,
+        names: carto.Labels,
+        used: u32,
+    };
+    const Flight = struct { key: Key, token: g.CancelToken };
+    const Miss = struct { key: Key, again: i64, tries: u8, offline: bool };
+
+    /// `layer` must stay at this address until `deinit`. `owner` is the view's.
+    pub fn init(layer: *Layer, gpa: std.mem.Allocator, owner: g.Owner, hub: ?*Hub, world: geo.World) !void {
+        layer.* = .{ .gpa = gpa, .hub = hub, .owner = owner, .world = world, .names = .init(gpa) };
+        layer.arrived = try g.Trigger.new(owner);
+        layer.trouble = try .new(owner, .none);
+    }
+
+    /// Call after the view's owner is disposed: that cancels every order still out.
+    pub fn deinit(layer: *Layer) void {
+        layer.flying = @splat(null);
+        layer.flying_count = 0;
+        layer.names.deinit();
+        for (&layer.slots) |*slot| if (slot.*) |*tile| {
+            c.g_object_unref(tile.texture);
+            tile.names.deinit();
+            slot.* = null;
+        };
+        layer.held = 0;
+        layer.hub = null;
+    }
+
+    fn tileBytes(device: u16) usize {
+        return @as(usize, device) * device * 4;
+    }
+
+    fn find(layer: *Layer, key: Key) ?*Tile {
+        for (&layer.slots) |*slot| if (slot.*) |*tile| {
+            if (tile.key.eql(key)) return tile;
+        };
+        return null;
+    }
+
+    /// The picture of this ground in any look or sharpness, the current one for preference.
+    fn findGround(layer: *Layer, key: Key) ?*Tile {
+        var other: ?*Tile = null;
+        for (&layer.slots) |*slot| if (slot.*) |*tile| {
+            if (!tile.key.ground(key)) continue;
+            if (tile.key.look == key.look and tile.key.device == key.device) return tile;
+            if (other == null or tile.key.look == key.look) other = tile;
+        };
+        return other;
+    }
+
+    fn inFlight(layer: *Layer, key: Key) bool {
+        for (layer.flying) |slot| if (slot) |flight| {
+            if (flight.key.eql(key)) return true;
+        };
+        return false;
+    }
+
+    fn missed(layer: *Layer, key: Key, now: i64) bool {
+        for (layer.misses) |slot| if (slot) |old| {
+            if (old.key.ground(key) and now < old.again) return true;
+        };
+        return false;
+    }
+
+    /// The device picture side for this display: 256 window pixels, in whole device pixels.
+    fn deviceSide(sharp: f64) u16 {
+        return @intFromFloat(std.math.clamp(@round(edge * sharp), 64, 1024));
+    }
+
+    /// Lays this frame's ground into `snapshot` and orders what is missing.
+    /// `ahead` is where a running animation will end; while it runs, pictures
+    /// are ordered for there, not for the ground passing underneath.
+    /// The snapshot must already be in whole device pixels: scaled by one over
+    /// the display's sharpness, with the view's corner on a pixel.
+    pub fn paint(layer: *Layer, snapshot: ?*c.GtkSnapshot, cam: Camera, size: geo.Size, sharp: f64, look: Look, ahead: ?Camera) void {
+        if (size.w < 1 or size.h < 1) return;
+        layer.frame +%= 1;
+        layer.frames += 1;
+        const sight: Sight = .of(layer.world, cam, size, sharp);
+        var device = deviceSide(sharp);
+        var rank = sight.rank();
+        var range = sight.range(rank);
+        // A window too big for sharp pictures gets softer ones rather than going over:
+        // first a coarser step, then pictures at one device pixel per window unit.
+        if (range.count() * tileBytes(device) > budget * 3 / 4 and rank > base_rank + 1) {
+            rank -= 1;
+            range = sight.range(rank);
+        }
+        if (range.count() * tileBytes(device) > budget * 3 / 4) device = edge;
+        const code = lookCode(look);
+        if (code != layer.look or device != layer.device) layer.generation += 1;
+        layer.look = code;
+        layer.device = device;
+
+        // The ground colour first: the open sea, which is most of what is ever missing.
+        const pal = carto.Palette.of(look);
+        if (snapshot) |s| {
+            const rgba: c.GdkRGBA = .{ .red = @floatCast(pal.water.r), .green = @floatCast(pal.water.g), .blue = @floatCast(pal.water.b), .alpha = 1 };
+            const all: c.graphene_rect_t = rect(0, 0, @ceil(size.w * sharp) + 1, @ceil(size.h * sharp) + 1);
+            c.gtk_snapshot_append_color(s, &rgba, &all);
+        }
+
+        var missing: usize = 0;
+        var y = range.y0;
+        while (y <= range.y1) : (y += 1) {
+            var x = range.x0;
+            while (x <= range.x1) : (x += 1) {
+                const key: Key = .{ .rank = rank, .x = range.column(x), .y = @intCast(y), .look = code, .device = device };
+                const x0 = sight.lineX(rank, x);
+                const y0 = sight.lineY(rank, y);
+                const x1 = sight.lineX(rank, x + 1);
+                const y1 = sight.lineY(rank, y + 1);
+                if (layer.find(key)) |tile| {
+                    tile.used = layer.frame;
+                    if (snapshot) |s| put(s, tile.texture, x0, y0, x1 - x0, y1 - y0);
+                    continue;
+                }
+                missing += 1;
+                if (snapshot) |s| layer.standIn(s, sight, key, x, y, .{ x0, y0, x1, y1 });
+            }
+        }
+        if (missing != 0) layer.soft_frames += 1;
+
+        // What to have the workers draw: this window, or where the animation ends.
+        const now = c.g_get_monotonic_time();
+        var wanted = range;
+        // On the way, only the far-out pictures of the ground passing under are worth
+        // asking for: they are few, and the next flight will want them again.
+        var passing: ?Sight.Range = null;
+        if (ahead) |to| {
+            const there: Sight = .of(layer.world, to, size, sharp);
+            var r = there.rank();
+            var to_range = there.range(r);
+            if (to_range.count() * tileBytes(device) > budget * 3 / 4 and r > base_rank + 1) {
+                r -= 1;
+                to_range = there.range(r);
+            }
+            wanted = to_range;
+            if (rank <= passing_rank and rank != r) passing = range;
+        }
+        layer.cancelUnwanted(wanted, passing, device, code);
+        layer.order(wanted, device, code, now, true);
+        if (passing) |under| layer.order(under, device, code, now, true);
+        // The planet in four pictures, once, for good.
+        layer.order(.{ .rank = base_rank, .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 }, device, code, now, true);
+        // With the window covered and nothing moving, get the ring just outside it ready for the next slide.
+        if (missing == 0 and ahead == null and layer.flying_count == 0) layer.order(range.grown(1), device, code, now, false);
+        layer.trim(budget);
+        layer.note(now);
+    }
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) c.graphene_rect_t {
+        return .{ .origin = .{ .x = @floatCast(x), .y = @floatCast(y) }, .size = .{ .width = @floatCast(w), .height = @floatCast(h) } };
+    }
+
+    fn put(snapshot: *c.GtkSnapshot, texture: *c.GdkTexture, x: f64, y: f64, w: f64, h: f64) void {
+        if (w <= 0 or h <= 0) return;
+        const where = rect(x, y, w, h);
+        c.gtk_snapshot_append_scaled_texture(snapshot, texture, c.GSK_SCALING_FILTER_LINEAR, &where);
+    }
+
+    /// Shows the ground of a missing picture from what is on hand: the nearest
+    /// coarser picture, then any finer ones over it.
+    fn standIn(layer: *Layer, snapshot: *c.GtkSnapshot, sight: Sight, key: Key, x: i64, y: i64, box: [4]f64) void {
+        const clip = rect(box[0], box[1], box[2] - box[0], box[3] - box[1]);
+        if (clip.size.width <= 0 or clip.size.height <= 0) return;
+        // The same ground in another look or sharpness is the best stand-in of all.
+        if (layer.findGround(key)) |same| {
+            same.used = layer.frame;
+            return put(snapshot, same.texture, box[0], box[1], box[2] - box[0], box[3] - box[1]);
+        }
+        var up = key;
+        var steps: u6 = 0;
+        while (up.parent()) |parent| {
+            up = parent;
+            steps += 1;
+            const tile = layer.findGround(up) orelse continue;
+            tile.used = layer.frame;
+            // The coarser picture's own square, by the same rounded lines, cut to this one's.
+            const ax = x >> steps;
+            const ay = y >> steps;
+            const x0 = sight.lineX(up.rank, ax);
+            const y0 = sight.lineY(up.rank, ay);
+            c.gtk_snapshot_push_clip(snapshot, &clip);
+            put(snapshot, tile.texture, x0, y0, sight.lineX(up.rank, ax + 1) - x0, sight.lineY(up.rank, ay + 1) - y0);
+            c.gtk_snapshot_pop(snapshot);
+            break;
+        }
+        // Finer pictures left from before a zoom out, over whatever is underneath.
+        if (key.rank >= max_rank) return;
+        for (0..4) |i| {
+            const dx: i64 = @intCast(i & 1);
+            const dy: i64 = @intCast(i >> 1);
+            const child: Key = .{ .rank = key.rank + 1, .x = key.x * 2 + @as(u32, @intCast(dx)), .y = key.y * 2 + @as(u32, @intCast(dy)), .look = key.look, .device = key.device };
+            const tile = layer.findGround(child) orelse continue;
+            tile.used = layer.frame;
+            const cx = x * 2 + dx;
+            const cy = y * 2 + dy;
+            const x0 = sight.lineX(child.rank, cx);
+            const y0 = sight.lineY(child.rank, cy);
+            put(snapshot, tile.texture, x0, y0, sight.lineX(child.rank, cx + 1) - x0, sight.lineY(child.rank, cy + 1) - y0);
+        }
+    }
+
+    /// Orders out for ground no longer wanted are called back: a fling across a
+    /// continent leaves nothing queued behind it.
+    fn cancelUnwanted(layer: *Layer, wanted: Sight.Range, passing: ?Sight.Range, device: u16, code: u8) void {
+        const near = wanted.grown(1);
+        for (&layer.flying) |*slot| if (slot.*) |flight| {
+            const key = flight.key;
+            if (key.rank == base_rank) continue;
+            if (key.look == code and key.device == device) {
+                if (near.has(key)) continue;
+                if (passing) |under| if (under.has(key)) continue;
+            }
+            flight.token.cancel();
+            slot.* = null;
+            layer.flying_count -= 1;
+            layer.canceled += 1;
+        };
+    }
+
+    /// Sends orders for the missing pictures of `range`, nearest its middle first,
+    /// while there is room in the air. Extras (`must` false) only while they fit the budget.
+    fn order(layer: *Layer, range: Sight.Range, device: u16, code: u8, now: i64, must: bool) void {
+        const hub = layer.hub orelse return;
+        const worker = hub.worker orelse return;
+        if (range.count() == 0 or range.count() > 1024) return;
+        const mid_x = @as(f64, @floatFromInt(range.x0 + range.x1)) / 2;
+        const mid_y = @as(f64, @floatFromInt(range.y0 + range.y1)) / 2;
+        while (layer.flying_count < max_flying) {
+            // The nearest missing one not already asked for.
+            var best: ?Key = null;
+            var best_far: f64 = std.math.floatMax(f64);
+            var y = range.y0;
+            while (y <= range.y1) : (y += 1) {
+                var x = range.x0;
+                while (x <= range.x1) : (x += 1) {
+                    const far = std.math.hypot(@as(f64, @floatFromInt(x)) - mid_x, @as(f64, @floatFromInt(y)) - mid_y);
+                    if (far >= best_far) continue;
+                    const key: Key = .{ .rank = range.rank, .x = range.column(x), .y = @intCast(y), .look = code, .device = device };
+                    if (layer.find(key) != null or layer.inFlight(key) or layer.missed(key, now)) continue;
+                    best = key;
+                    best_far = far;
+                }
+            }
+            const key = best orelse return;
+            if (!must and layer.held + (layer.flying_count + 1) * tileBytes(device) > budget) return;
+            const free = for (&layer.flying) |*slot| {
+                if (slot.* == null) break slot;
+            } else return;
+            const token = worker.submitScoped(layer.owner, Order, Drawn, .{ .hub = hub, .key = key }, Landing{ .layer = layer, .key = key }, work, Landing.land) catch return;
+            free.* = .{ .key = key, .token = token };
+            layer.flying_count += 1;
+        }
+    }
+
+    const Landing = struct {
+        layer: *Layer,
+        key: Key,
+
+        /// Runs on the UI thread, once per order that was not called back, while the view is alive.
+        fn land(l: Landing, result: anyerror!Drawn) anyerror!void {
+            const layer = l.layer;
+            for (&layer.flying) |*slot| if (slot.*) |flight| {
+                if (flight.key.eql(l.key)) {
+                    slot.* = null;
+                    layer.flying_count -= 1;
+                    break;
+                }
+            };
+            var drawn = result catch |err| {
+                layer.miss(l.key, err);
+                // Something else may be waiting for the place in the air this one held.
+                return layer.announce();
+            };
+            layer.forgive(l.key);
+            if (layer.find(l.key) != null) return drawn.deinit();
+            try layer.keep(l.key, &drawn);
+            try layer.announce();
+        }
+    };
+
+    /// Remembers that a picture could not be had, so it is not asked for again at once.
+    fn miss(layer: *Layer, key: Key, err: anyerror) void {
+        if (err == error.Canceled) return;
+        const now = c.g_get_monotonic_time();
+        const offline = err == error.Offline;
+        var slot: ?*?Miss = null;
+        var tries: u8 = 0;
+        for (&layer.misses) |*at| {
+            if (at.*) |old| {
+                if (old.key.ground(key)) {
+                    tries = old.tries;
+                    slot = at;
+                    break;
+                }
+                if (slot == null and now >= old.again) slot = at;
+            } else if (slot == null) slot = at;
+        }
+        // Not saved and offline: nothing changes until the switch does. A place with no
+        // tile at all stays empty. Anything else is tried again, a little later each time.
+        const wait_s: i64 = if (offline) 3600 else if (err == error.NotFound) 600 else switch (tries) {
+            0 => 2,
+            1 => 5,
+            2 => 15,
+            else => 45,
+        };
+        const at = slot orelse &layer.misses[0];
+        at.* = .{ .key = key, .again = now + wait_s * std.time.us_per_s, .tries = tries +| 1, .offline = offline };
+        if (!offline and err != error.NotFound) std.log.info("map picture {d}/{d}/{d}: {t}; trying again in {d} s", .{ key.rank, key.x, key.y, err, wait_s });
+    }
+
+    fn forgive(layer: *Layer, key: Key) void {
+        for (&layer.misses) |*at| if (at.*) |old| {
+            if (old.key.ground(key)) at.* = null;
+        };
+    }
+
+    /// Forgets what could not be had, so everything is tried again now: the user
+    /// asked to retry, or the offline switch changed.
+    pub fn retry(layer: *Layer) !void {
+        layer.misses = @splat(null);
+        try layer.announce();
+    }
+
+    /// Tells the view what the misses add up to.
+    fn note(layer: *Layer, now: i64) void {
+        var trouble: Trouble = .none;
+        for (layer.misses) |slot| if (slot) |old| {
+            if (now >= old.again) continue;
+            if (old.offline) {
+                if (trouble == .none) trouble = .offline;
+            } else if (old.tries >= 2) trouble = .no_server;
+        };
+        const was = layer.trouble.getUntracked() catch return;
+        if (was != trouble) layer.trouble.set(trouble) catch {};
+    }
+
+    fn announce(layer: *Layer) !void {
+        layer.announced += 1;
+        layer.arrived.notify() catch |err| switch (err) {
+            error.Disposed => {},
+            else => return err,
+        };
+    }
+
+    /// Stores a finished picture as a texture. Takes it either way.
+    fn keep(layer: *Layer, key: Key, drawn: *Drawn) !void {
+        const need = @as(usize, drawn.side) * drawn.side * 4;
+        layer.trim(budget -| need);
+        const free = for (&layer.slots) |*slot| {
+            if (slot.* == null) break slot;
+        } else null;
+        if (free == null or layer.held + need > budget) return drawn.deinit();
+        const bytes = c.g_bytes_new_take(drawn.pixels, need) orelse return drawn.deinit();
+        defer c.g_bytes_unref(bytes);
+        // The same texture object from now on, so the GPU is sent these pixels once.
+        const texture = c.gdk_memory_texture_new(@intCast(drawn.side), @intCast(drawn.side), c.GDK_MEMORY_B8G8R8X8, bytes, drawn.side * 4) orelse {
+            drawn.names.deinit();
+            return;
+        };
+        free.?.* = .{ .key = key, .texture = @ptrCast(texture), .bytes = need, .names = drawn.names, .used = layer.frame };
+        layer.held += need;
+        layer.rendered += 1;
+        layer.generation += 1;
+    }
+
+    /// Lets go of pictures until at most `most` bytes are held, those unused
+    /// longest first. Pictures in this frame stay, and so does the whole planet.
+    fn trim(layer: *Layer, most: usize) void {
+        while (layer.held > most) {
+            var victim: ?*?Tile = null;
+            var age: u32 = 0;
+            for (&layer.slots) |*slot| if (slot.*) |*tile| {
+                if (tile.used == layer.frame) continue;
+                if (tile.key.rank == base_rank and tile.key.look == layer.look and tile.key.device == layer.device) continue;
+                const idle = layer.frame -% tile.used;
+                if (victim == null or idle > age) {
+                    victim = slot;
+                    age = idle;
+                }
+            };
+            const slot = victim orelse return;
+            layer.held -= slot.*.?.bytes;
+            c.g_object_unref(slot.*.?.texture);
+            // Names placed from this picture point into it.
+            layer.names.forget();
+            slot.*.?.names.deinit();
+            slot.* = null;
+            layer.generation += 1;
+        }
+    }
+
+    /// Every picture on show is in place, in the current look.
+    pub fn whole(layer: *Layer, cam: Camera, size: geo.Size, sharp: f64) bool {
+        const sight: Sight = .of(layer.world, cam, size, sharp);
+        const range = sight.range(sight.rank());
+        var y = range.y0;
+        while (y <= range.y1) : (y += 1) {
+            var x = range.x0;
+            while (x <= range.x1) : (x += 1) {
+                if (layer.find(.{ .rank = range.rank, .x = range.column(x), .y = @intCast(y), .look = layer.look, .device = layer.device }) == null) return false;
+            }
+        }
+        return true;
+    }
+
+    // ---- names ----
+
+    /// Lays the names over the ground. Call after `paint`, in the same device-pixel space.
+    /// `own_places` is ground (in world units) where the app shows places of its
+    /// own, so the world's are left out there.
+    pub fn paintNames(layer: *Layer, snapshot: *c.GtkSnapshot, cam: Camera, size: geo.Size, sharp: f64, look: Look, moving: bool, own_places: ?geo.Rect) void {
+        const sight: Sight = .of(layer.world, cam, size, sharp);
+        const now = c.g_get_monotonic_time();
+        // The same ground as fractions of the planet, which is how names are kept.
+        var skip: ?[4]f64 = null;
+        if (own_places) |r| {
+            const a = layer.world.unit(.{ .x = r.x0, .y = r.y0 });
+            const b = layer.world.unit(.{ .x = r.x1, .y = r.y1 });
+            skip = .{ a.x, a.y, b.x, b.y };
+        }
+        if ((skip == null) != (layer.names.skip == null)) layer.names.forget();
+        layer.names.skip = skip;
+        if (layer.names.stale(layer.generation, sight, lookCode(look), now, moving)) layer.place(sight, look, now);
+        layer.names.draw(snapshot, sight);
+    }
+
+    /// Chooses which names to show: the most important first, none overlapping,
+    /// none said twice close together.
+    fn place(layer: *Layer, sight: Sight, look: Look, now: i64) void {
+        const names = &layer.names;
+        names.begin(layer.generation, sight, lookCode(look), now);
+        const rank = sight.rank();
+        const range = sight.range(rank).grown(1);
+        // Names come from the pictures on show; where one is missing, from the coarser one under it.
+        var from: [160]*Tile = undefined;
+        var from_len: usize = 0;
+        var y = range.y0;
+        while (y <= range.y1) : (y += 1) {
+            var x = range.x0;
+            while (x <= range.x1) : (x += 1) {
+                var key: Key = .{ .rank = rank, .x = range.column(x), .y = @intCast(y), .look = layer.look, .device = layer.device };
+                var under: ?*Tile = layer.findGround(key);
+                while (under == null) {
+                    key = key.parent() orelse break;
+                    under = layer.findGround(key);
+                }
+                const tile = under orelse continue;
+                if (std.mem.findScalar(*Tile, from[0..from_len], tile) != null or from_len == from.len) continue;
+                from[from_len] = tile;
+                from_len += 1;
+            }
+        }
+        for (from[0..from_len]) |tile| {
+            const natural = @exp2(sight.zoom() - @as(f64, @floatFromInt(tile.key.rank - 1)));
+            for (tile.names.items) |*label| names.offer(label, sight, natural);
+        }
+        names.settle(sight, look);
+    }
+};
+
+/// The names on show over one view, as ready-made textures.
+const Names = struct {
+    gpa: std.mem.Allocator,
+    /// What was offered this round, then what was chosen.
+    offered: std.ArrayList(Offer) = .empty,
+    placed: std.ArrayList(Placed) = .empty,
+    sprites: std.AutoHashMapUnmanaged(SpriteKey, Sprite) = .empty,
+    sprite_bytes: usize = 0,
+    round: u32 = 0,
+    /// For measuring and drawing text.
+    scratch: ?*c.cairo_surface_t = null,
+    layout: ?*c.PangoLayout = null,
+    fonts: [font_count]?*c.PangoFontDescription = @splat(null),
+
+    /// Ground where places are someone else's to show.
+    skip: ?[4]f64 = null,
+
+    // What the placing on show was worked out for.
+    generation: u64 = std.math.maxInt(u64),
+    look: u8 = 0,
+    span: f64 = 0,
+    u0: f64 = 0,
+    v0: f64 = 0,
+    when: i64 = 0,
+    made: u64 = 0,
+
+    /// Most pixel memory the name textures may hold.
+    pub const budget = 16 << 20;
+    const font_count = @typeInfo(Face).@"enum".field_names.len;
+    const max_pois = 25;
+
+    const Offer = struct { label: *carto.Label, x: f32, y: f32, natural: f32 };
+    const Placed = struct {
+        /// Where it sits, as fractions of the planet, and the picture to put there.
+        u: f64,
+        v: f64,
+        texture: *c.GdkTexture,
+        w: f32,
+        h: f32,
+        /// How far the picture's centre is from the spot, in device pixels.
+        dy: f32,
+        angle: f32,
+        id: u64,
+    };
+    const SpriteKey = struct { id: u64, look: u8, sharp: u16 };
+    const Sprite = struct { texture: *c.GdkTexture, w: f32, h: f32, dy: f32, bytes: usize, used: u32 };
+    const Face = enum { country, city, city_small, town, small, water, park, station, poi, highway, road };
+
+    fn init(gpa: std.mem.Allocator) Names {
+        return .{ .gpa = gpa };
+    }
+
+    fn deinit(names: *Names) void {
+        var it = names.sprites.valueIterator();
+        while (it.next()) |held| c.g_object_unref(held.texture);
+        names.sprites.deinit(names.gpa);
+        names.offered.deinit(names.gpa);
+        names.placed.deinit(names.gpa);
+        if (names.layout) |layout| c.g_object_unref(layout);
+        if (names.scratch) |surface| c.cairo_surface_destroy(surface);
+        for (names.fonts) |maybe| if (maybe) |f| c.pango_font_description_free(f);
+    }
+
+    /// A picture is going away: nothing placed may point into it any more.
+    fn forget(names: *Names) void {
+        names.offered.clearRetainingCapacity();
+        names.generation = std.math.maxInt(u64);
+    }
+
+    /// Whether the names need placing again: new ground, a new look, a zoom, or
+    /// a slide far enough that new names have come into the window. While the
+    /// map is moving this is checked a few times a second, not every frame;
+    /// between times the names ride along with the ground.
+    fn stale(names: *Names, generation: u64, sight: Sight, look: u8, now: i64, moving: bool) bool {
+        if (names.generation == std.math.maxInt(u64)) return true;
+        const changed = names.generation != generation or names.look != look;
+        const zoomed = @abs(@log2(sight.span / names.span)) > 0.04;
+        const slid = @max(@abs(sight.u0 - names.u0), @abs(sight.v0 - names.v0)) * sight.span > 96;
+        if (!changed and !zoomed and !slid) return false;
+        return !moving or now - names.when > 90 * std.time.us_per_ms;
+    }
+
+    fn begin(names: *Names, generation: u64, sight: Sight, look: u8, now: i64) void {
+        names.offered.clearRetainingCapacity();
+        names.placed.clearRetainingCapacity();
+        names.generation = generation;
+        names.look = look;
+        names.span = sight.span;
+        names.u0 = sight.u0;
+        names.v0 = sight.v0;
+        names.when = now;
+        names.round +%= 1;
+    }
+
+    fn offer(names: *Names, label: *carto.Label, sight: Sight, natural: f64) void {
+        if (label.kind == .poi or label.kind == .station) if (names.skip) |r| {
+            if (label.x >= r[0] and label.x <= r[2] and label.y >= r[1] and label.y <= r[3]) return;
+        };
+        // The copy of the planet nearest the window's middle.
+        var u = label.x;
+        const mid = sight.u0 + sight.w / 2 / sight.span;
+        u += @round(mid - u);
+        const x = (u - sight.u0) * sight.span;
+        const y = (label.y - sight.v0) * sight.span;
+        if (x < -200 or y < -100 or x > sight.w + 200 or y > sight.h + 100) return;
+        names.offered.append(names.gpa, .{ .label = label, .x = @floatCast(x), .y = @floatCast(y), .natural = @floatCast(natural) }) catch {};
+    }
+
+    fn settle(names: *Names, sight: Sight, look: Look) void {
+        std.mem.sort(Offer, names.offered.items, {}, struct {
+            fn before(_: void, a: Offer, b: Offer) bool {
+                const ka = a.label.kind.order();
+                const kb = b.label.kind.order();
+                if (ka != kb) return ka < kb;
+                if (a.label.rank != b.label.rank) return a.label.rank < b.label.rank;
+                if (a.label.id != b.label.id) return a.label.id < b.label.id;
+                // The same name twice: the one nearer the top-left, always, so it does not hop.
+                return if (a.y != b.y) a.y < b.y else a.x < b.x;
+            }
+        }.before);
+        var taken: [512]geo.Rect = undefined;
+        var taken_len: usize = 0;
+        var pois: usize = 0;
+        const sharp_code: u16 = @intFromFloat(@round(sight.sharp * 120));
+        const code = lookCode(look);
+        for (names.offered.items) |o| {
+            const label = o.label;
+            if (label.kind == .poi and pois >= max_pois) continue;
+            if (taken_len == taken.len) break;
+            const pic = names.spriteOf(label, look, code, sight.sharp, sharp_code) orelse continue;
+            const w = pic.w / @as(f32, @floatCast(sight.sharp));
+            const h = pic.h / @as(f32, @floatCast(sight.sharp));
+            const dy = pic.dy / @as(f32, @floatCast(sight.sharp));
+            var box: geo.Rect = undefined;
+            if (label.kind.along()) {
+                // A street's name must fit on the street.
+                if (w > label.room * o.natural * 0.9) continue;
+                const cos = @abs(@cos(label.angle));
+                const sin = @abs(@sin(label.angle));
+                const bw = (w * cos + h * sin) / 2;
+                const bh = (w * sin + h * cos) / 2;
+                box = .{ .x0 = o.x - bw, .y0 = o.y - bh, .x1 = o.x + bw, .y1 = o.y + bh };
+            } else box = .{ .x0 = o.x - w / 2, .y0 = o.y + dy - h / 2, .x1 = o.x + w / 2, .y1 = o.y + dy + h / 2 };
+            // Half a name at the window's edge is worse than none.
+            if (box.x1 < 0 or box.y1 < 0 or box.x0 > sight.w or box.y0 > sight.h) continue;
+            const roomy = box.grow(if (label.kind == .poi or label.kind == .station) 6 else 3);
+            const clear = for (taken[0..taken_len]) |r| {
+                if (r.overlaps(roomy)) break false;
+            } else true;
+            if (!clear) continue;
+            // The same name again only a good way off: a long street is named every so often, not every block.
+            const apart: f32 = if (label.kind.along()) 420 else 260;
+            const repeated = for (names.placed.items) |p| {
+                if (p.id != label.id) continue;
+                const px = (p.u - sight.u0) * sight.span;
+                const py = (p.v - sight.v0) * sight.span;
+                if (std.math.hypot(px - o.x, py - o.y) < apart) break true;
+            } else false;
+            if (repeated) continue;
+            taken[taken_len] = box;
+            taken_len += 1;
+            if (label.kind == .poi) pois += 1;
+            names.placed.append(names.gpa, .{
+                .u = sight.u0 + @as(f64, o.x) / sight.span,
+                .v = sight.v0 + @as(f64, o.y) / sight.span,
+                .texture = pic.texture,
+                .w = pic.w,
+                .h = pic.h,
+                .dy = pic.dy,
+                .angle = if (label.kind.along()) label.angle else 0,
+                .id = label.id,
+            }) catch break;
+        }
+        names.offered.clearRetainingCapacity();
+        names.sweep();
+    }
+
+    /// Drops name textures not used for a while once they pass the budget.
+    fn sweep(names: *Names) void {
+        if (names.sprite_bytes <= budget) return;
+        var it = names.sprites.iterator();
+        while (it.next()) |entry| {
+            if (names.round -% entry.value_ptr.used < 2) continue;
+            // A texture on show this round is never dropped: `placed` holds it.
+            names.sprite_bytes -= entry.value_ptr.bytes;
+            c.g_object_unref(entry.value_ptr.texture);
+            names.sprites.removeByPtr(entry.key_ptr);
+        }
+    }
+
+    fn draw(names: *Names, snapshot: *c.GtkSnapshot, sight: Sight) void {
+        for (names.placed.items) |p| {
+            // Whole device pixels, so the text is copied, never resampled.
+            const cx = @round((p.u - sight.u0) * sight.span * sight.sharp);
+            const cy = @round((p.v - sight.v0) * sight.span * sight.sharp);
+            if (p.angle == 0) {
+                const where = Layer.rect(cx - @floor(p.w / 2), cy + p.dy - @floor(p.h / 2), p.w, p.h);
+                c.gtk_snapshot_append_texture(snapshot, p.texture, &where);
+            } else {
+                c.gtk_snapshot_save(snapshot);
+                const at: c.graphene_point_t = .{ .x = @floatCast(cx), .y = @floatCast(cy) };
+                c.gtk_snapshot_translate(snapshot, &at);
+                c.gtk_snapshot_rotate(snapshot, std.math.radiansToDegrees(p.angle));
+                const where = Layer.rect(-@floor(p.w / 2), -@floor(p.h / 2), p.w, p.h);
+                c.gtk_snapshot_append_texture(snapshot, p.texture, &where);
+                c.gtk_snapshot_restore(snapshot);
+            }
+        }
+    }
+
+    fn font(names: *Names, face: Face) *c.PangoFontDescription {
+        const i = @intFromEnum(face);
+        if (names.fonts[i]) |f| return f;
+        const family = "Adwaita Sans, Inter, Cantarell, Noto Sans, Noto Sans CJK JP, Noto Sans Arabic, sans-serif";
+        const spec: struct { [*:0]const u8, f64 } = switch (face) {
+            .country => .{ family ++ " Semi-Bold", 13.5 },
+            .city => .{ family ++ " Bold", 15 },
+            .city_small => .{ family ++ " Semi-Bold", 13 },
+            .town => .{ family ++ " Semi-Bold", 12 },
+            .small => .{ family ++ " Medium", 11 },
+            .water => .{ family ++ " Medium Italic", 11.5 },
+            .park => .{ family ++ " Medium", 11 },
+            .station => .{ family ++ " Semi-Bold", 11 },
+            .poi => .{ family ++ " Medium", 10.5 },
+            .highway => .{ family ++ " Semi-Bold", 11 },
+            .road => .{ family ++ " Medium", 10.5 },
+        };
+        const made: *c.PangoFontDescription = c.pango_font_description_from_string(spec[0]).?;
+        c.pango_font_description_set_absolute_size(made, spec[1] * c.PANGO_SCALE);
+        names.fonts[i] = made;
+        return made;
+    }
+
+    /// The texture of one name in this look, drawn now if it is new. Null when
+    /// it cannot be drawn: no memory, or no font on this computer has its letters.
+    fn spriteOf(names: *Names, label: *const carto.Label, look: Look, code: u8, sharp: f64, sharp_code: u16) ?Sprite {
+        const key: SpriteKey = .{ .id = label.id, .look = code, .sharp = sharp_code };
+        if (names.sprites.getPtr(key)) |found| {
+            found.used = names.round;
+            return found.*;
+        }
+        if (names.scratch == null) {
+            names.scratch = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, 1, 1);
+            const cr = c.cairo_create(names.scratch) orelse return null;
+            defer c.cairo_destroy(cr);
+            names.layout = c.pango_cairo_create_layout(cr);
+        }
+        const layout = names.layout orelse return null;
+        const pal = carto.Palette.of(look);
+        const face: Face, const rgb: carto.Rgb = switch (label.kind) {
+            .continent, .country => .{ .country, pal.text },
+            .state => .{ .small, pal.text_minor },
+            .city => .{ if (label.rank < 12) .city else .city_small, pal.text },
+            .town => .{ .town, pal.text },
+            .village, .suburb => .{ .small, pal.text_minor },
+            .ocean, .water => .{ .water, pal.text_water },
+            .park, .peak => .{ .park, pal.text_park },
+            .airport, .station => .{ .station, pal.text_transit },
+            .poi => .{ .poi, poiText(pal, label.group) },
+            .highway => .{ .highway, pal.text_road },
+            .road, .street => .{ .road, pal.text_road },
+        };
+        c.pango_layout_set_font_description(layout, names.font(face));
+        c.pango_layout_set_alignment(layout, c.PANGO_ALIGN_CENTER);
+        c.pango_layout_set_width(layout, if (label.kind.along()) -1 else 150 * c.PANGO_SCALE);
+        c.pango_layout_set_wrap(layout, c.PANGO_WRAP_WORD);
+        // The name in the user's language, with the local script under it where
+        // that differs and this computer can show it.
+        var buf: [320]u8 = undefined;
+        var text = label.text;
+        if (label.kind == .state or label.kind == .country or label.kind == .continent) text = upper(&buf, text);
+        var with_local = false;
+        if (label.local.len != 0 and text.len + label.local.len + 1 <= buf.len) {
+            var both: [320]u8 = undefined;
+            const joined = std.fmt.bufPrint(&both, "{s}\n{s}", .{ text, label.local }) catch text;
+            c.pango_layout_set_text(layout, joined.ptr, @intCast(joined.len));
+            with_local = c.pango_layout_get_unknown_glyphs_count(layout) == 0;
+        }
+        if (!with_local) {
+            c.pango_layout_set_text(layout, text.ptr, @intCast(text.len));
+            if (c.pango_layout_get_unknown_glyphs_count(layout) != 0) return null;
+        }
+        if (label.kind == .country or label.kind == .state or label.kind == .ocean) {
+            const attrs = c.pango_attr_list_new();
+            defer c.pango_attr_list_unref(attrs);
+            c.pango_attr_list_insert(attrs, c.pango_attr_letter_spacing_new(@intFromFloat(1.2 * @as(f64, c.PANGO_SCALE))));
+            c.pango_layout_set_attributes(layout, attrs);
+        } else c.pango_layout_set_attributes(layout, null);
+        var ink: c.PangoRectangle = undefined;
+        var logical: c.PangoRectangle = undefined;
+        c.pango_layout_get_pixel_extents(layout, &ink, &logical);
+        const dotted = label.kind == .poi or label.kind == .station or label.kind == .airport or label.kind == .peak;
+        const dot: f64 = if (!dotted) 0 else if (label.kind == .poi) 4 else 4.5;
+        const pad = 3.0;
+        const text_w: f64 = @floatFromInt(logical.width);
+        const text_h: f64 = @floatFromInt(logical.height);
+        const w = @ceil((text_w + 2 * pad) * sharp);
+        const top = if (dotted) dot * 2 + 3 else 0;
+        const h = @ceil((text_h + 2 * pad + top) * sharp);
+        if (w < 1 or h < 1 or w > 2048 or h > 512) return null;
+        const surface = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, @intFromFloat(w), @intFromFloat(h)) orelse return null;
+        defer c.cairo_surface_destroy(surface);
+        if (c.cairo_surface_status(surface) != c.CAIRO_STATUS_SUCCESS) return null;
+        {
+            const cr = c.cairo_create(surface) orelse return null;
+            defer c.cairo_destroy(cr);
+            c.cairo_scale(cr, sharp, sharp);
+            c.pango_cairo_update_layout(cr, layout);
+            if (dotted) {
+                // The spot itself: a small disc in the kind's colour, ringed so it reads on any ground.
+                const cx = (text_w + 2 * pad) / 2;
+                const cy = dot + 1.5;
+                c.cairo_arc(cr, cx, cy, dot + 1.2, 0, 2 * std.math.pi);
+                c.cairo_set_source_rgba(cr, pal.halo.r, pal.halo.g, pal.halo.b, 0.95);
+                c.cairo_fill(cr);
+                c.cairo_arc(cr, cx, cy, dot, 0, 2 * std.math.pi);
+                c.cairo_set_source_rgba(cr, rgb.r, rgb.g, rgb.b, 1);
+                c.cairo_fill(cr);
+            }
+            // An outline in the ground's colour, then the letters: readable over anything.
+            c.cairo_move_to(cr, pad - @as(f64, @floatFromInt(logical.x)), pad + top - @as(f64, @floatFromInt(logical.y)));
+            c.pango_cairo_layout_path(cr, layout);
+            c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
+            c.cairo_set_line_width(cr, 3.2);
+            c.cairo_set_source_rgba(cr, pal.halo.r, pal.halo.g, pal.halo.b, if (look.dark) 0.85 else 0.92);
+            c.cairo_stroke_preserve(cr);
+            c.cairo_set_source_rgba(cr, rgb.r, rgb.g, rgb.b, 1);
+            c.cairo_fill(cr);
+        }
+        c.cairo_surface_flush(surface);
+        const stride: usize = @intCast(c.cairo_image_surface_get_stride(surface));
+        const size = stride * @as(usize, @intFromFloat(h));
+        const bytes = c.g_bytes_new(c.cairo_image_surface_get_data(surface), size) orelse return null;
+        defer c.g_bytes_unref(bytes);
+        const texture = c.gdk_memory_texture_new(@intFromFloat(w), @intFromFloat(h), c.GDK_MEMORY_B8G8R8A8_PREMULTIPLIED, bytes, stride) orelse return null;
+        const made: Sprite = .{
+            .texture = @ptrCast(texture),
+            .w = @floatCast(w),
+            .h = @floatCast(h),
+            // A dotted name hangs under its spot; the others sit centred on theirs.
+            .dy = if (dotted) @floatCast(@round(h / 2 - (dot + 1.5) * sharp)) else 0,
+            .bytes = size,
+            .used = names.round,
+        };
+        names.sprites.put(names.gpa, key, made) catch {
+            c.g_object_unref(texture);
+            return null;
+        };
+        names.sprite_bytes += size;
+        names.made += 1;
+        return made;
+    }
+
+    fn poiText(pal: *const carto.Palette, group: carto.PoiGroup) carto.Rgb {
+        return switch (group) {
+            .park => pal.text_park,
+            .transit => pal.text_transit,
+            else => pal.text_poi,
+        };
+    }
+
+    /// ASCII letters in capitals; other scripts as they are.
+    fn upper(buf: []u8, text: []const u8) []const u8 {
+        if (text.len > buf.len) return text;
+        for (text, 0..) |ch, i| buf[i] = std.ascii.toUpper(ch);
+        return buf[0..text.len];
+    }
+};
+
+// ---------------------------------------------------------------------------
+
+const t = std.testing;
+const Host = @import("testing.zig").Host;
+
+const portland: geo.World = .init(45.52, -122.675);
+
+test "a picture's key names the vector tile it is cut from" {
+    // Step 15 at zoom 14: a quarter of the z14 tile.
+    const k: Key = .{ .rank = 15, .x = 29105, .y = 12903, .look = 0, .device = 256 };
+    const s = k.source();
+    try t.expectEqual(TileCoord{ .z = 14, .x = 14552, .y = 6451 }, s.coord);
+    try t.expectEqual(0.5, s.frac);
+    try t.expectEqual(0.5, s.fx);
+    try t.expectEqual(0.5, s.fy);
+    // Close in, many pictures share one z14 tile.
+    const deep: Key = .{ .rank = 18, .x = 29105 * 8 + 3, .y = 12903 * 8, .look = 0, .device = 256 };
+    const d = deep.source();
+    try t.expectEqual(TileCoord{ .z = 14, .x = 14552, .y = 6451 }, d.coord);
+    try t.expectEqual(1.0 / 16.0, d.frac);
+    // The whole planet: four pictures from the one z0 tile.
+    const base: Key = .{ .rank = 1, .x = 1, .y = 0, .look = 0, .device = 256 };
+    try t.expectEqual(TileCoord{ .z = 0, .x = 0, .y = 0 }, base.source().coord);
+    try t.expectEqual(null, base.parent());
+}
+
+test "pictures meet exactly at every pan offset and display sharpness, and wrap at the date line" {
+    const size: geo.Size = .{ .w = 1000, .h = 700 };
+    for ([_]f64{ 1, 1.25, 1.5, 2 }) |sharp| {
+        var i: usize = 0;
+        while (i < 40) : (i += 1) {
+            const cam: Camera = .{ .x = 1234.567 + @as(f64, @floatFromInt(i)) * 0.37, .y = -300.1 + @as(f64, @floatFromInt(i)) * 0.21, .zoom = portland.zoomOf(13.3 + @as(f64, @floatFromInt(i)) * 0.11) };
+            const sight: Sight = .of(portland, cam, size, sharp);
+            const rank = sight.rank();
+            const range = sight.range(rank);
+            // The first line is at or before the window's edge, the last at or past the far one.
+            try t.expect(sight.lineX(rank, range.x0) <= 0 and sight.lineX(rank, range.x1 + 1) >= @floor(size.w * sharp));
+            try t.expect(sight.lineY(rank, range.y0) <= 0 and sight.lineY(rank, range.y1 + 1) >= @floor(size.h * sharp));
+            // A coarser picture's lines are among the finer ones': stand-ins line up.
+            try t.expectEqual(sight.lineX(rank - 1, range.x0 >> 1), sight.lineX(rank, (range.x0 >> 1) * 2));
+            // Pictures are close to their natural size.
+            const side = (sight.lineX(rank, range.x0 + 1) - sight.lineX(rank, range.x0)) / sharp;
+            try t.expect(side > edge * 0.7 and side < edge * 1.42);
+        }
+    }
+    // Looking at the date line from Fiji: columns either side of it, wrapped.
+    const fiji = portland.fromLatLon(.{ .lat = -17.7, .lon = 179.9 });
+    const sight: Sight = .of(portland, .{ .x = fiji.x, .y = fiji.y, .zoom = portland.zoomOf(5) }, size, 1);
+    const range = sight.range(sight.rank());
+    try t.expectEqual(6, range.rank);
+    try t.expect(range.x1 >= 64 and range.x0 < 64);
+    try t.expectEqual(0, range.column(64));
+    try t.expect(range.has(.{ .rank = 6, .x = 0, .y = @intCast(range.y0), .look = 0, .device = 256 }));
+    try t.expect(range.has(.{ .rank = 6, .x = 63, .y = @intCast(range.y0), .look = 0, .device = 256 }));
+    try t.expect(!range.has(.{ .rank = 6, .x = 30, .y = @intCast(range.y0), .look = 0, .device = 256 }));
+}
+
+test "with nowhere to fetch from, a view says it is offline, asks once, and leaves nothing behind" {
+    var hub: Hub = .{};
+    defer hub.deinit();
+    var host: Host = undefined;
+    host.init();
+    defer host.deinit();
+    hub.open(&host.worker, null, .en, 0);
+    const size: geo.Size = .{ .w = 640, .h = 480 };
+    const cam: Camera = .{ .x = 0, .y = 0, .zoom = portland.zoomOf(14) };
+    {
+        const owner = try g.Owner.new(&host.rt);
+        var layer: Layer = undefined;
+        try layer.init(t.allocator, owner, &hub, portland);
+        layer.paint(null, cam, size, 1, .{}, null);
+        try t.expect(layer.flying_count > 0);
+        try host.settle();
+        try t.expectEqual(0, layer.flying_count);
+        try t.expectEqual(0, layer.rendered);
+        // Painting again notices the misses and does not ask again.
+        layer.paint(null, cam, size, 1, .{}, null);
+        try host.settle();
+        try t.expectEqual(Trouble.offline, try layer.trouble.get());
+        const asked = layer.announced;
+        for (0..5) |_| {
+            layer.paint(null, cam, size, 1, .{}, null);
+            try host.settle();
+        }
+        try t.expect(layer.announced - asked <= 12);
+        try t.expect(!layer.whole(cam, size, 1));
+        // A view closed with orders out: the owner calls them back.
+        try layer.retry();
+        layer.paint(null, .{ .x = 5000, .y = 0, .zoom = cam.zoom }, size, 1, .{}, null);
+        try t.expect(layer.flying_count > 0);
+        owner.deinit();
+        layer.deinit();
+    }
+    try host.settle();
+    try t.expectEqual(0, host.rt.stats.owners);
+}

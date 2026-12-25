@@ -271,11 +271,11 @@ pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View, overlay: ?
     var pin_labels: [mapdata.max_places]?Rect = @splat(null);
     // Streets keep a share: side streets are named before the lesser-known places.
     placePinLabels(ink, fonts, scene, &pin_layout, &taken, &pin_labels, .strong);
-    drawRoadLabels(cr, ink, fonts, view, map, &taken, true);
+    if (stamps.base_names) drawRoadLabels(cr, ink, fonts, view, map, &taken, true);
     placePinLabels(ink, fonts, scene, &pin_layout, &taken, &pin_labels, .well_known);
-    drawRoadLabels(cr, ink, fonts, view, map, &taken, false);
+    if (stamps.base_names) drawRoadLabels(cr, ink, fonts, view, map, &taken, false);
     placePinLabels(ink, fonts, scene, &pin_layout, &taken, &pin_labels, .rest);
-    drawAreaLabels(cr, ink, fonts, view, map, &taken);
+    if (stamps.base_names) drawAreaLabels(cr, ink, fonts, view, map, &taken);
     drawPins(cr, ink, fonts, scene, &pin_layout, &pin_labels);
     if (overlay) |planned| {
         drawTripMarkers(cr, ink, fonts, view, map, planned);
@@ -544,6 +544,9 @@ fn along(points: []const Point, distance: f32) Point {
 pub const Stamps = struct {
     sprites: ?*Sprites = null,
     scale: f64 = 1,
+    /// Street and park names from the bundled map. Off when the world's map,
+    /// which brings its own names, is the ground on show.
+    base_names: bool = true,
 };
 
 /// The text being measured and drawn. `measure` names it; the Pango layout is
@@ -1153,12 +1156,10 @@ pub fn drawScaleBar(cr: *c.cairo_t, pixels: f32, height: f32) void {
     }
 }
 
-/// Thin frame on the map the sidebar is following, in that pane's overview colour.
-pub fn drawActiveFrame(cr: *c.cairo_t, size: geo.Size, pane: u8) void {
-    c.cairo_rectangle(cr, 1.5, 1.5, size.w - 3, size.h - 3);
-    color(cr, if (pane == 0) palette.accent else palette.compare, 0.9);
-    c.cairo_set_line_width(cr, 3);
-    c.cairo_stroke(cr);
+/// The colour of the thin frame on the map the sidebar is following: that pane's overview colour.
+pub fn activeFrameColor(pane: u8) [3]f64 {
+    const rgb = if (pane == 0) palette.accent else palette.compare;
+    return .{ rgb.r, rgb.g, rgb.b };
 }
 
 test "stamped labels and pins look the same as drawing them directly" {
