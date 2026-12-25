@@ -1,0 +1,3 @@
+tests/zui/syntax/block-unclosed/input.zui:2:5: error: unclosed {#snippet} block
+    {#snippet entry()}
+    ^

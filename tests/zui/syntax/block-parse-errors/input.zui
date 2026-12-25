@@ -1,0 +1,18 @@
+{#snippet entry(item, i)}
+    <MyComp bind:prop={item.name} />
+    <field bind:value={item.name} bind:this={node} />
+    <checkbox bind:checked={item.done} />
+{/snippet}
+{#if ready}
+    {#each try as(.{ .tag = " as } " }, items.as) as item, i (key(item, .{ .i = i }))}
+        {@render entry(item, i)}
+    {:else}
+        <label class:empty={true}>Empty</label>
+    {/each}
+{:else if waiting}
+    <spinner />
+{:else}
+    {#each items as item, i}
+        <label>{item.name}</label>
+    {/each}
+{/if}

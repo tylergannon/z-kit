@@ -1,0 +1,3 @@
+tests/zui/syntax/script-unclosed/input.zui:1:1: error: unclosed <script>
+<script lang="zig">
+^
