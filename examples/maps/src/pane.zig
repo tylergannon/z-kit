@@ -15,6 +15,7 @@ const ui = @import("ui.zig");
 const prefs = @import("prefs.zig");
 const canvas = @import("canvas.zig");
 const worldview = @import("worldview.zig");
+const carto = @import("carto.zig");
 const marks_mod = @import("marks.zig");
 const tools_mod = @import("tools.zig");
 const tools_ui = @import("tools_ui.zig");
@@ -48,6 +49,9 @@ pub const MapPane = struct {
     corner: *c.GtkWidget,
     scale_area: *c.GtkWidget,
     scale_label: *c.GtkWidget,
+    /// The key to the transit look's lines. There only while that look is shown.
+    key: *c.GtkWidget,
+    key_rows: [carto.Mode.all.len]KeyRow = undefined,
 
     signals: ui.Connections = .{},
 
@@ -125,6 +129,7 @@ pub const MapPane = struct {
             .corner = ui.box(c.GTK_ORIENTATION_VERTICAL, 6),
             .scale_area = ui.widget(c.gtk_drawing_area_new()),
             .scale_label = ui.label("", "scale-label"),
+            .key = ui.box(c.GTK_ORIENTATION_VERTICAL, 2),
             .busy_pill = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 7),
             .busy_spinner = ui.widget(c.gtk_spinner_new()),
             .sprites = .init(gpa),
@@ -162,6 +167,7 @@ pub const MapPane = struct {
         _ = try g.watch(owner, self, chosenLook, onChosen, true);
         _ = try g.RenderEffect.new(owner, self, showReadout);
         _ = try g.RenderEffect.new(owner, self, showScale);
+        _ = try g.RenderEffect.new(owner, self, showKey);
         _ = try g.RenderEffect.new(owner, self, showCursor);
         _ = try g.watch(owner, self, wantedPlace, flyToPlace, false);
         _ = try g.watch(owner, self, wantedSpot, flyToSpot, false);
@@ -185,6 +191,7 @@ pub const MapPane = struct {
         if (self.star) |layout| c.g_object_unref(layout);
         for (self.badges) |badge| if (badge) |layout| c.g_object_unref(layout);
         c.gtk_drawing_area_set_draw_func(@ptrCast(self.scale_area), null, null, null);
+        for (&self.key_rows) |*row| c.gtk_drawing_area_set_draw_func(@ptrCast(row.area), null, null, null);
         c.g_object_unref(self.root);
         self.gpa.destroy(self);
     }
@@ -288,6 +295,27 @@ pub const MapPane = struct {
         c.gtk_widget_set_valign(corner, c.GTK_ALIGN_END);
         ui.addClass(corner, "map-corner");
         c.gtk_widget_set_can_target(corner, 0);
+        // The key to the lines, above them: what each kind looks like, and what the map does not know.
+        ui.addClass(self.key, "card");
+        ui.addClass(self.key, "transit-key");
+        c.gtk_widget_set_halign(self.key, c.GTK_ALIGN_START);
+        c.gtk_widget_set_visible(self.key, 0);
+        ui.a11yName(self.key, "Key to the lines");
+        for (&self.key_rows, carto.Mode.all) |*row, mode| {
+            row.* = .{ .pane = self, .mode = mode, .area = ui.widget(c.gtk_drawing_area_new()) };
+            const line = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
+            c.gtk_widget_set_size_request(row.area, 34, 12);
+            c.gtk_widget_set_valign(row.area, c.GTK_ALIGN_CENTER);
+            c.gtk_drawing_area_set_draw_func(@ptrCast(row.area), onDrawKey, row, null);
+            ui.append(line, row.area);
+            ui.append(line, ui.label(mode.word(), null));
+            ui.append(self.key, line);
+        }
+        const told = ui.label("Colours show the kind of line. This map has no service colours or line numbers.", "transit-key-note");
+        c.gtk_label_set_wrap(@ptrCast(told), 1);
+        c.gtk_label_set_max_width_chars(@ptrCast(told), 24);
+        ui.append(self.key, told);
+        ui.append(corner, self.key);
         ui.addClass(self.readout, "card");
         ui.append(corner, self.readout);
         const scale = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
@@ -470,6 +498,25 @@ pub const MapPane = struct {
         ui.setTextFmt(self.scale_label, "{d} {s}", .{ bar.amount, bar.unit });
         c.gtk_widget_set_size_request(self.scale_area, @intFromFloat(@ceil(bar.pixels) + 4), 12);
         c.gtk_widget_queue_draw(self.scale_area);
+    }
+
+    /// The key is there with the look it explains, in that look's own colours.
+    fn showKey(self: *MapPane) anyerror!void {
+        const look = try self.app.look_shown.get();
+        c.gtk_widget_set_visible(self.key, @intFromBool(look.style == .transit));
+        for (&self.key_rows) |*row| c.gtk_widget_queue_draw(row.area);
+    }
+
+    const KeyRow = struct { pane: *MapPane, mode: carto.Mode, area: *c.GtkWidget };
+
+    fn onDrawKey(_: ?*c.GtkDrawingArea, cr: ?*c.cairo_t, w: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
+        const row: *KeyRow = @ptrCast(@alignCast(data.?));
+        const look = row.pane.app.look_shown.getUntracked() catch return;
+        // On the ground's own colour, as on the map.
+        const pal = carto.Palette.of(.{ .style = .transit, .dark = look.dark });
+        c.cairo_set_source_rgb(cr, pal.land.r, pal.land.g, pal.land.b);
+        c.cairo_paint(cr);
+        carto.drawKeyLine(cr.?, row.mode, .{ .style = .transit, .dark = look.dark }, 0, @floatFromInt(w), @as(f64, @floatFromInt(h)) / 2);
     }
 
     fn showCursor(self: *MapPane) anyerror!void {

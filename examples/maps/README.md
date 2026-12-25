@@ -168,6 +168,35 @@ clicked: its card opens at once with the name, what kind of place it is and its
 coordinates, and its details follow if the services know a place of that name
 at that spot.
 
+## The Transit style
+
+**Map Style ▸ Transit** brings forward the lines people ride and hushes the
+streets. Each kind of line has its own weight and pattern as well as its own
+colour, so they are told apart in grey too:
+
+| Kind | Drawn as |
+| --- | --- |
+| Rail | a dark line with ties across it, the heaviest |
+| Metro | a broad plain blue line, fainter where it is underground |
+| Light rail | two teal lines side by side |
+| Tram | a thin purple line |
+| Ferry | dashes and dots over the water, so it is not taken for a gap in a line |
+
+A small key at the bottom left of the map shows the five and says what the map
+does not know: the colours are of the kind of line, never of a service, because
+the map's data carries no line colours or line numbers. Nothing is joined up
+that the data does not join. Yard, siding and spur tracks are thin and faint
+under the lines people ride. No line is drawn as wide as the line of the trip
+being planned, which stays on top.
+
+Mainline stations are named from the city view. A metro, light-rail or tram
+stop is named a step sooner than in the other styles only where its own kind
+of line is in the data beside it; where the tracks are missing (the map's data
+leaves metro lines out when zoomed far out) the stop waits, so none seems to
+stand on a line that is not drawn. Bus stops are named only close in, one step
+sooner in this style, and always give way to a station's name. Clicking a
+station's name opens its card, as for any named place.
+
 ## Guides, Home and Work
 
 **Guides** is the third tab beside *On the map* and *Saved*. A guide is a list of
