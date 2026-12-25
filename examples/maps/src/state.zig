@@ -5,18 +5,18 @@
 const std = @import("std");
 const g = @import("reactive_graph");
 const geo = @import("geo.zig");
-const mapdata = @import("mapdata.zig");
-const trip = @import("trip.zig");
-const search = @import("search.zig");
-const route = @import("route.zig");
-const Trail = @import("trail.zig").Trail;
-const areas = @import("areas.zig");
+const mapdata = @import("portland/mapdata.zig");
+const trip = @import("trips/trip.zig");
+const search = @import("portland/search.zig");
+const route = @import("trips/route.zig");
+const Trail = @import("trips/trail.zig").Trail;
+const areas = @import("offline/areas.zig");
 const testing = @import("testing.zig");
-const pins = @import("pins.zig");
+const pins = @import("portland/pins.zig");
 const prefs_mod = @import("prefs.zig");
 pub const Prefs = prefs_mod.Prefs;
 const Map = mapdata.Map;
-const hours = @import("hours.zig");
+const hours = @import("portland/hours.zig");
 const PlaceSet = mapdata.PlaceSet;
 const PlaceIndex = mapdata.PlaceIndex;
 const Category = mapdata.Category;
@@ -278,10 +278,10 @@ pub const App = struct {
     /// The simulated GPS trail along the trip's route.
     trail: Trail,
     /// Where map views get the world's ground from. Set by `main`.
-    world_hub: ?*@import("worldview.zig").Hub = null,
+    world_hub: ?*@import("ground/worldview.zig").Hub = null,
     /// Carries the offline switch and the cache limit to the tile store. Set by
     /// `main` when there is a store.
-    net: ?*@import("netctl.zig").Net = null,
+    net: ?*@import("offline/netctl.zig").Net = null,
     /// Bytes of disk the temporary map cache holds, as last measured.
     cache_used: g.RwSignal(u64),
     /// The cache's last change (its limit, or emptying it) failed.
@@ -302,7 +302,7 @@ pub const App = struct {
     looks_ready: g.Memo(bool) = undefined,
     /// The cache limit the store has in force, and one it refused, told together.
     cache_limit: g.RwSignal(CacheLimit),
-    gate: @import("lookgate.zig").Gate = undefined,
+    gate: @import("ground/lookgate.zig").Gate = undefined,
     /// Counts each time the tile store has finished going online or offline.
     net_epoch: g.RwSignal(u32),
     /// Somewhere on the planet to fly the active map to: a typed city or coordinates.
@@ -325,11 +325,11 @@ pub const App = struct {
     /// The trip being planned, its panel switch and its directions.
     trips: trip.Trips,
     /// Places anywhere: world search, the card for one, the ones saved.
-    world: @import("world.zig").World = undefined,
+    world: @import("places/world.zig").World = undefined,
     /// What the user does to a point by hand: the menu there, pins, measuring.
-    tools: @import("tools.zig").Tools = undefined,
+    tools: @import("points/tools.zig").Tools = undefined,
     /// Guides, Home and Work: what points at the pins and places kept above.
-    guides: @import("guides.zig").Guides = undefined,
+    guides: @import("guides/guides.zig").Guides = undefined,
     rt: *g.Runtime = undefined,
 
     /// A search or a category chip is narrowing the map.

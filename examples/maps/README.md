@@ -78,7 +78,7 @@ kept in place while the map moves. One view holds at most 64 MiB of ground and 1
 New ground asks first for one or two pictures of all of it three steps coarser, so a
 window fills with a soft real map after one fetch and then sharpens. A change of map
 style or of light and dark is shown all at once. The look chosen and the look on show
-are two values (`src/lookgate.zig`): the choice is saved and sets the workers going at
+are two values (`src/ground/lookgate.zig`): the choice is saved and sets the workers going at
 once, and the window, the Overview, every map and the names change together in one
 frame, once each map on screen has the new look whole, or one of its pictures turns out
 not to be had (at most three seconds). Every change of look asks first for a cover of the window two steps coarser in the new
@@ -450,7 +450,7 @@ ferries. The trip file
 
 The world map is © OpenStreetMap contributors (ODbL), served as tiles by OpenFreeMap in
 the OpenMapTiles layout; the credit line is always on the map. The city list for quick
-jumps is built into `src/jump.zig`.
+jumps is built into `src/places/jump.zig`.
 
 `data/portland.zkmap` is a small binary extract of OpenStreetMap, © OpenStreetMap
 contributors, ODbL. See [`data/ATTRIBUTION.md`](data/ATTRIBUTION.md) for the source,
@@ -461,27 +461,27 @@ the query and what was changed. Place details are copied from OSM tags; nothing 
 | File | Job |
 | --- | --- |
 | `src/state.zig` | All app state as signals and memos. No GTK. |
-| `src/pane.zig` | One map view: pointer and key handlers, animation, its effects |
-| `src/shell.zig` | Window, sidebar, details card, overview, comparison pane |
-| `src/header.zig`, `src/prefs_dialog.zig` | Header buttons and menus; the Preferences window |
-| `src/prefs.zig`, `src/netctl.zig` | Preferences as signals; carrying the offline switch (at once) and the cache limit (on a worker) to the tile store |
+| `src/pane/pane.zig` | One map view: pointer and key handlers, animation, its effects |
+| `src/shell/shell.zig` | Window, sidebar, details card, overview, comparison pane |
+| `src/shell/header.zig`, `src/shell/prefs_dialog.zig` | Header buttons and menus; the Preferences window |
+| `src/prefs.zig`, `src/offline/netctl.zig` | Preferences as signals; carrying the offline switch (at once) and the cache limit (on a worker) to the tile store |
 | `src/geo.zig` | The planet as one Web Mercator square, the camera, and the rise-travel-descend flight path |
-| `src/carto.zig` | Draws one vector tile in a map style, and picks out its names |
-| `src/worldview.zig`, `src/canvas.zig` | The world under a view: pictures as GPU textures, stand-ins, names; the widget they are drawn in |
-| `src/jump.zig` | Cities and typed coordinates for the search box |
-| `src/landmarks.zig` | About eighty of the world's best-known sights, named from the city view on (the tiles do not say which sights are famous, and leave some out) |
-| `src/render.zig`, `src/pins.zig` | Cairo and Pango drawing; pin layout and hit-testing |
-| `src/sprites.zig` | Ready-drawn pictures of labels and pins, bounded in memory |
+| `src/ground/carto.zig` | Draws one vector tile in a map style, and picks out its names |
+| `src/ground/worldview.zig`, `src/pane/canvas.zig` | The world under a view: pictures as GPU textures, stand-ins, names; the widget they are drawn in |
+| `src/places/jump.zig` | Cities and typed coordinates for the search box |
+| `src/ground/landmarks.zig` | About eighty of the world's best-known sights, named from the city view on (the tiles do not say which sights are famous, and leave some out) |
+| `src/portland/render.zig`, `src/portland/pins.zig` | Cairo and Pango drawing; pin layout and hit-testing |
+| `src/portland/sprites.zig` | Ready-drawn pictures of labels and pins, bounded in memory |
 | `src/bridge.zig` | Runs the reactive executor and delivers finished background work from a GLib main-loop source |
-| `src/search.zig` | Search for places and streets, as background work |
-| `src/areas.zig`, `src/areas_ui.zig` | Offline areas: the list kept in step with the tile store, one download chain per area; the header list and the card for framing a new one |
-| `src/route.zig` | Directions for a whole trip, with an alternate and turn list, as background work |
-| `src/trail.zig` | The simulated GPS trail and its GPX export |
-| `src/trip.zig` | The trip as a `reactive_stores` Store, its directions, the trip file format. No GTK. |
-| `src/trip_panel.zig`, `src/trip_file.zig` | Trip panel and inspector; reading and writing the trip file |
-| `src/hours.zig`, `src/clock.zig` | Opening hours, and the Portland clock they are checked against |
-| `src/persist.zig` | Autosave |
-| `src/mapdata.zig`, `tools/` | Fixture reader and the script that builds the fixture |
+| `src/portland/search.zig` | Search for places and streets, as background work |
+| `src/offline/areas.zig`, `src/offline/areas_ui.zig` | Offline areas: the list kept in step with the tile store, one download chain per area; the header list and the card for framing a new one |
+| `src/trips/route.zig` | Directions for a whole trip, with an alternate and turn list, as background work |
+| `src/trips/trail.zig` | The simulated GPS trail and its GPX export |
+| `src/trips/trip.zig` | The trip as a `reactive_stores` Store, its directions, the trip file format. No GTK. |
+| `src/trips/trip_panel.zig`, `src/trips/trip_file.zig` | Trip panel and inspector; reading and writing the trip file |
+| `src/portland/hours.zig`, `src/portland/clock.zig` | Opening hours, and the Portland clock they are checked against |
+| `src/session/persist.zig` | Autosave |
+| `src/portland/mapdata.zig`, `tools/` | Fixture reader and the script that builds the fixture |
 
 The rule the code follows: a GTK event handler only writes signals. Each view updates
 itself from its own effects, and no view calls into another.

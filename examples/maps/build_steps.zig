@@ -19,11 +19,11 @@ const Options = struct {
     tests: *std.Build.Step,
 };
 
-// Add a tag for each test directory as the flat source tree is partitioned.
-const Lane = enum { all };
+// `all`, then one tag per directory under src/.
+const Lane = enum { all, ground, pane, shell, portland, places, points, guides, trips, offline, session };
 
 pub fn addSteps(b: *std.Build, options: Options) void {
-    const lane = b.option(Lane, "lane", "Maps test directory (default all)") orelse .all;
+    const lane = b.option(Lane, "lane", "Maps test directory under src/ (default all)") orelse .all;
     const require_gtk = options.gtk orelse {
         const missing = b.addFail("GTK targets require Linux and GTK 4 development files (pkg-config gtk4)");
         options.run.dependOn(&missing.step);

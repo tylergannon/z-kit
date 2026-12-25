@@ -27,7 +27,7 @@ pub fn check() !void {
         for (@import("builtin").test_functions) |func| {
             if (std.mem.startsWith(u8, func.name, prefix)) break;
         } else {
-            std.debug.print("No tests discovered from src/{s}. Check the test imports in main.zig.\n", .{file.path});
+            std.debug.print("No tests discovered from src/{s}. List it in the tests.zig beside it, or in main.zig.\n", .{file.path});
             return error.MissingMapsTests;
         }
         found = true;
