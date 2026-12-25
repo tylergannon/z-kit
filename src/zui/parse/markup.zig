@@ -116,9 +116,11 @@ const Parser = struct {
             } else {
                 p.i = std.mem.findAnyPos(u8, p.bytes, p.i, "<{") orelse p.bytes.len;
                 const raw = p.bytes[start..p.i];
-                const text = std.mem.trim(u8, raw, white);
-                if (text.len == 0) continue;
-                const offset = start + raw.len - std.mem.trimStart(u8, raw, white).len;
+                const multiline = std.mem.indexOfAny(u8, raw, "\r\n") != null;
+                const text = if (multiline) std.mem.trim(u8, raw, white) else raw;
+                if (std.mem.trim(u8, text, white).len == 0 and
+                    !(start > 0 and p.bytes[start - 1] == '}' and p.bytes[p.i] == '{' and !multiline)) continue;
+                const offset = if (multiline) start + raw.len - std.mem.trimStart(u8, raw, white).len else start;
                 node.data = .{ .text = .{ .start = offset, .end = offset + text.len } };
             }
             node.span = .{ .start = start, .end = p.i };

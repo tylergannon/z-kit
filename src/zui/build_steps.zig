@@ -16,10 +16,14 @@ pub const Imports = struct {
             .target = imports.kit.resolved_target,
             .optimize = imports.kit.optimize,
         });
+        imports.attach(mod);
+        return mod;
+    }
+
+    fn attach(imports: Imports, mod: *Build.Module) void {
         mod.addImport("z_kit", imports.kit);
         mod.addImport("reactive_graph", imports.graph);
         mod.addImport("reactive_stores", imports.stores);
-        return mod;
     }
 };
 
@@ -39,34 +43,84 @@ pub const Compiler = struct {
     b: *Build,
     tool: *Step.Compile,
     imports: Imports,
+    runtime: *Build.Module,
 
-    pub fn init(b: *Build, imports: Imports) Compiler {
+    pub fn init(b: *Build, src: Path, imports: Imports) Compiler {
         const tool = b.addExecutable(.{
             .name = "zui",
-            .root_module = b.createModule(.{ .root_source_file = b.path("src/zui/main.zig"), .target = b.graph.host }),
+            .root_module = b.createModule(.{ .root_source_file = src.path(b, "zui/main.zig"), .target = b.graph.host }),
         });
+        // Use the same Document vocabulary when the app target differs from the host.
+        tool.root_module.addAnonymousImport("z_kit", .{ .root_source_file = src.path(b, "root.zig"), .target = b.graph.host });
+        const runtime = b.addModule("zui_rt", .{
+            .root_source_file = src.path(b, "native/zui_runtime.zig"),
+            .target = imports.kit.resolved_target,
+            .optimize = imports.kit.optimize,
+        });
+        imports.attach(runtime);
         b.step("zui", "Install the native component compiler").dependOn(&b.addInstallArtifact(tool, .{}).step);
-        return .{ .b = b, .tool = tool, .imports = imports };
+        return .{ .b = b, .tool = tool, .imports = imports, .runtime = runtime };
     }
 
-    fn generate(c: Compiler, path: String) *Step.Run {
+    pub fn addImports(c: Compiler, app: *Build.Module) void {
+        c.imports.attach(app);
+        app.addImport("zui_rt", c.runtime);
+    }
+
+    /// One module per app-relative .zui path, shared by the executable and its tests.
+    pub fn addDirectory(c: Compiler, root: Path, authored_root: String, consumers: []const *Step.Compile) void {
+        const b = c.b;
+        std.debug.assert(root.src_path.owner == b);
+        c.scan(root.src_path.sub_path, authored_root, "", consumers) catch |err| {
+            const failure = b.addFail(b.fmt("Scanning {s} for ZUI components failed ({s})", .{ authored_root, @errorName(err) }));
+            for (consumers) |consumer| consumer.step.dependOn(&failure.step);
+        };
+    }
+
+    fn scan(c: Compiler, dir: String, authored_root: String, prefix: String, consumers: []const *Step.Compile) !void {
+        const b = c.b;
+        for (try entries(b, dir, .file)) |name| {
+            if (!std.mem.endsWith(u8, name, ".zui")) continue;
+            const path = b.fmt("{s}{s}", .{ prefix, name });
+            const generated = c.componentAt(b.fmt("{s}/{s}", .{ authored_root, path }), b.path(b.pathJoin(&.{ dir, name })));
+            for (consumers) |consumer| {
+                consumer.root_module.addImport(path, generated.module);
+                generated.depend(&consumer.step);
+            }
+        }
+        for (try entries(b, dir, .directory)) |name| {
+            try c.scan(b.pathJoin(&.{ dir, name }), authored_root, b.fmt("{s}{s}/", .{ prefix, name }), consumers);
+        }
+    }
+
+    fn module(c: Compiler, path: Path) *Build.Module {
+        const mod = c.imports.module(c.b, path);
+        mod.addImport("zui_rt", c.runtime);
+        return mod;
+    }
+
+    fn generate(c: Compiler, path: String, input: Path) *Step.Run {
         const run = c.b.addRunArtifact(c.tool);
         run.setName(c.b.fmt("zui {s}", .{path}));
         run.addArg(path);
-        run.addFileArg(c.b.path(path));
+        run.addFileArg(input);
         return run;
     }
 
     /// Use the full authored path, independent of input digest or component basename.
     pub fn component(c: Compiler, path: String) Component {
+        return c.componentAt(path, c.b.path(path));
+    }
+
+    pub fn componentAt(c: Compiler, path: String, input: Path) Component {
         const b = c.b;
-        const run = c.generate(path);
+        const run = c.generate(path, input);
         const stem = path[0 .. path.len - ".zui".len];
         const zig = b.fmt("zui/{s}.zig", .{stem});
         const map = b.fmt("zui/{s}.map", .{stem});
         const staged: Path = .{ .relative = .{ .base = .install_prefix, .sub_path = zig } };
         return .{
-            .module = c.imports.module(b, staged),
+            .module = c.module(staged),
             .zig = staged,
             .map = .{ .relative = .{ .base = .install_prefix, .sub_path = map } },
             .stages = .{
@@ -102,6 +156,8 @@ fn contains(names: []const String, name: String) bool {
 }
 
 pub fn addTests(b: *Build, gate: *Step, compiler: Compiler) void {
+    const runtime_tests = compiler.module(b.path("tests/zui/runtime.zig"));
+    gate.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "zui-runtime", .root_module = runtime_tests })).step);
     discover(b, gate, compiler) catch |err| {
         gate.dependOn(&b.addFail(b.fmt("ZUI discovery failed ({s})", .{@errorName(err)})).step);
     };
@@ -149,7 +205,7 @@ fn addCase(b: *Build, gate: *Step, compiler: Compiler, checker: *Step.Compile, d
         const root = try b.root.openDir(b.graph.io, dir, .{});
         defer root.close(b.graph.io);
         const bytes = try root.readFileAlloc(b.graph.io, "error.txt", b.allocator, .unlimited);
-        const run = compiler.generate(input);
+        const run = compiler.generate(input, b.path(input));
         _ = run.addOutputFileArg("invalid.zig");
         _ = run.addOutputFileArg("invalid.map");
         run.expectExitCode(1);
@@ -170,7 +226,10 @@ fn addCase(b: *Build, gate: *Step, compiler: Compiler, checker: *Step.Compile, d
         check.addArgs(&.{ b.graph.zig_exe, "build-obj", "-fno-emit-bin", "--color", "off", "--dep", "component" });
         check.addPrefixedFileArg("-Mroot=", b.path("tests/zui/reachable.zig"));
         check.addArgs(&.{ "--dep", "z_kit", "--dep", "reactive_graph", "--dep", "reactive_stores" });
+        check.addArgs(&.{ "--dep", "zui_rt" });
         check.addPrefixedFileArg("-Mcomponent=", generated.zig);
+        check.addArgs(&.{ "--dep", "z_kit", "--dep", "reactive_graph", "--dep", "reactive_stores" });
+        check.addPrefixedFileArg("-Mzui_rt=", b.path("src/native/zui_runtime.zig"));
         check.addPrefixedFileArg("-Mz_kit=", b.path("src/root.zig"));
         check.addPrefixedFileArg("-Mreactive_graph=", b.path("packages/reactive_graph/src/root.zig"));
         check.addArgs(&.{ "--dep", "reactive_graph" });
@@ -189,7 +248,7 @@ fn addCase(b: *Build, gate: *Step, compiler: Compiler, checker: *Step.Compile, d
         gate.dependOn(&compare_map.step);
     }
     const runner = if (contains(files, "run.zig")) b.fmt("{s}/run.zig", .{dir}) else "tests/zui/mount.zig";
-    const mod = compiler.imports.module(b, b.path(runner));
+    const mod = compiler.module(b.path(runner));
     mod.addImport("component", generated.module);
     const tests = b.addTest(.{ .root_module = mod });
     generated.depend(&tests.step);

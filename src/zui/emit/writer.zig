@@ -12,7 +12,6 @@ pub const Writer = struct {
     code: std.ArrayList(u8) = .empty,
     mappings: std.ArrayList(u8) = .empty,
     pos: src.Position = .{},
-    has_listener_prelude: bool = false,
 
     pub fn init(s: *src.Source) src.Error!Writer {
         var w: Writer = .{ .source = s };

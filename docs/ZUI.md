@@ -23,7 +23,7 @@ pub const Props = struct {
 <field disabled={try props.locked.get()} />
 ```
 
-Each expression runs synchronously at mount in its own `RenderEffect`.
+Each expression above runs synchronously at mount in its own `RenderEffect`.
 Changing the title updates the existing text node when the executor runs.
 Changing the lock updates the field independently. Quoted strings and
 boolean flags are set once. Text expressions produce UTF-8 byte slices.
@@ -40,12 +40,23 @@ cat zig-out/zui/tests/zui/props/reactive/input.map
 ### What the initial compiler accepts
 
 - `column`, `row`, `heading`, `scroll`, `button`, `field` and `checkbox`,
-  including self-closing tags, comments, static text and simple braced
-  Zig expressions. Indentation between elements is ignored. The first
+  plus `label`, `toggle`, `separator`, `spinner`, `icon`, `overlay`, `split`,
+  `popover`, `header` and `surface`. Use self-closing tags, comments,
+  static text and simple braced Zig expressions. Indentation between
+  elements is ignored. The first
   closing brace ends an expression in this initial parser.
-- `id`, `disabled`, field `value` and checkbox `checked`. The generated
-  `setAttribute` call supplies a typed key. IDs must be unique among
-  attached nodes. Prefer state and event targets to ID-based lookup.
+- Use the names and types in [Document](../src/native/document.zig).
+  Strings, booleans, decimal sizes and enum tags can be quoted. A bare
+  boolean means true. For example, `<label selectable wrap="word_char">`
+  allows selection and wrapping. `align` is vertical, `justify` horizontal,
+  and `grow` follows the parent axis. IDs are unique among attached nodes.
+- The [Tier-1 example](../tests/zui/syntax/tier-one/input.zui) combines
+  `class="editor"` and `class:active={try props.active.get()}` into one
+  attribute. Mixed captions in buttons, headings and toggles update a
+  single text node. Labels accept several text nodes.
+- A leaf `<surface kind="canvas" />` selects a registered drawing surface.
+  The compiler maps `kind` to `surface_kind` and accepts that spelling too.
+  Put controls and status labels in siblings inside an overlay.
 - File-scope Zig declarations including an optional `pub const Props`.
   With no declaration, the compiler supplies an empty struct. Generated
   names use the reserved `zui_` prefix. The compiler owns `State` and
@@ -89,11 +100,6 @@ remaining language contract below guides the implementation lanes.
 - Merge `class="a b"`, `class={expr}` and `class:name={condition}` into a
   single class string. Keep GTK stylesheets in the host. Inline `style`,
   `style:` directives and `<style>` are diagnosed.
-- The next renderer vocabulary includes `label`, `toggle`, `separator`,
-  `spinner`, `icon`, `overlay`, `split`, `popover`, `header` and `surface`.
-  A named `<surface kind="…"/>` is a leaf for one host drawing canvas
-  with local gestures. Put controls, status labels and other chrome in
-  sibling elements inside an overlay. Keep toolkit handles out of markup.
 
 ### Mounting from Zig
 
@@ -111,13 +117,16 @@ try component.mount(instance, doc, parent, before, props);
 
 Only the outer shell mounts the document root. The caller owns the tree.
 Close the component Owner before destroying the corresponding nodes.
-On a failed initial mount, close the Owner and discard the partial Document
-without committing it. Keep the Document alive through listener cleanup,
+Mount stages nodes in a fragment. On error it closes the supplied fresh
+Owner before discarding the staged tree. A terminal cleanup failure is
+recorded in `doc.failure`. Keep the Document alive through listener cleanup,
 then release the host and Document before the Runtime. An in-flight named
 handler pins its state until return. The registration owns its context
 through the end of dispatch. Owner cleanup retires the exact listener.
-Drain pending effects before the host commit. Handlers should leave that
-scheduling to the host.
+Install `doc.hooks = @import("zui_rt").hooks(&runtime);` once per Document.
+For a custom hook context call `zui_rt.settle(&runtime)` in your own settle
+hook. Document flushes after the hook returns. Outside event dispatch,
+call `doc.commitPending()` after the executor turn.
 
 ## Build and diagnostics
 
@@ -129,6 +138,11 @@ on **every** consuming compilation and import `component.module`. This
 keeps the module path stable across watch updates. State, Props, mount,
 effects and handlers are separate top-level declarations.
 
+Both Maps builds discover `.zui` files recursively under `examples/maps/src`.
+A file `src/shell/SaveNotice.zui` is available as `@import("shell/SaveNotice.zui")`
+to the executable and tests. The standalone build depends on the portable
+`src` package so each graph owns its Maps build script exactly once.
+
 Front-end errors use `path.zui:line:column: error: message` followed by
 the source line and caret. Lines and UTF-8 byte columns start at one.
 Zig type errors still name the generated file. Use the paired map to
@@ -136,7 +150,7 @@ resolve a generated position.
 
 ```sh
 zig build zui test-zui -Dzui-filter=props/bad-text
-zig-out/bin/zui --resolve zig-out/zui/tests/zui/props/bad-text/input.map 23:43
+zig-out/bin/zui --resolve zig-out/zui/tests/zui/props/bad-text/input.map 18:43
 ```
 
 A `zui-map 1` header and authored path precede records of the form

@@ -8,6 +8,7 @@ const Writer = output.Writer;
 pub fn declarations(w: *Writer, script: plan.Script) src.Error!void {
     try w.write(
         \\const zui_ui = @import("z_kit").native;
+        \\const zui_rt = @import("zui_rt");
         \\const zui_g = @import("reactive_graph");
         \\
     );
@@ -21,15 +22,9 @@ pub fn declarations(w: *Writer, script: plan.Script) src.Error!void {
         if (w.pos.column != 1) try w.write("\n");
     }
     try w.write(
-        \\const zui_Pin = zui_g.Arc(State);
-        \\const zui_Slot = zui_g.ArenaItem(zui_Pin);
-        \\fn zui_release(pin: *zui_Pin) void {
-        \\    pin.deinit();
-        \\}
-        \\fn zui_init(owner: zui_g.Owner, props: Props) !zui_Slot {
-        \\    const pin = try zui_Pin.new(owner.rt.allocator, .{ .props = props });
-        \\    errdefer pin.deinit();
-        \\    return zui_Slot.newWithDrop(owner, pin, zui_release);
+        \\const zui_Slot = zui_g.ArenaItem(zui_g.Arc(State));
+        \\fn zui_init(zui_owner: zui_g.Owner, zui_props: Props) !zui_Slot {
+        \\    return zui_rt.pinState(zui_owner, State{ .props = zui_props });
         \\}
         \\const zui_Effect = struct { state: zui_Slot, doc: *zui_ui.Document, node: zui_ui.Node };
         \\
