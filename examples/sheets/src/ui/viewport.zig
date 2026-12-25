@@ -227,6 +227,9 @@ pub const Viewport = struct {
     frozen_rows: u32 = 0,
     frozen_cols: u16 = 0,
     selection: Selection = .{},
+    /// The column a run of Tab presses set out from, and the cell the run has
+    /// reached. The run is over as soon as the active cell is anywhere else.
+    tab_run: ?struct { col: u16, at: t.CellCoord } = null,
 
     pub fn deinit(self: *Viewport, gpa: std.mem.Allocator) void {
         self.cols.deinit(gpa);
@@ -576,6 +579,30 @@ pub const Viewport = struct {
 
     fn firstVisibleRow(self: *const Viewport) u32 {
         return self.rows.indexAt(self.rows.offset(self.frozen_rows) + @as(u64, @intFromFloat(self.scroll_y)));
+    }
+
+    fn tabStart(self: *const Viewport) ?u16 {
+        const run = self.tab_run orelse return null;
+        if (!self.selection.isSingle() or !std.meta.eql(run.at, self.selection.active)) return null;
+        return run.col;
+    }
+
+    /// Tab and Shift+Tab. Across single cells it remembers where the run began, for `enter`.
+    pub fn tab(self: *Viewport, direction: Direction) void {
+        const start = self.tabStart() orelse self.selection.active.col;
+        self.advance(direction);
+        self.tab_run = if (self.selection.isSingle()) .{ .col = start, .at = self.selection.active } else null;
+    }
+
+    /// Enter and Shift+Enter. After a run of tabs along a row, Enter lands on
+    /// the next row in the column where the run began, ready for the next record.
+    pub fn enter(self: *Viewport, direction: Direction) void {
+        const start = self.tabStart();
+        self.tab_run = null;
+        if (start != null and direction == .down) {
+            return self.goTo(.{ .row = @min(self.selection.active.row + 1, row_count - 1), .col = start.? });
+        }
+        self.advance(direction);
     }
 
     /// Enter and Tab: inside a multi-cell selection the active cell walks the
