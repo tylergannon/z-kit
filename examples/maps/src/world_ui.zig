@@ -683,9 +683,9 @@ pub const Card = struct {
             .unavailable => .{ .line = "", .site = "This place's website could not be looked up. Press Retry.", .address = "This place's address could not be looked up. Press Retry." },
             // No record to ask, nobody to ask, or a record that answered with nothing to add.
             .none => if (card.place.osm == null) .{
-                .line = if (has_address) "A point on the map has no website." else "A point on the map has no address or website.",
-                .site = "A point on the map has no website",
-                .address = "A point on the map has no address",
+                .line = if (has_address) "No website is available for this point." else "No address or website is available for this point.",
+                .site = "No website is available for this point",
+                .address = "No address is available for this point",
             } else if (offline) .{
                 .line = "Offline Only is on: this place's details were not looked up.",
                 .site = "Not looked up: Offline Only is on",

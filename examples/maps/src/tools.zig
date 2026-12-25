@@ -777,6 +777,11 @@ pub const Tools = struct {
         if (try tools.card.get()) |card| {
             if (try tools.app.panes[card.pane].get() == null) gone |= 2;
         }
+        // What's Here was asked for a card. That card closed or gave way to another: nobody is waiting.
+        if (try tools.menu_asked.get()) |asked| if (asked.visit) |visit| {
+            const waiting = try tools.app.world.card.get();
+            if (waiting == null or waiting.?.visit != visit) gone |= 4;
+        };
         return gone;
     }
 
@@ -786,6 +791,7 @@ pub const Tools = struct {
             try tools.dropMenuQuestion();
         }
         if (gone & 2 != 0) try tools.closeCard();
+        if (gone & 4 != 0) try tools.dropMenuQuestion();
     }
 
     /// Pins kept from the last run. Called once, before anything is on screen.
@@ -1084,6 +1090,116 @@ test "What's Here opens the point's card at once and names it when the answer co
     try rig.host.settle();
     try t.expectEqualStrings("Coordinates", (try world.card.get()).?.place.kind.text());
     try t.expectEqual(1, (try world.card.get()).?.place.lat);
+    try rig.stop();
+}
+
+test "saved while still only a point: the save goes over to the place, one entry and one mark" {
+    var rig: Rig = undefined;
+    try rig.start();
+    const tools = &rig.app.tools;
+    const world = &rig.app.world;
+    const at: ws.LatLon = .{ .lat = 30.26721, .lon = -97.74311 };
+
+    // Through What's Here, and through a name clicked on the map.
+    for ([_]bool{ false, true }) |by_name| {
+        Fake.reset();
+        Fake.held.store(0b1, .seq_cst);
+        if (by_name) {
+            var place: Place = .fromCoordinates(at.lat, at.lon);
+            place.name.set("Near 30.27");
+            try world.openNamed(place, false);
+        } else {
+            try tools.openMenu(0, at, 400, 300, .ground);
+            try rig.reached(1);
+            try tools.act(.whats_here);
+        }
+        try rig.reached(1);
+        // Nothing is known to be missing while the answer is on its way, before the save and after.
+        try t.expectEqual(.loading, std.meta.activeTag(try world.facts.get()));
+        try t.expect(try world.toggleSaved());
+        try t.expect(try world.card_saved.get());
+        try t.expectEqual(.loading, std.meta.activeTag(try world.facts.get()));
+        Fake.release.store(true, .seq_cst);
+        try rig.host.settle();
+        const card = (try world.card.get()).?;
+        try t.expect(card.place.osm != null);
+        try t.expect(try world.card_saved.get());
+        {
+            const book = try world.book.get();
+            try t.expectEqual(1, book.saved.len);
+            try t.expectEqual(card.place.id(), book.saved.slice()[0].id);
+        }
+        // The open card is the one mark; pressing Save again takes the place out.
+        try t.expectEqual(1, (try world.pins.get()).len);
+        try t.expect(try world.toggleSaved());
+        try t.expectEqual(0, (try world.book.get()).saved.len);
+        try world.close();
+        try rig.host.settle();
+    }
+
+    // The place was in the book already: the point's save joins it, it does not stand beside it.
+    Fake.reset();
+    Fake.held.store(0b1, .seq_cst);
+    var known: Place = .{ .lat = at.lat, .lon = at.lon, .osm = .{ .type = .way, .id = 700 } };
+    known.name.set("Near 30.27");
+    try world.open(known);
+    try rig.reached(1);
+    Fake.release.store(true, .seq_cst);
+    try rig.host.settle();
+    try t.expect(try world.toggleSaved());
+    try world.close();
+    Fake.reset();
+    Fake.held.store(0b1, .seq_cst);
+    try tools.openMenu(0, at, 400, 300, .ground);
+    try rig.reached(1);
+    try tools.act(.whats_here);
+    try t.expect(try world.toggleSaved());
+    try t.expectEqual(2, (try world.book.get()).saved.len);
+    Fake.release.store(true, .seq_cst);
+    try rig.host.settle();
+    try t.expectEqual(1, (try world.book.get()).saved.len);
+    try t.expect(try world.card_saved.get());
+    try rig.stop();
+}
+
+test "What's Here is called back when the card it was for closes, gives way, or loses its map" {
+    var rig: Rig = undefined;
+    try rig.start();
+    const tools = &rig.app.tools;
+    const world = &rig.app.world;
+    const at: ws.LatLon = .{ .lat = 30.26721, .lon = -97.74311 };
+    var compare: state.Pane = undefined;
+
+    for ([_]enum { closed, replaced, map_closed }{ .closed, .replaced, .map_closed }) |how| {
+        Fake.reset();
+        Fake.held.store(0b1, .seq_cst);
+        if (how == .map_closed) {
+            try compare.init(&rig.app, 1, state.App.home);
+            try rig.app.activate(1);
+        }
+        try tools.openMenu(if (how == .map_closed) 1 else 0, at, 400, 300, .ground);
+        try rig.reached(1);
+        try tools.act(.whats_here);
+        try rig.host.turn();
+        try t.expect(try tools.menu_where.pending());
+        switch (how) {
+            .closed => try world.close(),
+            .replaced => try world.open(Place.fromCoordinates(1, 2)),
+            .map_closed => compare.deinit(),
+        }
+        for (0..5000) |_| {
+            if (Fake.canceled.load(.seq_cst) == 1) break;
+            try rig.host.turn();
+            rig.host.ms(1);
+        }
+        try t.expectEqual(1, Fake.canceled.load(.seq_cst));
+        try rig.host.settle();
+        try t.expect(!try tools.menu_where.pending());
+        try t.expectEqual(null, try tools.menu_asked.get());
+        if (how == .replaced) try t.expectEqual(1, (try world.card.get()).?.place.lat);
+        try world.close();
+        try rig.host.settle();
+    }
     try rig.stop();
 }
 

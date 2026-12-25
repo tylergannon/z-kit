@@ -626,7 +626,8 @@ pub const World = struct {
             },
             .saved => {
                 const book = world.book.getUntracked() catch return null;
-                return if (pin.index < book.saved.len) book.saved.slice()[pin.index].place else null;
+                const rows = world.rows.getUntracked() catch return null;
+                return if (pin.index < book.saved.len) current(&book.saved.slice()[pin.index], &rows).* else null;
             },
         }
     }
@@ -684,6 +685,26 @@ pub const World = struct {
         const card = try world.card.getUntracked() orelse return;
         if (card.visit != visit_id) return;
         try world.dropDetails();
+        // Saved while it was still only a point: the save is of this place, so
+        // it goes over to the place's own identity. One entry, never two.
+        const was = card.place.id();
+        const now = place.id();
+        if (was != now) {
+            var book = try world.book.getUntracked();
+            const known = for (book.saved.slice()) |entry| {
+                if (entry.id == now) break true;
+            } else false;
+            for (book.saved.items(), 0..) |*entry, i| {
+                if (entry.id != was) continue;
+                if (known) {
+                    _ = try book.saved.orderedRemove(i);
+                } else {
+                    entry.* = .{ .id = now, .place = place };
+                }
+                try world.book.patch(book);
+                break;
+            }
+        }
         try world.card.set(.{ .place = place, .visit = card.visit, .pane = card.pane });
         try world.fetchDetails();
     }
@@ -836,6 +857,13 @@ pub const World = struct {
         const id = card.place.id();
         const saved = try world.book.field(.saved).get();
         for (saved.slice()) |entry| if (entry.id == id and entry.facts.any()) return .{ .ready = entry.facts };
+        // Which record this is, is still being asked: for a name clicked on the
+        // map, or for a point whose What's Here was handed to this visit.
+        // Until that answers, nothing is known to be missing.
+        if (try world.named.pending()) return .loading;
+        if (try world.app.tools.menu_asked.get()) |asked| {
+            if (asked.visit == card.visit and asked.ticket != null) return .loading;
+        }
         const osm = card.place.osm orelse return .none;
         if (world.backend == null or try world.app.prefs.offline_only.get()) return .none;
         // No dispatch carries this visit (it could not start, or the card was
@@ -2044,6 +2072,8 @@ test "marks on the map are one per place, told apart by which place it is" {
         // The second saved place; the first stands on the very same spot.
         if (pin.index == 1 and @abs(pin.x - now.x) < 1e-12 and @abs(pin.y - now.y) < 1e-12) break pin;
     } else return error.TestUnexpectedResult;
+    // The menu on the star speaks of the same spot as a click on it.
+    try t.expectEqual(row.lat, world.pinPlace(star).?.lat);
     try world.openPin(star);
     try t.expectEqual(row.lat, (try world.card.get()).?.place.lat);
     try t.expectEqual(row.id(), (try world.card.get()).?.place.id());
