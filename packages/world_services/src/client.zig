@@ -67,6 +67,17 @@ pub const Client = struct {
         offline_only: bool = false,
         timeout_ms: u32 = 8_000,
         overpass_timeout_ms: u32 = 12_000,
+
+        /// Endpoint strings are borrowed for the lifetime of the client.
+        /// Photon appends /api/ or /reverse to this base URL.
+        photon_url: []const u8 = "https://photon.komoot.io",
+        /// Full interpreter URL, with the query parameters added by the client.
+        overpass_url: []const u8 = "https://overpass-api.de/api/interpreter",
+        /// Route prefixes through the profile segment. The selected routing
+        /// graph comes from the OSRM deployment, independent of the path token.
+        osrm_driving_url: []const u8 = "https://router.project-osrm.org/route/v1/driving",
+        osrm_walking_url: []const u8 = "https://routing.openstreetmap.de/routed-foot/route/v1/driving",
+        osrm_cycling_url: []const u8 = "https://routing.openstreetmap.de/routed-bike/route/v1/driving",
     };
 
     const State = struct {

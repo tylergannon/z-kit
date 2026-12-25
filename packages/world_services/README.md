@@ -16,6 +16,16 @@ Each successful service call returns an owning `Results` value. Its slices and s
 
 Default request deadlines are eight seconds for Photon and OSRM and twelve seconds for Overpass, including admission. The client allows one in-flight request per service and waits at least one second after completion before starting another request to that service, or two seconds for Overpass. All routing modes share the OSRM limit. Requests identify as `ZKitMaps/0.2`. Rate limits initiate a pause of at least 30 seconds and honor longer numeric `Retry-After` values. Transient failures back off without retrying a request automatically. The session cache retains up to 16 validated replies of at most 128 KiB each for two to ten minutes, according to the service. `Client.clearCache()` removes those replies.
 
+## Service endpoints
+
+`Client.Options` defaults to the public HTTPS services and also accepts plain HTTP URLs for local fixtures. Keep the option strings alive for the lifetime of the client. Supply URLs without a query or fragment so the client can add the request parameters.
+
+| Option | URL form |
+| --- | --- |
+| `photon_url` | Base URL such as `http://127.0.0.1:8000/photon`. The client appends `/api/` or `/reverse`. |
+| `overpass_url` | Interpreter URL such as `http://127.0.0.1:8000/api/interpreter`. The client adds `?data=`. |
+| `osrm_driving_url`, `osrm_walking_url`, `osrm_cycling_url` | Route prefix through the profile segment, such as `http://127.0.0.1:8000/route/v1/foot`. The client appends the coordinates and query. Each mode still requires its corresponding routing graph. |
+
 ## Verification
 
 Run in this directory with Zig 0.17.1.

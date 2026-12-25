@@ -10,13 +10,11 @@ pub const Mode = enum {
     cycling,
     walking,
 
-    fn endpoint(self: Mode) []const u8 {
-        // OSRM selects the profile at graph extraction. FOSSGIS dispatches on
-        // routed-bike / routed-foot; the v1 profile token alone is cosmetic.
+    fn endpoint(self: Mode, options: net.Client.Options) []const u8 {
         return switch (self) {
-            .driving => "https://router.project-osrm.org/route/v1/driving/",
-            .cycling => "https://routing.openstreetmap.de/routed-bike/route/v1/driving/",
-            .walking => "https://routing.openstreetmap.de/routed-foot/route/v1/driving/",
+            .driving => options.osrm_driving_url,
+            .cycling => options.osrm_cycling_url,
+            .walking => options.osrm_walking_url,
         };
     }
 };
@@ -66,7 +64,7 @@ pub const max_stops = 25;
 
 pub fn route(client: *net.Client, mode: Mode, stops: []const Stop, cancel: ?*const net.CancelFlag) net.Error!Results {
     try client.checkCancellation(cancel);
-    const url = try routeUrl(client.allocator, mode, stops);
+    const url = try routeUrl(client.allocator, mode.endpoint(client.options), stops);
     defer client.allocator.free(url);
     const reply = try client.get(client.allocator, .osrm, url, cancel);
     defer client.allocator.free(reply.body);
@@ -80,11 +78,12 @@ pub fn route(client: *net.Client, mode: Mode, stops: []const Stop, cancel: ?*con
     return result;
 }
 
-fn routeUrl(allocator: Allocator, mode: Mode, stops: []const Stop) net.Error![]u8 {
+fn routeUrl(allocator: Allocator, endpoint: []const u8, stops: []const Stop) net.Error![]u8 {
     try validateStops(stops);
+    try types.validateEndpoint(endpoint);
     var url: std.Io.Writer.Allocating = .init(allocator);
     errdefer url.deinit();
-    url.writer.writeAll(mode.endpoint()) catch return error.OutOfMemory;
+    url.writer.print("{s}/", .{std.mem.trimEnd(u8, endpoint, "/")}) catch return error.OutOfMemory;
     for (stops, 0..) |stop, index| {
         if (index != 0) url.writer.writeByte(';') catch return error.OutOfMemory;
         url.writer.print("{d:.6},{d:.6}", .{ stop.position.lon, stop.position.lat }) catch return error.OutOfMemory;
@@ -318,11 +317,32 @@ test "routing URL selects separate profile graphs and preserves ordered duplicat
         .{ .position = .{ .lat = 48.86, .lon = 2.33 } },
         .{ .position = .{ .lat = 48.85, .lon = 2.29 } },
     };
-    for ([_]Mode{ .driving, .cycling, .walking }) |mode| {
-        const url = try routeUrl(a, mode, &stops);
+    const defaults = [_][]const u8{
+        "https://router.project-osrm.org/route/v1/driving/",
+        "https://routing.openstreetmap.de/routed-bike/route/v1/driving/",
+        "https://routing.openstreetmap.de/routed-foot/route/v1/driving/",
+    };
+    const overrides: net.Client.Options = .{
+        .osrm_driving_url = "http://127.0.0.1:8000/route/v1/car/",
+        .osrm_cycling_url = "http://127.0.0.1:8000/route/v1/bike",
+        .osrm_walking_url = "http://127.0.0.1:8000/route/v1/foot/",
+    };
+    const overridden_prefixes = [_][]const u8{
+        "http://127.0.0.1:8000/route/v1/car/",
+        "http://127.0.0.1:8000/route/v1/bike/",
+        "http://127.0.0.1:8000/route/v1/foot/",
+    };
+    const suffix = "2.290000,48.850000;2.330000,48.860000;2.290000,48.850000?alternatives=true&steps=true&overview=full&geometries=polyline6&generate_hints=false";
+    for ([_]Mode{ .driving, .cycling, .walking }, defaults, overridden_prefixes) |mode, default, overridden| {
+        const url = try routeUrl(a, mode.endpoint(.{}), &stops);
         defer a.free(url);
-        try std.testing.expect(std.mem.startsWith(u8, url, mode.endpoint()));
-        try std.testing.expect(std.mem.endsWith(u8, url, "2.290000,48.850000;2.330000,48.860000;2.290000,48.850000?alternatives=true&steps=true&overview=full&geometries=polyline6&generate_hints=false"));
+        try std.testing.expectEqualStrings(default, url[0 .. url.len - suffix.len]);
+        try std.testing.expectEqualStrings(suffix, url[default.len..]);
+
+        const local_url = try routeUrl(a, mode.endpoint(overrides), &stops);
+        defer a.free(local_url);
+        try std.testing.expectEqualStrings(overridden, local_url[0 .. local_url.len - suffix.len]);
+        try std.testing.expectEqualStrings(suffix, local_url[overridden.len..]);
     }
 }
 

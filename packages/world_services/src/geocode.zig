@@ -77,9 +77,12 @@ pub fn search(client: *net.Client, query: []const u8, viewport_bias: ?LatLon, ca
     if (text.len == 0 or text.len > 512 or !std.unicode.utf8ValidateSlice(text)) return error.InvalidInput;
     if (viewport_bias) |bias| if (!bias.valid()) return error.InvalidInput;
 
+    const endpoint = client.options.photon_url;
+    try types.validateEndpoint(endpoint);
     var url: std.Io.Writer.Allocating = .init(client.allocator);
     defer url.deinit();
-    url.writer.writeAll("https://photon.komoot.io/api/?limit=12&lang=en&q=") catch return error.OutOfMemory;
+    url.writer.print("{s}/api/?limit=12&lang=en&q=", .{std.mem.trimEnd(u8, endpoint, "/")}) catch
+        return error.OutOfMemory;
     types.appendQueryValue(&url.writer, text) catch return error.OutOfMemory;
     if (viewport_bias) |bias| {
         // A soft preference for the viewport. Photon can still rank a prominent
@@ -93,11 +96,13 @@ pub fn search(client: *net.Client, query: []const u8, viewport_bias: ?LatLon, ca
 pub fn reverse(client: *net.Client, point: LatLon, cancel: ?*const net.CancelFlag) net.Error!Results {
     try client.checkCancellation(cancel);
     if (!point.valid()) return error.InvalidInput;
-    var url: [192]u8 = undefined;
-    const location = std.fmt.bufPrint(&url, "https://photon.komoot.io/reverse?lat={d:.6}&lon={d:.6}&limit=1&distance_sort=true&lang=en", .{
-        point.lat, point.lon,
-    }) catch unreachable;
-    return fetch(client, location, null, cancel);
+    const endpoint = client.options.photon_url;
+    try types.validateEndpoint(endpoint);
+    const url = try std.fmt.allocPrint(client.allocator, "{s}/reverse?lat={d:.6}&lon={d:.6}&limit=1&distance_sort=true&lang=en", .{
+        std.mem.trimEnd(u8, endpoint, "/"), point.lat, point.lon,
+    });
+    defer client.allocator.free(url);
+    return fetch(client, url, null, cancel);
 }
 
 fn fetch(client: *net.Client, url: []const u8, query: ?[]const u8, cancel: ?*const net.CancelFlag) net.Error!Results {

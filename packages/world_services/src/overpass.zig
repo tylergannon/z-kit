@@ -72,9 +72,11 @@ pub fn nearby(client: *net.Client, area: Bounds, cancel: ?*const net.CancelFlag)
 }
 
 fn run(client: *net.Client, query: []const u8, cancel: ?*const net.CancelFlag) net.Error!Results {
+    const endpoint = client.options.overpass_url;
+    try types.validateEndpoint(endpoint);
     var url: std.Io.Writer.Allocating = .init(client.allocator);
     defer url.deinit();
-    url.writer.writeAll("https://overpass-api.de/api/interpreter?data=") catch return error.OutOfMemory;
+    url.writer.print("{s}?data=", .{endpoint}) catch return error.OutOfMemory;
     types.appendQueryValue(&url.writer, query) catch return error.OutOfMemory;
     const reply = try client.get(client.allocator, .overpass, url.written(), cancel);
     defer client.allocator.free(reply.body);
