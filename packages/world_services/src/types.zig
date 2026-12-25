@@ -26,6 +26,14 @@ pub const Bounds = struct {
         return (LatLon{ .lat = self.south, .lon = self.west }).valid() and
             (LatLon{ .lat = self.north, .lon = self.east }).valid() and self.south <= self.north;
     }
+
+    pub fn contains(self: Bounds, point: LatLon) bool {
+        if (!(point.lat >= self.south and point.lat <= self.north)) return false;
+        return if (self.west <= self.east)
+            point.lon >= self.west and point.lon <= self.east
+        else
+            point.lon >= self.west or point.lon <= self.east;
+    }
 };
 
 pub const OsmRef = struct {
