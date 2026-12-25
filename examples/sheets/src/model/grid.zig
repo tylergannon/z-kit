@@ -247,6 +247,11 @@ pub const Grid = struct {
         return id;
     }
 
+    /// Existing formulas retain the target ID through formatting and memo
+    /// eviction. This does not rewrite source text or history snapshots.
+    /// Until the structural-edit contract carries bindings through moves
+    /// and undo, restoring or moving a formula after rename can yield #REF!
+    /// or resolve to a different sheet if the old name has been reused.
     pub fn renameSheet(self: *Grid, id: t.SheetId, name: []const u8) !void {
         const old = self.sheetName(id) orelse return error.UnknownSheet;
         self.sheet_list.items[@backingInt(id) - 1].name = try self.copyName(name, id);
@@ -350,7 +355,7 @@ pub const Grid = struct {
         return self.bindings.get(at) orelse &.{};
     }
 
-    fn capture(self: *const Grid, source: []const u8) ![]const t.SheetId {
+    fn capture(self: *const Grid, source: []const u8) ![]t.SheetId {
         const allocator = self.owner.rt.allocator;
         var scratch = std.heap.ArenaAllocator.init(allocator);
         defer scratch.deinit();
@@ -370,12 +375,21 @@ pub const Grid = struct {
         for (addresses, cells) |addr, cell| {
             const qualified = cell.content == .formula and std.mem.indexOfScalar(u8, cell.content.formula, '!') != null;
             if (!qualified and !self.bindings.contains(addr)) continue;
-            // Formatting can replace the byte allocation without changing the input.
+            // Retyping can repair unresolved names. Never redirect already
+            // bound references, even when another sheet took the old name.
+            var previous: []const t.SheetId = &.{};
             if (qualified) if (self.cells.get(addr)) |old| {
-                if (old.content == .formula and std.mem.eql(u8, old.content.formula, cell.content.formula)) continue;
+                if (old.content == .formula and std.mem.eql(u8, old.content.formula, cell.content.formula)) {
+                    previous = self.sheetBindings(addr);
+                    if (!std.meta.eql(old.format, cell.format) or std.mem.indexOfScalar(t.SheetId, previous, @fromBackingInt(0)) == null)
+                        continue;
+                }
             };
-            const ids = if (qualified) try self.capture(cell.content.formula) else &.{};
+            const ids: []t.SheetId = if (qualified) try self.capture(cell.content.formula) else &.{};
             errdefer allocator.free(ids);
+            for (previous, 0..) |id, i| {
+                if (@backingInt(id) != 0) ids[i] = id;
+            }
             try pending.put(allocator, addr, ids);
         }
         try self.bindings.ensureUnusedCapacity(allocator, pending.count());

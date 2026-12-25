@@ -875,3 +875,43 @@ test "whole-sheet summaries track new cells, count nonblanks and keep numeric to
     try expect(!column.has_error);
     try expectEqual(6, column.average.?);
 }
+
+test "retyping repairs missing qualifiers without redirecting already bound names" {
+    var b: Book = undefined;
+    try b.init(std.testing.allocator);
+    defer b.deinit();
+    const old = try b.grid.addSheetNamed("Old");
+    try b.put(.{ .sheet = old, .cell = address("A1").cell }, typed("5"));
+    const mixed = "=Old!A1+Budget!A1";
+    try b.set("A1", mixed);
+    try b.set("A2", "=Budget!A1");
+    try b.expectError("A1", .ref);
+    try b.expectError("A2", .ref);
+    try b.grid.renameSheet(old, "New");
+    _ = try b.grid.addSheetNamed("Old");
+    const budget = try b.grid.addSheetNamed("Budget");
+    try b.put(.{ .sheet = budget, .cell = address("A1").cell }, typed("7"));
+    try b.set("A1", mixed);
+    try b.set("A2", "=Budget!A1");
+    try b.expectNumber("A1", 12);
+    try b.expectNumber("A2", 7);
+}
+
+test "short sums including windows crossing a tile boundary ignore distant edits" {
+    var b: Book = undefined;
+    try b.init(std.testing.allocator);
+    defer b.deinit();
+    try b.set("B1", "=SUM(A1:A10)");
+    try b.set("B2", "=SUM(A70:A61)");
+    try b.expectNumber("B1", 0);
+    try b.expectNumber("B2", 0);
+    // No trigger at all should publish for this edit. An equal result
+    // alone would not distinguish a skipped run from a redundant one.
+    const before = b.rt.push_id;
+    try b.set("A1000", "9");
+    try expectEqual(before, b.rt.push_id);
+    try b.set("A10", "4");
+    try b.set("A65", "7");
+    try b.expectNumber("B1", 4);
+    try b.expectNumber("B2", 7);
+}

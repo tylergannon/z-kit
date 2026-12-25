@@ -556,6 +556,9 @@ const ColumnFold = struct {
         };
         if (formula.state.grid.sheetName(sheet) == null) return null;
         const range = t.Range.init(sheet, refs.first.cell, refs.last.cell);
+        // A short sliding window can cross a tile boundary. Keep ordinary
+        // tile dependencies so a distant edit doesn't wake every window.
+        if ((range.last.row >> 6) - (range.first.row >> 6) <= 1) return null;
         var fold: ColumnFold = .{ .reducer = Reducer.init(call.function, .simd) catch return null, .data = data, .read = read };
         try formula.state.trackRange(range);
         try formula.state.grid.forEachInRange(range, &fold, add);
