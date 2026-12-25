@@ -366,6 +366,9 @@ pub const MapPane = struct {
         _ = try t.menu.get();
         _ = try t.measure.get();
         _ = try self.app.prefs.units.get();
+        // A pin that becomes Home or Work changes its mark.
+        _ = try self.app.guides.at(.home);
+        _ = try self.app.guides.at(.work);
         c.gtk_widget_queue_draw(self.area);
     }
 

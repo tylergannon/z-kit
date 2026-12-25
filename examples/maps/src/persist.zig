@@ -837,6 +837,23 @@ pub const Session = struct {
                     break;
                 };
             }
+            // Nothing of an entry beyond those read: a stray note or a slot after a gap
+            // is something of the user's that writing the file again would erase.
+            {
+                var key_count: c.gsize = 0;
+                const keys = c.g_key_file_get_keys(file, at.ptr, &key_count, null);
+                if (keys != null) {
+                    defer c.g_strfreev(keys);
+                    for (keys[0..key_count]) |key| {
+                        const name = std.mem.span(key);
+                        if (!std.mem.startsWith(u8, name, "entry.")) continue;
+                        const rest = name["entry.".len..];
+                        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse continue;
+                        const slot = Check.entry(rest[0..dot], "") orelse std.math.maxInt(usize);
+                        if (slot >= i) check.bad = true;
+                    }
+                }
+            }
             // How many it had when written, so entries lost off the end are known to be lost.
             if (check.whole(at.ptr, "entries")) |said| {
                 if (said != i) check.bad = true;
@@ -2137,6 +2154,10 @@ test "a file whose guides cannot be taken whole is never written over" {
     try expectLeftAlone(guided_file[0..std.mem.indexOf(u8, guided_file, "[guide.1]").?], .damaged);
     try expectLeftAlone(swapped(&buf, guided_file, "[guide.1]", "[guide.2]"), .damaged);
     try expectLeftAlone(swapped(&buf, guided_file, "entry.1.id=3\nentry.1.ref=p3\n", "entry.2.id=3\nentry.2.ref=p3\n"), .damaged);
+    // A slot past the count said, and a note belonging to no entry (#1407).
+    try expectLeftAlone(swapped(&buf, guided_file, "entry.1.ref=p3\n", "entry.1.ref=p3\nentry.3.id=4\nentry.3.ref=s2\nentry.3.note=keep this\n"), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "entries=0\n", "entries=0\nentry.0.note=keep this\n"), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "entry.1.ref=p3\n", "entry.1.ref=p3\nentry.5.note=keep this\n"), .damaged);
     // Things no version writes.
     try expectLeftAlone(swapped(&buf, guided_file, "symbol=1\n", "symbol=77\n"), .damaged);
     try expectLeftAlone(swapped(&buf, guided_file, "name=Paris\n", ""), .damaged);

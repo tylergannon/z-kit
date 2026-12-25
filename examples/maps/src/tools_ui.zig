@@ -264,7 +264,7 @@ pub const PinCard = struct {
 
         const head = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
         c.gtk_entry_set_placeholder_text(@ptrCast(self.name), "Name this pin");
-        c.gtk_entry_set_max_length(@ptrCast(self.name), 80);
+        ui.limitBytes(self.name, 80);
         c.gtk_widget_set_hexpand(self.name, 1);
         ui.addClass(self.name, "pin-name");
         ui.a11yName(self.name, "Pin name");
@@ -333,7 +333,7 @@ pub const PinCard = struct {
 
         ui.append(root, ui.label("NOTE", "section"));
         c.gtk_entry_set_placeholder_text(@ptrCast(self.note), "Add a note");
-        c.gtk_entry_set_max_length(@ptrCast(self.note), 200);
+        ui.limitBytes(self.note, 200);
         ui.a11yName(self.note, "Pin note");
         ui.connect(self.note, "changed", onNote, self);
         ui.append(root, self.note);
