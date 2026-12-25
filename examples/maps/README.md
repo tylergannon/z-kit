@@ -196,6 +196,13 @@ guide's diamond. Guides, their notes, Home and Work are kept in the session file
 guide says that the map behind a place may be blank while its places and notes
 are all there. Session files of every earlier version open as they are.
 
+A note is read whole in its guide, on as many lines as it takes; press it to
+change it. Names and notes are kept up to a fixed size counted in bytes (a guide
+note 200, so about 66 Japanese characters or 200 Latin letters). Typing or pasting
+that would not fit whole is turned away, with the box outlined in red; nothing
+already there is ever cut to make room. A dropped pin that is Home or Work wears
+the house or the case on the map and is named Home or Work there.
+
 **Organizing a guide.** The symbol beside a guide's name is a button: it offers
 six symbols and six colours that read in light and in dark, and the map draws a
 guide's places as that symbol on that colour. A place moves up or down with the

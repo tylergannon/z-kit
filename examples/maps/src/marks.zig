@@ -17,6 +17,8 @@ const tools_mod = @import("tools.zig");
 const world_mod = @import("world.zig");
 const far = @import("far.zig");
 const trip = @import("trip.zig");
+const guides_mod = @import("guides.zig");
+const guides_ui = @import("guides_ui.zig");
 
 const Point = geo.Point;
 const Camera = geo.Camera;
@@ -38,6 +40,8 @@ const Rgba = c.GdkRGBA;
 const white: Rgba = .{ .red = 1, .green = 1, .blue = 1, .alpha = 1 };
 const shade: Rgba = .{ .red = 0, .green = 0, .blue = 0, .alpha = 0.35 };
 const berry: Rgba = .{ .red = 0.76, .green = 0.13, .blue = 0.44, .alpha = 1 };
+/// The blue of Home and Work, as on a place of the world.
+const spot_blue: Rgba = .{ .red = 0.11, .green = 0.45, .blue = 0.91, .alpha = 1 };
 const line_blue: Rgba = .{ .red = 0.04, .green = 0.48, .blue = 1.0, .alpha = 1 };
 /// The measured line: a colour no map style draws roads, rails or water in.
 const line_measure: Rgba = .{ .red = 1.0, .green = 0.33, .blue = 0.10, .alpha = 1 };
@@ -67,7 +71,19 @@ pub const Marks = struct {
     planned: Plan = .{},
 
     const Plate = struct { set: Text, box: geo.Rect };
-    const Plan = struct { m: tools_mod.Measure = .{}, open_id: ?u32 = null };
+    const Plan = struct {
+        m: tools_mod.Measure = .{},
+        open_id: ?u32 = null,
+        /// The pins that are Home and Work, which wear a house and a case.
+        home: ?u32 = null,
+        work: ?u32 = null,
+
+        fn spot(now: *const Plan, pin: u32) ?guides_mod.Spot {
+            if (now.home == pin) return .home;
+            if (now.work == pin) return .work;
+            return null;
+        }
+    };
 
     const Text = struct { key: u64, layout: *c.PangoLayout, w: f32, h: f32 };
 
@@ -192,6 +208,9 @@ pub const Marks = struct {
         var w: c_int = 0;
         var h: c_int = 0;
         c.pango_layout_get_pixel_size(layout, &w, &h);
+        // A name that fits is laid out in no box at all: inside one, right-to-left
+        // writing goes to the far edge of it, away from its own plate.
+        if (w < 170) c.pango_layout_set_width(layout, -1);
         const made: Text = .{ .key = key, .layout = layout, .w = @floatFromInt(w), .h = @floatFromInt(h) };
         self.texts[self.texts_len] = made;
         self.texts_len += 1;
@@ -287,6 +306,16 @@ pub const Marks = struct {
         const pins = guard.value.list.slice();
         const open_id: ?u32 = if (tools.card.getUntracked() catch null) |card| card.id else null;
         self.planned = .{ .m = m, .open_id = open_id };
+        if (self.app.guides.store.readUntracked()) |held| {
+            var lib = held;
+            defer lib.deinit();
+            if (lib.value.home) |ref| if (ref.kind == .pin) {
+                self.planned.home = ref.id;
+            };
+            if (lib.value.work) |ref| if (ref.kind == .pin) {
+                self.planned.work = ref.id;
+            };
+        } else |_| {}
         for (pins) |*pin| {
             const foot = self.onScreen(view, self.pinAt(pin));
             taken.take(.{ .x0 = foot.x - head_radius - 2, .y0 = foot.y - stem - head_radius - 2, .x1 = foot.x + head_radius + 2, .y1 = foot.y + 2 });
@@ -307,7 +336,12 @@ pub const Marks = struct {
             if (is_open != open_pass) continue;
             const foot = self.onScreen(view, self.pinAt(pin));
             if (foot.x < -30 or foot.y < -4 or foot.x > view.size.w + 30 or foot.y > view.size.h + stem + 30) continue;
-            self.name(view, pin.title(), is_open, .{ .x = foot.x, .y = foot.y - stem }, head_radius + 2);
+            // Home is called Home on the map, whatever stands there.
+            const words: []const u8 = if (self.planned.spot(pin.id)) |spot| switch (spot) {
+                .home => "Home",
+                .work => "Work",
+            } else pin.title();
+            self.name(view, words, is_open, .{ .x = foot.x, .y = foot.y - stem }, head_radius + 2);
         };
         self.worldNames(view, world_marks);
         // The lent room goes back out of the list: its last places are filled from the end.
@@ -339,8 +373,24 @@ pub const Marks = struct {
             bar(snapshot, foot.x - 2.5, head.y, 5, stem, &white);
             bar(snapshot, foot.x - 1.25, head.y, 2.5, stem, &berry);
             disc(snapshot, foot, 2.5, &berry, 0, &white, false);
-            // A saved pin is filled. One not saved is hollow: it is only passing through.
-            if (pin.saved) {
+            if (self.planned.spot(pin.id)) |spot| {
+                // Home and Work: the pin's stem under a blue square with a house or a case,
+                // the same mark they wear on a place of the world.
+                const side = r + 2;
+                const box: c.graphene_rect_t = .{ .origin = .{ .x = head.x - side, .y = head.y - side }, .size = .{ .width = 2 * side, .height = 2 * side } };
+                var square: c.GskRoundedRect = undefined;
+                _ = c.gsk_rounded_rect_init_from_rect(&square, &box, 4);
+                c.gtk_snapshot_append_outset_shadow(snapshot, &square, &shade, 0, 1, 0.5, 3);
+                c.gtk_snapshot_push_rounded_clip(snapshot, &square);
+                c.gtk_snapshot_append_color(snapshot, &spot_blue, &box);
+                c.gtk_snapshot_pop(snapshot);
+                c.gtk_snapshot_append_border(snapshot, &square, &[4]f32{ 2, 2, 2, 2 }, &[4]Rgba{ white, white, white, white });
+                if (c.gtk_snapshot_append_cairo(snapshot, &box)) |cr| {
+                    defer c.cairo_destroy(cr);
+                    c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
+                    guides_ui.drawSpot(cr, spot, head.x, head.y, 0.72);
+                }
+            } else if (pin.saved) {
                 disc(snapshot, head, r, &berry, 2, &white, true);
                 disc(snapshot, head, 3, &white, 0, &white, false);
             } else {

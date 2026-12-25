@@ -577,7 +577,7 @@ const DocView = struct {
 
         ui.addClass(self.name, "trip-name");
         c.gtk_entry_set_placeholder_text(@ptrCast(self.name), "Name this trip");
-        c.gtk_entry_set_max_length(@ptrCast(self.name), 40);
+        ui.limitBytes(self.name, 40);
         ui.a11yName(self.name, "Trip name");
         self.signals.connect(self.name, "changed", onName, self);
         ui.append(root, self.name);
@@ -716,7 +716,7 @@ const DocView = struct {
         c.gtk_label_set_max_width_chars(@ptrCast(self.insp_gone), 34);
         ui.append(self.inspector, self.insp_gone);
         c.gtk_entry_set_placeholder_text(@ptrCast(self.note), "Add a note for this visit");
-        c.gtk_entry_set_max_length(@ptrCast(self.note), 72);
+        ui.limitBytes(self.note, 72);
         ui.a11yName(self.note, "Note for this visit");
         self.signals.connect(self.note, "changed", onNote, self);
         ui.append(self.insp_form, self.note);

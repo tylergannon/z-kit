@@ -224,12 +224,22 @@ pub const Spots = struct {
         const item = itemOf(data);
         const all = &item.owner.app.guides;
         const at = all.store.getUntracked() catch return;
-        const ref = (if (item.spot == .home) at.home else at.work) orelse return c.gtk_popover_popup(@ptrCast(item.popover));
+        const ref = (if (item.spot == .home) at.home else at.work) orelse {
+            c.gtk_popover_set_pointing_to(@ptrCast(item.popover), null);
+            return c.gtk_popover_popup(@ptrCast(item.popover));
+        };
         ui.report(all.go(ref));
     }
 
     fn onMore(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        c.gtk_popover_popup(@ptrCast(itemOf(data).popover));
+        const item = itemOf(data);
+        // The menu points at the button that opened it.
+        var where: c.graphene_rect_t = undefined;
+        if (c.gtk_widget_compute_bounds(item.more, item.main, &where) != 0) {
+            const spot: c.GdkRectangle = .{ .x = @intFromFloat(where.origin.x), .y = @intFromFloat(where.origin.y), .width = @intFromFloat(where.size.width), .height = @intFromFloat(where.size.height) };
+            c.gtk_popover_set_pointing_to(@ptrCast(item.popover), &spot);
+        }
+        c.gtk_popover_popup(@ptrCast(item.popover));
     }
 
     fn onUseOpen(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
@@ -367,9 +377,14 @@ pub const Keeper = struct {
         for ([_]guides.Spot{ .home, .work }) |spot| {
             const on = if (spot == .home) uses.home else uses.work;
             const row = plain("item");
+            // The tick in its own column, as for the guides below, so the words line up.
+            const inside = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 7);
+            const tick = ui.label(if (on) "\u{2713}" else "", "keeper-tick");
+            c.gtk_widget_set_size_request(tick, 12, -1);
+            ui.append(inside, tick);
             var text: [48]u8 = undefined;
-            c.gtk_button_set_label(@ptrCast(row), zs(&text, "{s}{s}", .{ if (on) "\u{2713} " else "Set as ", spot.word() }));
-            if (c.gtk_button_get_child(@ptrCast(row))) |label| c.gtk_label_set_xalign(@ptrCast(label), 0);
+            ui.append(inside, ui.label(zs(&text, "{s}{s}", .{ if (on) "" else "Set as ", spot.word() }), null));
+            c.gtk_button_set_child(@ptrCast(row), inside);
             c.gtk_widget_set_tooltip_text(row, if (on) "Click to clear" else null);
             setId(row, @backingInt(spot));
             ui.connect(row, "clicked", onSpot, self);
@@ -511,7 +526,7 @@ pub const Panel = struct {
     exporting: u32 = 0,
 
     const GuideRow = struct { panel: *Panel, id: u32, mark: *c.GtkWidget, name: *c.GtkWidget, count: *c.GtkWidget };
-    const EntryRow = struct { panel: *Panel, guide: u32, id: u32, ref: guides.Ref, root: *c.GtkWidget, go: *c.GtkWidget, name: *c.GtkWidget, about: *c.GtkWidget, note: *c.GtkWidget };
+    const EntryRow = struct { panel: *Panel, guide: u32, id: u32, ref: guides.Ref, root: *c.GtkWidget, go: *c.GtkWidget, name: *c.GtkWidget, about: *c.GtkWidget, note: *c.GtkWidget, read: *c.GtkWidget, words: *c.GtkWidget };
 
     /// GLib's number for "an unsigned int": what a dragged row carries is its entry's number.
     const type_uint: c.GType = 7 << 2;
@@ -644,7 +659,7 @@ pub const Panel = struct {
         c.gtk_popover_set_child(@ptrCast(popover), sets);
         c.gtk_menu_button_set_popover(@ptrCast(self.look), popover);
         ui.append(title, self.look);
-        c.gtk_entry_set_max_length(@ptrCast(self.name), 60);
+        ui.limitBytes(self.name, 80);
         c.gtk_editable_set_width_chars(@ptrCast(self.name), 6);
         c.gtk_widget_set_hexpand(self.name, 1);
         ui.a11yName(self.name, "Guide name");
@@ -880,6 +895,9 @@ pub const Panel = struct {
             defer self.filling = false;
             setEntryText(self.name, name.text());
         }
+        // A name longer than its box is all there under the pointer.
+        var whole: [200]u8 = undefined;
+        c.gtk_widget_set_tooltip_text(self.name, zs(&whole, "{s}", .{name.text()}));
         var guide: guides.Guide = .{ .id = id };
         guide.symbol = try one.field(.symbol).tryGet() orelse return;
         guide.colour = try one.field(.colour).tryGet() orelse return;
@@ -941,7 +959,7 @@ pub const Panel = struct {
         for (all[0..n], self.entry_rows[0..n], 0..) |entry, *row, i| {
             const box = ui.box(c.GTK_ORIENTATION_VERTICAL, 3);
             const go = plain("guide-go");
-            row.* = .{ .panel = self, .guide = id, .id = entry.id, .ref = entry.ref, .root = box, .go = go, .name = short("row-name"), .about = short("dim"), .note = ui.widget(c.gtk_entry_new()) };
+            row.* = .{ .panel = self, .guide = id, .id = entry.id, .ref = entry.ref, .root = box, .go = go, .name = short("row-name"), .about = short("dim"), .note = ui.widget(c.gtk_entry_new()), .read = plain("guide-note-read"), .words = wrapped(null) };
             ui.addClass(box, "guide-entry");
             const top = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 2);
             const text = ui.box(c.GTK_ORIENTATION_VERTICAL, 1);
@@ -992,12 +1010,23 @@ pub const Panel = struct {
             ui.append(top, out);
             ui.append(box, top);
             c.gtk_entry_set_placeholder_text(@ptrCast(row.note), "Add a note for this guide");
-            c.gtk_entry_set_max_length(@ptrCast(row.note), 160);
+            ui.limitBytes(row.note, 200);
             c.gtk_editable_set_width_chars(@ptrCast(row.note), 6);
             ui.a11yName(row.note, "Note in this guide");
             ui.addClass(row.note, "guide-note");
             setId(row.note, entry.id);
             ui.connect(row.note, "changed", onNote, self);
+            // Read, the note is all there, on as many lines as it takes. Pressed, it is the box to type in.
+            c.gtk_label_set_xalign(@ptrCast(row.words), 0);
+            c.gtk_button_set_child(@ptrCast(row.read), row.words);
+            c.gtk_widget_set_tooltip_text(row.read, "Change this note");
+            ui.connect(row.read, "clicked", onRead, row);
+            ui.connect(row.note, "activate", onNoteDone, row);
+            const leaving = c.gtk_event_controller_focus_new();
+            ui.connect(leaving, "leave", onNoteLeft, row);
+            c.gtk_widget_add_controller(row.note, leaving);
+            c.gtk_widget_set_visible(row.note, 0);
+            ui.append(box, row.read);
             ui.append(box, row.note);
             ui.append(self.entries, box);
             _ = try g.RenderEffect.new(owner, row, showEntry);
@@ -1022,7 +1051,11 @@ pub const Panel = struct {
     fn showNote(row: *EntryRow) anyerror!void {
         const panel = row.panel;
         const note = try panel.list().atKey(row.guide).field(.entries).atKey(row.id).field(.note).tryGet() orelse return;
-        const typed = std.mem.span(c.gtk_editable_get_text(@ptrCast(row.note)));
+        ui.setText(row.words, if (note.len != 0) note.text() else "Add a note for this guide");
+        if (note.len != 0) c.gtk_widget_remove_css_class(row.read, "unset") else c.gtk_widget_add_css_class(row.read, "unset");
+        var said: [280]u8 = undefined;
+        ui.a11yName(row.read, zs(&said, "Note in this guide: {s}", .{if (note.len != 0) note.text() else "none yet"}));
+        const typed = std.mem.span(c.gtk_editable_get_text(@ptrCast(@alignCast(row.note))));
         if (std.mem.eql(u8, typed, note.text())) return;
         panel.filling = true;
         defer panel.filling = false;
@@ -1104,6 +1137,27 @@ pub const Panel = struct {
         self.disarm();
         const guide = self.paged orelse return;
         ui.report(self.app.guides.setNote(guide, idOf(entry), std.mem.span(c.gtk_editable_get_text(entry))));
+    }
+
+    fn onRead(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const row = rowOf(data);
+        c.gtk_widget_set_visible(row.read, 0);
+        c.gtk_widget_set_visible(row.note, 1);
+        _ = c.gtk_widget_grab_focus(row.note);
+        c.gtk_editable_set_position(@ptrCast(@alignCast(row.note)), -1);
+    }
+
+    fn onNoteDone(_: ?*c.GtkEntry, data: ?*anyopaque) callconv(.c) void {
+        const row = rowOf(data);
+        c.gtk_widget_set_visible(row.read, 1);
+        _ = c.gtk_widget_grab_focus(row.read);
+        c.gtk_widget_set_visible(row.note, 0);
+    }
+
+    fn onNoteLeft(_: ?*c.GtkEventControllerFocus, data: ?*anyopaque) callconv(.c) void {
+        const row = rowOf(data);
+        c.gtk_widget_set_visible(row.read, 1);
+        c.gtk_widget_set_visible(row.note, 0);
     }
 
     fn rowOf(data: ?*anyopaque) *EntryRow {

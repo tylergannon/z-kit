@@ -259,6 +259,7 @@ window.dark .save-notice { background: #4a3a08; color: #ffe9a8; border-bottom-co
 /* ---- Home and Work, guides ---- */
 .spots { margin: 8px 12px 4px 12px; }
 .spots .linked { margin-right: 8px; }
+.spots .linked:last-child { margin-right: 0; }
 .spots button.spot { min-height: 28px; padding: 0 9px; font-size: 13px; font-weight: 600; }
 .spots button.spot.unset { font-weight: 400; color: alpha(var(--ink), 0.6); }
 .spots button.spot-more { min-height: 28px; min-width: 22px; padding: 0 4px; color: alpha(var(--ink), 0.6); }
@@ -275,13 +276,18 @@ button.keeper-button { min-height: 28px; font-size: 13px; }
 .guide-count { font-size: 12.5px; font-weight: 600; color: alpha(var(--ink), 0.55); margin-left: 8px; }
 .guide-head { margin: 0 4px 4px 4px; }
 button.guide-back { border: none; box-shadow: none; background: none; padding: 2px 6px; min-height: 24px; font-size: 13px; color: #0a84ff; }
-.guide-title { font-weight: 700; font-size: 15px; }
+.guide-title { font-weight: 700; font-size: 15px; margin: 0 6px 0 10px; }
 .guide-entry { padding: 6px 4px 8px 4px; border-bottom: 1px solid alpha(var(--ink), 0.08); }
 button.guide-go { border: none; box-shadow: none; background: none; padding: 2px 6px; border-radius: 7px; min-height: 0; }
 button.guide-go:hover { background: alpha(var(--ink), 0.055); }
 button.guide-out { min-width: 22px; min-height: 22px; padding: 0; border-radius: 11px; border: none; box-shadow: none; background: none; font-size: 12px; color: alpha(var(--ink), 0.5); }
 button.guide-out:hover { background: alpha(var(--ink), 0.10); }
 entry.guide-note { min-height: 26px; font-size: 12.5px; margin: 2px 6px 0 6px; }
+button.guide-note-read { border: none; box-shadow: none; background: none; padding: 3px 6px; margin: 0; border-radius: 7px; min-height: 0; font-size: 12.5px; font-weight: 400; }
+button.guide-note-read:hover { background: alpha(var(--ink), 0.055); }
+button.guide-note-read:focus-visible { outline: 2px solid #0a84ff; outline-offset: -2px; }
+button.guide-note-read.unset { color: alpha(var(--ink), 0.5); }
+entry.error { outline: 2px solid #e5484d; outline-offset: -2px; }
 .guides-empty { margin: 18px 14px; color: alpha(var(--ink), 0.6); }
 .guides-notice { margin: 4px 10px; font-size: 12.5px; color: alpha(var(--ink), 0.7); }
 button.danger { color: var(--bad); font-weight: 700; }
@@ -291,7 +297,7 @@ button.danger { color: var(--bad); font-weight: 700; }
 
 .guides-undo { margin: 2px 8px 6px 8px; padding: 6px 10px; border-radius: 9px; background: alpha(var(--ink), 0.07); font-size: 13px; }
 .guides-ask { margin: 2px 8px 8px 8px; padding: 8px 10px; border-radius: 9px; background: alpha(#f59f0a, 0.16); font-size: 13px; }
-.guides-tools { margin: 2px 6px 6px 6px; }
+.guides-tools { margin: 8px 6px 6px 10px; }
 button.guide-look { border: none; box-shadow: none; background: none; padding: 2px 4px; min-height: 26px; min-width: 26px; border-radius: 8px; }
 button.guide-look:hover { background: alpha(var(--ink), 0.08); }
 .guide-sets { padding: 6px; }
