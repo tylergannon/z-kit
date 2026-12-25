@@ -24,14 +24,19 @@ pub fn lower(s: *src.Source, scope: plan.Scope, kind: ui.Element, attrs: []const
         if (std.mem.startsWith(u8, name, "on")) {
             const event = std.meta.stringToEnum(enum { onclick, oninput, onchange, onkeydown, onfocus, onblur }, name) orelse
                 return s.fail(at, "unknown event '{s}'", .{name});
-            // Containers may delegate bubbling events from descendants.
-            const possible = switch (kind) {
-                .field => event != .onclick and event != .onchange,
-                .checkbox => event == .onchange or event == .onfocus or event == .onblur,
-                .separator, .spinner, .icon, .surface, .label, .heading => false,
-                else => true,
-            };
-            if (!possible) return s.fail(at, "'{s}' cannot fire on <{s}>", .{ name, @tagName(kind) });
+            // Containers may delegate bubbling events, but focus and blur are target-only.
+            if (event == .onfocus or event == .onblur) {
+                if (kind != .button and kind != .field and kind != .checkbox)
+                    return s.fail(at, "'{s}' is only supported on <button>, <field> or <checkbox>, found <{s}>", .{ name, @tagName(kind) });
+            } else {
+                const possible = switch (kind) {
+                    .field => event == .oninput or event == .onkeydown,
+                    .checkbox => event == .onchange,
+                    .separator, .spinner, .icon, .surface, .label, .heading => false,
+                    else => true,
+                };
+                if (!possible) return s.fail(at, "'{s}' cannot fire on <{s}>", .{ name, @tagName(kind) });
+            }
             if (attr.value != .expr) return s.fail(at, "expected a braced handler", .{});
             const span = attr.value.expr;
             const ident = std.mem.trim(u8, span.text(s), " \t\r\n");
@@ -43,7 +48,8 @@ pub fn lower(s: *src.Source, scope: plan.Scope, kind: ui.Element, attrs: []const
                 .oninput => .edit,
                 .onchange => .toggle,
                 .onkeydown => .keydown,
-                .onfocus, .onblur => return s.unsupported(at, name),
+                .onfocus => .focus,
+                .onblur => .blur,
             }, .handler = .{ .named = span } } };
             count += 1;
             continue;
