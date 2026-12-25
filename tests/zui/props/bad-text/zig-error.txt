@@ -1,0 +1,1 @@
+tests/zui/props/bad-text/input.zui:4:11: error: expected type '[]const u8', found 'u32'

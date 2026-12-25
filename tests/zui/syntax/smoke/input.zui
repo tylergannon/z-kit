@@ -1,0 +1,4 @@
+<column>
+    <heading>Places</heading>
+    <row><field value="Home" /><checkbox checked /></row>
+</column>

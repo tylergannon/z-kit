@@ -1,4 +1,5 @@
 const std = @import("std");
+const zui = @import("src/zui/build_steps.zig");
 const native = @import("tests/native/build_steps.zig");
 const todo = @import("examples/todo/build_steps.zig");
 const maps = @import("examples/maps/build_steps.zig");
@@ -20,6 +21,11 @@ pub fn build(b: *std.Build) void {
     const services = b.dependency("world_services", options);
 
     const portable = b.step("test", "Run portable Z-Kit tests without GTK");
+    zui.addTests(b, suite(b, portable, "zui"), zui.Compiler.init(b, .{
+        .kit = root_mod,
+        .graph = graph.module("reactive_graph"),
+        .stores = stores.module("reactive_stores"),
+    }));
     native.addTests(b, suite(b, portable, "native"), root_mod, todo_app);
     @import("reactive_graph").addTests(
         b,

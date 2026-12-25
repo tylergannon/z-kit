@@ -1,0 +1,9 @@
+<script lang="zig">
+const ui = @import("z_kit").native;
+pub const Props = struct { count: *usize, owner: @import("reactive_graph").Owner };
+fn add(self: *State, _: ui.Event) !void {
+    self.props.owner.deinit();
+    self.props.count.* += 1;
+}
+</script>
+<button id="add" onclick={add}>Add</button>
