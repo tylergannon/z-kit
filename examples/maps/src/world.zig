@@ -126,7 +126,10 @@ pub const Found = struct {
 };
 
 pub const Saved = struct {
-    id: u64,
+    /// This save's own number: given once, kept on disk, never given again.
+    /// It is not which place this is (`place.id()` says that, and it can change
+    /// when a bare point is found to be a known place); it is which save this is.
+    id: u32,
     place: Place,
     facts: Facts = .{},
 };
@@ -135,8 +138,24 @@ pub const Saved = struct {
 pub const Book = struct {
     saved: s.Vec(Saved, max_saved) = .{},
     recents: s.Vec(Text, max_recents) = .{},
+    /// The number the next save gets. Kept on disk, so a number taken out is never given again.
+    next_id: u32 = 1,
 
-    pub const store_options = .{ .saved = .{ .key = .id } };
+    pub const store_options = .{
+        .saved = .{ .key = .id },
+        .next_id = .{ .patch = keepHighest },
+    };
+
+    fn keepHighest(mine: *u32, incoming: u32) void {
+        mine.* = @max(mine.*, incoming);
+    }
+
+    /// Takes the next number for a new save.
+    pub fn take(book: *Book) u32 {
+        const id = book.next_id;
+        book.next_id += 1;
+        return id;
+    }
 };
 
 /// The question last sent to the search service.
@@ -573,7 +592,7 @@ pub const World = struct {
     /// A saved place that is also among the results stands where the result
     /// says it is now: its star and its row open the same spot.
     fn current(entry: *const Saved, rows: *const Found) *const Place {
-        for (rows.list()) |*row| if (row.id() == entry.id) return row;
+        for (rows.list()) |*row| if (row.id() == entry.place.id()) return row;
         return &entry.place;
     }
 
@@ -588,8 +607,8 @@ pub const World = struct {
             var guard = try world.book.field(.saved).read();
             defer guard.deinit();
             for (guard.value.slice(), 0..) |*entry, i| {
-                saved_ids[i] = entry.id;
-                if (entry.id == open_id) continue;
+                saved_ids[i] = entry.place.id();
+                if (entry.place.id() == open_id) continue;
                 const place = current(entry, &rows);
                 const at = map.fromLatLon(.{ .lat = place.lat, .lon = place.lon });
                 pins.items[pins.len] = .{ .x = at.x, .y = at.y, .kind = .saved, .index = @intCast(i) };
@@ -696,14 +715,15 @@ pub const World = struct {
         if (card.saved_here and was != now) {
             var book = try world.book.getUntracked();
             const known = for (book.saved.slice()) |entry| {
-                if (entry.id == now) break true;
+                if (entry.place.id() == now) break true;
             } else false;
             for (book.saved.items(), 0..) |*entry, i| {
-                if (entry.id != was) continue;
+                if (entry.place.id() != was) continue;
                 if (known) {
                     _ = try book.saved.orderedRemove(i);
                 } else {
-                    entry.* = .{ .id = now, .place = place };
+                    // The same save, now of the place found there: its own number stays.
+                    entry.* = .{ .id = entry.id, .place = place };
                 }
                 try world.book.patch(book);
                 break;
@@ -852,7 +872,7 @@ pub const World = struct {
 
     fn savedFacts(world: *World, id: u64) ?Facts {
         const book = world.book.getUntracked() catch return null;
-        for (book.saved.slice()) |entry| if (entry.id == id) return entry.facts;
+        for (book.saved.slice()) |entry| if (entry.place.id() == id) return entry.facts;
         return null;
     }
 
@@ -860,7 +880,7 @@ pub const World = struct {
         const card = try world.card.get() orelse return .none;
         const id = card.place.id();
         const saved = try world.book.field(.saved).get();
-        for (saved.slice()) |entry| if (entry.id == id and entry.facts.any()) return .{ .ready = entry.facts };
+        for (saved.slice()) |entry| if (entry.place.id() == id and entry.facts.any()) return .{ .ready = entry.facts };
         // Which record this is, is still being asked: for a name clicked on the
         // map, or for a point whose What's Here was handed to this visit.
         // Until that answers, nothing is known to be missing.
@@ -890,7 +910,7 @@ pub const World = struct {
         const card = try world.card.get() orelse return false;
         const id = card.place.id();
         const saved = try world.book.field(.saved).get();
-        for (saved.slice()) |entry| if (entry.id == id) return true;
+        for (saved.slice()) |entry| if (entry.place.id() == id) return true;
         return false;
     }
 
@@ -915,7 +935,7 @@ pub const World = struct {
         const key = (Place{ .osm = d.osm }).id();
         var book = try world.book.getUntracked();
         for (book.saved.items()) |*entry| {
-            if (entry.id != key) continue;
+            if (entry.place.id() != key) continue;
             entry.facts = d.facts;
             return world.book.patch(book);
         }
@@ -929,7 +949,7 @@ pub const World = struct {
         const id = card.place.id();
         var book = try world.book.getUntracked();
         for (book.saved.slice(), 0..) |entry, i| {
-            if (entry.id != id) continue;
+            if (entry.place.id() != id) continue;
             _ = try book.saved.orderedRemove(i);
             try world.book.patch(book);
             if (card.saved_here) {
@@ -940,7 +960,7 @@ pub const World = struct {
             return true;
         }
         if (book.saved.len == max_saved) return false;
-        var entry: Saved = .{ .id = id, .place = card.place };
+        var entry: Saved = .{ .id = book.take(), .place = card.place };
         // What the card shows now goes with it.
         switch (try world.facts.getUntracked()) {
             .ready => |facts| entry.facts = facts,
@@ -959,7 +979,7 @@ pub const World = struct {
     pub fn unsave(world: *World, id: u64) !void {
         var book = try world.book.getUntracked();
         for (book.saved.slice(), 0..) |entry, i| {
-            if (entry.id != id) continue;
+            if (entry.place.id() != id) continue;
             _ = try book.saved.orderedRemove(i);
             return world.book.patch(book);
         }
@@ -2072,7 +2092,7 @@ test "marks on the map are one per place, told apart by which place it is" {
     {
         var book = try world.book.getUntracked();
         for (book.saved.items()) |*entry| {
-            if (entry.id == same.id()) entry.place.lat += 0.0002;
+            if (entry.place.id() == same.id()) entry.place.lat += 0.0002;
         }
         try world.book.patch(book);
         try rig.host.settle();

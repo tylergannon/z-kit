@@ -2,6 +2,18 @@
 //!
 //! An effect notices changes and arms one short timer; the timer writes the file.
 //! `ZKIT_MAPS_STATE=<path>` moves the file; `ZKIT_MAPS_STATE=none` turns this off.
+//!
+//! Every pin and every saved place of the world has its own number, written
+//! with it (`id=`) beside the next number to give (`pin_next`, `place_next`).
+//! A number is given once and never again, so what points at a pin or a save
+//! (its card now; a guide, Home or Work later) finds the same one after a
+//! restart, whatever else was removed meanwhile. The number is the app's own:
+//! it is not the place's number at OpenStreetMap, which a save may gain later.
+//!
+//! A file from before these numbers (no `data=` line) is read as it is and its
+//! pins and saves numbered in file order. Before such a file is first written
+//! over, it is copied, byte for byte, to `<file>.pre-w4.bak`. If the copy
+//! cannot be made the file is left alone for the whole run.
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
@@ -20,8 +32,14 @@ pub const Session = struct {
     /// smaller or older map never erases them from the session file.
     elsewhere: [1024]u8 = undefined,
     elsewhere_len: usize = 0,
+    /// The file on disk is from before the numbers and no copy of it could be
+    /// made: nothing is written over it.
+    locked: bool = false,
 
     const group = "maps";
+    /// What `data=` says in a file this version wrote.
+    pub const data_version = 2;
+    pub const backup_suffix = ".pre-w4.bak";
 
     pub fn init(app: *state.App) Session {
         const override = c.g_getenv("ZKIT_MAPS_STATE");
@@ -47,7 +65,19 @@ pub const Session = struct {
         const path = self.path orelse return camera;
         const file = c.g_key_file_new();
         defer c.g_key_file_free(file);
-        if (c.g_key_file_load_from_file(file, path, c.G_KEY_FILE_NONE, null) == 0) return camera;
+        {
+            var bytes: [*c]u8 = null;
+            var len: c.gsize = 0;
+            // No file yet: a first run, with nothing to keep safe.
+            if (c.g_file_get_contents(path, &bytes, &len, null) == 0) return camera;
+            defer c.g_free(bytes);
+            const loaded = c.g_key_file_load_from_data(file, bytes, len, c.G_KEY_FILE_NONE, null) != 0;
+            const version = if (loaded) c.g_key_file_get_integer(file, group, "data", null) else 0;
+            // Older than the numbers, or unreadable: kept aside before anything is written over it.
+            if (version < data_version) self.locked = !keepAside(path, bytes[0..len]);
+            if (self.locked and !@import("builtin").is_test) std.log.warn("the session file is from an older version and could not be copied aside; it will not be changed", .{});
+            if (!loaded) return camera;
+        }
         if (c.g_key_file_has_key(file, group, "zoom", null) != 0) {
             camera = (geo.Camera{
                 .x = @floatCast(c.g_key_file_get_double(file, group, "x", null)),
@@ -96,23 +126,40 @@ pub const Session = struct {
             try self.app.saved.set(set);
         }
         try self.app.world.book.patch(readBook(file));
-        var pins: [tools.max_pins]tools.Dropped = undefined;
-        try self.app.tools.restore(readPins(file, &pins));
+        try self.app.tools.restore(readPins(file));
         return camera;
+    }
+
+    /// Copies the file as it is to `<path>.pre-w4.bak`, once. A copy already
+    /// there is the older original and is never replaced. False if there is no copy.
+    fn keepAside(path: [*:0]const u8, bytes: []const u8) bool {
+        const aside = c.g_strconcat(path, backup_suffix, @as(?*anyopaque, null));
+        defer c.g_free(aside);
+        if (c.g_file_test(aside, c.G_FILE_TEST_IS_REGULAR) != 0) return true;
+        return c.g_file_set_contents(aside, bytes.ptr, @intCast(bytes.len), null) != 0;
     }
 
     const book_group = "world";
 
+    /// A number read from the file: a whole number above zero, or 0 for "none there".
+    fn number(file: ?*c.GKeyFile, group_name: [*:0]const u8, key: [*:0]const u8) u32 {
+        const raw = c.g_key_file_get_uint64(file, group_name, key, null);
+        return if (raw == 0 or raw >= std.math.maxInt(u32)) 0 else @intCast(raw);
+    }
+
     /// Saved pins: one group each. A pin that was not saved is not written.
-    fn readPins(file: ?*c.GKeyFile, out: *[tools.max_pins]tools.Dropped) []const tools.Dropped {
-        var n: usize = 0;
+    /// Each comes back with the number it was written with. A pin from before
+    /// the numbers, or whose number is unusable, gets a new one, in file order.
+    fn readPins(file: ?*c.GKeyFile) tools.Pins {
+        var book: tools.Pins = .{};
+        var highest: u32 = 0;
         var index: usize = 0;
         while (index < tools.max_pins) : (index += 1) {
             var group_buf: [24]u8 = undefined;
             const at = std.fmt.bufPrintSentinel(&group_buf, "pin.{d}", .{index}, 0) catch break;
             if (c.g_key_file_has_group(file, at.ptr) == 0) break;
             var pin: tools.Dropped = .{
-                .id = 0,
+                .id = number(file, at.ptr, "id"),
                 .lat = c.g_key_file_get_double(file, at.ptr, "lat", null),
                 .lon = c.g_key_file_get_double(file, at.ptr, "lon", null),
                 .saved = true,
@@ -121,19 +168,32 @@ pub const Session = struct {
             fill(file, at.ptr, "name", &pin.name);
             fill(file, at.ptr, "note", &pin.note);
             fill(file, at.ptr, "address", &pin.address);
-            out[n] = pin;
-            n += 1;
+            // The same number twice names nobody: the later one is numbered afresh.
+            for (book.list.slice()) |other| {
+                if (other.id == pin.id) pin.id = 0;
+            }
+            highest = @max(highest, pin.id);
+            book.list.append(pin) catch break;
         }
-        return out[0..n];
+        book.next_id = @max(number(file, group, "pin_next"), highest + 1);
+        for (book.list.items()) |*pin| {
+            if (pin.id != 0) continue;
+            pin.id = book.next_id;
+            book.next_id += 1;
+        }
+        return book;
     }
 
-    fn writePins(file: ?*c.GKeyFile, pins: []const tools.Dropped) void {
+    fn writePins(file: ?*c.GKeyFile, book: *const tools.Pins) void {
+        // Counts the pins not kept as well: their numbers are spent too.
+        c.g_key_file_set_uint64(file, group, "pin_next", book.next_id);
         var index: usize = 0;
-        for (pins) |*pin| {
+        for (book.list.slice()) |*pin| {
             if (!pin.saved) continue;
             var group_buf: [24]u8 = undefined;
             const at = std.fmt.bufPrintSentinel(&group_buf, "pin.{d}", .{index}, 0) catch break;
             index += 1;
+            c.g_key_file_set_uint64(file, at.ptr, "id", pin.id);
             c.g_key_file_set_double(file, at.ptr, "lat", pin.lat);
             c.g_key_file_set_double(file, at.ptr, "lon", pin.lon);
             put(file, at.ptr, "name", pin.name.text());
@@ -153,6 +213,7 @@ pub const Session = struct {
     /// the list, one group per place. Anything unreadable is skipped, not guessed.
     fn readBook(file: ?*c.GKeyFile) world.Book {
         var book: world.Book = .{};
+        var highest: u32 = 0;
         var index: usize = 0;
         while (index < world.max_recents) : (index += 1) {
             var key: [24]u8 = undefined;
@@ -193,12 +254,21 @@ pub const Session = struct {
             fill(file, at.ptr, "where", &place.where);
             fill(file, at.ptr, "address", &place.address);
             if (place.name.len == 0) continue;
-            var entry: world.Saved = .{ .id = place.id(), .place = place };
+            var entry: world.Saved = .{ .id = number(file, at.ptr, "id"), .place = place };
             inline for (comptime std.meta.fieldNames(world.Facts)) |name| fill(file, at.ptr, "fact." ++ name, &@field(entry.facts, name));
             const twice = for (book.saved.slice()) |other| {
-                if (other.id == entry.id) break true;
+                if (other.place.id() == entry.place.id()) break true;
             } else false;
-            if (!twice) book.saved.append(entry) catch break;
+            if (twice) continue;
+            for (book.saved.slice()) |other| {
+                if (other.id == entry.id) entry.id = 0;
+            }
+            highest = @max(highest, entry.id);
+            book.saved.append(entry) catch break;
+        }
+        book.next_id = @max(number(file, book_group, "place_next"), highest + 1);
+        for (book.saved.items()) |*entry| {
+            if (entry.id == 0) entry.id = book.take();
         }
         return book;
     }
@@ -212,6 +282,7 @@ pub const Session = struct {
     }
 
     fn writeBook(file: ?*c.GKeyFile, book: *const world.Book) void {
+        c.g_key_file_set_uint64(file, book_group, "place_next", book.next_id);
         for (book.recents.slice(), 0..) |text, index| {
             var key: [24]u8 = undefined;
             const name = std.fmt.bufPrintSentinel(&key, "recent{d}", .{index}, 0) catch break;
@@ -221,6 +292,7 @@ pub const Session = struct {
             var group_buf: [24]u8 = undefined;
             const at = std.fmt.bufPrintSentinel(&group_buf, "world.place.{d}", .{index}, 0) catch break;
             const place = &entry.place;
+            c.g_key_file_set_uint64(file, at.ptr, "id", entry.id);
             c.g_key_file_set_double(file, at.ptr, "lat", place.lat);
             c.g_key_file_set_double(file, at.ptr, "lon", place.lon);
             c.g_key_file_set_double(file, at.ptr, "level", place.level);
@@ -333,9 +405,11 @@ pub const Session = struct {
 
     fn write(self: *Session) void {
         const path = self.path orelse return;
+        if (self.locked) return;
         const app = self.app;
         const file = c.g_key_file_new();
         defer c.g_key_file_free(file);
+        c.g_key_file_set_integer(file, group, "data", data_version);
         if (app.panes[0].getUntracked() catch null) |pane| {
             const cam = pane.camera.getUntracked() catch return;
             c.g_key_file_set_double(file, group, "x", cam.x);
@@ -376,7 +450,7 @@ pub const Session = struct {
         {
             var guard = app.tools.pins.readUntracked() catch return;
             defer guard.deinit();
-            writePins(file, guard.value.list.slice());
+            writePins(file, guard.value);
         }
 
         const dir = c.g_path_get_dirname(path);
@@ -394,3 +468,255 @@ pub const Session = struct {
 
 const geo = @import("geo.zig");
 const prefs = @import("prefs.zig");
+
+const t = std.testing;
+
+/// A session file as the version before the numbers wrote it: no `data=`, no `id=`, no counters.
+const old_file =
+    \\[maps]
+    \\x=100.5
+    \\y=200.25
+    \\zoom=3
+    \\theme=dark
+    \\units=mi
+    \\trip_way=2673857346399564995
+    \\saved=
+    \\
+    \\[world]
+    \\recent0=eiffel
+    \\
+    \\[world.place.0]
+    \\lat=48.85837
+    \\lon=2.294481
+    \\level=16
+    \\osm=w5013364
+    \\name=Eiffel Tower
+    \\kind=Attraction
+    \\where=Paris, France
+    \\fact.hours=09:30-23:45
+    \\
+    \\[world.place.1]
+    \\lat=35.6586
+    \\lon=139.7454
+    \\level=16
+    \\name=35.65860, 139.74540
+    \\kind=Coordinates
+    \\
+    \\[pin.0]
+    \\lat=45.5231
+    \\lon=-122.6765
+    \\name=Bike rack
+    \\note=by the door
+    \\
+    \\[pin.1]
+    \\lat=48.8606
+    \\lon=2.3376
+    \\name=東京 مرحبا
+    \\address=Rue de Rivoli
+    \\
+;
+
+fn keyFile(text: []const u8) ?*c.GKeyFile {
+    const file = c.g_key_file_new();
+    _ = c.g_key_file_load_from_data(file, text.ptr, text.len, c.G_KEY_FILE_NONE, null);
+    return file;
+}
+
+test "a file from before the numbers opens whole: every pin and save, numbered in file order, the same each time" {
+    const file = keyFile(old_file);
+    defer c.g_key_file_free(file);
+    for (0..2) |_| {
+        const pins = Session.readPins(file);
+        try t.expectEqual(2, pins.list.len);
+        try t.expectEqual(1, pins.list.slice()[0].id);
+        try t.expectEqual(2, pins.list.slice()[1].id);
+        try t.expectEqual(3, pins.next_id);
+        try t.expectEqualStrings("Bike rack", pins.list.slice()[0].name.text());
+        try t.expectEqualStrings("by the door", pins.list.slice()[0].note.text());
+        try t.expectEqual(45.5231, pins.list.slice()[0].lat);
+        try t.expectEqualStrings("東京 مرحبا", pins.list.slice()[1].name.text());
+        try t.expectEqualStrings("Rue de Rivoli", pins.list.slice()[1].address.text());
+        try t.expect(pins.list.slice()[0].saved and pins.list.slice()[1].saved);
+        const book = Session.readBook(file);
+        try t.expectEqual(2, book.saved.len);
+        try t.expectEqual(1, book.saved.slice()[0].id);
+        try t.expectEqual(2, book.saved.slice()[1].id);
+        try t.expectEqual(3, book.next_id);
+        try t.expectEqualStrings("Eiffel Tower", book.saved.slice()[0].place.name.text());
+        try t.expectEqual(world.OsmType.way, book.saved.slice()[0].place.osm.?.type);
+        try t.expectEqual(5013364, book.saved.slice()[0].place.osm.?.id);
+        try t.expectEqualStrings("09:30-23:45", book.saved.slice()[0].facts.hours.text());
+        try t.expect(book.saved.slice()[1].place.osm == null);
+        try t.expectEqual(1, book.recents.len);
+    }
+}
+
+test "drop three pins, take the first away, keep the other two: after a restart each is still itself, and the spent number is not given again" {
+    var r: world.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const kit = &r.app.tools;
+    const a = (try kit.drop(.{ .lat = 45.52, .lon = -122.68 })).?;
+    const b = (try kit.drop(.{ .lat = 48.86, .lon = 2.34 })).?;
+    const cc = (try kit.drop(.{ .lat = 35.68, .lon = 139.77 })).?;
+    try kit.rename(b, "B");
+    try kit.rename(cc, "C");
+    try kit.setSaved(b, true);
+    try kit.setSaved(cc, true);
+    try kit.remove(a);
+    // One never kept at all spends a number too.
+    const d = (try kit.drop(.{ .lat = 1, .lon = 1 })).?;
+
+    const file = c.g_key_file_new();
+    defer c.g_key_file_free(file);
+    Session.writePins(file, &try kit.pins.getUntracked());
+    var len: c.gsize = 0;
+    const text = c.g_key_file_to_data(file, &len, null);
+    defer c.g_free(text);
+
+    // The next run: another app, the same file.
+    var next: world.TestRig = undefined;
+    try next.start();
+    defer next.stop() catch unreachable;
+    const again = keyFile(text[0..len]);
+    defer c.g_key_file_free(again);
+    try next.app.tools.restore(Session.readPins(again));
+    const back = try next.app.tools.pins.getUntracked();
+    try t.expectEqual(2, back.list.len);
+    try t.expectEqualStrings("B", (try next.app.tools.pinById(b)).?.name.text());
+    try t.expectEqualStrings("C", (try next.app.tools.pinById(cc)).?.name.text());
+    try t.expectEqual(48.86, (try next.app.tools.pinById(b)).?.lat);
+    try t.expect(try next.app.tools.pinById(a) == null);
+    try t.expect(try next.app.tools.pinById(d) == null);
+    // A new pin is nobody that ever was.
+    const fresh = (try next.app.tools.drop(.{ .lat = 2, .lon = 2 })).?;
+    try t.expect(fresh > d);
+}
+
+test "saves of the world keep their numbers through a restart, and a number taken out is not given again" {
+    var book: world.Book = .{};
+    for ([_][]const u8{ "One", "Two", "Three" }, 0..) |name, i| {
+        var place: world.Place = .{ .lat = 10 + @as(f64, @floatFromInt(i)), .lon = 20, .osm = .{ .type = .node, .id = 100 + i } };
+        place.name.set(name);
+        try book.saved.append(.{ .id = book.take(), .place = place });
+    }
+    _ = try book.saved.orderedRemove(0);
+    const file = c.g_key_file_new();
+    defer c.g_key_file_free(file);
+    Session.writeBook(file, &book);
+    const back = Session.readBook(file);
+    try t.expectEqual(2, back.saved.len);
+    try t.expectEqual(2, back.saved.slice()[0].id);
+    try t.expectEqualStrings("Two", back.saved.slice()[0].place.name.text());
+    try t.expectEqual(3, back.saved.slice()[1].id);
+    try t.expectEqual(4, back.next_id);
+    // A file someone edited so two saves claim one number: the first keeps it, the second gets a new one.
+    c.g_key_file_set_uint64(file, "world.place.1", "id", 2);
+    const mended = Session.readBook(file);
+    try t.expectEqual(2, mended.saved.slice()[0].id);
+    try t.expectEqual(4, mended.saved.slice()[1].id);
+    try t.expectEqual(5, mended.next_id);
+}
+
+test "an old session file is copied aside, byte for byte, before it is first written over; the copy is never replaced" {
+    var dir_err: [*c]c.GError = null;
+    const dir = c.g_dir_make_tmp("zkit-maps-test-XXXXXX", &dir_err) orelse return error.SkipZigTest;
+    defer c.g_free(dir);
+    const path = c.g_build_filename(dir, "session.ini", @as(?*anyopaque, null));
+    defer c.g_free(path);
+    const aside = c.g_strconcat(path, Session.backup_suffix, @as(?*anyopaque, null));
+    defer c.g_free(aside);
+    defer {
+        gone(path);
+        gone(aside);
+        gone(dir);
+    }
+    try t.expect(c.g_file_set_contents(path, old_file.ptr, old_file.len, null) != 0);
+
+    var r: world.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    var session: Session = .{ .app = &r.app, .path = c.g_strdup(path) };
+    defer session.deinit();
+    _ = try session.restore();
+    try t.expect(!session.locked);
+    try t.expectEqual(2, (try r.app.tools.pins.getUntracked()).list.len);
+    try t.expectEqual(2, (try r.app.world.book.getUntracked()).saved.len);
+    // Reading alone changes nothing on disk but for the copy.
+    try expectFile(path, old_file);
+    try expectFile(aside, old_file);
+
+    session.write();
+    try t.expectEqual(1, session.writes);
+    try expectFile(aside, old_file);
+    // The new file says what it is and holds everything the old one did, now numbered.
+    const now = c.g_key_file_new();
+    defer c.g_key_file_free(now);
+    try t.expect(c.g_key_file_load_from_file(now, path, c.G_KEY_FILE_NONE, null) != 0);
+    try t.expectEqual(Session.data_version, c.g_key_file_get_integer(now, "maps", "data", null));
+    const pins = Session.readPins(now);
+    try t.expectEqual(2, pins.list.len);
+    try t.expectEqual(2, pins.list.slice()[1].id);
+    try t.expectEqualStrings("東京 مرحبا", pins.list.slice()[1].name.text());
+    try t.expectEqual(2, Session.readBook(now).saved.len);
+
+    // The next run finds a file of this version: the first copy stays as it was.
+    var later: Session = .{ .app = &r.app, .path = c.g_strdup(path) };
+    defer later.deinit();
+    _ = try later.restore();
+    later.write();
+    try expectFile(aside, old_file);
+
+    // An old version runs once more and writes its own kind of file. The copy kept is still the first.
+    const other = "[maps]\nzoom=5\n";
+    try t.expect(c.g_file_set_contents(path, other.ptr, other.len, null) != 0);
+    var third: Session = .{ .app = &r.app, .path = c.g_strdup(path) };
+    defer third.deinit();
+    _ = try third.restore();
+    try t.expect(!third.locked);
+    try expectFile(aside, old_file);
+}
+
+test "when an old file cannot be copied aside, nothing is written over it" {
+    var dir_err: [*c]c.GError = null;
+    const dir = c.g_dir_make_tmp("zkit-maps-test-XXXXXX", &dir_err) orelse return error.SkipZigTest;
+    defer c.g_free(dir);
+    const path = c.g_build_filename(dir, "session.ini", @as(?*anyopaque, null));
+    defer c.g_free(path);
+    const aside = c.g_strconcat(path, Session.backup_suffix, @as(?*anyopaque, null));
+    defer c.g_free(aside);
+    defer {
+        gone(aside);
+        gone(path);
+        gone(dir);
+    }
+    try t.expect(c.g_file_set_contents(path, old_file.ptr, old_file.len, null) != 0);
+    var r: world.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    // Where the copy would go there is a folder, so no copy can be made.
+    try t.expectEqual(0, c.g_mkdir_with_parents(aside, 0o700));
+    var session: Session = .{ .app = &r.app, .path = c.g_strdup(path) };
+    defer session.deinit();
+    _ = try session.restore();
+    try t.expect(session.locked);
+    // What was read is still shown; only the writing back is held.
+    try t.expectEqual(2, (try r.app.tools.pins.getUntracked()).list.len);
+    session.write();
+    try t.expectEqual(0, session.writes);
+    try expectFile(path, old_file);
+}
+
+fn gone(path: [*:0]const u8) void {
+    const file = c.g_file_new_for_path(path);
+    defer c.g_object_unref(file);
+    _ = c.g_file_delete(file, null, null);
+}
+
+fn expectFile(path: [*:0]const u8, want: []const u8) !void {
+    var bytes: [*c]u8 = null;
+    var len: c.gsize = 0;
+    try t.expect(c.g_file_get_contents(path, &bytes, &len, null) != 0);
+    defer c.g_free(bytes);
+    try t.expectEqualStrings(want, bytes[0..len]);
+}

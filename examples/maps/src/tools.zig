@@ -31,6 +31,7 @@ pub const max_points = 32;
 /// A pin the user dropped. Its name and note are the user's; its address is
 /// what the world says is there.
 pub const Dropped = struct {
+    /// This pin's own number: given once, kept on disk with a saved pin, never given again.
     id: u32,
     lat: f64,
     lon: f64,
@@ -50,8 +51,17 @@ pub const Dropped = struct {
 
 pub const Pins = struct {
     list: s.Vec(Dropped, max_pins) = .{},
+    /// The number the next pin gets. Kept on disk, so the number of a pin that is gone is never given again.
+    next_id: u32 = 1,
 
-    pub const store_options = .{ .list = .{ .key = .id } };
+    pub const store_options = .{
+        .list = .{ .key = .id },
+        .next_id = .{ .patch = keepHighest },
+    };
+
+    fn keepHighest(mine: *u32, incoming: u32) void {
+        mine.* = @max(mine.*, incoming);
+    }
 };
 
 /// What the menu was opened on.
@@ -295,7 +305,6 @@ const MenuAsked = struct {
 pub const Tools = struct {
     app: *App,
     pins: s.Store(Pins) = undefined,
-    next_id: u32 = 1,
     menu: g.RwSignal(?Menu) = undefined,
     menu_serial: u32 = 0,
     card: g.RwSignal(?PinCard) = undefined,
@@ -543,8 +552,8 @@ pub const Tools = struct {
             try tools.tell(.pins_full);
             return null;
         }
-        const id = tools.next_id;
-        tools.next_id += 1;
+        const id = book.next_id;
+        book.next_id += 1;
         try book.list.append(.{ .id = id, .lat = at.lat, .lon = at.lon });
         try tools.pins.patch(book);
         try tools.openPin(id);
@@ -813,17 +822,9 @@ pub const Tools = struct {
         if (gone & 4 != 0) try tools.dropMenuQuestion();
     }
 
-    /// Pins kept from the last run. Called once, before anything is on screen.
-    pub fn restore(tools: *Tools, kept: []const Dropped) !void {
-        var book: Pins = .{};
-        for (kept) |from| {
-            var p = from;
-            p.id = tools.next_id;
-            p.saved = true;
-            tools.next_id += 1;
-            book.list.append(p) catch break;
-        }
-        try tools.pins.patch(book);
+    /// Pins kept from the last run, each with the number it had. Called once, before anything is on screen.
+    pub fn restore(tools: *Tools, kept: Pins) !void {
+        try tools.pins.patch(kept);
     }
 };
 
@@ -1139,6 +1140,9 @@ test "saved while still only a point: the save goes over to the place, one entry
         try t.expect(try world.toggleSaved());
         try t.expect(try world.card_saved.get());
         try t.expectEqual(.loading, std.meta.activeTag(try world.facts.get()));
+        // The save's own number, taken while it is still a bare point.
+        const own = (try world.book.get()).saved.slice()[0].id;
+        try t.expect((try world.book.get()).saved.slice()[0].place.osm == null);
         Fake.release.store(true, .seq_cst);
         try rig.host.settle();
         const card = (try world.card.get()).?;
@@ -1147,7 +1151,9 @@ test "saved while still only a point: the save goes over to the place, one entry
         {
             const book = try world.book.get();
             try t.expectEqual(1, book.saved.len);
-            try t.expectEqual(card.place.id(), book.saved.slice()[0].id);
+            // Found to be a known place since: which place it is has changed, which save it is has not.
+            try t.expectEqual(own, book.saved.slice()[0].id);
+            try t.expectEqual(card.place.id(), book.saved.slice()[0].place.id());
         }
         // The open card is the one mark; pressing Save again takes the place out.
         try t.expectEqual(1, (try world.pins.get()).len);
@@ -1210,7 +1216,7 @@ test "saved while still only a point: the save goes over to the place, one entry
         const book = try world.book.get();
         try t.expectEqual(before, book.saved.len);
         const kept = for (book.saved.slice()) |entry| {
-            if (entry.id == spot.id()) break entry.place.osm == null;
+            if (entry.place.id() == spot.id()) break entry.place.osm == null;
         } else false;
         try t.expect(kept);
         // Cleared away for the next way in.

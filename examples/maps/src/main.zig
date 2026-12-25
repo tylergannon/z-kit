@@ -209,6 +209,7 @@ test {
     _ = @import("trip.zig");
     _ = @import("trip_panel.zig");
     _ = @import("trip_file.zig");
+    _ = @import("persist.zig");
     _ = @import("search.zig");
     _ = @import("regions.zig");
     _ = @import("route.zig");

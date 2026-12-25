@@ -48,7 +48,11 @@ tile server cannot be reached, with a **Try Again** button.
 
 Saved places, the map position, the panel switches and every preference are kept in
 `$XDG_STATE_HOME/z-kit-maps/session.ini`. Set `ZKIT_MAPS_STATE=<path>` to move it or
-`ZKIT_MAPS_STATE=none` to turn it off. `ZKIT_MAPS_STATS=1` prints the live reactive
+`ZKIT_MAPS_STATE=none` to turn it off. Each pin and each saved place of the world is
+written with its own number (`id=`), given once and never again, so it is the same
+one after a restart whatever else was removed. A session file from before those
+numbers opens as it is; before it is first written over it is copied, byte for byte,
+to `session.ini.pre-w4.bak`, and if that copy cannot be made the file is left alone. `ZKIT_MAPS_STATS=1` prints the live reactive
 node counts at exit; all zero means nothing leaked, and frame timings for each map.
 Map tiles are cached in `$XDG_CACHE_HOME/z-kit-maps/tiles`; `ZKIT_MAPS_CACHE=<dir>` moves
 that and `ZKIT_MAPS_CACHE=none` runs with no cache and no network. `ZKIT_MAPS_AT="lat,lon,zoom"`
