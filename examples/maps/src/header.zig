@@ -11,6 +11,7 @@ const App = state.App;
 pub const Header = struct {
     app: *App,
     bar: *c.GtkWidget,
+    title: *c.GtkWidget = undefined,
     sidebar: *c.GtkWidget,
     directions: *c.GtkWidget,
     style_button: *c.GtkWidget,
@@ -53,11 +54,12 @@ pub const Header = struct {
             .ctx = ctx,
         };
         const bar: *c.GtkHeaderBar = @ptrCast(self.bar);
-        c.gtk_header_bar_set_title_widget(bar, ui.label("Maps", "title"));
+        self.title = ui.label("Maps", "title");
+        c.gtk_header_bar_set_title_widget(bar, self.title);
 
         c.gtk_widget_set_tooltip_text(self.sidebar, "Show or hide the sidebar");
         ui.a11yName(self.sidebar, "Sidebar");
-        ui.connect(self.sidebar, "toggled", onSwitch, &app.show_sidebar);
+        ui.connect(self.sidebar, "toggled", onSidebar, self);
         c.gtk_header_bar_pack_start(bar, self.sidebar);
 
         // Packed from the window's edge inwards: View, Share, Directions, Map Style.
@@ -140,7 +142,7 @@ pub const Header = struct {
         ui.addClass(cards, "style-cards");
         c.gtk_box_set_homogeneous(@ptrCast(cards), 1);
         for (&self.styles, 0..) |*slot, i| {
-            const style: prefs.MapStyle = @enumFromInt(i);
+            const style: prefs.MapStyle = @fromBackingInt(@intCast(i));
             slot.* = ui.widget(c.gtk_toggle_button_new_with_label(style.label()));
             if (i != 0) c.gtk_toggle_button_set_group(@ptrCast(slot.*), @ptrCast(self.styles[0]));
             c.g_object_set_data(@ptrCast(slot.*), "zk-choice", @ptrFromInt(i + 1));
@@ -151,7 +153,7 @@ pub const Header = struct {
         ui.append(box, ui.widget(c.gtk_separator_new(c.GTK_ORIENTATION_HORIZONTAL)));
         section(box, "APPEARANCE");
         for (&self.themes, 0..) |*slot, i| {
-            const theme: prefs.Theme = @enumFromInt(i);
+            const theme: prefs.Theme = @fromBackingInt(@intCast(i));
             slot.* = ui.widget(c.gtk_check_button_new_with_label(if (theme == .system) "Match the System" else theme.label()));
             if (i != 0) c.gtk_check_button_set_group(@ptrCast(slot.*), @ptrCast(self.themes[0]));
             c.g_object_set_data(@ptrCast(slot.*), "zk-choice", @ptrFromInt(i + 1));
@@ -192,7 +194,7 @@ pub const Header = struct {
 
     fn showSwitches(self: *Header) anyerror!void {
         const app = self.app;
-        c.gtk_toggle_button_set_active(@ptrCast(self.sidebar), @intFromBool(try app.show_sidebar.get()));
+        c.gtk_toggle_button_set_active(@ptrCast(self.sidebar), @intFromBool(try app.sidebarOn()));
         c.gtk_toggle_button_set_active(@ptrCast(self.directions), @intFromBool(try app.trips.show.get()));
         c.gtk_check_button_set_active(@ptrCast(self.compare), @intFromBool(try app.show_compare.get()));
         c.gtk_check_button_set_active(@ptrCast(self.overview), @intFromBool(try app.show_overview.get()));
@@ -203,11 +205,18 @@ pub const Header = struct {
     fn showStyle(self: *Header) anyerror!void {
         const style = try self.app.prefs.style.get();
         const theme = try self.app.prefs.theme.get();
-        c.gtk_toggle_button_set_active(@ptrCast(self.styles[@intFromEnum(style)]), 1);
-        c.gtk_check_button_set_active(@ptrCast(self.themes[@intFromEnum(theme)]), 1);
+        c.gtk_toggle_button_set_active(@ptrCast(self.styles[@backingInt(style)]), 1);
+        c.gtk_check_button_set_active(@ptrCast(self.themes[@backingInt(theme)]), 1);
     }
 
     // ---- handlers ----
+
+    fn onSidebar(button: ?*c.GtkToggleButton, data: ?*anyopaque) callconv(.c) void {
+        const app = of(data).app;
+        const shown = (app.show_sidebar.getUntracked() catch return) and ((app.sidebar_room.getUntracked() catch return) or (app.sidebar_forced.getUntracked() catch return));
+        // Set from the effect, the button already agrees and there is nothing to do.
+        if ((c.gtk_toggle_button_get_active(button) != 0) != shown) ui.report(app.toggleSidebar());
+    }
 
     fn onSwitch(button: ?*c.GtkToggleButton, data: ?*anyopaque) callconv(.c) void {
         const signal: *g.RwSignal(bool) = @ptrCast(@alignCast(data.?));
@@ -225,12 +234,12 @@ pub const Header = struct {
 
     fn onStyle(button: ?*c.GtkToggleButton, data: ?*anyopaque) callconv(.c) void {
         if (c.gtk_toggle_button_get_active(button) == 0) return;
-        ui.report(prefs.Prefs.choose(of(data).app.prefs.style, @as(prefs.MapStyle, @enumFromInt(choiceOf(button)))));
+        ui.report(prefs.Prefs.choose(of(data).app.prefs.style, @as(prefs.MapStyle, @fromBackingInt(@intCast(choiceOf(button))))));
     }
 
     fn onTheme(button: ?*c.GtkCheckButton, data: ?*anyopaque) callconv(.c) void {
         if (c.gtk_check_button_get_active(button) == 0) return;
-        ui.report(prefs.Prefs.choose(of(data).app.prefs.theme, @as(prefs.Theme, @enumFromInt(choiceOf(button)))));
+        ui.report(prefs.Prefs.choose(of(data).app.prefs.theme, @as(prefs.Theme, @fromBackingInt(@intCast(choiceOf(button))))));
     }
 
     fn onPrefs(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {

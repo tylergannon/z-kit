@@ -36,6 +36,8 @@ pub const Shell = struct {
     body: *c.GtkWidget,
     header: Header = undefined,
     prefs_dialog: PrefsDialog = undefined,
+    /// The handler on the window's surface that reports its size.
+    surface_layout: c.gulong = 0,
     regions: RegionsPanel = undefined,
     sidebar: Sidebar = undefined,
     details: Details = undefined,
@@ -86,6 +88,7 @@ pub const Shell = struct {
         const keys = c.gtk_event_controller_key_new();
         ui.connect(keys, "key-pressed", onKey, self);
         c.gtk_widget_add_controller(self.window, keys);
+        ui.connect(self.window, "realize", onRealize, self);
 
         const owner = app.owner;
         _ = try g.RenderEffect.new(owner, self, showSidebar);
@@ -114,6 +117,10 @@ pub const Shell = struct {
             if (self.compare) |compare| compare.printStats("comparison map");
         }
         self.prefs_dialog.close();
+        if (self.surface_layout != 0) if (c.gtk_native_get_surface(@ptrCast(self.window))) |surface| {
+            c.g_signal_handler_disconnect(surface, self.surface_layout);
+        };
+        self.surface_layout = 0;
         const settings = c.gtk_settings_get_default();
         _ = c.g_signal_handlers_disconnect_matched(settings, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
         self.details.deinit();
@@ -200,8 +207,43 @@ pub const Shell = struct {
 
     // ---- effects ----
 
+    /// The sidebar shows when it is switched on and the window has room for it
+    /// beside a usable map and whatever else is open. A half-width tiled
+    /// window keeps the map, the header's buttons and the directions in reach.
     fn showSidebar(self: *Shell) anyerror!void {
-        c.gtk_widget_set_visible(self.sidebar.root, @intFromBool(try self.app.show_sidebar.get()));
+        const app = self.app;
+        const width = try app.window_width.get();
+        const directions = try app.trips.show.get();
+        var need: u16 = Sidebar.width + comfortable_map;
+        if (directions) need += TripPanel.width;
+        if (try app.show_compare.get()) need += comfortable_map;
+        const room = width == 0 or width >= need;
+        try state.Prefs.choose(app.sidebar_room, room);
+        // Insisting lasts while the window is narrow, and gives way to directions opened after it.
+        if (try app.sidebar_forced.get() and (room or directions)) try app.sidebar_forced.set(false);
+        c.gtk_widget_set_visible(self.sidebar.root, @intFromBool(try app.sidebarOn()));
+        // The header's buttons matter more than the app's name.
+        c.gtk_widget_set_visible(self.header.title, @intFromBool(width == 0 or width >= 560));
+    }
+
+    /// The least width of map worth keeping a sidebar open beside.
+    const comfortable_map = 350;
+
+    /// The window's surface exists from here on; it reports every change of size.
+    fn onRealize(_: ?*c.GtkWidget, data: ?*anyopaque) callconv(.c) void {
+        const self: *Shell = @ptrCast(@alignCast(data.?));
+        const surface = c.gtk_native_get_surface(@ptrCast(self.window)) orelse return;
+        self.surface_layout = c.g_signal_connect_data(surface, "layout", @ptrCast(&onLayout), self, null, 0);
+    }
+
+    fn onLayout(_: ?*c.GdkSurface, width: c_int, _: c_int, data: ?*anyopaque) callconv(.c) void {
+        const self: *Shell = @ptrCast(@alignCast(data.?));
+        // The surface is wider than the window by the room its shadow takes on each side.
+        var left: f64 = 0;
+        var top: f64 = 0;
+        c.gtk_native_get_surface_transform(@ptrCast(self.window), &left, &top);
+        const inside = @as(f64, @floatFromInt(width)) - 2 * left;
+        ui.report(state.Prefs.choose(self.app.window_width, @as(u16, @intFromFloat(std.math.clamp(inside, 0, 65535)))));
     }
 
     /// The window's own colours follow the map's: `style.css` keys them on this class.
@@ -302,6 +344,7 @@ pub const Shell = struct {
 // ---------------------------------------------------------------------------
 
 const Sidebar = struct {
+    const width = 312;
     app: *App,
     root: *c.GtkWidget,
     search: *c.GtkWidget,
@@ -380,7 +423,7 @@ const Sidebar = struct {
             .alphabetical = alphabetical,
         };
         ui.addClass(self.root, "sidebar");
-        c.gtk_widget_set_size_request(self.root, 312, -1);
+        c.gtk_widget_set_size_request(self.root, width, -1);
 
         c.gtk_search_entry_set_placeholder_text(@ptrCast(self.search), "Search places, cities or coordinates");
         c.gtk_search_entry_set_search_delay(@ptrCast(self.search), 0);
@@ -1330,6 +1373,7 @@ const Overview = struct {
     /// The static base map, painted once per size and reused every frame.
     base: ?*c.cairo_surface_t = null,
     base_size: geo.Size = .{},
+    base_dark: bool = false,
     signals: ui.Connections = .{},
 
     const height = 204;
@@ -1396,6 +1440,7 @@ const Overview = struct {
 
     fn repaint(self: *Overview) anyerror!void {
         _ = try self.app.active_pane.get();
+        _ = try self.app.prefs.dark.get();
         for (self.app.panes) |slot| if (try slot.get()) |pane| {
             _ = try pane.viewport.get();
         };
@@ -1405,15 +1450,17 @@ const Overview = struct {
     fn onDraw(_: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, w: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         const size: geo.Size = .{ .w = @floatFromInt(w), .h = @floatFromInt(h) };
-        if (self.base == null or !std.meta.eql(self.base_size, size)) {
+        const dark = self.app.prefs.dark.getUntracked() catch false;
+        if (self.base == null or !std.meta.eql(self.base_size, size) or self.base_dark != dark) {
             if (self.base) |old| c.cairo_surface_destroy(old);
             // Match the window's pixel density so the cached map stays sharp.
             const base = c.cairo_surface_create_similar(c.cairo_get_target(cr), c.CAIRO_CONTENT_COLOR, w, h).?;
             const paint = c.cairo_create(base).?;
             defer c.cairo_destroy(paint);
-            render.drawOverviewBase(paint, self.app.map, size);
+            render.drawOverviewBase(paint, self.app.map, size, dark);
             self.base = base;
             self.base_size = size;
+            self.base_dark = dark;
         }
         c.cairo_set_source_surface(cr, self.base, 0, 0);
         c.cairo_paint(cr);
@@ -1436,7 +1483,7 @@ const Overview = struct {
         const active = try self.app.active_pane.getUntracked();
         const pane = try self.app.panes[active].getUntracked() orelse return;
         const cam = try pane.camera.getUntracked();
-        try pane.moveTo(.{ .x = world.x, .y = world.y, .zoom = cam.zoom });
+        try pane.steer(.{ .x = world.x, .y = world.y, .zoom = cam.zoom });
     }
 
     fn onDragBegin(_: ?*c.GtkGestureDrag, x: f64, y: f64, data: ?*anyopaque) callconv(.c) void {

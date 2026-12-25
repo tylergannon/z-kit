@@ -35,3 +35,13 @@ This is a derived database under ODbL: share-alike applies to the fixture itself
   lower, not higher. It is not a rating.
 
 The Maps window shows "© OpenStreetMap contributors" on every map view.
+
+## `planet.pbf`
+
+The whole planet as one vector tile (zoom 0, tile 0/0/0), an unmodified gzip
+response from OpenFreeMap
+(`https://tiles.openfreemap.org/planet/20261220_080001_pt/0/0/0.pbf`).
+[OpenFreeMap](https://openfreemap.org/) © [OpenMapTiles](https://openmaptiles.org/).
+Data from [OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
+under the ODbL 1.0. The app draws its coarsest picture of the world from it, so
+there is ground to show before anything is fetched and when offline.

@@ -22,6 +22,8 @@ const wt = @import("world_tiles");
 const geo = @import("geo.zig");
 const carto = @import("carto.zig");
 const prefs = @import("prefs.zig");
+const mapdata = @import("mapdata.zig");
+const render = @import("render.zig");
 const Look = prefs.Look;
 const Camera = geo.Camera;
 const TileCoord = wt.mercator.TileCoord;
@@ -34,15 +36,25 @@ pub const Trouble = enum {
     none,
     /// Offline-only is on and some of this ground was never saved.
     offline,
+    /// Offline-only is on, and the map that came with the app fills in for all of it.
+    offline_own,
     /// The server could not be reached, or asked us to slow down.
     no_server,
 };
+
+/// Room on the map that something of the app's own (a pin) has taken: the
+/// world's names keep off it. A square, `half` window pixels each way from a
+/// spot given as fractions of the planet, moved `dy` pixels down the window.
+pub const Claim = struct { u: f64, v: f64, dy: f32 = 0, half: f32 };
 
 /// Shared by every view: where the vector tiles come from and which language names are in.
 pub const Hub = struct {
     worker: ?*g.Worker = null,
     store: ?*wt.store.Store = null,
     lang: carto.Language = .en,
+    /// The map that ships with the app. Where the world's tile cannot be had and
+    /// this covers the ground, workers draw the picture from it instead.
+    bundled: ?*const mapdata.Map = null,
     /// A made-up wait per picture, for seeing the stand-ins (`ZKIT_MAPS_TILE_DELAY_MS`).
     delay_ms: u32 = 0,
     /// Vector tiles decoded lately, shared between the workers: close in, dozens
@@ -50,6 +62,8 @@ pub const Hub = struct {
     mutex: std.Io.Mutex = .init,
     recent: [recent_max]?Recent = @splat(null),
     recent_clock: u64 = 0,
+    /// The whole planet's tile, which ships with the app: decoded on first use, kept for good.
+    planet: ?wt.mvt.Tile = null,
 
     const recent_max = 6;
     /// Most decoded-tile memory kept between jobs. One tile is always allowed.
@@ -69,12 +83,27 @@ pub const Hub = struct {
             recent.tile.deinit();
             slot.* = null;
         };
+        if (hub.planet) |*planet| planet.deinit();
+        hub.planet = null;
         hub.worker = null;
         hub.store = null;
     }
 
+    /// The planet at zoom 0 never comes from the network: it is in the app, so
+    /// the first frame has real ground under it and offline never shows a bare sea.
+    fn wholePlanet(hub: *Hub, io: std.Io, gpa: std.mem.Allocator) !wt.mvt.Tile {
+        hub.mutex.lockUncancelable(io);
+        defer hub.mutex.unlock(io);
+        if (hub.planet == null) {
+            const code: []const u8 = if (hub.lang.key_len > 5) hub.lang.key_buf[5..hub.lang.key_len] else "en";
+            hub.planet = try wt.mvt.decodeForMap(gpa, @embedFile("planet.pbf"), code);
+        }
+        return hub.planet.?.retain();
+    }
+
     /// Worker threads. The caller owns the returned handle.
-    fn tile(hub: *Hub, io: std.Io, source: TileCoord, flag: *const std.atomic.Value(bool)) !wt.mvt.Tile {
+    fn tile(hub: *Hub, io: std.Io, gpa: std.mem.Allocator, source: TileCoord, flag: *const std.atomic.Value(bool)) !wt.mvt.Tile {
+        if (source.z == 0) return hub.wholePlanet(io, gpa);
         {
             hub.mutex.lockUncancelable(io);
             defer hub.mutex.unlock(io);
@@ -163,11 +192,11 @@ pub const Key = struct {
 };
 
 fn lookCode(look: Look) u8 {
-    return @as(u8, @intFromEnum(look.style)) * 2 + @intFromBool(look.dark);
+    return @as(u8, @backingInt(look.style)) * 2 + @intFromBool(look.dark);
 }
 
 fn lookOf(code: u8) Look {
-    return .{ .style = @enumFromInt(code / 2), .dark = code % 2 == 1 };
+    return .{ .style = @fromBackingInt(@intCast(code / 2)), .dark = code % 2 == 1 };
 }
 
 /// The whole planet in four pictures. Kept for good as the stand-in of last resort.
@@ -187,11 +216,24 @@ pub const Drawn = struct {
     pixels: [*]u8,
     side: u32,
     names: carto.Labels,
+    /// Set when this was drawn from data that ships with the app, in place of
+    /// the world's own tile, which could not be had for `refused`.
+    instead: Instead = .no,
+    refused: anyerror = error.Unexpected,
 
     pub fn deinit(d: *Drawn) void {
         c.g_free(d.pixels);
         d.names.deinit();
     }
+};
+
+/// What a picture was drawn from when the world's own tile could not be had.
+const Instead = enum {
+    no,
+    /// The bundled Portland map: see-through outside the ground it covers.
+    bundled,
+    /// The planet's tile, far coarser than the picture asks for.
+    planet,
 };
 
 /// Runs on a worker thread. Touches only its order, the hub's shared tiles and memory it allocated.
@@ -205,18 +247,26 @@ fn work(control: g.Control, order: *const Order) anyerror!Drawn {
     try control.check();
     const key = order.key;
     const src = key.source();
-    var tile = try hub.tile(control.io, src.coord, control.flag);
+    var tile = hub.tile(control.io, control.gpa, src.coord, control.flag) catch |err| return standby(control, order, err);
     defer tile.deinit();
     try control.check();
+    return cut(control, hub, key, &tile, src.coord, .{ .fx = src.fx, .fy = src.fy, .frac = src.frac });
+}
+
+/// Which square of a vector tile a picture shows: its corner and side, as fractions of the tile.
+const Part = struct { fx: f64, fy: f64, frac: f64 };
+
+/// Draws the picture for `key` from that part of `tile`, and picks out its names.
+fn cut(control: g.Control, hub: *Hub, key: Key, tile: *const wt.mvt.Tile, coord: TileCoord, part: Part) anyerror!Drawn {
     const spec: carto.Spec = .{
         .zoom = @floatFromInt(key.rank - 1),
-        .fx = src.fx,
-        .fy = src.fy,
-        .frac = src.frac,
+        .fx = part.fx,
+        .fy = part.fy,
+        .frac = part.frac,
         .side = edge,
         .look = lookOf(key.look),
     };
-    var names = try carto.labels(control.gpa, &tile, src.coord, spec, &hub.lang);
+    var names = try carto.labels(control.gpa, tile, coord, spec, &hub.lang);
     errdefer names.deinit();
     const side: c_int = key.device;
     const stride = side * 4;
@@ -231,12 +281,80 @@ fn work(control: g.Control, order: *const Order) anyerror!Drawn {
         defer c.cairo_destroy(cr);
         const sharp = @as(f64, @floatFromInt(side)) / edge;
         c.cairo_scale(cr, sharp, sharp);
-        carto.draw(cr, &tile, spec);
+        carto.draw(cr, tile, spec);
         if (c.cairo_status(cr) != c.CAIRO_STATUS_SUCCESS) return error.OutOfMemory;
     }
     c.cairo_surface_flush(surface);
     try control.check();
     return .{ .pixels = pixels, .side = @intCast(side), .names = names };
+}
+
+/// The coarsest step at which the bundled map stands in: about a 3 km picture.
+const bundled_rank = 13;
+/// Up to this step (about a continent across the window) the planet's tile still
+/// draws the ground truly; closer in its coastlines are too crude, and a soft
+/// stretched picture says "no detail here" more honestly than sharp wrong lines.
+const planet_rank = 6;
+
+/// The picture for `key` cut from the planet's tile: real ground, far coarser than asked.
+fn fromPlanet(control: g.Control, order: *const Order, err: anyerror) anyerror!Drawn {
+    const key = order.key;
+    if (key.rank > planet_rank) return err;
+    var planet = order.hub.wholePlanet(control.io, control.gpa) catch return err;
+    defer planet.deinit();
+    const n: f64 = @floatFromInt(@as(u64, 1) << @intCast(key.rank));
+    var drawn = try cut(control, order.hub, key, &planet, .{ .z = 0, .x = 0, .y = 0 }, .{
+        .fx = @as(f64, @floatFromInt(key.x)) / n,
+        .fy = @as(f64, @floatFromInt(key.y)) / n,
+        .frac = 1 / n,
+    });
+    drawn.instead = .planet;
+    drawn.refused = err;
+    return drawn;
+}
+
+/// The world's tile could not be had for `err`. Where the bundled map covers
+/// this picture's ground it is drawn from that, see-through outside the ground
+/// it covers and with no names of its own (the view lays the bundled map's
+/// names over it); elsewhere the refusal stands.
+fn standby(control: g.Control, order: *const Order, err: anyerror) anyerror!Drawn {
+    if (err == error.Canceled or err == error.OutOfMemory) return err;
+    const map = order.hub.bundled orelse return fromPlanet(control, order, err);
+    const key = order.key;
+    if (key.rank < bundled_rank) return fromPlanet(control, order, err);
+    const n: f64 = @floatFromInt(@as(u64, 1) << @intCast(key.rank));
+    const a = map.world.fromUnit(.{ .x = @as(f64, @floatFromInt(key.x)) / n, .y = @as(f64, @floatFromInt(key.y)) / n });
+    const b = map.world.fromUnit(.{ .x = @as(f64, @floatFromInt(key.x + 1)) / n, .y = @as(f64, @floatFromInt(key.y + 1)) / n });
+    const on = map.bounds;
+    if (b.x <= on.x0 or a.x >= on.x1 or b.y <= on.y0 or a.y >= on.y1) return fromPlanet(control, order, err);
+    try control.check();
+    const side: c_int = key.device;
+    const stride = side * 4;
+    const raw = c.g_try_malloc0(@intCast(stride * side)) orelse return error.OutOfMemory;
+    const pixels: [*]u8 = @ptrCast(raw);
+    errdefer c.g_free(pixels);
+    const surface = c.cairo_image_surface_create_for_data(pixels, c.CAIRO_FORMAT_ARGB32, side, side, stride) orelse return error.OutOfMemory;
+    defer c.cairo_surface_destroy(surface);
+    if (c.cairo_surface_status(surface) != c.CAIRO_STATUS_SUCCESS) return error.OutOfMemory;
+    {
+        const cr = c.cairo_create(surface) orelse return error.OutOfMemory;
+        defer c.cairo_destroy(cr);
+        const sharp = @as(f64, @floatFromInt(side)) / edge;
+        c.cairo_scale(cr, sharp, sharp);
+        const cam: Camera = .{ .x = (a.x + b.x) / 2, .y = (a.y + b.y) / 2, .zoom = @floatCast(edge / (b.x - a.x)) };
+        // The bundled map stops at a straight edge. Past it the picture is left
+        // clear, so whatever the view has of that ground shows through.
+        const size: geo.Size = .{ .w = edge, .h = edge };
+        const nw = cam.toScreen(size, .{ .x = on.x0, .y = on.y0 });
+        const se = cam.toScreen(size, .{ .x = on.x1, .y = on.y1 });
+        c.cairo_rectangle(cr, nw.x, nw.y, se.x - nw.x, se.y - nw.y);
+        c.cairo_clip(cr);
+        render.drawBase(cr, map, cam, .{ .w = edge, .h = edge }, lookOf(key.look).dark);
+        if (c.cairo_status(cr) != c.CAIRO_STATUS_SUCCESS) return error.OutOfMemory;
+    }
+    c.cairo_surface_flush(surface);
+    try control.check();
+    return .{ .pixels = pixels, .side = @intCast(side), .names = .{ .arena = .init(control.gpa) }, .instead = .bundled, .refused = err };
 }
 
 /// A view's window onto the world: the camera, in the numbers pictures are laid out with.
@@ -342,8 +460,21 @@ pub const Layer = struct {
     frame: u32 = 0,
     flying: [max_flying]?Flight = @splat(null),
     flying_count: usize = 0,
+    /// Orders sent to workers so far; the last one's number.
+    ordered: u64 = 0,
+    /// Callbacks from orders that had already been called back and replaced.
+    retired: u64 = 0,
     /// Pictures that could not be had, and when to try again.
-    misses: [max_misses]?Miss = @splat(null),
+    /// Pictures that could not be had, by their ground, and when to ask again.
+    misses: std.AutoHashMapUnmanaged(Ground, Miss) = .empty,
+    /// Counts each time the misses were wiped. An order sent before a wipe
+    /// may not record a miss after it: going online must not be undone by a
+    /// refusal from when the map was offline.
+    wipes: u32 = 0,
+    /// One timer for the earliest moment a missed picture on show may be asked
+    /// for again, so the retry happens with no hand on the map.
+    wake: c.guint = 0,
+    wake_at: i64 = 0,
     /// Bumped whenever the set of pictures changes, so names are placed afresh.
     generation: u64 = 0,
 
@@ -351,6 +482,10 @@ pub const Layer = struct {
     /// The look and sharpness of the last frame.
     look: u8 = 0,
     device: u16 = edge,
+    /// A change of look still waiting for its pictures. See `lookToShow`.
+    swap: ?Swap = null,
+    /// Whether the last frame showed ground drawn from the bundled map.
+    bundled_shown: bool = false,
 
     // Counters for the stats line and the tests.
     rendered: u64 = 0,
@@ -361,7 +496,9 @@ pub const Layer = struct {
 
     const capacity = 384;
     const max_flying = 6;
-    const max_misses = 48;
+    /// Far more than any window shows; past this the oldest refusals are let go.
+    const max_misses = 4096;
+    const Ground = struct { rank: u8, x: u32, y: u32 };
     /// Most pixel memory one view's pictures may hold. Up to `max_flying` more
     /// can be with the workers at any moment. The GPU keeps its own copy.
     pub const budget = 64 << 20;
@@ -372,9 +509,16 @@ pub const Layer = struct {
         bytes: usize,
         names: carto.Labels,
         used: u32,
+        /// Drawn from data that ships with the app, until the world's own picture can be had.
+        instead: Instead = .no,
     };
-    const Flight = struct { key: Key, token: g.CancelToken };
-    const Miss = struct { key: Key, again: i64, tries: u8, offline: bool };
+    /// `serial` names this one submission: the same picture can be ordered,
+    /// called back and ordered again before the first order's callback arrives.
+    const Flight = struct { key: Key, token: g.CancelToken, serial: u64 };
+    const Swap = struct { to: u8, since: i64, can: bool };
+    /// Longest a change of look waits for its pictures before changing anyway.
+    const swap_wait = 1500 * std.time.us_per_ms;
+    const Miss = struct { again: i64, tries: u8, offline: bool, lasting: bool };
 
     /// `layer` must stay at this address until `deinit`. `owner` is the view's.
     pub fn init(layer: *Layer, gpa: std.mem.Allocator, owner: g.Owner, hub: ?*Hub, world: geo.World) !void {
@@ -385,6 +529,9 @@ pub const Layer = struct {
 
     /// Call after the view's owner is disposed: that cancels every order still out.
     pub fn deinit(layer: *Layer) void {
+        if (layer.wake != 0) _ = c.g_source_remove(layer.wake);
+        layer.wake = 0;
+        layer.misses.deinit(layer.gpa);
         layer.flying = @splat(null);
         layer.flying_count = 0;
         layer.names.deinit();
@@ -426,14 +573,26 @@ pub const Layer = struct {
         return false;
     }
 
+    fn groundOf(key: Key) Ground {
+        return .{ .rank = key.rank, .x = key.x, .y = key.y };
+    }
+
+    /// The refusal still in force for this ground, if there is one.
+    fn refusal(layer: *Layer, key: Key, now: i64) ?Miss {
+        const old = layer.misses.get(groundOf(key)) orelse return null;
+        return if (now < old.again) old else null;
+    }
+
     fn missed(layer: *Layer, key: Key, now: i64) bool {
-        for (layer.misses) |slot| if (slot) |old| {
-            if (old.key.ground(key) and now < old.again) return true;
-        };
-        return false;
+        return layer.refusal(key, now) != null;
     }
 
     /// The device picture side for this display: 256 window pixels, in whole device pixels.
+    /// Three quarters of a picture's full side, in whole sixteens, never under 192.
+    fn softerSide(full: u16) u16 {
+        return @min(full, @max(192, (full * 3 / 4 + 8) / 16 * 16));
+    }
+
     fn deviceSide(sharp: f64) u16 {
         return @intFromFloat(std.math.clamp(@round(edge * sharp), 64, 1024));
     }
@@ -448,23 +607,47 @@ pub const Layer = struct {
         layer.frame +%= 1;
         layer.frames += 1;
         const sight: Sight = .of(layer.world, cam, size, sharp);
-        var device = deviceSide(sharp);
+        const full = deviceSide(sharp);
+        const softer = softerSide(full);
+        var device = full;
         var rank = sight.rank();
         var range = sight.range(rank);
-        // A window too big for sharp pictures gets softer ones rather than going over:
-        // first a coarser step, then pictures at one device pixel per window unit.
-        if (range.count() * tileBytes(device) > budget * 3 / 4 and rank > base_rank + 1) {
-            rank -= 1;
-            range = sight.range(rank);
+        // Most of the budget may go to the window; the rest is for stand-ins and the ring.
+        const room = budget * 3 / 4;
+        const count = range.count();
+        if (layer.device == softer and softer < full and count * tileBytes(softer) <= room and count * (tileBytes(full) + tileBytes(softer)) > budget) {
+            // Already softer, and sharp pictures would not yet fit beside these while
+            // they take over: stay, rather than go over the budget or flip back and forth.
+            device = softer;
+        } else if (count * tileBytes(full) <= room) {
+            device = full;
+        } else if (softer < full and count * tileBytes(softer) <= room) {
+            // A big sharp window, in the half of a zoom step where pictures are shown
+            // smaller than they were drawn: pictures three quarters the size still
+            // land about one to one on the screen, and cost little more than half.
+            device = softer;
+        } else {
+            // A window too big even for those gets a coarser step, then pictures at
+            // one device pixel per window unit, rather than going over.
+            if (rank > base_rank + 1) {
+                rank -= 1;
+                range = sight.range(rank);
+            }
+            if (range.count() * tileBytes(device) > room) device = edge;
         }
-        if (range.count() * tileBytes(device) > budget * 3 / 4) device = edge;
+        const now = c.g_get_monotonic_time();
+        // The look the workers are asked for, and the look this frame shows. They
+        // differ for a moment after the user picks another: a window complete in
+        // the old look stays in it until the new one is complete too, then
+        // changes all at once, rather than square by square.
         const code = lookCode(look);
-        if (code != layer.look or device != layer.device) layer.generation += 1;
-        layer.look = code;
+        const show = layer.lookToShow(code, range, device, now);
+        if (show != layer.look or device != layer.device) layer.generation += 1;
+        layer.look = show;
         layer.device = device;
 
         // The ground colour first: the open sea, which is most of what is ever missing.
-        const pal = carto.Palette.of(look);
+        const pal = carto.Palette.of(lookOf(show));
         if (snapshot) |s| {
             const rgba: c.GdkRGBA = .{ .red = @floatCast(pal.water.r), .green = @floatCast(pal.water.g), .blue = @floatCast(pal.water.b), .alpha = 1 };
             const all: c.graphene_rect_t = rect(0, 0, @ceil(size.w * sharp) + 1, @ceil(size.h * sharp) + 1);
@@ -472,22 +655,28 @@ pub const Layer = struct {
         }
 
         var missing: usize = 0;
+        // What the pictures on show were refused for, and when the first may be asked for again.
+        var tally: Tally = .{};
         var y = range.y0;
         while (y <= range.y1) : (y += 1) {
             var x = range.x0;
             while (x <= range.x1) : (x += 1) {
-                const key: Key = .{ .rank = rank, .x = range.column(x), .y = @intCast(y), .look = code, .device = device };
+                const key: Key = .{ .rank = rank, .x = range.column(x), .y = @intCast(y), .look = show, .device = device };
                 const x0 = sight.lineX(rank, x);
                 const y0 = sight.lineY(rank, y);
                 const x1 = sight.lineX(rank, x + 1);
                 const y1 = sight.lineY(rank, y + 1);
                 if (layer.find(key)) |tile| {
                     tile.used = layer.frame;
+                    if (tile.instead != .no) tally.add(layer.refusal(key, now), tile.instead == .bundled);
+                    // The bundled map may not cover its whole square: the coarser ground goes under it.
+                    if (tile.instead == .bundled) if (snapshot) |s| layer.standIn(s, sight, key, x, y, .{ x0, y0, x1, y1 }, false);
                     if (snapshot) |s| put(s, tile.texture, x0, y0, x1 - x0, y1 - y0);
                     continue;
                 }
                 missing += 1;
-                if (snapshot) |s| layer.standIn(s, sight, key, x, y, .{ x0, y0, x1, y1 });
+                tally.add(layer.refusal(key, now), false);
+                if (snapshot) |s| layer.standIn(s, sight, key, x, y, .{ x0, y0, x1, y1 }, true);
             }
         }
         if (missing != 0) layer.soft_frames += 1;
@@ -496,9 +685,7 @@ pub const Layer = struct {
         // animation ends), then a few far coarser pictures of the same ground so
         // that zooming out shows a soft map at once rather than a flat colour,
         // then the ring just outside the window, ready for the next slide.
-        const now = c.g_get_monotonic_time();
         var wanted: [5]?Sight.Range = @splat(null);
-        wanted[0] = range;
         if (ahead) |to| {
             const there: Sight = .of(layer.world, to, size, sharp);
             var r = there.rank();
@@ -507,15 +694,24 @@ pub const Layer = struct {
                 r -= 1;
                 to_range = there.range(r);
             }
-            wanted[0] = to_range;
+            // First a picture or two of the whole landing ground, three steps coarser:
+            // one fetch gives the window a soft real map, which then sharpens, rather
+            // than sharp squares arriving one by one on a flat colour.
+            if (r > base_rank + 3) wanted[0] = there.range(r - 3);
+            wanted[1] = to_range;
             // On the way, the ground passing under is asked for coarsely: far out, as it
             // is; closer in, a few steps coarser and in steps of three, so that an order
             // stays wanted long enough to arrive and a handful of pictures fill the window.
             if (rank != r) {
                 const under: u8 = if (rank <= passing_rank) rank else @max(base_rank + 1, (rank - 2) / 3 * 3);
-                wanted[1] = sight.range(under);
+                wanted[2] = sight.range(under);
             }
-        } else if (missing == 0) {
+        } else if (missing != 0) {
+            // New ground with no hand moving it there: the same soft cover first.
+            if (rank > base_rank + 3) wanted[0] = sight.range(rank - 3);
+            wanted[1] = range;
+        } else {
+            wanted[0] = range;
             for ([_]u8{ 3, 6 }, 2..) |up, i| {
                 if (rank > base_rank + up) wanted[i] = sight.range(rank - up).grown(1);
             }
@@ -526,7 +722,104 @@ pub const Layer = struct {
         layer.order(.{ .rank = base_rank, .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 }, device, code, now, true);
         for (wanted, 0..) |maybe, i| if (maybe) |want| layer.order(want, device, code, now, i < 4);
         layer.trim(budget);
-        layer.note(now);
+        layer.bundled_shown = tally.bundled;
+        layer.note(tally.trouble());
+        layer.wakeAt(tally.next_try, now);
+    }
+
+    /// Whether every picture of `range` is here in this look and sharpness.
+    fn has(layer: *Layer, range: Sight.Range, code: u8, device: u16) bool {
+        var y = range.y0;
+        while (y <= range.y1) : (y += 1) {
+            var x = range.x0;
+            while (x <= range.x1) : (x += 1) {
+                if (layer.find(.{ .rank = range.rank, .x = range.column(x), .y = @intCast(y), .look = code, .device = device }) == null) return false;
+            }
+        }
+        return true;
+    }
+
+    /// The look to draw this frame in, given the one asked for. See `paint`.
+    fn lookToShow(layer: *Layer, code: u8, range: Sight.Range, device: u16, now: i64) u8 {
+        const old = layer.look;
+        if (code == old) {
+            layer.swap = null;
+            return code;
+        }
+        const first = layer.swap == null or layer.swap.?.to != code;
+        if (first) {
+            // Worth waiting only if the old look fills the window, both fit in memory
+            // at once, and nothing of the new one is known to be out of reach.
+            var can = device == layer.device and range.count() * tileBytes(device) * 2 <= budget and layer.has(range, old, device);
+            if (can) {
+                var y = range.y0;
+                while (can and y <= range.y1) : (y += 1) {
+                    var x = range.x0;
+                    while (x <= range.x1) : (x += 1) {
+                        const key: Key = .{ .rank = range.rank, .x = range.column(x), .y = @intCast(y), .look = code, .device = device };
+                        if (layer.find(key) == null and layer.missed(key, now)) can = false;
+                    }
+                }
+            }
+            layer.swap = .{ .to = code, .since = now, .can = can };
+        }
+        const swap = layer.swap.?;
+        const waiting = swap.can and device == layer.device and now - swap.since < swap_wait and
+            (first or layer.flying_count != 0) and layer.has(range, old, device) and !layer.has(range, code, device);
+        if (waiting) return old;
+        layer.swap = null;
+        return code;
+    }
+
+    /// What the refusals of the pictures on show add up to.
+    const Tally = struct {
+        gap: bool = false,
+        own: bool = false,
+        no_server: bool = false,
+        bundled: bool = false,
+        next_try: ?i64 = null,
+
+        fn add(tally: *Tally, refused: ?Miss, bundled: bool) void {
+            if (bundled) tally.bundled = true;
+            const old = refused orelse return;
+            if (old.offline) {
+                if (bundled) tally.own = true else tally.gap = true;
+            } else if (!old.lasting) {
+                if (old.tries >= 2) tally.no_server = true;
+                if (tally.next_try == null or old.again < tally.next_try.?) tally.next_try = old.again;
+            }
+        }
+
+        fn trouble(tally: Tally) Trouble {
+            if (tally.no_server) return .no_server;
+            // With the bundled map on show, that is what there is to say, even if its edge is in view.
+            if (tally.own) return .offline_own;
+            return if (tally.gap) .offline else .none;
+        }
+    };
+
+    /// Arms the one timer for `at`, the earliest retry among the pictures on show.
+    fn wakeAt(layer: *Layer, at: ?i64, now: i64) void {
+        const when = at orelse {
+            if (layer.wake != 0) _ = c.g_source_remove(layer.wake);
+            layer.wake = 0;
+            return;
+        };
+        if (layer.wake != 0) {
+            if (layer.wake_at == when) return;
+            _ = c.g_source_remove(layer.wake);
+        }
+        layer.wake_at = when;
+        const ms: c.guint = @intCast(std.math.clamp(@divTrunc(when - now, 1000) + 20, 20, 3_600_000));
+        layer.wake = c.g_timeout_add(ms, onWake, layer);
+    }
+
+    /// The wait is over: a new frame asks again. Removed in `deinit`, so the view is alive.
+    fn onWake(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const layer: *Layer = @ptrCast(@alignCast(data.?));
+        layer.wake = 0;
+        layer.announce() catch {};
+        return 0;
     }
 
     fn rect(x: f64, y: f64, w: f64, h: f64) c.graphene_rect_t {
@@ -541,14 +834,15 @@ pub const Layer = struct {
 
     /// Shows the ground of a missing picture from what is on hand: the nearest
     /// coarser picture, then any finer ones over it.
-    fn standIn(layer: *Layer, snapshot: *c.GtkSnapshot, sight: Sight, key: Key, x: i64, y: i64, box: [4]f64) void {
+    /// `same` allows the same square in another look; false when that square is itself being shown.
+    fn standIn(layer: *Layer, snapshot: *c.GtkSnapshot, sight: Sight, key: Key, x: i64, y: i64, box: [4]f64, same: bool) void {
         const clip = rect(box[0], box[1], box[2] - box[0], box[3] - box[1]);
         if (clip.size.width <= 0 or clip.size.height <= 0) return;
         // The same ground in another look or sharpness is the best stand-in of all.
-        if (layer.findGround(key)) |same| {
-            same.used = layer.frame;
-            return put(snapshot, same.texture, box[0], box[1], box[2] - box[0], box[3] - box[1]);
-        }
+        if (same) if (layer.findGround(key)) |other| {
+            other.used = layer.frame;
+            return put(snapshot, other.texture, box[0], box[1], box[2] - box[0], box[3] - box[1]);
+        };
         var up = key;
         var steps: u6 = 0;
         while (up.parent()) |parent| {
@@ -567,7 +861,7 @@ pub const Layer = struct {
             break;
         }
         // Finer pictures left from before a zoom out, over whatever is underneath.
-        if (key.rank >= max_rank) return;
+        if (!same or key.rank >= max_rank) return;
         for (0..4) |i| {
             const dx: i64 = @intCast(i & 1);
             const dy: i64 = @intCast(i >> 1);
@@ -632,7 +926,8 @@ pub const Layer = struct {
                     if (layer.find(key)) |have| {
                         // Wanted and here: it stays, even if it is not on show this frame.
                         if (must) have.used = layer.frame;
-                        continue;
+                        // One from the bundled map is asked for again once its refusal lapses.
+                        if (have.instead == .no) continue;
                     }
                     if (layer.inFlight(key) or layer.missed(key, now)) continue;
                     best = key;
@@ -644,8 +939,10 @@ pub const Layer = struct {
             const free = for (&layer.flying) |*slot| {
                 if (slot.* == null) break slot;
             } else return;
-            const token = worker.submitScoped(layer.owner, Order, Drawn, .{ .hub = hub, .key = key }, Landing{ .layer = layer, .key = key }, work, Landing.land) catch return;
-            free.* = .{ .key = key, .token = token };
+            const serial = layer.ordered + 1;
+            const token = worker.submitScoped(layer.owner, Order, Drawn, .{ .hub = hub, .key = key }, Landing{ .layer = layer, .key = key, .serial = serial, .wipes = layer.wipes }, work, Landing.land) catch return;
+            layer.ordered = serial;
+            free.* = .{ .key = key, .token = token, .serial = serial };
             layer.flying_count += 1;
         }
     }
@@ -653,24 +950,47 @@ pub const Layer = struct {
     const Landing = struct {
         layer: *Layer,
         key: Key,
+        serial: u64,
+        /// `Layer.wipes` when the order was sent.
+        wipes: u32,
 
-        /// Runs on the UI thread, once per order that was not called back, while the view is alive.
+        /// Runs on the UI thread, once per order, while the view is alive. An
+        /// order that was called back still lands here, with `error.Canceled`,
+        /// and by then the same picture may have been ordered again: only the
+        /// submission this callback belongs to is taken off the list.
         fn land(l: Landing, result: anyerror!Drawn) anyerror!void {
             const layer = l.layer;
-            for (&layer.flying) |*slot| if (slot.*) |flight| {
-                if (flight.key.eql(l.key)) {
-                    slot.* = null;
-                    layer.flying_count -= 1;
-                    break;
-                }
+            const mine = for (&layer.flying) |*slot| {
+                if (slot.*) |flight| if (flight.serial == l.serial) break slot;
+            } else null;
+            const slot = mine orelse {
+                // Called back earlier and its place given away: nothing of it is wanted.
+                layer.retired += 1;
+                var late = result catch return;
+                return late.deinit();
             };
+            slot.* = null;
+            layer.flying_count -= 1;
             var drawn = result catch |err| {
-                layer.miss(l.key, err);
+                // A refusal from before the misses were wiped says nothing about now.
+                if (l.wipes == layer.wipes) layer.miss(l.key, err);
                 // Something else may be waiting for the place in the air this one held.
                 return layer.announce();
             };
-            layer.forgive(l.key);
-            if (layer.find(l.key) != null) return drawn.deinit();
+            if (drawn.instead != .no) {
+                if (l.wipes == layer.wipes) layer.miss(l.key, drawn.refused);
+            } else layer.forgive(l.key);
+            for (&layer.slots) |*held| if (held.*) |*have| {
+                if (!have.key.eql(l.key)) continue;
+                // The world's own picture takes the place of one from the bundled map; nothing else is replaced.
+                if (have.instead != .no and drawn.instead == .no) {
+                    layer.release(held);
+                    break;
+                }
+                drawn.deinit();
+                // A refusal has a new wait: the next frame arms the timer for it.
+                return layer.announce();
+            };
             try layer.keep(l.key, &drawn);
             try layer.announce();
         }
@@ -681,53 +1001,47 @@ pub const Layer = struct {
         if (err == error.Canceled) return;
         const now = c.g_get_monotonic_time();
         const offline = err == error.Offline;
-        var slot: ?*?Miss = null;
-        var tries: u8 = 0;
-        for (&layer.misses) |*at| {
-            if (at.*) |old| {
-                if (old.key.ground(key)) {
-                    tries = old.tries;
-                    slot = at;
-                    break;
-                }
-                if (slot == null and now >= old.again) slot = at;
-            } else if (slot == null) slot = at;
-        }
+        const lasting = err == error.NotFound;
+        if (layer.misses.count() >= max_misses) layer.prune(now);
+        const entry = layer.misses.getOrPut(layer.gpa, groundOf(key)) catch return;
+        const tries: u8 = if (entry.found_existing) entry.value_ptr.tries else 0;
         // Not saved and offline: nothing changes until the switch does. A place with no
         // tile at all stays empty. Anything else is tried again, a little later each time.
-        const wait_s: i64 = if (offline) 3600 else if (err == error.NotFound) 600 else switch (tries) {
+        const wait_s: i64 = if (offline) 3600 else if (lasting) 600 else switch (tries) {
             0 => 2,
             1 => 5,
             2 => 15,
             else => 45,
         };
-        const at = slot orelse &layer.misses[0];
-        at.* = .{ .key = key, .again = now + wait_s * std.time.us_per_s, .tries = tries +| 1, .offline = offline };
-        if (!offline and err != error.NotFound) std.log.info("map picture {d}/{d}/{d}: {t}; trying again in {d} s", .{ key.rank, key.x, key.y, err, wait_s });
+        entry.value_ptr.* = .{ .again = now + wait_s * std.time.us_per_s, .tries = tries +| 1, .offline = offline, .lasting = lasting };
+        if (!offline and !lasting) std.log.info("map picture {d}/{d}/{d}: {t}; trying again in {d} s", .{ key.rank, key.x, key.y, err, wait_s });
+    }
+
+    /// Lets go of refusals whose wait is over; if every one is still in force, of all of them.
+    fn prune(layer: *Layer, now: i64) void {
+        var it = layer.misses.iterator();
+        var kept: usize = 0;
+        while (it.next()) |entry| {
+            if (now >= entry.value_ptr.again) layer.misses.removeByPtr(entry.key_ptr) else kept += 1;
+        }
+        if (kept >= max_misses) layer.misses.clearRetainingCapacity();
     }
 
     fn forgive(layer: *Layer, key: Key) void {
-        for (&layer.misses) |*at| if (at.*) |old| {
-            if (old.key.ground(key)) at.* = null;
-        };
+        _ = layer.misses.remove(groundOf(key));
     }
 
     /// Forgets what could not be had, so everything is tried again now: the user
     /// asked to retry, or the offline switch changed.
     pub fn retry(layer: *Layer) !void {
-        layer.misses = @splat(null);
+        layer.misses.clearRetainingCapacity();
+        layer.wipes +%= 1;
         try layer.announce();
     }
 
-    /// Tells the view what the misses add up to.
-    fn note(layer: *Layer, now: i64) void {
-        var trouble: Trouble = .none;
-        for (layer.misses) |slot| if (slot) |old| {
-            if (now >= old.again) continue;
-            if (old.offline) {
-                if (trouble == .none) trouble = .offline;
-            } else if (old.tries >= 2) trouble = .no_server;
-        };
+    /// Tells the view what the refusals of the pictures now on show add up to.
+    /// Ground that is off screen, or that was refused long ago, says nothing.
+    fn note(layer: *Layer, trouble: Trouble) void {
         const was = layer.trouble.getUntracked() catch return;
         if (was != trouble) layer.trouble.set(trouble) catch {};
     }
@@ -751,11 +1065,12 @@ pub const Layer = struct {
         const bytes = c.g_bytes_new_take(drawn.pixels, need) orelse return drawn.deinit();
         defer c.g_bytes_unref(bytes);
         // The same texture object from now on, so the GPU is sent these pixels once.
-        const texture = c.gdk_memory_texture_new(@intCast(drawn.side), @intCast(drawn.side), c.GDK_MEMORY_B8G8R8X8, bytes, drawn.side * 4) orelse {
+        const format: c.GdkMemoryFormat = if (drawn.instead == .bundled) c.GDK_MEMORY_B8G8R8A8_PREMULTIPLIED else c.GDK_MEMORY_B8G8R8X8;
+        const texture = c.gdk_memory_texture_new(@intCast(drawn.side), @intCast(drawn.side), format, bytes, drawn.side * 4) orelse {
             drawn.names.deinit();
             return;
         };
-        free.?.* = .{ .key = key, .texture = @ptrCast(texture), .bytes = need, .names = drawn.names, .used = layer.frame };
+        free.?.* = .{ .key = key, .texture = @ptrCast(texture), .bytes = need, .names = drawn.names, .used = layer.frame, .instead = drawn.instead };
         layer.held += need;
         layer.rendered += 1;
         layer.generation += 1;
@@ -776,15 +1091,28 @@ pub const Layer = struct {
                     age = idle;
                 }
             };
-            const slot = victim orelse return;
-            layer.held -= slot.*.?.bytes;
-            c.g_object_unref(slot.*.?.texture);
-            // Names placed from this picture point into it.
-            layer.names.forget();
-            slot.*.?.names.deinit();
-            slot.* = null;
-            layer.generation += 1;
+            layer.release(victim orelse return);
         }
+    }
+
+    fn release(layer: *Layer, slot: *?Tile) void {
+        layer.held -= slot.*.?.bytes;
+        c.g_object_unref(slot.*.?.texture);
+        // Names placed from this picture point into it.
+        layer.names.forget();
+        slot.*.?.names.deinit();
+        slot.* = null;
+        layer.generation += 1;
+    }
+
+    /// Where the world's names on show sit, in window units, within `within`.
+    pub fn nameBoxes(layer: *const Layer, cam: Camera, size: geo.Size, sharp: f64, within: geo.Rect, out: []geo.Rect) []const geo.Rect {
+        return out[0..layer.names.boxes(.of(layer.world, cam, size, sharp), within, out)];
+    }
+
+    /// The look the last frame was drawn in: names and pins over it should match.
+    pub fn shownLook(layer: *const Layer) Look {
+        return lookOf(layer.look);
     }
 
     /// Every picture on show is in place, in the current look.
@@ -807,7 +1135,8 @@ pub const Layer = struct {
     /// `own_places` is ground (in world units) where the app shows places of its
     /// own, so the world's are left out there.
     /// Returns true when there are names still to draw: ask for another frame.
-    pub fn paintNames(layer: *Layer, snapshot: *c.GtkSnapshot, cam: Camera, size: geo.Size, sharp: f64, look: Look, moving: bool, own_places: ?geo.Rect) bool {
+    /// `claims` is room the app's own pins have taken; no name is put over them.
+    pub fn paintNames(layer: *Layer, snapshot: *c.GtkSnapshot, cam: Camera, size: geo.Size, sharp: f64, look: Look, moving: bool, own_places: ?geo.Rect, claims: []const Claim) bool {
         const sight: Sight = .of(layer.world, cam, size, sharp);
         const now = c.g_get_monotonic_time();
         // The same ground as fractions of the planet, which is how names are kept.
@@ -819,6 +1148,7 @@ pub const Layer = struct {
         }
         if ((skip == null) != (layer.names.skip == null)) layer.names.forget();
         layer.names.skip = skip;
+        layer.names.claim(claims);
         if (layer.names.stale(layer.generation, sight, lookCode(look), now, moving)) layer.place(sight, look, now);
         layer.names.draw(snapshot, sight);
         return layer.names.unfinished;
@@ -865,6 +1195,7 @@ const Names = struct {
     offered: std.ArrayList(Offer) = .empty,
     placed: std.ArrayList(Placed) = .empty,
     sprites: std.AutoHashMapUnmanaged(SpriteKey, Sprite) = .empty,
+    sizes: std.AutoHashMapUnmanaged(SpriteKey, ?Sprite) = .empty,
     sprite_bytes: usize = 0,
     round: u32 = 0,
     /// For measuring and drawing text.
@@ -877,6 +1208,10 @@ const Names = struct {
     fresh: u32 = 0,
     /// Ground where places are someone else's to show.
     skip: ?[4]f64 = null,
+    /// Room the app's pins hold, and a number that changes when they do.
+    claims: std.ArrayList(Claim) = .empty,
+    claims_mark: u64 = 0,
+    claims_new: bool = false,
 
     // What the placing on show was worked out for.
     generation: u64 = std.math.maxInt(u64),
@@ -920,11 +1255,60 @@ const Names = struct {
         var it = names.sprites.valueIterator();
         while (it.next()) |held| c.g_object_unref(held.texture);
         names.sprites.deinit(names.gpa);
+        names.sizes.deinit(names.gpa);
         names.offered.deinit(names.gpa);
         names.placed.deinit(names.gpa);
+        names.claims.deinit(names.gpa);
         if (names.layout) |layout| c.g_object_unref(layout);
         if (names.scratch) |surface| c.cairo_surface_destroy(surface);
         for (names.fonts) |maybe| if (maybe) |f| c.pango_font_description_free(f);
+    }
+
+    /// Takes the room pins hold this frame. A different set means placing again.
+    fn claim(names: *Names, claims: []const Claim) void {
+        var hash = std.hash.Wyhash.init(claims.len);
+        hash.update(std.mem.sliceAsBytes(claims));
+        const mark = hash.final();
+        if (mark == names.claims_mark) return;
+        names.claims.clearRetainingCapacity();
+        names.claims.appendSlice(names.gpa, claims) catch {};
+        names.claims_mark = mark;
+        // Like a slide: placed again soon, but not on every frame of a drag.
+        names.claims_new = true;
+    }
+
+    /// Where the names on show sit, in window units, as squares along each one
+    /// (a slanted street name is not its whole bounding box). Only those touching
+    /// `within`. Returns how many squares were written.
+    fn boxes(names: *const Names, sight: Sight, within: geo.Rect, out: []geo.Rect) usize {
+        var n: usize = 0;
+        const sharp: f32 = @floatCast(sight.sharp);
+        for (names.placed.items) |p| {
+            const cx: f32 = @floatCast((p.u - sight.u0) * sight.span);
+            const cy: f32 = @floatCast((p.v - sight.v0) * sight.span);
+            const w = p.w / sharp;
+            const h = p.h / sharp;
+            if (p.angle == 0) {
+                const box: geo.Rect = .{ .x0 = cx - w / 2, .y0 = cy + p.dy / sharp - h / 2, .x1 = cx + w / 2, .y1 = cy + p.dy / sharp + h / 2 };
+                if (!box.overlaps(within)) continue;
+                if (n == out.len) return n;
+                out[n] = box;
+                n += 1;
+                continue;
+            }
+            const steps: usize = @intFromFloat(@max(2, @ceil(w / h)));
+            for (0..steps) |i| {
+                const along = (@as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps - 1)) - 0.5) * (w - h);
+                const x = cx + @cos(p.angle) * along;
+                const y = cy + @sin(p.angle) * along;
+                const box: geo.Rect = .{ .x0 = x - h / 2, .y0 = y - h / 2, .x1 = x + h / 2, .y1 = y + h / 2 };
+                if (!box.overlaps(within)) continue;
+                if (n == out.len) return n;
+                out[n] = box;
+                n += 1;
+            }
+        }
+        return n;
     }
 
     /// A picture is going away: nothing placed may point into it any more.
@@ -939,7 +1323,7 @@ const Names = struct {
     /// between times the names ride along with the ground.
     fn stale(names: *Names, generation: u64, sight: Sight, look: u8, now: i64, moving: bool) bool {
         if (names.generation == std.math.maxInt(u64) or names.unfinished) return true;
-        const changed = names.generation != generation or names.look != look;
+        const changed = names.generation != generation or names.look != look or names.claims_new;
         const zoomed = @abs(@log2(sight.span / names.span)) > 0.04;
         const slid = @max(@abs(sight.u0 - names.u0), @abs(sight.v0 - names.v0)) * sight.span > 96;
         if (!changed and !zoomed and !slid) return false;
@@ -956,13 +1340,16 @@ const Names = struct {
         names.v0 = sight.v0;
         names.when = now;
         names.round +%= 1;
+        names.claims_new = false;
         names.unfinished = false;
         names.fresh = 0;
     }
 
     fn offer(names: *Names, label: *carto.Label, sight: Sight, natural: f64) void {
         if (names.skip) |r| {
-            if (label.x >= r[0] and label.x <= r[2] and label.y >= r[1] and label.y <= r[3]) return;
+            // A name's middle may sit outside and its letters reach in: keep a margin clear.
+            const m = 80 / sight.span;
+            if (label.x >= r[0] - m and label.x <= r[2] + m and label.y >= r[1] - m and label.y <= r[3] + m) return;
         }
         // The copy of the planet nearest the window's middle.
         var u = label.x;
@@ -988,6 +1375,15 @@ const Names = struct {
         }.before);
         var taken: [512]geo.Rect = undefined;
         var taken_len: usize = 0;
+        // Pins first: they were there before any name is chosen.
+        for (names.claims.items) |held| {
+            if (taken_len == taken.len / 2) break;
+            const x: f32 = @floatCast((held.u - sight.u0) * sight.span);
+            const y: f32 = @as(f32, @floatCast((held.v - sight.v0) * sight.span)) + held.dy;
+            if (x < -held.half or y < -held.half or x > sight.w + held.half or y > sight.h + held.half) continue;
+            taken[taken_len] = .{ .x0 = x - held.half, .y0 = y - held.half, .x1 = x + held.half, .y1 = y + held.half };
+            taken_len += 1;
+        }
         var pois: usize = 0;
         const sharp_code: u16 = @intFromFloat(@round(sight.sharp * 120));
         const code = lookCode(look);
@@ -995,7 +1391,12 @@ const Names = struct {
             const label = o.label;
             if (label.kind == .poi and pois >= max_pois) continue;
             if (taken_len == taken.len) break;
-            const pic = names.spriteOf(label, look, code, sight.sharp, sharp_code) orelse continue;
+            // Every name's box covers its own spot, so a spot already covered can never fit.
+            const covered = for (taken[0..taken_len]) |b| {
+                if (o.x > b.x0 and o.x < b.x1 and o.y > b.y0 and o.y < b.y1) break true;
+            } else false;
+            if (covered) continue;
+            const pic = names.sizeOf(label, look, code, sight.sharp, sharp_code) orelse continue;
             const w = pic.w / @as(f32, @floatCast(sight.sharp));
             const h = pic.h / @as(f32, @floatCast(sight.sharp));
             const dy = pic.dy / @as(f32, @floatCast(sight.sharp));
@@ -1025,13 +1426,21 @@ const Names = struct {
                 if (std.math.hypot(px - o.x, py - o.y) < apart) break true;
             } else false;
             if (repeated) continue;
+            // Only a name that will be shown is worth drawing. One still waiting for its
+            // turn keeps its place, so a lesser name does not flash up there meanwhile.
+            const art = names.spriteOf(label, look, code, sight.sharp, sharp_code) orelse {
+                taken[taken_len] = box;
+                taken_len += 1;
+                if (label.kind == .poi) pois += 1;
+                continue;
+            };
             taken[taken_len] = box;
             taken_len += 1;
             if (label.kind == .poi) pois += 1;
             names.placed.append(names.gpa, .{
                 .u = sight.u0 + @as(f64, o.x) / sight.span,
                 .v = sight.v0 + @as(f64, o.y) / sight.span,
-                .texture = pic.texture,
+                .texture = art.texture,
                 .w = pic.w,
                 .h = pic.h,
                 .dy = pic.dy,
@@ -1077,7 +1486,7 @@ const Names = struct {
     }
 
     fn font(names: *Names, face: Face) *c.PangoFontDescription {
-        const i = @intFromEnum(face);
+        const i = @backingInt(face);
         if (names.fonts[i]) |f| return f;
         const family = "Adwaita Sans, Inter, Cantarell, Noto Sans, Noto Sans CJK JP, Noto Sans Arabic, sans-serif";
         const spec: struct { [*:0]const u8, f64 } = switch (face) {
@@ -1099,6 +1508,16 @@ const Names = struct {
         return made;
     }
 
+    /// How big a name's picture will be, measured once. Null when it cannot be drawn.
+    fn sizeOf(names: *Names, label: *const carto.Label, look: Look, code: u8, sharp: f64, sharp_code: u16) ?Sprite {
+        const key: SpriteKey = .{ .id = label.id, .look = 0, .sharp = sharp_code };
+        if (names.sizes.get(key)) |known| return known;
+        if (names.sizes.count() > 32768) names.sizes.clearRetainingCapacity();
+        const found = names.make(label, look, code, sharp, sharp_code, true);
+        names.sizes.put(names.gpa, key, found) catch {};
+        return found;
+    }
+
     /// The texture of one name in this look, drawn now if it is new. Null when
     /// it cannot be drawn: no memory, or no font on this computer has its letters.
     fn spriteOf(names: *Names, label: *const carto.Label, look: Look, code: u8, sharp: f64, sharp_code: u16) ?Sprite {
@@ -1112,6 +1531,11 @@ const Names = struct {
             return null;
         }
         names.fresh += 1;
+        return names.make(label, look, code, sharp, sharp_code, false);
+    }
+
+    fn make(names: *Names, label: *const carto.Label, look: Look, code: u8, sharp: f64, sharp_code: u16, only_size: bool) ?Sprite {
+        const key: SpriteKey = .{ .id = label.id, .look = code, .sharp = sharp_code };
         if (names.scratch == null) {
             names.scratch = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, 1, 1);
             const cr = c.cairo_create(names.scratch) orelse return null;
@@ -1171,6 +1595,7 @@ const Names = struct {
         const top = if (dotted) dot * 2 + 3 else 0;
         const h = @ceil((text_h + 2 * pad + top) * sharp);
         if (w < 1 or h < 1 or w > 2048 or h > 512) return null;
+        if (only_size) return .{ .texture = undefined, .w = @floatCast(w), .h = @floatCast(h), .dy = if (dotted) @floatCast(@round(h / 2 - (dot + 1.5) * sharp)) else 0, .bytes = 0, .used = 0 };
         const surface = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, @intFromFloat(w), @intFromFloat(h)) orelse return null;
         defer c.cairo_surface_destroy(surface);
         if (c.cairo_surface_status(surface) != c.CAIRO_STATUS_SUCCESS) return null;
@@ -1314,10 +1739,15 @@ test "with nowhere to fetch from, a view says it is offline, asks once, and leav
         try t.expect(layer.flying_count > 0);
         try host.settle();
         try t.expectEqual(0, layer.flying_count);
-        try t.expectEqual(0, layer.rendered);
-        // Painting again notices the misses and does not ask again.
-        layer.paint(null, cam, size, 1, .{}, null);
-        try host.settle();
+        // Only the planet, which ships with the app, could be drawn: its four pictures.
+        try t.expectEqual(4, layer.rendered);
+        for (layer.slots) |slot| if (slot) |tile| try t.expectEqual(base_rank, tile.key.rank);
+        // The soft cover is asked for first, then the window: a few frames, each
+        // woken by the last one's answers, and the view knows.
+        for (0..4) |_| {
+            layer.paint(null, cam, size, 1, .{}, null);
+            try host.settle();
+        }
         try t.expectEqual(Trouble.offline, try layer.trouble.get());
         const asked = layer.announced;
         for (0..5) |_| {
@@ -1333,6 +1763,297 @@ test "with nowhere to fetch from, a view says it is offline, asks once, and leav
         owner.deinit();
         layer.deinit();
     }
+    try host.settle();
+    try t.expectEqual(0, host.rt.stats.owners);
+}
+
+test "an order called back and placed again is tracked once, whatever the first one does later" {
+    var hub: Hub = .{};
+    defer hub.deinit();
+    var host: Host = undefined;
+    host.init();
+    defer host.deinit();
+    // Every order takes a while, so the first ones are still running when they are called back.
+    hub.open(&host.worker, null, .en, 60);
+    const size: geo.Size = .{ .w = 640, .h = 480 };
+    const here: Camera = .{ .x = 0, .y = 0, .zoom = portland.zoomOf(14) };
+    const away: Camera = .{ .x = 900_000, .y = 0, .zoom = here.zoom };
+    const owner = try g.Owner.new(&host.rt);
+    var layer: Layer = undefined;
+    try layer.init(t.allocator, owner, &hub, portland);
+
+    // Here, away, and back here before anything has returned.
+    layer.paint(null, here, size, 1, .{}, null);
+    const first = layer.flying;
+    const first_count = layer.flying_count;
+    try t.expect(first_count > 1);
+    layer.paint(null, away, size, 1, .{}, null);
+    const called_back = layer.canceled;
+    try t.expect(called_back > 0);
+    layer.paint(null, here, size, 1, .{}, null);
+    const second = layer.flying;
+    const second_count = layer.flying_count;
+    const ordered = layer.ordered;
+
+    // One picture ordered both times, under two different numbers.
+    const pair = for (first) |a| {
+        const old = a orelse continue;
+        if (old.key.rank == base_rank) continue;
+        const again = for (second) |b| {
+            if (b) |new| if (new.key.eql(old.key) and new.serial != old.serial) break new;
+        } else continue;
+        break .{ old, again };
+    } else return error.TestUnexpectedResult;
+
+    // The first order's cancellation arrives while the second is still out.
+    try Layer.Landing.land(.{ .layer = &layer, .key = pair[0].key, .serial = pair[0].serial, .wipes = layer.wipes }, error.Canceled);
+    try t.expectEqual(second_count, layer.flying_count);
+    try t.expectEqual(1, layer.retired);
+    const still = for (layer.flying) |slot| {
+        if (slot) |f| if (f.serial == pair[1].serial) break true;
+    } else false;
+    try t.expect(still);
+    // Nothing is ordered a third time: the second order still holds its place.
+    layer.paint(null, here, size, 1, .{}, null);
+    var same: usize = 0;
+    for (layer.flying) |slot| if (slot) |f| {
+        if (f.key.eql(pair[0].key)) same += 1;
+    };
+    try t.expectEqual(1, same);
+    try t.expectEqual(ordered, layer.ordered);
+
+    // Leaving again calls the second order back like any other.
+    layer.paint(null, away, size, 1, .{}, null);
+    try t.expect(layer.canceled > called_back);
+    for (layer.flying) |slot| if (slot) |f| try t.expect(!f.key.eql(pair[0].key));
+
+    // Everything comes home: each real callback matches its own submission or is retired.
+    try host.settle();
+    try t.expectEqual(0, layer.flying_count);
+    owner.deinit();
+    layer.deinit();
+    try host.settle();
+    try t.expectEqual(0, host.rt.stats.owners);
+}
+
+test "a big window with nothing to fetch asks for each picture once and then rests" {
+    var hub: Hub = .{};
+    defer hub.deinit();
+    var host: Host = undefined;
+    host.init();
+    defer host.deinit();
+    hub.open(&host.worker, null, .en, 0);
+    // A 4K window: far more pictures than the old table of refusals could hold.
+    const size: geo.Size = .{ .w = 3840, .h = 2160 };
+    const cam: Camera = .{ .x = 0, .y = 0, .zoom = portland.zoomOf(14) };
+    const owner = try g.Owner.new(&host.rt);
+    var layer: Layer = undefined;
+    try layer.init(t.allocator, owner, &hub, portland);
+    for (0..60) |_| {
+        layer.paint(null, cam, size, 1, .{}, null);
+        try host.settle();
+    }
+    const asked = layer.ordered;
+    const told = layer.announced;
+    try t.expect(asked > 48);
+    // From here on, however often it is painted, nothing more is ordered or announced.
+    for (0..100) |_| {
+        layer.paint(null, cam, size, 1, .{}, null);
+        try host.settle();
+    }
+    try t.expectEqual(asked, layer.ordered);
+    try t.expectEqual(told, layer.announced);
+    try t.expectEqual(0, layer.flying_count);
+    try t.expectEqual(Trouble.offline, try layer.trouble.get());
+    // Ground somewhere else was never refused: the trouble is about what is on show.
+    try layer.retry();
+    try t.expectEqual(0, layer.misses.count());
+    owner.deinit();
+    layer.deinit();
+    try host.settle();
+    try t.expectEqual(0, host.rt.stats.owners);
+}
+
+test "offline over Portland the bundled map fills in, says so, and gives way to the world's own picture" {
+    var map = try mapdata.Map.load(t.allocator, mapdata.Map.embedded);
+    defer map.deinit();
+    var hub: Hub = .{};
+    defer hub.deinit();
+    var host: Host = undefined;
+    host.init();
+    defer host.deinit();
+    hub.open(&host.worker, null, .en, 0);
+    hub.bundled = &map;
+    const size: geo.Size = .{ .w = 640, .h = 480 };
+    const here: Camera = .{ .x = 0, .y = 0, .zoom = map.world.zoomOf(15) };
+    const owner = try g.Owner.new(&host.rt);
+    var layer: Layer = undefined;
+    try layer.init(t.allocator, owner, &hub, map.world);
+    for (0..40) |_| {
+        layer.paint(null, here, size, 1, .{ .dark = true }, null);
+        try host.settle();
+    }
+    // Every picture of the window is here, drawn from the bundled map, and the view says which map it is.
+    try t.expect(layer.whole(here, size, 1));
+    try t.expect(layer.bundled_shown);
+    try t.expectEqual(Trouble.offline_own, try layer.trouble.get());
+    var stood: usize = 0;
+    var night: usize = 0;
+    var one: ?Key = null;
+    for (&layer.slots) |*slot| if (slot.*) |*tile| {
+        // The planet's own four pictures are the real thing.
+        if (tile.key.rank == base_rank) continue;
+        try t.expectEqual(Instead.bundled, tile.instead);
+        try t.expectEqual(0, tile.names.items.len);
+        stood += 1;
+        one = tile.key;
+        // Dark was asked for: the middle of the picture is not daylight land.
+        var bytes: c.gsize = 0;
+        const downloader = c.gdk_texture_downloader_new(tile.texture);
+        defer c.gdk_texture_downloader_free(downloader);
+        var stride: c.gsize = 0;
+        const data = c.gdk_texture_downloader_download_bytes(downloader, &stride);
+        defer c.g_bytes_unref(data);
+        const px: [*]const u8 = @ptrCast(c.g_bytes_get_data(data, &bytes));
+        var sum: u64 = 0;
+        for (px[0..bytes]) |v| sum += v;
+        if (sum / bytes < 110) night += 1;
+    };
+    try t.expect(stood >= 6);
+    try t.expectEqual(stood, night);
+    // Settled: painting again orders nothing and announces nothing.
+    const asked = layer.ordered;
+    const told = layer.announced;
+    for (0..50) |_| {
+        layer.paint(null, here, size, 1, .{ .dark = true }, null);
+        try host.settle();
+    }
+    try t.expectEqual(asked, layer.ordered);
+    try t.expectEqual(told, layer.announced);
+
+    // The world's own picture of one square arrives: it takes the stand-in's place.
+    const key = one.?;
+    const side: usize = key.device;
+    const raw = c.g_malloc0(side * side * 4).?;
+    layer.flying[0] = .{ .key = key, .token = undefined, .serial = 9999 };
+    layer.flying_count += 1;
+    try Layer.Landing.land(.{ .layer = &layer, .key = key, .serial = 9999, .wipes = layer.wipes }, Drawn{ .pixels = @ptrCast(raw), .side = @intCast(side), .names = .{ .arena = .init(t.allocator) } });
+    try t.expectEqual(Instead.no, layer.find(key).?.instead);
+    try t.expect(!layer.missed(key, c.g_get_monotonic_time()));
+    var count: usize = 0;
+    for (layer.slots) |slot| if (slot) |tile| {
+        if (tile.key.eql(key)) count += 1;
+    };
+    try t.expectEqual(1, count);
+
+    // Far from Portland nothing stands in: the ground is not saved, and the view says that instead.
+    const away: Camera = .{ .x = 900_000, .y = 0, .zoom = here.zoom };
+    for (0..40) |_| {
+        layer.paint(null, away, size, 1, .{ .dark = true }, null);
+        try host.settle();
+    }
+    try t.expect(!layer.bundled_shown);
+    try t.expectEqual(Trouble.offline, try layer.trouble.get());
+    owner.deinit();
+    layer.deinit();
+    try host.settle();
+    try t.expectEqual(0, host.rt.stats.owners);
+}
+
+/// Puts a blank picture in place for every square of the window, as if the workers had drawn them.
+fn fillWindow(layer: *Layer, cam: Camera, size: geo.Size, look: Look) !void {
+    const sight: Sight = .of(layer.world, cam, size, 1);
+    const range = sight.range(sight.rank());
+    var y = range.y0;
+    while (y <= range.y1) : (y += 1) {
+        var x = range.x0;
+        while (x <= range.x1) : (x += 1) {
+            const key: Key = .{ .rank = range.rank, .x = range.column(x), .y = @intCast(y), .look = lookCode(look), .device = edge };
+            if (layer.find(key) != null) continue;
+            const raw = c.g_malloc0(edge * edge * 4).?;
+            var drawn: Drawn = .{ .pixels = @ptrCast(raw), .side = edge, .names = .{ .arena = .init(t.allocator) } };
+            try layer.keep(key, &drawn);
+        }
+    }
+}
+
+test "a new look is shown all at once: the old one stays until every picture of the new one is in" {
+    var hub: Hub = .{};
+    defer hub.deinit();
+    var host: Host = undefined;
+    host.init();
+    defer host.deinit();
+    // Orders take a while, so they are still out while the test looks.
+    hub.open(&host.worker, null, .en, 80);
+    const size: geo.Size = .{ .w = 640, .h = 480 };
+    const cam: Camera = .{ .x = 0, .y = 0, .zoom = portland.zoomOf(14) };
+    const day: Look = .{};
+    const night: Look = .{ .dark = true };
+    const owner = try g.Owner.new(&host.rt);
+    var layer: Layer = undefined;
+    try layer.init(t.allocator, owner, &hub, portland);
+    try fillWindow(&layer, cam, size, day);
+    layer.paint(null, cam, size, 1, day, null);
+    try t.expect(layer.whole(cam, size, 1));
+    try t.expectEqual(day, layer.shownLook());
+
+    // Night is chosen. Its pictures are ordered, and the window stays whole, in day, meanwhile.
+    layer.paint(null, cam, size, 1, night, null);
+    try t.expect(layer.flying_count > 0);
+    try t.expectEqual(day, layer.shownLook());
+    try t.expect(layer.whole(cam, size, 1));
+    // Some of night arrives: still day, still whole. Never a mix.
+    const sight: Sight = .of(portland, cam, size, 1);
+    const range = sight.range(sight.rank());
+    const one: Key = .{ .rank = range.rank, .x = range.column(range.x0), .y = @intCast(range.y0), .look = lookCode(night), .device = edge };
+    var drawn: Drawn = .{ .pixels = @ptrCast(c.g_malloc0(edge * edge * 4).?), .side = edge, .names = .{ .arena = .init(t.allocator) } };
+    try layer.keep(one, &drawn);
+    layer.paint(null, cam, size, 1, night, null);
+    try t.expectEqual(day, layer.shownLook());
+    // All of night is in: the next frame is night, and whole.
+    try fillWindow(&layer, cam, size, night);
+    layer.paint(null, cam, size, 1, night, null);
+    try t.expectEqual(night, layer.shownLook());
+    try t.expect(layer.whole(cam, size, 1));
+
+    // Back to day while nothing of it can be had (its pictures were let go and
+    // there is nowhere to fetch from): the view does not wait for what will not come.
+    for (&layer.slots) |*slot| if (slot.*) |*tile| {
+        if (tile.key.look == lookCode(day) and tile.key.rank != base_rank) layer.release(slot);
+    };
+    try host.settle();
+    for (0..6) |_| {
+        layer.paint(null, cam, size, 1, day, null);
+        try host.settle();
+    }
+    try t.expectEqual(day, layer.shownLook());
+    owner.deinit();
+    layer.deinit();
+    try host.settle();
+    try t.expectEqual(0, host.rt.stats.owners);
+}
+
+test "new ground asks first for a coarse picture of all of it" {
+    var hub: Hub = .{};
+    defer hub.deinit();
+    var host: Host = undefined;
+    host.init();
+    defer host.deinit();
+    hub.open(&host.worker, null, .en, 50);
+    const size: geo.Size = .{ .w = 1600, .h = 1000 };
+    const cam: Camera = .{ .x = 0, .y = 0, .zoom = portland.zoomOf(11) };
+    const owner = try g.Owner.new(&host.rt);
+    var layer: Layer = undefined;
+    try layer.init(t.allocator, owner, &hub, portland);
+    layer.paint(null, cam, size, 1, .{}, null);
+    // Rank 12 is the window's; the cover is rank 9, and it is in the first handful ordered.
+    var cover: usize = 0;
+    for (layer.flying) |slot| if (slot) |f| {
+        if (f.key.rank == 9) cover += 1;
+    };
+    try t.expect(cover >= 1);
+    owner.deinit();
+    layer.deinit();
     try host.settle();
     try t.expectEqual(0, host.rt.stats.owners);
 }

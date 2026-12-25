@@ -34,6 +34,8 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("maps_routing", routing);
     exe_mod.addImport("world_tiles", world_tiles);
     exe_mod.addAnonymousImport("portland.zkmap", .{ .root_source_file = b.path("data/portland.zkmap") });
+    // The whole planet as one OpenFreeMap tile (zoom 0), so there is ground to show before anything is fetched.
+    exe_mod.addAnonymousImport("planet.pbf", .{ .root_source_file = b.path("data/planet.pbf") });
     exe_mod.linkSystemLibrary("gtk4", .{ .use_pkg_config = .yes });
 
     const exe = b.addExecutable(.{ .name = "z-kit-maps", .root_module = exe_mod });
