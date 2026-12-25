@@ -236,7 +236,7 @@ if (result.value.*) |outcome| switch (outcome) {
   Older work may overlap and remains pending until it settles or is
   aborted. Abort never restores an older dispatch's right to publish.
   Input clears when the last ticket settles. Only the winning outcome
-  advances version. `error.Canceled` is reserved for cancellation.
+  advances version on settlement. `error.Canceled` is reserved for cancellation.
 - Use `const t = try search.begin(input)` to complete work from a UI
   callback. Call `try t.resolve(result)` or `try t.abort()`. Late or
   duplicate resolutions drop their result.
@@ -249,8 +249,21 @@ pending ticket, even while old workers drain. An edit or close without
 a replacement can still call `ticket.abort()`.
 
 The last published value stays readable during a retry and after an abort.
+Use `try search.clear()` to release it without dispatching another request.
+Clearing a success runs its normal output destructor. Clearing either a
+success or an error sets the value and published ID to null and increments
+version once in the same batch. Clearing an empty action sends no updates.
+Release read guards on the value and version first. A conflicting borrow
+returns `error.Borrowed` with the publication intact. An immediate observer
+can report an error after the clear has committed.
+
+Clearing leaves the input, pending tickets and dispatch sequence unchanged.
+An in-flight winner can still publish. To retire a request and release the
+previous answer, call `try ticket.abort()` on the latest ticket before
+`try search.clear()`. Older tickets remain unable to publish.
+
 `try search.publishedId()` tracks that value and returns its ticket ID for
-both success and failure, or null before the first publication. IDs are
+both success and failure, or null when the action has no value. IDs are
 local to one action. Keep the ticket for the current request, clearing it
 if submission fails or the view leaves. To display only its own answer,
 check the ID before interpreting either branch of the outcome.

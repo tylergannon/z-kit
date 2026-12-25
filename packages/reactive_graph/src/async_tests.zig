@@ -160,6 +160,123 @@ test "action: latest retires running, queued and manual tickets only on acceptan
     try t.expectEqual(1, try (try a.version()).getUntracked());
 }
 
+test "action clear drops an owned result once and publishes one coherent empty state" {
+    const Plan = struct {
+        text: Text,
+        drops: *usize,
+        pub fn deinit(plan: *@This()) void {
+            plan.text.deinit();
+            plan.drops.* += 1;
+        }
+        fn unused(_: g.Control, _: *const void) anyerror!@This() {
+            return error.UnexpectedWork;
+        }
+    };
+    const RouteAction = g.Action(void, Plan);
+    const View = struct {
+        route: RouteAction,
+        runs: usize = 0,
+        fn render(v: *@This()) !void {
+            var guard = try (try v.route.value()).read();
+            defer guard.deinit();
+            try t.expectEqual(guard.value.* == null, try v.route.publishedId() == null);
+            try t.expectEqual(v.runs, try (try v.route.version()).get());
+            v.runs += 1;
+        }
+    };
+    var drops: usize = 0;
+    var h: Host = undefined;
+    try h.init(1, .unlimited);
+    defer h.deinit();
+    const route = try RouteAction.new(h.root, &h.worker, Plan.unused);
+    var view = View{ .route = route };
+    _ = try g.ImmediateEffect.new(h.root, &view, View.render);
+    try route.clear();
+    try t.expectEqual(1, view.runs);
+    const ticket = try route.beginLatest({});
+    try ticket.resolve(.{ .text = try Text.init(t.allocator, "road"), .drops = &drops });
+    try t.expectEqual(2, view.runs);
+    try route.clear();
+    try t.expectEqual(1, drops);
+    try t.expectEqual(3, view.runs);
+    try t.expect(try route.publishedId() == null);
+    try t.expect((try (try route.value()).getUntracked()) == null);
+    try route.clear();
+    try t.expectEqual(3, view.runs);
+    const next = try route.beginLatest({});
+    try t.expectEqual(ticket.id + 1, next.id);
+    try next.resolve(error.NoRoute);
+    try route.clear();
+    try t.expectEqual(5, view.runs);
+    try t.expectEqual(4, try (try route.version()).getUntracked());
+    route.deinit();
+    try t.expectError(error.Disposed, route.clear());
+    try t.expectEqual(1, drops);
+}
+
+test "action clear preserves pending work and cannot revive a superseded ticket" {
+    var gate = Gate.init(false);
+    var h: Host = undefined;
+    try h.init(1, .unlimited);
+    defer h.deinit();
+    const a = try Search.new(h.root, &h.worker, shout);
+    const first = try a.begin(try q("first", null));
+    try first.resolve(try Text.init(t.allocator, "previous"));
+    const stale = try a.begin(try q("stale", null));
+    const next = try a.dispatchLatest(try q("new", &gate));
+    try a.clear();
+    try stale.resolve(try Text.init(t.allocator, "late"));
+    try t.expect(try a.pending());
+    try t.expectEqualStrings("new", (try (try a.input()).getUntracked()).?.text.s);
+    try t.expect(try a.publishedId() == null);
+    try expectValue(a, null);
+    gate.store(true, .release);
+    try h.settle();
+    try t.expectEqual(next.id, try a.publishedId());
+    try expectValue(a, "NEW");
+    const retired = try a.dispatchLatest(try q("retire", null));
+    try retired.abort();
+    try a.clear();
+    try h.settle();
+    try t.expect(!try a.pending());
+    try t.expect(try a.publishedId() == null);
+    try expectValue(a, null);
+    try t.expectEqual(4, try (try a.version()).getUntracked());
+}
+
+test "action clear preserves publication on borrow conflicts and commits before observer failure" {
+    var h: Host = undefined;
+    try h.init(1, .unlimited);
+    defer h.deinit();
+    const a = try Search.new(h.root, &h.worker, shout);
+    const ticket = try a.begin(try q("query", null));
+    try ticket.resolve(try Text.init(t.allocator, "answer"));
+    _ = try g.ImmediateEffect.new(h.root, a, struct {
+        fn observe(search: Search) !void {
+            if (try search.publishedId() == null) return error.Cleared;
+        }
+    }.observe);
+    {
+        var value = try (try a.value()).readUntracked();
+        defer value.deinit();
+        try t.expectError(error.Borrowed, a.clear());
+        try t.expectEqualStrings("answer", value.value.*.?.ok.s);
+    }
+    {
+        var version = try (try a.version()).readUntracked();
+        defer version.deinit();
+        try t.expectError(error.Borrowed, a.clear());
+        try t.expectEqual(1, version.value.*);
+    }
+    try t.expectEqual(ticket.id, try a.publishedId());
+    try expectValue(a, "answer");
+    try t.expectError(error.Cleared, a.clear());
+    try expectValue(a, null);
+    try t.expect(try a.publishedId() == null);
+    try t.expectEqual(2, try (try a.version()).getUntracked());
+    try a.clear();
+}
+
 test "action: closing its pane mid-request cancels, frees, and never calls back" {
     var h: Host = undefined;
     try h.init(4, .unlimited);
@@ -441,6 +558,7 @@ fn allFailures(a: std.mem.Allocator) !void {
     _ = try action.dispatch(.{ .text = try Text.init(a, "hello") });
     const ticket = try action.begin(.{ .text = try Text.init(a, "manual") });
     try ticket.resolve(try Text.init(a, "result"));
+    try action.clear();
     _ = try action.dispatchLatest(.{ .text = try Text.init(a, "replace") });
     const multi = try g.MultiAction(Q, Text).new(root, &worker, shout);
     _ = try multi.dispatch(.{ .text = try Text.init(a, "job") });

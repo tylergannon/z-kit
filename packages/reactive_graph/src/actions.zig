@@ -197,8 +197,33 @@ pub fn Action(comptime I: type, comptime O: type) type {
             return self.result_signal.split()[0];
         }
 
+        /// Drop the retained success or error, reset publishedId and advance
+        /// version once. Empty actions do nothing. Pending tickets and input
+        /// are unchanged. Abort the latest ticket first to prevent a refill.
+        pub fn clear(self: Self) !void {
+            return self.scope.rt.batch(self, clearResult);
+        }
+
+        fn clearResult(self: Self) !void {
+            const state = self.item.get() orelse return error.Disposed;
+            if (state.published == null) return;
+
+            // Acquire both writes before changing anything. A borrowed
+            // version must leave the result intact and its observers asleep.
+            var result = try self.result_signal.write();
+            result.untrack();
+            defer result.deinit();
+            var revision = try self.version_signal.write();
+            defer revision.deinit();
+            state.published = null;
+            revision.value.* += 1;
+            result.publish = true;
+            // The registered drop may close the owner. Only guards remain.
+            result.replace(null);
+        }
+
         /// Track the ticket ID of the retained outcome, including errors.
-        /// Null until the first publication. Cancellation leaves it intact.
+        /// Null before publication and after clear. Cancellation leaves it intact.
         pub fn publishedId(self: Self) !?u64 {
             var guard = try self.result_signal.read();
             defer guard.deinit();
