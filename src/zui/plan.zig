@@ -1,5 +1,6 @@
 //! The integrator owns lowered operations, lexical scope and the stable site naming contract.
 const std = @import("std");
+const ui = @import("z_kit").native;
 const source = @import("source.zig");
 const syntax = @import("syntax.zig");
 const Span = source.Span;
@@ -43,6 +44,7 @@ pub const Op = struct {
         element: Element,
         text: Span,
         effect_text: Expr,
+        text_run: []const Value,
         component: Component,
         if_block: []const Arm,
         each_block: Each,
@@ -50,7 +52,7 @@ pub const Op = struct {
         render: Expr,
     },
 };
-pub const Element = struct { tag: Span, args: []const ElementArg, children: Body };
+pub const Element = struct { kind: ui.Element, tag: Span, args: []const ElementArg, children: Body };
 pub const Component = struct { tag: Span, args: []const ChildArg, children: Body };
 pub const Property = struct { name: Span, value: Value };
 pub const Binding = struct { name: Span, target: Expr };
@@ -58,13 +60,15 @@ pub const Handler = union(enum) { named: Span, deferred: Expr };
 pub const Callback = struct { name: Span, handler: Handler };
 pub const Event = struct {
     name: Span,
-    kind: enum { click, edit, toggle, keydown, focus, blur },
+    kind: ui.events.Kind,
     handler: Handler,
 };
+pub const Attribute = struct { key: ui.Attribute, name: Span, value: Value };
+pub const Classes = struct { base: ?Value, toggles: []const Binding };
 pub const ElementArg = union(enum) {
-    attr: Property,
-    effect_attr: Property,
-    class: []const Property,
+    attr: Attribute,
+    effect_attr: Attribute,
+    class: Classes,
     event: Event,
     bind_value: Binding,
     bind_checked: Binding,

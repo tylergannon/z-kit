@@ -1,5 +1,6 @@
 //! The integrator owns exhaustive plan dispatch and stateless Document mount order.
 const std = @import("std");
+const ui = @import("z_kit").native;
 const src = @import("../source.zig");
 const plan = @import("../plan.zig");
 const out = @import("writer.zig");
@@ -11,14 +12,20 @@ const Writer = out.Writer;
 pub fn emit(s: *src.Source, module: plan.Module) src.Error!out.Output {
     var w = try Writer.init(s);
     try state.declarations(&w, module.script);
-    try body(&w, .declarations, module.body, "zui_parent", "zui_before");
+    try body(&w, .declarations, module.body, "zui_fragment", "null");
     try w.write(
         \\pub fn mount(zui_owner: zui_g.Owner, zui_doc: *zui_ui.Document, zui_parent: zui_ui.Node, zui_before: ?zui_ui.Node, zui_props: Props) anyerror!void {
+        \\    var zui_stage: ?zui_ui.Node = null;
+        \\    defer if (zui_stage) |zui_node| zui_doc.discardTree(zui_node);
+        \\    errdefer zui_owner.deinit();
+        \\    const zui_fragment = try zui_doc.createFragment();
+        \\    zui_stage = zui_fragment;
         \\    const zui_state = try zui_init(zui_owner, zui_props);
         \\    _ = &zui_state;
         \\
     );
-    try body(&w, .mount, module.body, "zui_parent", "zui_before");
+    try body(&w, .mount, module.body, "zui_fragment", "null");
+    try w.write("    try zui_doc.insert(zui_parent, zui_fragment, zui_before);\n");
     try w.write("}\n");
     return .{ .zig = w.code.items, .map = w.mappings.items };
 }
@@ -30,21 +37,21 @@ fn body(w: *Writer, pass: out.Pass, ops: plan.Body, parent: []const u8, before: 
             .element => |e| {
                 if (pass == .mount) {
                     const first = w.pos;
-                    try w.print("    const zui_{s} = try zui_doc.createElement(.{s});\n", .{ site.name, e.tag.text(w.source) });
+                    try w.print("    const zui_{s} = try zui_doc.createElement(.{s});\n", .{ site.name, @tagName(e.kind) });
                     try insert(w, site, parent, before);
                     try w.mark(first, e.tag.start, .start);
                 }
                 for (e.args) |arg| switch (arg) {
                     .attr => |prop| if (pass == .mount) try attribute(w, site, prop),
-                    .effect_attr => |prop| try effect(w, pass, site, prop.name, prop.value.expr),
-                    .class => |classes| try listeners.classes(w, pass, site, classes),
+                    .effect_attr => |prop| try effect(w, pass, site, .{ .attr = prop }),
+                    .class => |classes| try effect(w, pass, site, .{ .classes = classes }),
                     .event => |ev| try listeners.event(w, pass, site, ev),
                     .bind_checked, .bind_value, .bind_this => |binding| try listeners.binding(w, pass, site, binding),
                 };
                 const name = try std.fmt.allocPrint(w.source.arena, "zui_{s}", .{site.name});
                 try body(w, pass, e.children, name, "null");
             },
-            .text, .effect_text => {
+            .text, .effect_text, .text_run => {
                 if (pass == .mount) {
                     const first = w.pos;
                     const bytes = if (op.data == .text) op.data.text.text(w.source) else "";
@@ -52,7 +59,8 @@ fn body(w: *Writer, pass: out.Pass, ops: plan.Body, parent: []const u8, before: 
                     try insert(w, site, parent, before);
                     try w.mark(first, site.span.start, .start);
                 }
-                if (op.data == .effect_text) try effect(w, pass, site, null, op.data.effect_text);
+                if (op.data == .effect_text) try effect(w, pass, site, .{ .text = op.data.effect_text });
+                if (op.data == .text_run) try effect(w, pass, site, .{ .parts = op.data.text_run });
             },
             .component => |component| try state.component(w, pass, site, component, parent, before, body),
             .if_block => |arms| try blocks.conditional(w, pass, site, arms, parent, before, body),
@@ -64,23 +72,47 @@ fn body(w: *Writer, pass: out.Pass, ops: plan.Body, parent: []const u8, before: 
 }
 
 fn insert(w: *Writer, site: plan.Site, parent: []const u8, before: []const u8) src.Error!void {
-    try w.print("    try zui_doc.insert({s}, zui_{s}, {s});\n", .{ parent, site.name, before });
+    try w.print("    try (zui_rt.Mount{{ .owner = zui_owner, .doc = zui_doc, .parent = {s}, .before = {s} }}).insert(zui_{s});\n", .{ parent, before, site.name });
 }
 
-fn attribute(w: *Writer, site: plan.Site, prop: plan.Property) src.Error!void {
+fn attribute(w: *Writer, site: plan.Site, prop: plan.Attribute) src.Error!void {
     const first = w.pos;
-    try w.print("    try zui_doc.setAttribute(zui_{s}, .{s}, ", .{ site.name, prop.name.text(w.source) });
+    try w.print("    try zui_doc.setAttribute(zui_{s}, .{f}, ", .{ site.name, std.zig.fmtId(@tagName(prop.key)) });
     switch (prop.value) {
         .flag => try w.write("true"),
-        .literal => |value| try w.print("\"{f}\"", .{std.zig.fmtString(value.text(w.source))}),
+        .literal => |span| {
+            const bytes = span.text(w.source);
+            switch (prop.key) {
+                inline else => |key| switch (ui.AttributeValue(key)) {
+                    []const u8 => try w.print("\"{f}\"", .{std.zig.fmtString(bytes)}),
+                    bool => try w.copy(span),
+                    u32 => try w.print("{d}", .{std.fmt.parseInt(u32, bytes, 10) catch unreachable}),
+                    else => try w.print(".{f}", .{std.zig.fmtId(bytes)}),
+                },
+            }
+        },
         .expr => unreachable,
     }
     try w.write(");\n");
     try w.mark(first, prop.name.start, .start);
 }
 
-fn effect(w: *Writer, pass: out.Pass, site: plan.Site, key: ?src.Span, expr: plan.Expr) src.Error!void {
-    const name = if (key) |k| k.text(w.source) else "text";
+const Update = union(enum) { attr: plan.Attribute, text: plan.Expr, parts: []const plan.Value, classes: plan.Classes };
+
+fn stringValue(w: *Writer, value: plan.Value) src.Error!void {
+    switch (value) {
+        .literal => |span| try w.print("\"{f}\"", .{std.zig.fmtString(span.text(w.source))}),
+        .expr => |expr| try state.expression(w, expr),
+        .flag => unreachable,
+    }
+}
+
+fn effect(w: *Writer, pass: out.Pass, site: plan.Site, update: Update) src.Error!void {
+    const name = switch (update) {
+        .attr => |prop| @tagName(prop.key),
+        .classes => "class",
+        .text, .parts => "text",
+    };
     const first = w.pos;
     if (pass == .mount) {
         try w.print("    _ = try zui_g.RenderEffect.new(zui_owner, zui_Effect{{ .state = zui_state, .doc = zui_doc, .node = zui_{s} }}, effect_{s}_{s});\n", .{ site.name, name, site.name });
@@ -93,11 +125,42 @@ fn effect(w: *Writer, pass: out.Pass, site: plan.Site, key: ?src.Span, expr: pla
             \\    _ = &props;
             \\
         );
-        if (key != null) {
-            try w.print("    try zui_ctx.doc.setAttribute(zui_ctx.node, .{s}, ", .{name});
-        } else try w.write("    try zui_ctx.doc.setText(zui_ctx.node, ");
-        try state.expression(w, expr);
+        switch (update) {
+            .attr => |prop| {
+                try w.print("    try zui_ctx.doc.setAttribute(zui_ctx.node, .{f}, ", .{std.zig.fmtId(name)});
+                try state.expression(w, prop.value.expr);
+            },
+            .text => |expr| {
+                try w.write("    try zui_ctx.doc.setText(zui_ctx.node, ");
+                try state.expression(w, expr);
+            },
+            .parts => |parts| {
+                try w.write("    try zui_rt.setCaption(zui_ctx.doc, zui_ctx.node, &.{ ");
+                for (parts, 0..) |part, i| {
+                    if (i != 0) try w.write(", ");
+                    try stringValue(w, part);
+                }
+                try w.write(" }");
+            },
+            .classes => |classes| {
+                try w.write("    try zui_rt.setClasses(zui_ctx.doc, zui_ctx.node, ");
+                if (classes.base) |base| try stringValue(w, base) else try w.write("\"\"");
+                try w.write(", &.{\n");
+                for (classes.toggles) |toggle| {
+                    try w.print("        .{{ .name = \"{f}\", .enabled = ", .{std.zig.fmtString(toggle.name.text(w.source))});
+                    try state.expression(w, toggle.target);
+                    try w.write(" },\n");
+                }
+                try w.write("    }");
+            },
+        }
         try w.write(");\n}\n");
     }
-    try w.mark(first, expr.span.start, .start);
+    const origin = switch (update) {
+        .attr => |prop| prop.value.expr.span,
+        .text => |expr| expr.span,
+        .classes => |classes| classes.toggles[0].name,
+        .parts => site.span,
+    };
+    try w.mark(first, origin.start, .start);
 }

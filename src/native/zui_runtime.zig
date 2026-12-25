@@ -6,13 +6,44 @@ const ui = @import("z_kit").native;
 pub const Document = ui.Document;
 pub const Node = ui.Node;
 
+/// Hold instance storage until both its Owner and any executing handler release it.
+pub fn pinState(owner: g.Owner, value: anytype) !g.ArenaItem(g.Arc(@TypeOf(value))) {
+    const Pin = g.Arc(@TypeOf(value));
+    const pin = try Pin.new(owner.rt.allocator, value);
+    errdefer pin.deinit();
+    return g.ArenaItem(Pin).newWithDrop(owner, pin, struct {
+        fn release(p: *Pin) void {
+            p.deinit();
+        }
+    }.release);
+}
+
+pub fn setCaption(doc: *Document, node: Node, parts: []const []const u8) !void {
+    const joined = try std.mem.join(doc.allocator, "", parts);
+    defer doc.allocator.free(joined);
+    try doc.setText(node, joined);
+}
+
+pub const Class = struct { name: []const u8, enabled: bool };
+
+pub fn setClasses(doc: *Document, node: Node, base: []const u8, toggles: []const Class) !void {
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(doc.allocator);
+    try bytes.appendSlice(doc.allocator, base);
+    for (toggles) |toggle| {
+        if (!toggle.enabled) continue;
+        if (bytes.items.len != 0) try bytes.append(doc.allocator, ' ');
+        try bytes.appendSlice(doc.allocator, toggle.name);
+    }
+    try doc.setAttribute(node, .class, bytes.items);
+}
+
 const Detach = struct {
     doc: *Document,
     listener: ui.Listener,
-    rt: *g.Runtime,
 
     fn run(self: Detach) void {
-        self.doc.removeEventListener(self.listener) catch |err| stopDocument(self.doc, self.rt, err);
+        self.doc.removeEventListener(self.listener) catch |err| self.doc.stop(err);
     }
 };
 
@@ -49,16 +80,24 @@ pub fn listen(
         allocator.destroy(box);
         return err;
     };
-    const detach: Detach = .{ .doc = doc, .listener = listener, .rt = owner.rt };
+    const detach: Detach = .{ .doc = doc, .listener = listener };
     errdefer detach.run();
     try owner.onCleanup(detach, Detach.run);
 }
 
-fn stopDocument(doc: *Document, rt: *g.Runtime, err: anyerror) void {
-    if (err == error.DocumentStopped) return;
-    // Until Document has a teardown latch, keep this fallback in the runtime.
-    doc.stopped = true;
-    rt.recordImmediateFailure(err);
+/// Install once per document with a pinned Runtime, before registering listeners.
+/// Apps with a custom hook context can call settle from their own hook instead.
+pub fn hooks(rt: *g.Runtime) ui.Hooks {
+    return .{ .context = rt, .settle = struct {
+        fn afterEvent(raw: ?*anyopaque, _: *Document) anyerror!void {
+            try settle(@ptrCast(@alignCast(raw.?)));
+        }
+    }.afterEvent };
+}
+
+/// Document flushes once after this hook returns. A running executor owns its turn.
+pub fn settle(rt: *g.Runtime) !void {
+    if (!rt.executor.running) try rt.executor.runUntilIdle();
 }
 
 fn destroyIfLive(doc: *Document, node: Node) !void {
@@ -76,7 +115,7 @@ pub const Mount = struct {
 
     /// Takes responsibility for a new detached node even if insertion fails.
     pub fn insert(self: Mount, node: Node) !void {
-        errdefer destroyIfLive(self.doc, node) catch |err| stopDocument(self.doc, self.owner.rt, err);
+        errdefer self.doc.discardTree(node);
         try self.doc.insert(self.parent, node, self.before);
     }
 };
@@ -96,20 +135,19 @@ fn mountUntracked(at: Mount, context: anytype, comptime mount: anytype) !void {
 
 const Anchor = struct {
     doc: *Document,
-    rt: *g.Runtime,
     node: Node,
 
     fn create(owner: g.Owner, at: Mount) !Anchor {
         const node = try at.doc.createComment("");
-        errdefer destroyIfLive(at.doc, node) catch |err| stopDocument(at.doc, owner.rt, err);
+        errdefer at.doc.discardTree(node);
         try at.doc.insert(at.parent, node, at.before);
-        const anchor: Anchor = .{ .doc = at.doc, .rt = owner.rt, .node = node };
+        const anchor: Anchor = .{ .doc = at.doc, .node = node };
         try owner.onCleanup(anchor, cleanup);
         return anchor;
     }
 
     fn cleanup(self: Anchor) void {
-        destroyIfLive(self.doc, self.node) catch |err| stopDocument(self.doc, self.rt, err);
+        self.doc.discardTree(self.node);
     }
 };
 
@@ -163,14 +201,14 @@ const Range = struct {
         self.armed = false;
         range.owner.deinit();
         range.destroy() catch |err| {
-            stopDocument(range.doc, range.owner.rt, err);
+            range.doc.stop(err);
             return err;
         };
     }
 
     fn cleanup(self: *Range) void {
         if (!self.armed) return;
-        self.destroy() catch |err| stopDocument(self.doc, self.owner.rt, err);
+        self.destroy() catch |err| self.doc.stop(err);
     }
 
     fn destroy(self: Range) !void {
@@ -251,7 +289,7 @@ pub const IfBlock = struct {
         if (!owner.isActive()) return error.Disposed;
         if (next) |range| range.place(parent, anchor.node) catch |err| {
             // An old arm has already been retired. Stop before a partial view is committed.
-            if (old != null) stopDocument(anchor.doc, owner.rt, err);
+            if (old != null) anchor.doc.stop(err);
             return err;
         };
         self.active = next;
@@ -443,7 +481,7 @@ pub fn EachBlock(comptime Key: type, comptime Value: type) type {
 
             const parent = (try doc.getParent(self.anchor.node)) orelse return error.DetachedNode;
             self.reconcile(desired, &wanted, next_fallback, parent, &seen, &stashed, &matched) catch |err| {
-                if (owner.isActive()) stopDocument(doc, owner.rt, err);
+                if (owner.isActive()) doc.stop(err);
                 return err;
             };
             staged_len = 0;
@@ -616,20 +654,21 @@ fn bind(comptime attr: ui.Attribute, owner: g.Owner, doc: *Document, node: Node,
             try self.doc.setAttribute(self.node, attr, view(guard.value));
         }
 
-        fn event(self: @This(), document: *Document, input: ui.Event) anyerror!void {
+        fn event(self: @This(), _: *Document, input: ui.Event) anyerror!void {
             if (input.target != self.node) return;
             const observed = if (attr == .checked) input.data.toggle else input.data.edit;
             const same = self.matches(observed) catch |err| switch (@as(anyerror, err)) {
                 error.Absent, error.Disposed => return,
                 else => return err,
             };
-            // A native edit already changed the widget. On Documents with
-            // native adoption this is a no-op. On the original API GTK
-            // sees the equal payload and suppresses programmatic signals.
-            if (input.source == .native) try document.setAttribute(self.node, attr, observed);
-            if (!same) self.update(observed) catch |err| switch (err) {
-                error.NoSpaceLeft, error.BindingRejected, error.Absent, error.Disposed => {},
-                else => return err,
+            // Document already adopted the native edit before delivery.
+            if (!same) self.update(observed) catch |err| {
+                // A setter can fail before or after publication. Re-read the live model first.
+                if (self.owner.isActive()) try self.restore();
+                switch (@as(anyerror, err)) {
+                    error.NoSpaceLeft, error.BindingRejected, error.Absent, error.Disposed => return,
+                    else => return err,
+                }
             };
             // Validation may leave the model unchanged and schedule no effect.
             if (self.owner.isActive()) try self.restore();

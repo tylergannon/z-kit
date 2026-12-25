@@ -53,20 +53,60 @@ fn lowerBody(s: *Source, scope: plan.Scope, nodes: syntax.Body) src.Error!plan.B
 }
 
 fn element(s: *Source, scope: plan.Scope, tag: syntax.Tag) src.Error!plan.Element {
-    const kind = std.meta.stringToEnum(enum { column, row, heading, field, checkbox, button, scroll, label, toggle, separator, spinner, icon, overlay, split, popover, header, surface }, tag.name.text(s)) orelse
-        return s.fail(tag.name.start, "unknown element <{s}>", .{tag.name.text(s)});
-    switch (kind) {
-        .field, .checkbox, .separator, .spinner, .icon, .surface => if (tag.children.len != 0) return s.fail(tag.children[0].span.start, "<{s}> takes no children", .{@tagName(kind)}),
-        .heading, .button, .scroll => if (tag.children.len > 1) return s.fail(tag.children[1].span.start, "<{s}> takes one child", .{@tagName(kind)}),
-        else => {},
-    }
-    switch (kind) {
-        .column, .row, .heading, .field, .checkbox, .button, .scroll => {},
-        else => return s.unsupported(tag.name.start, @tagName(kind)),
-    }
-    return .{
-        .tag = tag.name,
-        .args = try bindings.lower(s, scope, tag.name, tag.attrs),
-        .children = try lowerBody(s, scope, tag.children),
+    const kind = tag.element(s) orelse return s.fail(tag.name.start, "unknown element <{s}>", .{tag.name.text(s)});
+    const limit: ?usize = switch (kind) {
+        .field, .checkbox, .separator, .spinner, .icon, .surface => 0,
+        .heading, .button, .toggle, .scroll, .popover => 1,
+        .split => 2,
+        else => null,
     };
+    var count: usize = 0;
+    var words_only = true;
+    for (tag.children) |child| {
+        if (child.data == .tag) {
+            if (kind == .label or kind == .heading) return s.fail(child.span.start, "<{s}> takes only text", .{@tagName(kind)});
+            if (child.data.tag.element(s) == .popover) switch (kind) {
+                .column, .row, .button, .toggle, .overlay => continue,
+                else => return s.fail(child.span.start, "invalid popover parent <{s}>", .{@tagName(kind)}),
+            };
+        }
+        if (child.data != .text and child.data != .expr) words_only = false;
+        count += 1;
+    }
+    const merge = words_only and count > 1 and (kind == .button or kind == .heading or kind == .toggle);
+    if (limit == 0 and count != 0) return s.fail(tag.children[0].span.start, "<{s}> takes no children", .{@tagName(kind)});
+    if (limit) |n| if (count > n and !merge)
+        return s.fail(tag.children[n].span.start, "<{s}> takes at most {d} children", .{ @tagName(kind), n });
+    const args = try bindings.lower(s, scope, kind, tag.attrs);
+    if (kind == .surface) {
+        for (args) |arg| {
+            if ((arg == .attr and arg.attr.key == .surface_kind) or (arg == .effect_attr and arg.effect_attr.key == .surface_kind)) break;
+        } else return s.fail(tag.name.start, "<surface> requires kind", .{});
+    }
+    const children = try lowerBody(s, scope, tag.children);
+    if (!merge) return .{ .kind = kind, .tag = tag.name, .args = args, .children = children };
+
+    // Single-child controls need one text node even when the caption has several expressions.
+    const parts = try s.arena.alloc(plan.Value, count);
+    const joined = try s.arena.alloc(plan.Op, children.len - count + 1);
+    var i: usize = 0;
+    var j: usize = 0;
+    for (children) |op| {
+        if (op.data == .element) {
+            joined[j] = op;
+            j += 1;
+            continue;
+        }
+        if (i == 0) {
+            joined[j] = .{ .site = op.site, .data = .{ .text_run = parts } };
+            j += 1;
+        }
+        parts[i] = switch (op.data) {
+            .text => |span| .{ .literal = span },
+            .effect_text => |expr| .{ .expr = expr },
+            else => unreachable,
+        };
+        i += 1;
+    }
+    return .{ .kind = kind, .tag = tag.name, .args = args, .children = joined };
 }

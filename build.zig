@@ -16,16 +16,17 @@ pub fn build(b: *std.Build) void {
     const options = .{ .target = target, .optimize = optimize };
     const graph = b.dependency("reactive_graph", options);
     const stores = b.dependency("reactive_stores", options);
+    const compiler = zui.Compiler.init(b, b.path("src"), .{
+        .kit = root_mod,
+        .graph = graph.module("reactive_graph"),
+        .stores = stores.module("reactive_stores"),
+    });
     const routing = b.dependency("maps_routing", options);
     const tiles = b.dependency("world_tiles", options);
     const services = b.dependency("world_services", options);
 
     const portable = b.step("test", "Run portable Z-Kit tests without GTK");
-    zui.addTests(b, suite(b, portable, "zui"), zui.Compiler.init(b, .{
-        .kit = root_mod,
-        .graph = graph.module("reactive_graph"),
-        .stores = stores.module("reactive_stores"),
-    }));
+    zui.addTests(b, suite(b, portable, "zui"), compiler);
     native.addTests(b, suite(b, portable, "native"), root_mod, todo_app);
     @import("reactive_graph").addTests(
         b,
@@ -62,7 +63,7 @@ pub fn build(b: *std.Build) void {
 
     const gtk = maps.gtkPrerequisite(b, target);
     todo.addGtk(b, root_mod, todo_app, gtk);
-    maps.addSteps(b, .{
+    maps.addSteps(b, compiler, .{
         .base = b.path("examples/maps"),
         .target = target,
         .optimize = optimize,

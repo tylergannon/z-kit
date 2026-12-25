@@ -22,7 +22,7 @@ pub fn AttributeValue(comptime key: Attribute) type {
 }
 
 /// Whether an element of this kind has the attribute at all.
-fn supports(element: Element, key: Attribute) bool {
+pub fn supports(element: Element, key: Attribute) bool {
     return switch (key) {
         .value, .placeholder => element == .field,
         .checked => element == .checkbox or element == .toggle,
@@ -229,7 +229,10 @@ pub const Document = struct {
         }
     }
 
-    fn stop(self: *Document, err: anyerror) void {
+    /// Permanently stop mutations, dispatch and commits after an unrecoverable tree error.
+    /// The first cause stays in failure. This neither calls hooks.report nor removes widgets.
+    /// Scope cleanups use discardTree. Ordinary handlers return errors to dispatch.
+    pub fn stop(self: *Document, err: anyerror) void {
         self.stopped = true;
         if (self.failure == null) self.failure = err;
     }
