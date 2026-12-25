@@ -53,7 +53,8 @@ lock: Io.Mutex = .init,
 retry_at: i64 = 0,
 failures: u3 = 0,
 limited: bool = false,
-transport: *const fn (*Http, []const u8) anyerror![]u8 = download,
+permits: Io.Semaphore = .{ .permits = 4 },
+transport: ?*const fn (*Http, []const u8) anyerror![]u8 = null,
 
 pub fn setOffline(h: *Http, value: bool) void {
     h.offline.store(value, .release);
@@ -86,7 +87,7 @@ fn backoff(h: *Http, limited: bool, retry_seconds: u32) void {
     h.limited = limited;
 }
 
-fn download(h: *Http, url: []const u8) ![]u8 {
+fn download(h: *Http, url: []const u8, budget: usize) ![]u8 {
     const metadata = std.mem.eql(u8, url, endpoint);
     var req = try h.client.request(.GET, try std.Uri.parse(url), .{
         .redirect_behavior = .unhandled,
@@ -114,38 +115,58 @@ fn download(h: *Http, url: []const u8) ![]u8 {
     }
     if (status == 404 or status == 204) return error.NotFound;
     if (status != 200) return error.HttpStatus;
-    const limit: usize = if (metadata) 256 * 1024 else mvt.max_bytes;
-    if (res.head.content_length) |n| if (n > limit) return error.StreamTooLong;
+    const limit: usize = if (metadata) 256 * 1024 else @min(budget, mvt.max_bytes);
+    if (res.head.content_length) |n| if (n > limit) return if (n > mvt.max_bytes or metadata) error.StreamTooLong else error.RegionTooLarge;
     var transfer: [128]u8 = undefined;
     // Preserve the original gzip member on disk. mvt.decode validates its
     // CRC and applies the decompressed size limit even on offline reads.
     const reader = res.reader(&transfer);
-    const data = try reader.allocRemaining(h.client.allocator, .limited(limit));
+    const data = reader.allocRemaining(h.client.allocator, .limited(limit)) catch |err| {
+        if (err == error.StreamTooLong and !metadata and limit < mvt.max_bytes) return error.RegionTooLarge;
+        return err;
+    };
     errdefer h.client.allocator.free(data);
     if (res.head.content_length) |n| if (data.len != n) return error.Truncated;
     if (data.len == 0) return error.Truncated;
     return data;
 }
 
-fn run(h: *Http, url: []const u8, cancel: Cancel, epoch: u64, done: *Io.Event) anyerror![]u8 {
+fn run(h: *Http, url: []const u8, cancel: Cancel, epoch: u64, budget: usize, done: *Io.Event) anyerror![]u8 {
     defer done.set(h.client.io);
     try h.check(cancel, epoch);
     try h.ready();
-    return h.transport(h, url);
+    if (h.transport) |transport| return transport(h, url);
+    return h.download(url, budget);
 }
 
 pub fn get(h: *Http, url: []const u8, cancel: Cancel, epoch: u64) ![]u8 {
+    return h.getLimited(url, cancel, epoch, null, mvt.max_bytes);
+}
+
+pub fn getLimited(h: *Http, url: []const u8, cancel: Cancel, epoch: u64, stop: Cancel, budget: usize) ![]u8 {
+    const io = h.client.io;
+    while (true) {
+        if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
+        try h.check(cancel, epoch);
+        h.permits.waitTimeout(io, tick) catch |err| switch (err) {
+            error.Timeout => continue,
+            else => return err,
+        };
+        break;
+    }
+    defer h.permits.post(io);
+    if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
     try h.check(cancel, epoch);
     try h.ready();
-    const io = h.client.io;
     const deadline = h.now() + h.timeout_ms;
     var done: Io.Event = .unset;
-    var task = try io.concurrent(run, .{ h, url, cancel, epoch, &done });
+    var task = try io.concurrent(run, .{ h, url, cancel, epoch, budget, &done });
     var joined = false;
     defer if (!joined) {
         if (task.cancel(io)) |data| h.client.allocator.free(data) else |_| {}
     };
     while (!done.isSet()) {
+        if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
         try h.check(cancel, epoch);
         if (h.now() >= deadline) {
             h.backoff(false, 0);
@@ -157,7 +178,7 @@ pub fn get(h: *Http, url: []const u8, cancel: Cancel, epoch: u64) ![]u8 {
     joined = true;
     const data = task.await(io) catch |err| {
         switch (err) {
-            error.Offline, error.Canceled, error.NotFound, error.RateLimited, error.Unavailable, error.OutOfMemory => {},
+            error.RegionTooLarge, error.Offline, error.Canceled, error.NotFound, error.RateLimited, error.Unavailable, error.OutOfMemory => {},
             else => h.backoff(false, 0),
         }
         return err;

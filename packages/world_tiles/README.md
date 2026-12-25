@@ -55,9 +55,72 @@ if (tile.layer("poi")) |pois| {
   in-memory index rebuilt on startup. An online load can repair a damaged
   protected tile after validating the replacement. A late repair is
   discarded if the region was deleted or its tile was replaced.
-  The application owns offline region membership and budget. Call
-  `removeProtected(coord)` only after the last region releases that tile.
+  `removeProtected(coord)` returns `error.TileInUse` for a region member.
   Temporary cache write failures still allow online drawing.
+
+## Offline regions
+
+Preview a user-framed WGS84 box with no I/O. West greater than east crosses
+the date line. Exact tile edges include north and west, exclude south and
+east. Latitudes clip to Web Mercator. Zooms 15–19 reuse z14 parents.
+
+```zig
+const spec = wt.regions.Spec{
+    .bounds = .{ .west = 2.28, .east = 2.32, .south = 48.85, .north = 48.87 },
+    .min_zoom = 10, .max_zoom = 19,
+};
+const preview = try wt.regions.estimate(spec);
+if (!preview.allowed) return error.SmallerAreaNeeded;
+// After user confirmation, on a worker
+const id = try store.saveRegion("Paris", spec);
+const progress = try store.downloadRegion(id, .{ .cancel = cancel_flag });
+if (progress.complete()) {
+    const hits = try store.searchOffline(init.gpa, "Eiffel", .{ .region_id = id });
+    defer init.gpa.free(hits);
+    for (hits) |*hit| std.debug.print("{s}\n", .{hit.name()});
+}
+```
+
+- `total_tiles` counts unique source tiles. `estimated_bytes` uses a rough
+  per-zoom average for encoded PBF payloads. Density, shared tiles and
+  filesystem overhead affect actual storage. `regions.tiles(gpa, spec)`
+  returns the ordered coordinates for frames up to 3,000 tiles.
+  `saveRegion` rejects more than 3,000 tiles or an estimate over 50,000,000
+  bytes. Downloads also check actual payload bytes. Ask the user to shrink
+  oversized frames. Never split them into automatic downloads.
+- Keep all Store operations on workers. `saveRegion` persists a paused
+  area. `listRegions(gpa)` returns snapshots with stable IDs, UTF-8 names
+  (up to 160 bytes), state, progress and last complete Unix timestamp.
+  Free each returned slice with its allocator. `name()` borrows from its
+  Info or Hit value. `renameRegion(id, name)` preserves the ID.
+- `downloadRegion` starts or resumes. One area tile transfers at a time
+  across the Store, sharing the four HTTP slots with browsing. Each
+  validated tile is committed before synchronous worker notification
+  via `progress(context, Progress)` outside locks. Failure stops the batch
+  and returns the error. Retry by calling again. For shorter jobs, pass
+  `.max_tiles = 1` and `.expected_generation = info.progress.generation`.
+  A stale generation returns `error.StaleGeneration`. Only one active
+  download per ID is allowed. Gate late UI events on the ID and generation.
+- `pauseRegion(id)` or an atomic cancellation flag interrupts active work
+  with `error.Canceled`. Progress survives a restart. `updateRegion(id)`
+  prepares a refresh of a complete area. Read its new generation and call
+  `downloadRegion` again. The original remains readable until all replacements
+  validate and the manifest switches atomically. Shared tiles update together.
+  A concurrent refresh may need to refetch a superseded staged tile.
+  `cancelRegion(id)` discards a partial initial download or just the pending
+  update. `deleteRegion(id)` removes the area and releases unshared tiles.
+- `covers(z,x,y)` and `regionCovers(id, coord)` check published tile coverage,
+  which may extend past the frame. Clear Cache leaves all protected data
+  intact. `protectedUsageBytes()` includes pending updates. `listProtected`
+  lists published tiles only. Per-area progress counts shared payloads in
+  each area, so summing area sizes can overstate physical use.
+- Debounce `searchOffline` and pass `.cancel` to stop superseded scans.
+  Each query scans one published tile at a time for names of places, POIs
+  and streets inside saved bounds. Set `.near` to favor nearby matches,
+  `.region_id` to select one area and `.limit` for up to 100 hits (default
+  20). Matching ignores ASCII case and otherwise compares UTF-8 bytes.
+  Street locations are approximate. Coverage depends on available map
+  labels and zooms. This local search has no address geocoder or routing.
 
 ## Verification
 
