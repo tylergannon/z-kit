@@ -1,131 +1,668 @@
 //! Keeps the drawn base map (land, parks, water, buildings, streets) as square
 //! image tiles, so sliding the map repaints only pins and labels.
 //!
-//! A tile belongs to one zoom. While the zoom is changing every frame nothing is
-//! cached and the caller draws the base map directly, as before.
+//! Tiles are drawn on worker threads, never on the UI thread. A worker gets the
+//! map (which never changes) and a camera, draws shapes only (no text, so no
+//! Pango) into memory it allocated, and hands that memory back. The UI thread
+//! wraps it in a Cairo surface and keeps it in a bounded most-recently-used set.
+//!
+//! Until a tile arrives the same ground is shown from what is on hand: tiles of
+//! the zoom last shown in full, stretched, over a small picture of the whole map.
+//! So zooming and fast panning show a softer map for a moment, never a stall.
+//!
+//! A tile belongs to one zoom. Nothing is requested while the zoom is still
+//! animating; the stretched tiles carry the animation.
 const std = @import("std");
 const c = @import("c");
+const g = @import("reactive_graph");
 const geo = @import("geo.zig");
 const mapdata = @import("mapdata.zig");
 const render = @import("render.zig");
 
+/// Tile edge in window units.
+pub const edge = 256;
+
+const Key = struct {
+    zoom: f32,
+    device: c_int,
+    tx: i32,
+    ty: i32,
+
+    fn eql(a: Key, b: Key) bool {
+        return a.zoom == b.zoom and a.device == b.device and a.tx == b.tx and a.ty == b.ty;
+    }
+
+    fn camera(key: Key) geo.Camera {
+        return .{
+            .x = @floatCast((@as(f64, @floatFromInt(key.tx)) + 0.5) * edge / @as(f64, key.zoom)),
+            .y = @floatCast((@as(f64, @floatFromInt(key.ty)) + 0.5) * edge / @as(f64, key.zoom)),
+            .zoom = key.zoom,
+        };
+    }
+};
+
+/// What a worker is asked to draw. Plain data; the map outlives every worker.
+const Order = struct {
+    map: *const mapdata.Map,
+    cam: geo.Camera,
+    size: geo.Size,
+    scale: f64,
+    delay_ms: u32,
+};
+
+/// A drawn picture as plain memory, owned by whoever holds it.
+pub const Pixels = struct {
+    gpa: std.mem.Allocator,
+    bytes: []align(4) u8,
+    w: c_int,
+    h: c_int,
+    scale: f64,
+
+    pub fn deinit(p: *Pixels) void {
+        p.gpa.free(p.bytes);
+    }
+};
+
+/// Runs on a worker thread. Touches only its order and memory it allocated.
+fn draw(control: g.Control, order: *const Order) anyerror!Pixels {
+    var waited: u32 = 0;
+    while (waited < order.delay_ms) : (waited += 10) {
+        try control.check();
+        try control.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try control.check();
+    const w: c_int = @intFromFloat(@ceil(order.size.w * order.scale));
+    const h: c_int = @intFromFloat(@ceil(order.size.h * order.scale));
+    if (w < 1 or h < 1 or w > 4096 or h > 4096) return error.BadSize;
+    const stride = w * 4;
+    const bytes = try control.gpa.alignedAlloc(u8, .@"4", @intCast(stride * h));
+    errdefer control.gpa.free(bytes);
+    const surface = c.cairo_image_surface_create_for_data(bytes.ptr, c.CAIRO_FORMAT_RGB24, w, h, stride) orelse return error.OutOfMemory;
+    defer c.cairo_surface_destroy(surface);
+    if (c.cairo_surface_status(surface) != c.CAIRO_STATUS_SUCCESS) return error.OutOfMemory;
+    c.cairo_surface_set_device_scale(surface, order.scale, order.scale);
+    {
+        const cr = c.cairo_create(surface) orelse return error.OutOfMemory;
+        defer c.cairo_destroy(cr);
+        render.drawBase(cr, order.map, order.cam, order.size);
+        if (c.cairo_status(cr) != c.CAIRO_STATUS_SUCCESS) return error.OutOfMemory;
+    }
+    c.cairo_surface_flush(surface);
+    return .{ .gpa = control.gpa, .bytes = bytes, .w = w, .h = h, .scale = order.scale };
+}
+
+/// Pixels with the Cairo surface that paints them. UI thread only.
+const Image = struct {
+    pixels: Pixels,
+    surface: *c.cairo_surface_t,
+
+    /// Takes the pixels either way.
+    fn init(pixels: Pixels) ?Image {
+        var mine = pixels;
+        const surface = c.cairo_image_surface_create_for_data(mine.bytes.ptr, c.CAIRO_FORMAT_RGB24, mine.w, mine.h, mine.w * 4);
+        if (surface == null or c.cairo_surface_status(surface) != c.CAIRO_STATUS_SUCCESS) {
+            if (surface) |s| c.cairo_surface_destroy(s);
+            mine.deinit();
+            return null;
+        }
+        c.cairo_surface_set_device_scale(surface, mine.scale, mine.scale);
+        c.cairo_surface_mark_dirty(surface);
+        return .{ .pixels = mine, .surface = surface.? };
+    }
+
+    fn deinit(image: *Image) void {
+        c.cairo_surface_destroy(image.surface);
+        image.pixels.deinit();
+    }
+};
+
+/// Where finished tiles come back to. One per app, at a fixed address, alive from
+/// before the worker starts until after it has stopped: a tile that finishes
+/// after its map view closed still has somewhere safe to land, and is dropped.
+pub const Hub = struct {
+    worker: ?*g.Worker = null,
+    map: *const mapdata.Map = undefined,
+    /// A made-up wait per tile, for seeing the stand-in picture (`ZKIT_MAPS_TILE_DELAY_MS`).
+    delay_ms: u32 = 0,
+    seats: [max_caches]Seat = @splat(.{}),
+    /// The whole map, small. Shown where nothing better is on hand.
+    overview: ?Image = null,
+    overview_zoom: f32 = 1,
+    overview_asked: bool = false,
+
+    const max_caches = 8;
+    const overview_px = 1024;
+
+    const Seat = struct { cache: ?*Cache = null, generation: u32 = 0 };
+    /// Names a cache without pointing at it, so a late tile can tell it is gone.
+    const Ticket = struct { seat: u8, generation: u32 };
+    const Delivery = struct { hub: *Hub, to: ?Ticket, key: Key };
+
+    pub fn open(hub: *Hub, worker: *g.Worker, map: *const mapdata.Map, delay_ms: u32) void {
+        hub.worker = worker;
+        hub.map = map;
+        hub.delay_ms = delay_ms;
+    }
+
+    /// Call after `Worker.deinit`.
+    pub fn deinit(hub: *Hub) void {
+        if (hub.overview) |*image| image.deinit();
+        hub.overview = null;
+        hub.worker = null;
+    }
+
+    fn register(hub: *Hub, cache: *Cache) ?Ticket {
+        for (&hub.seats, 0..) |*seat, i| if (seat.cache == null) {
+            seat.cache = cache;
+            hub.askOverview();
+            return .{ .seat = @intCast(i), .generation = seat.generation };
+        };
+        return null;
+    }
+
+    fn unregister(hub: *Hub, ticket: Ticket) void {
+        const seat = &hub.seats[ticket.seat];
+        if (seat.generation != ticket.generation) return;
+        seat.cache = null;
+        seat.generation +%= 1;
+    }
+
+    fn find(hub: *Hub, ticket: Ticket) ?*Cache {
+        const seat = hub.seats[ticket.seat];
+        return if (seat.generation == ticket.generation) seat.cache else null;
+    }
+
+    fn askOverview(hub: *Hub) void {
+        if (hub.overview_asked) return;
+        const worker = hub.worker orelse return;
+        const bounds = hub.map.bounds;
+        if (bounds.width() <= 0 or bounds.height() <= 0) return;
+        const zoom = @min(1.0, overview_px / @max(bounds.width(), bounds.height()));
+        hub.overview_zoom = zoom;
+        const order: Order = .{
+            .map = hub.map,
+            .cam = .{ .x = (bounds.x0 + bounds.x1) / 2, .y = (bounds.y0 + bounds.y1) / 2, .zoom = zoom },
+            .size = .{ .w = bounds.width() * zoom, .h = bounds.height() * zoom },
+            .scale = 1,
+            .delay_ms = 0,
+        };
+        const delivery: Delivery = .{ .hub = hub, .to = null, .key = .{ .zoom = zoom, .device = 0, .tx = 0, .ty = 0 } };
+        _ = worker.submit(Order, Pixels, order, delivery, draw, deliver) catch return;
+        hub.overview_asked = true;
+    }
+
+    /// Runs on the UI thread, once per order, also when the app is closing.
+    fn deliver(d: Delivery, result: anyerror!Pixels) anyerror!void {
+        // A canceled or failed tile is simply not there; the stand-in stays.
+        const pixels: ?Pixels = result catch null;
+        const ticket = d.to orelse {
+            if (pixels) |got| {
+                d.hub.overview = Image.init(got);
+                for (d.hub.seats) |seat| if (seat.cache) |cache| try cache.announce();
+            } else d.hub.overview_asked = false;
+            return;
+        };
+        const cache = d.hub.find(ticket) orelse {
+            if (pixels) |got| {
+                var gone = got;
+                gone.deinit();
+            }
+            return;
+        };
+        try cache.land(d.key, pixels);
+    }
+};
+
+/// One map view's tiles.
 pub const Cache = struct {
+    hub: ?*Hub = null,
+    ticket: Hub.Ticket = undefined,
+    /// Counts tiles that arrived for ground on show. The view's repaint effect reads it.
+    arrived: g.RwSignal(u32) = undefined,
     slots: [capacity]?Tile = @splat(null),
     count: usize = 0,
     frame: u32 = 0,
-    last_zoom: f32 = 0,
-    /// Tiles drawn from scratch so far, for the stats line.
+    /// The zoom and sharpness of the last frame painted.
+    zoom: f32 = 0,
+    device: c_int = 0,
+    /// The zoom last shown with every tile in place; its tiles are the stand-in.
+    whole_zoom: f32 = 0,
+    /// Tile range on show in the last frame.
+    shown: Range = .{},
+    limit: usize = capacity,
+    /// Orders out with the workers.
+    flying: [max_flying]?Flight = @splat(null),
+    flying_count: usize = 0,
+    /// Tiles still to order, most wanted first. Rebuilt every frame.
+    queue: [max_queue]Key = undefined,
+    queue_len: usize = 0,
+    queue_at: usize = 0,
+    /// Tiles drawn so far, for the stats line.
     rendered: u64 = 0,
+    /// Frames that had to show a stand-in somewhere.
+    soft_frames: u64 = 0,
 
-    /// Tile edge in window units.
-    pub const edge = 256;
-    const capacity = 192;
+    const capacity = 320;
+    const max_flying = 4;
+    const max_queue = 96;
+    /// Most memory one view's tiles may hold.
+    const budget = 64 << 20;
 
-    const Tile = struct {
-        zoom: f32,
-        device: c_int,
-        tx: i32,
-        ty: i32,
-        surface: *c.cairo_surface_t,
-        used: u32,
+    const Tile = struct { key: Key, image: Image, used: u32 };
+    const Flight = struct { key: Key, job: *g.Job, canceled: bool = false };
+    const Range = struct {
+        tx0: i32 = 0,
+        ty0: i32 = 0,
+        tx1: i32 = -1,
+        ty1: i32 = -1,
+
+        fn has(r: Range, tx: i32, ty: i32) bool {
+            return tx >= r.tx0 and tx <= r.tx1 and ty >= r.ty0 and ty <= r.ty1;
+        }
     };
 
+    /// `cache` must stay at this address until `deinit`. `owner` is the view's.
+    pub fn init(cache: *Cache, owner: g.Owner, hub: *Hub) !void {
+        cache.* = .{};
+        cache.arrived = try g.RwSignal(u32).new(owner, 0);
+        cache.ticket = hub.register(cache) orelse return;
+        cache.hub = hub;
+    }
+
+    /// Orders still out are told to stop and will find this cache gone.
     pub fn deinit(cache: *Cache) void {
-        for (&cache.slots) |*slot| if (slot.*) |tile| {
-            c.cairo_surface_destroy(tile.surface);
+        for (&cache.flying) |*slot| if (slot.*) |*flight| {
+            if (!flight.canceled) flight.job.cancel();
+            slot.* = null;
+        };
+        cache.flying_count = 0;
+        if (cache.hub) |hub| hub.unregister(cache.ticket);
+        cache.hub = null;
+        for (&cache.slots) |*slot| if (slot.*) |*tile| {
+            tile.image.deinit();
             slot.* = null;
         };
         cache.count = 0;
     }
 
-    /// Paints the base map for this camera from tiles, drawing any that are
-    /// missing. Returns false when it painted nothing and the caller must draw
-    /// the base map itself: mid-zoom, at an odd display scale, or on a huge window.
-    pub fn paint(cache: *Cache, cr: *c.cairo_t, map: *const mapdata.Map, cam: geo.Camera, size: geo.Size, scale: f64) bool {
-        const steady = cam.zoom == cache.last_zoom;
-        cache.last_zoom = cam.zoom;
+    /// Paints the base map for this camera from tiles and orders the missing ones.
+    /// `zooming` says the zoom is still animating, so nothing is ordered yet.
+    /// Returns false when it painted nothing and the caller must draw the base
+    /// map itself: no hub, an odd display scale, or a huge window.
+    pub fn paint(cache: *Cache, cr: *c.cairo_t, cam: geo.Camera, size: geo.Size, scale: f64, zooming: bool) bool {
+        const hub = cache.hub orelse return false;
         const device_edge = edge * scale;
-        if (!steady or device_edge != @round(device_edge) or device_edge < 1 or device_edge > 2048) return false;
+        if (device_edge != @round(device_edge) or device_edge < 1 or device_edge > 2048) return false;
         const device: c_int = @intFromFloat(device_edge);
         const zoom: f64 = cam.zoom;
         // Where the window's top-left corner sits on the endless sheet of tiles.
         const ox = @round(@as(f64, cam.x) * zoom - @as(f64, size.w) / 2);
         const oy = @round(@as(f64, cam.y) * zoom - @as(f64, size.h) / 2);
-        const tx0: i32 = @intFromFloat(@floor(ox / edge));
-        const ty0: i32 = @intFromFloat(@floor(oy / edge));
-        const tx1: i32 = @intFromFloat(@floor((ox + size.w - 1) / edge));
-        const ty1: i32 = @intFromFloat(@floor((oy + size.h - 1) / edge));
-        const visible: usize = @intCast((tx1 - tx0 + 1) * (ty1 - ty0 + 1));
+        const range: Range = .{
+            .tx0 = @intFromFloat(@floor(ox / edge)),
+            .ty0 = @intFromFloat(@floor(oy / edge)),
+            .tx1 = @intFromFloat(@floor((ox + size.w - 1) / edge)),
+            .ty1 = @intFromFloat(@floor((oy + size.h - 1) / edge)),
+        };
+        const visible: usize = @intCast((range.tx1 - range.tx0 + 1) * (range.ty1 - range.ty0 + 1));
         if (visible * 2 > capacity) return false;
         cache.frame +%= 1;
-        var ty = ty0;
-        while (ty <= ty1) : (ty += 1) {
-            var tx = tx0;
-            while (tx <= tx1) : (tx += 1) {
-                const surface = cache.get(map, cam.zoom, device, scale, tx, ty, visible) orelse {
-                    // Out of memory for one tile: draw that square directly.
-                    cache.direct(cr, map, cam.zoom, tx, ty, ox, oy);
-                    continue;
+        cache.zoom = cam.zoom;
+        cache.device = device;
+        cache.shown = range;
+        const tile_bytes: usize = @intCast(device * device * 4);
+        cache.limit = @min(capacity, @max(visible + 16, @min(visible * 3 + 8, budget / tile_bytes)));
+
+        // Orders for another zoom are no longer wanted.
+        for (&cache.flying) |*slot| if (slot.*) |*flight| {
+            if (!flight.canceled and (flight.key.zoom != cam.zoom or flight.key.device != device)) {
+                flight.canceled = true;
+                flight.job.cancel();
+            }
+        };
+
+        cache.queue_len = 0;
+        cache.queue_at = 0;
+        const mid_x = (ox + @as(f64, size.w) / 2) / edge - 0.5;
+        const mid_y = (oy + @as(f64, size.h) / 2) / edge - 0.5;
+        var missing: usize = 0;
+        var ty = range.ty0;
+        while (ty <= range.ty1) : (ty += 1) {
+            var tx = range.tx0;
+            while (tx <= range.tx1) : (tx += 1) {
+                const key: Key = .{ .zoom = cam.zoom, .device = device, .tx = tx, .ty = ty };
+                if (cache.lookup(key) != null) continue;
+                missing += 1;
+                if (!zooming) cache.want(key, mid_x, mid_y);
+            }
+        }
+
+        if (missing != 0) {
+            cache.soft_frames += 1;
+            render.paintLand(cr);
+            if (hub.overview) |image| {
+                const bounds = hub.map.bounds;
+                paintScaled(cr, image.surface, @as(f64, bounds.x0) * zoom - ox, @as(f64, bounds.y0) * zoom - oy, zoom / hub.overview_zoom, image.pixels.w, image.pixels.h);
+            }
+            if (cache.whole_zoom != cam.zoom and cache.whole_zoom > 0) {
+                const s = zoom / cache.whole_zoom;
+                for (&cache.slots) |*slot| if (slot.*) |*tile| {
+                    if (tile.key.zoom != cache.whole_zoom or tile.key.device != device) continue;
+                    const x = @as(f64, @floatFromInt(tile.key.tx)) * edge * s - ox;
+                    const y = @as(f64, @floatFromInt(tile.key.ty)) * edge * s - oy;
+                    if (x > size.w or y > size.h or x + edge * s < 0 or y + edge * s < 0) continue;
+                    tile.used = cache.frame;
+                    paintScaled(cr, tile.image.surface, x, y, s, edge, edge);
                 };
-                c.cairo_set_source_surface(cr, surface, @as(f64, @floatFromInt(tx)) * edge - ox, @as(f64, @floatFromInt(ty)) * edge - oy);
+            }
+        } else if (!zooming) cache.whole_zoom = cam.zoom;
+
+        ty = range.ty0;
+        while (ty <= range.ty1) : (ty += 1) {
+            var tx = range.tx0;
+            while (tx <= range.tx1) : (tx += 1) {
+                const tile = cache.lookup(.{ .zoom = cam.zoom, .device = device, .tx = tx, .ty = ty }) orelse continue;
+                c.cairo_set_source_surface(cr, tile.image.surface, @as(f64, @floatFromInt(tx)) * edge - ox, @as(f64, @floatFromInt(ty)) * edge - oy);
                 c.cairo_pattern_set_filter(c.cairo_get_source(cr), c.CAIRO_FILTER_NEAREST);
                 c.cairo_paint(cr);
             }
         }
+
+        // With the window covered, get the ring just outside it ready for the next slide.
+        if (missing == 0 and !zooming) {
+            ty = range.ty0 - 1;
+            while (ty <= range.ty1 + 1) : (ty += 1) {
+                var tx = range.tx0 - 1;
+                while (tx <= range.tx1 + 1) : (tx += 1) {
+                    if (range.has(tx, ty)) continue;
+                    const key: Key = .{ .zoom = cam.zoom, .device = device, .tx = tx, .ty = ty };
+                    if (cache.lookup(key) == null) cache.want(key, mid_x, mid_y);
+                }
+            }
+        }
+        // The limit follows the window, so a smaller window gives memory back.
+        cache.trim(cache.limit);
+        cache.feed();
         return true;
     }
 
-    fn tileCamera(zoom: f32, tx: i32, ty: i32) geo.Camera {
-        return .{
-            .x = @floatCast((@as(f64, @floatFromInt(tx)) + 0.5) * edge / @as(f64, zoom)),
-            .y = @floatCast((@as(f64, @floatFromInt(ty)) + 0.5) * edge / @as(f64, zoom)),
-            .zoom = zoom,
-        };
-    }
-
-    fn direct(_: *Cache, cr: *c.cairo_t, map: *const mapdata.Map, zoom: f32, tx: i32, ty: i32, ox: f64, oy: f64) void {
+    /// Paints `surface` (w by h window units) stretched by `s` with its corner at x, y.
+    fn paintScaled(cr: *c.cairo_t, surface: *c.cairo_surface_t, x: f64, y: f64, s: f64, w: f64, h: f64) void {
         c.cairo_save(cr);
         defer c.cairo_restore(cr);
-        c.cairo_translate(cr, @as(f64, @floatFromInt(tx)) * edge - ox, @as(f64, @floatFromInt(ty)) * edge - oy);
-        c.cairo_rectangle(cr, 0, 0, edge, edge);
-        c.cairo_clip(cr);
-        render.drawBase(cr, map, tileCamera(zoom, tx, ty), .{ .w = edge, .h = edge });
+        c.cairo_translate(cr, x, y);
+        c.cairo_scale(cr, s, s);
+        c.cairo_set_source_surface(cr, surface, 0, 0);
+        const pattern = c.cairo_get_source(cr);
+        c.cairo_pattern_set_filter(pattern, c.CAIRO_FILTER_BILINEAR);
+        // Each piece reaches half a pixel past its edge, so neighbours leave no hairline.
+        c.cairo_pattern_set_extend(pattern, c.CAIRO_EXTEND_PAD);
+        const pad = 0.5 / s;
+        c.cairo_rectangle(cr, -pad, -pad, w + 2 * pad, h + 2 * pad);
+        c.cairo_fill(cr);
     }
 
-    fn get(cache: *Cache, map: *const mapdata.Map, zoom: f32, device: c_int, scale: f64, tx: i32, ty: i32, visible: usize) ?*c.cairo_surface_t {
-        var free: ?usize = null;
-        var oldest: ?usize = null;
-        for (&cache.slots, 0..) |*slot, i| {
-            if (slot.*) |*tile| {
-                if (tile.tx == tx and tile.ty == ty and tile.zoom == zoom and tile.device == device) {
-                    tile.used = cache.frame;
-                    return tile.surface;
-                }
-                if (tile.used != cache.frame and (oldest == null or cache.frame -% tile.used > cache.frame -% cache.slots[oldest.?].?.used)) oldest = i;
-            } else if (free == null) free = i;
+    fn lookup(cache: *Cache, key: Key) ?*Tile {
+        for (&cache.slots) |*slot| if (slot.*) |*tile| {
+            if (tile.key.eql(key)) {
+                tile.used = cache.frame;
+                return tile;
+            }
+        };
+        return null;
+    }
+
+    /// Adds a tile to this frame's order list, nearest the middle first.
+    fn want(cache: *Cache, key: Key, mid_x: f64, mid_y: f64) void {
+        const far = struct {
+            fn of(k: Key, mx: f64, my: f64) f64 {
+                return std.math.hypot(@as(f64, @floatFromInt(k.tx)) - mx, @as(f64, @floatFromInt(k.ty)) - my);
+            }
+        }.of;
+        const mine = far(key, mid_x, mid_y);
+        var at = cache.queue_len;
+        if (at == max_queue) {
+            if (far(cache.queue[at - 1], mid_x, mid_y) <= mine) return;
+            at -= 1;
+        } else cache.queue_len += 1;
+        while (at > 0 and far(cache.queue[at - 1], mid_x, mid_y) > mine) : (at -= 1) cache.queue[at] = cache.queue[at - 1];
+        cache.queue[at] = key;
+    }
+
+    /// Sends orders while there is room in the air.
+    fn feed(cache: *Cache) void {
+        const hub = cache.hub orelse return;
+        const worker = hub.worker orelse return;
+        while (cache.flying_count < max_flying and cache.queue_at < cache.queue_len) {
+            const key = cache.queue[cache.queue_at];
+            cache.queue_at += 1;
+            if (cache.inFlight(key) or cache.has(key)) continue;
+            const free = for (&cache.flying) |*slot| {
+                if (slot.* == null) break slot;
+            } else return;
+            const order: Order = .{ .map = hub.map, .cam = key.camera(), .size = .{ .w = edge, .h = edge }, .scale = @as(f64, @floatFromInt(key.device)) / edge, .delay_ms = hub.delay_ms };
+            const job = worker.submit(Order, Pixels, order, Hub.Delivery{ .hub = hub, .to = cache.ticket, .key = key }, draw, Hub.deliver) catch return;
+            free.* = .{ .key = key, .job = job };
+            cache.flying_count += 1;
         }
-        // Keep about two windows' worth, so coming back over the same ground is free.
-        const limit = @min(capacity, visible * 2 + 8);
-        var at = free;
-        if (cache.count >= limit or at == null) {
-            const victim = oldest orelse return null;
-            c.cairo_surface_destroy(cache.slots[victim].?.surface);
+    }
+
+    fn inFlight(cache: *Cache, key: Key) bool {
+        for (cache.flying) |slot| if (slot) |flight| {
+            if (flight.key.eql(key)) return true;
+        };
+        return false;
+    }
+
+    fn has(cache: *Cache, key: Key) bool {
+        for (cache.slots) |slot| if (slot) |tile| {
+            if (tile.key.eql(key)) return true;
+        };
+        return false;
+    }
+
+    /// A tile came back, or its order ended without one. Takes the pixels.
+    fn land(cache: *Cache, key: Key, pixels: ?Pixels) !void {
+        // The job is finished from here on; forget its pointer first.
+        for (&cache.flying) |*slot| if (slot.*) |flight| {
+            if (flight.key.eql(key)) {
+                slot.* = null;
+                cache.flying_count -= 1;
+                break;
+            }
+        };
+        var on_show = false;
+        if (pixels) |got| {
+            if (key.zoom == cache.zoom and key.device == cache.device and !cache.has(key)) {
+                on_show = cache.keep(key, got) and cache.shown.has(key.tx, key.ty);
+            } else {
+                var stale = got;
+                stale.deinit();
+            }
+        }
+        cache.feed();
+        if (on_show) try cache.announce();
+    }
+
+    /// Tells the view there is something new to paint.
+    fn announce(cache: *Cache) !void {
+        const n = cache.arrived.getUntracked() catch |err| switch (err) {
+            error.Disposed => return,
+            else => return err,
+        };
+        try cache.arrived.set(n +% 1);
+    }
+
+    /// Lets go of the tiles unused longest until at most `most` are held. Tiles
+    /// painted in this frame stay.
+    fn trim(cache: *Cache, most: usize) void {
+        while (cache.count > most) {
+            var oldest: ?usize = null;
+            for (&cache.slots, 0..) |*slot, i| if (slot.*) |*tile| {
+                if (tile.used != cache.frame and (oldest == null or cache.frame -% tile.used > cache.frame -% cache.slots[oldest.?].?.used)) oldest = i;
+            };
+            const victim = oldest orelse return;
+            cache.slots[victim].?.image.deinit();
             cache.slots[victim] = null;
             cache.count -= 1;
-            at = victim;
         }
-        const surface = c.cairo_image_surface_create(c.CAIRO_FORMAT_RGB24, device, device) orelse return null;
-        if (c.cairo_surface_status(surface) != c.CAIRO_STATUS_SUCCESS) {
-            c.cairo_surface_destroy(surface);
-            return null;
+    }
+
+    /// Stores a tile, pushing out the one unused longest. Takes the pixels either way.
+    fn keep(cache: *Cache, key: Key, pixels: Pixels) bool {
+        cache.trim(cache.limit -| 1);
+        const free = for (&cache.slots) |*slot| {
+            if (slot.* == null) break slot;
+        } else null;
+        if (cache.count >= cache.limit or free == null) {
+            var unwanted = pixels;
+            unwanted.deinit();
+            return false;
         }
-        c.cairo_surface_set_device_scale(surface, scale, scale);
-        const paint_cr = c.cairo_create(surface).?;
-        defer c.cairo_destroy(paint_cr);
-        render.drawBase(paint_cr, map, tileCamera(zoom, tx, ty), .{ .w = edge, .h = edge });
-        cache.slots[at.?] = .{ .zoom = zoom, .device = device, .tx = tx, .ty = ty, .surface = surface, .used = cache.frame };
+        const image = Image.init(pixels) orelse return false;
+        free.?.* = .{ .key = key, .image = image, .used = cache.frame };
         cache.count += 1;
         cache.rendered += 1;
-        return surface;
+        return true;
     }
 };
+
+const t = std.testing;
+const Host = @import("testing.zig").Host;
+
+/// A window-sized picture to paint into.
+const Canvas = struct {
+    surface: *c.cairo_surface_t,
+    cr: *c.cairo_t,
+    const size: geo.Size = .{ .w = 640, .h = 480 };
+
+    fn init() Canvas {
+        const surface = c.cairo_image_surface_create(c.CAIRO_FORMAT_RGB24, 640, 480).?;
+        return .{ .surface = surface, .cr = c.cairo_create(surface).? };
+    }
+    fn deinit(canvas: *Canvas) void {
+        c.cairo_destroy(canvas.cr);
+        c.cairo_surface_destroy(canvas.surface);
+    }
+    /// The bytes on show, for telling two pictures apart.
+    fn bytes(canvas: *Canvas) []const u8 {
+        c.cairo_surface_flush(canvas.surface);
+        return c.cairo_image_surface_get_data(canvas.surface)[0 .. 640 * 480 * 4];
+    }
+};
+
+test "tiles are drawn by workers and match drawing the map directly" {
+    var map = try mapdata.Map.load(t.allocator, mapdata.Map.embedded);
+    defer map.deinit();
+    var hub: Hub = .{};
+    defer hub.deinit();
+    var host: Host = undefined;
+    host.init();
+    defer host.deinit();
+    hub.open(&host.worker, &map, 0);
+    const owner = try g.Owner.new(&host.rt);
+    defer owner.deinit();
+    var cache: Cache = undefined;
+    try cache.init(owner, &hub);
+    defer cache.deinit();
+    var canvas: Canvas = .init();
+    defer canvas.deinit();
+
+    const cam: geo.Camera = .{ .x = 0, .y = 0, .zoom = 2 };
+    // The first frame has no tiles: it paints a stand-in and orders them.
+    try t.expect(cache.paint(canvas.cr, cam, Canvas.size, 1, false));
+    try t.expectEqual(0, cache.rendered);
+    try t.expectEqual(1, cache.soft_frames);
+    try t.expect(cache.flying_count > 0);
+    // Tiles arrive over several turns, each one asking for a repaint through the signal.
+    var paints: usize = 0;
+    var seen = try cache.arrived.getUntracked();
+    while (cache.whole_zoom != cam.zoom) : (paints += 1) {
+        try t.expect(paints < 200);
+        try host.settle();
+        try t.expect(try cache.arrived.getUntracked() != seen or cache.flying_count == 0);
+        seen = try cache.arrived.getUntracked();
+        try t.expect(cache.paint(canvas.cr, cam, Canvas.size, 1, false));
+    }
+    try host.settle();
+    try t.expect(hub.overview != null);
+    try t.expect(cache.rendered >= 6);
+    try t.expect(cache.count <= cache.limit);
+
+    // The same picture as drawing straight onto the window.
+    var direct: Canvas = .init();
+    defer direct.deinit();
+    render.drawBase(direct.cr, &map, cam, Canvas.size);
+    try t.expect(cache.paint(canvas.cr, cam, Canvas.size, 1, false));
+    // Not byte for byte: a tile has its own origin, so soft edges round a hair differently.
+    {
+        const a = direct.bytes();
+        const b = canvas.bytes();
+        var differ: usize = 0;
+        var i: usize = 0;
+        while (i < a.len) : (i += 4) {
+            var d: u32 = 0;
+            for (0..3) |k| d = @max(d, @abs(@as(i32, a[i + k]) - @as(i32, b[i + k])));
+            try t.expect(d <= 24);
+            if (d != 0) differ += 1;
+        }
+        try t.expect(differ * 50 < a.len / 4);
+    }
+
+    // Mid-zoom nothing is ordered; the old tiles are stretched instead.
+    const soft = cache.soft_frames;
+    const before = cache.rendered;
+    try t.expect(cache.paint(canvas.cr, .{ .x = 0, .y = 0, .zoom = 2.6 }, Canvas.size, 1, true));
+    try t.expectEqual(soft + 1, cache.soft_frames);
+    try t.expectEqual(0, cache.flying_count);
+    try host.settle();
+    try t.expectEqual(before, cache.rendered);
+    try t.expect(!std.mem.eql(u8, direct.bytes(), canvas.bytes()));
+
+    // Sliding a long way keeps the set bounded.
+    var x: f32 = 0;
+    while (x < 1500) : (x += 90) {
+        _ = cache.paint(canvas.cr, .{ .x = x, .y = 0, .zoom = 2 }, Canvas.size, 1, false);
+        try host.settle();
+        try t.expect(cache.count <= cache.limit);
+    }
+}
+
+test "a view closed with tiles on order leaves nothing behind" {
+    var map = try mapdata.Map.load(t.allocator, mapdata.Map.embedded);
+    defer map.deinit();
+    var hub: Hub = .{};
+    defer hub.deinit();
+    var host: Host = undefined;
+    host.init();
+    defer host.deinit();
+    // Slow tiles, so some are still being drawn when the view goes.
+    hub.open(&host.worker, &map, 30);
+    var canvas: Canvas = .init();
+    defer canvas.deinit();
+    {
+        const owner = try g.Owner.new(&host.rt);
+        var cache: Cache = undefined;
+        try cache.init(owner, &hub);
+        try t.expect(cache.paint(canvas.cr, .{ .x = 0, .y = 0, .zoom = 3 }, Canvas.size, 1, false));
+        try host.turn();
+        host.ms(5);
+        try t.expect(cache.flying_count > 0);
+        owner.deinit();
+        cache.deinit();
+    }
+    // A second view takes the same seat; the first one's late tiles must not reach it.
+    {
+        const owner = try g.Owner.new(&host.rt);
+        defer owner.deinit();
+        var cache: Cache = undefined;
+        try cache.init(owner, &hub);
+        defer cache.deinit();
+        try host.settle();
+        try t.expectEqual(0, cache.rendered);
+        // The app closing with orders out: the worker shuts down first, the hub after.
+        try t.expect(cache.paint(canvas.cr, .{ .x = 0, .y = 0, .zoom = 3 }, Canvas.size, 1, false));
+        try host.turn();
+    }
+    try t.expectEqual(0, host.rt.stats.owners);
+}

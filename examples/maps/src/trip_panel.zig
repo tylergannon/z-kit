@@ -12,6 +12,8 @@ const s = @import("reactive_stores");
 const mapdata = @import("mapdata.zig");
 const state = @import("state.zig");
 const trip = @import("trip.zig");
+const route = @import("route.zig");
+const geo = @import("geo.zig");
 const trip_file = @import("trip_file.zig");
 const ui = @import("ui.zig");
 const App = state.App;
@@ -29,6 +31,9 @@ pub const TripPanel = struct {
     /// Where the open trip's view sits.
     holder: *c.GtkWidget,
     notice: *c.GtkWidget,
+    trail_status: *c.GtkWidget,
+    trail_record: *c.GtkWidget,
+    trail_export: *c.GtkWidget,
     view: ?*DocView = null,
     file: ?[*:0]u8,
     notice_timer: c.guint = 0,
@@ -52,6 +57,9 @@ pub const TripPanel = struct {
             .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
             .holder = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
             .notice = ui.label("", "trip-notice"),
+            .trail_status = ui.label("", "dim"),
+            .trail_record = ui.widget(c.gtk_button_new_with_label("Record")),
+            .trail_export = ui.widget(c.gtk_button_new_with_label("Export\u{2026}")),
             .file = trip_file.defaultPath(),
         };
         errdefer if (self.file) |path| c.g_free(path);
@@ -68,6 +76,7 @@ pub const TripPanel = struct {
         c.gtk_label_set_wrap(@ptrCast(self.notice), 1);
         c.gtk_label_set_max_width_chars(@ptrCast(self.notice), 36);
         ui.append(self.root, self.notice);
+        self.buildTrail();
         const files = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
         ui.addClass(files, "trip-files");
         c.gtk_box_set_homogeneous(@ptrCast(files), 1);
@@ -88,6 +97,7 @@ pub const TripPanel = struct {
         errdefer if (self.view) |view| view.owner.deinit();
         _ = try g.RenderEffect.new(owner, self, showDoc);
         _ = try g.RenderEffect.new(owner, self, showNotice);
+        _ = try g.RenderEffect.new(owner, self, showTrail);
         return self;
     }
 
@@ -103,6 +113,111 @@ pub const TripPanel = struct {
         if (self.file) |path| c.g_free(path);
         c.g_object_unref(self.root);
         self.gpa.destroy(self);
+    }
+
+    /// The trail strip: record a simulated walk along the route, then export it.
+    fn buildTrail(self: *TripPanel) void {
+        const strip = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
+        ui.addClass(strip, "trail");
+        const text = ui.box(c.GTK_ORIENTATION_VERTICAL, 1);
+        c.gtk_widget_set_hexpand(text, 1);
+        c.gtk_widget_set_valign(text, c.GTK_ALIGN_CENTER);
+        ui.append(text, ui.label("Simulated GPS trail", "trail-title"));
+        c.gtk_label_set_ellipsize(@ptrCast(self.trail_status), c.PANGO_ELLIPSIZE_END);
+        c.gtk_label_set_max_width_chars(@ptrCast(self.trail_status), 8);
+        c.gtk_label_set_xalign(@ptrCast(self.trail_status), 0);
+        c.gtk_widget_set_halign(self.trail_status, c.GTK_ALIGN_FILL);
+        ui.append(text, self.trail_status);
+        ui.append(strip, text);
+        c.gtk_widget_set_valign(self.trail_record, c.GTK_ALIGN_CENTER);
+        self.signals.connect(self.trail_record, "clicked", onTrailRecord, self);
+        ui.append(strip, self.trail_record);
+        c.gtk_widget_set_valign(self.trail_export, c.GTK_ALIGN_CENTER);
+        c.gtk_widget_set_tooltip_text(self.trail_export, "Save the recorded trail as a GPX file");
+        self.signals.connect(self.trail_export, "clicked", onTrailExport, self);
+        ui.append(strip, self.trail_export);
+        ui.append(self.root, strip);
+    }
+
+    fn showTrail(self: *TripPanel) anyerror!void {
+        const trail = &self.app.trail;
+        const status = try trail.status.get();
+        const count = try trail.count.get();
+        const legs = try self.trips.legs.get();
+        const routed = !legs.none and !legs.stale and legs.total().routed != 0;
+        c.gtk_button_set_label(@ptrCast(self.trail_record), if (status == .recording) "Stop" else "Record");
+        c.gtk_widget_set_tooltip_text(self.trail_record, if (status == .recording) "Stop recording" else "Walk the route on show and record where the simulated GPS goes");
+        c.gtk_widget_set_sensitive(self.trail_record, @intFromBool(status == .recording or routed));
+        c.gtk_widget_set_sensitive(self.trail_export, @intFromBool(status == .finished and count > 1));
+        switch (status) {
+            .idle => ui.setText(self.trail_status, if (routed) "Plays at 30\u{00D7} speed" else "Needs a route"),
+            .recording => ui.setTextFmt(self.trail_status, "Recording \u{00B7} {d} points", .{count}),
+            .finished => ui.setTextFmt(self.trail_status, "{d} points recorded", .{count}),
+        }
+    }
+
+    fn onTrailRecord(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const trail = &of(data).app.trail;
+        const recording = (trail.status.getUntracked() catch return) == .recording;
+        ui.report(trail.record(!recording));
+    }
+
+    fn onTrailExport(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        if (self.choosing != null) return;
+        const dialog = c.gtk_file_dialog_new();
+        defer c.g_object_unref(dialog);
+        c.gtk_file_dialog_set_title(dialog, "Export the Trail as GPX");
+        c.gtk_file_dialog_set_modal(dialog, 1);
+        c.gtk_file_dialog_set_initial_name(dialog, "trail.gpx");
+        if (self.file) |path| {
+            const dir = c.g_path_get_dirname(path);
+            defer c.g_free(dir);
+            const folder = c.g_file_new_for_path(dir);
+            defer c.g_object_unref(folder);
+            c.gtk_file_dialog_set_initial_folder(dialog, folder);
+        }
+        self.choosing = c.g_cancellable_new();
+        c.gtk_file_dialog_save(dialog, @ptrCast(self.window), self.choosing, onTrailChosen, self);
+    }
+
+    fn onTrailChosen(source: [*c]c.GObject, result: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+        var err: [*c]c.GError = null;
+        const file = c.gtk_file_dialog_save_finish(@ptrCast(source), result, &err);
+        if (file == null) {
+            defer c.g_error_free(err);
+            // Cancelled by `destroy`: the panel is gone, so `data` must not be touched.
+            if (c.g_error_matches(err, c.g_io_error_quark(), c.G_IO_ERROR_CANCELLED) != 0) return;
+            const self = of(data);
+            if (self.choosing) |cancel| c.g_object_unref(cancel);
+            self.choosing = null;
+            return;
+        }
+        defer c.g_object_unref(file);
+        const self = of(data);
+        if (self.choosing) |cancel| c.g_object_unref(cancel);
+        self.choosing = null;
+        const path = c.g_file_get_path(file) orelse return self.say(.failed);
+        defer c.g_free(path);
+        self.exportTrail(path);
+    }
+
+    /// Writes the recorded trail to `path` as GPX.
+    pub fn exportTrail(self: *TripPanel, path: [*:0]const u8) void {
+        var name_buf: [64]u8 = undefined;
+        const name = self.tripName(&name_buf);
+        const bytes = self.app.trail.gpx(self.gpa, if (name.len != 0) name else "Simulated GPS trail") catch return self.say(.failed);
+        defer self.gpa.free(bytes);
+        if (c.g_file_set_contents(path, bytes.ptr, @intCast(bytes.len), null) == 0) return self.say(.failed);
+        self.say(.exported);
+    }
+
+    fn tripName(self: *TripPanel, buf: []u8) []const u8 {
+        const doc = self.trips.active() catch return "";
+        const name = doc.store.field(.name).getUntracked() catch return "";
+        const len = @min(name.slice().len, buf.len);
+        @memcpy(buf[0..len], name.slice()[0..len]);
+        return buf[0..len];
     }
 
     fn of(data: ?*anyopaque) *TripPanel {
@@ -128,6 +243,7 @@ pub const TripPanel = struct {
         switch (notice) {
             .none => {},
             .saved => ui.setText(self.notice, "Saved"),
+            .exported => ui.setText(self.notice, "Trail exported"),
             .reopened => ui.setText(self.notice, "Reopened the saved trip"),
             .merged => |n| ui.setTextFmt(self.notice, "Merged: {d} kept, {d} added, {d} removed", .{ n.kept, n.added, n.removed }),
             .confirm_new => |n| {
@@ -295,6 +411,17 @@ const DocView = struct {
     earlier: *c.GtkWidget,
     later: *c.GtkWidget,
 
+    /// This view's own "work is on its way" count: directions it reads that are still loading.
+    busy: g.Suspense = undefined,
+    spinner: *c.GtkWidget,
+    /// The two ways to make the trip, when the network offers a second.
+    routes: *c.GtkWidget,
+    route_buttons: [2]*c.GtkWidget = undefined,
+    steps_head: *c.GtkWidget,
+    steps: *c.GtkWidget,
+    step_at: [max_steps]geo.Point = undefined,
+    step_signals: ui.ConnectionsOf(max_steps) = .{},
+
     rows: [trip.max_stops]Row = undefined,
     rows_len: usize = 0,
     rows_owner: ?g.Owner = null,
@@ -303,6 +430,9 @@ const DocView = struct {
     syncing: bool = false,
     signals: ui.Connections = .{},
     row_signals: ui.ConnectionsOf(trip.max_stops * 5) = .{},
+
+    /// Turns listed at most; a downtown trip of 24 visits stays well under this.
+    const max_steps = 160;
 
     const mode_tags = [3]trip.Mode.Tag{ .walking, .cycling, .driving };
     const mode_labels = [3][*:0]const u8{ "Walk", "Cycle", "Drive" };
@@ -345,6 +475,10 @@ const DocView = struct {
             .modes = undefined,
             .option = ui.widget(c.gtk_check_button_new()),
             .summary = ui.label("", "trip-summary"),
+            .spinner = ui.widget(c.gtk_spinner_new()),
+            .routes = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0),
+            .steps_head = ui.label("DIRECTIONS", "section"),
+            .steps = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
             .list = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
             .scroller = ui.widget(c.gtk_scrolled_window_new()),
             .empty = ui.box(c.GTK_ORIENTATION_VERTICAL, 6),
@@ -379,6 +513,7 @@ const DocView = struct {
     /// trip itself being replaced.
     fn gone(self: *DocView) void {
         self.row_signals.disconnectAll();
+        self.step_signals.disconnectAll();
         self.signals.disconnectAll();
         c.gtk_box_remove(@ptrCast(self.panel.holder), self.root);
         if (self.panel.view == self) self.panel.view = null;
@@ -410,13 +545,39 @@ const DocView = struct {
         ui.addClass(self.option, "trip-option");
         self.signals.connect(self.option, "toggled", onOption, self);
         ui.append(root, self.option);
+        const summary_line = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
         c.gtk_label_set_wrap(@ptrCast(self.summary), 1);
-        c.gtk_label_set_max_width_chars(@ptrCast(self.summary), 36);
-        ui.append(root, self.summary);
+        c.gtk_label_set_max_width_chars(@ptrCast(self.summary), 30);
+        c.gtk_label_set_xalign(@ptrCast(self.summary), 0);
+        c.gtk_widget_set_hexpand(self.summary, 1);
+        ui.append(summary_line, self.summary);
+        ui.addClass(self.spinner, "trip-spinner");
+        c.gtk_widget_set_valign(self.spinner, c.GTK_ALIGN_CENTER);
+        c.gtk_widget_set_tooltip_text(self.spinner, "Working out directions");
+        ui.append(summary_line, self.spinner);
+        ui.append(root, summary_line);
+
+        ui.addClass(self.routes, "linked");
+        ui.addClass(self.routes, "route-choice");
+        c.gtk_box_set_homogeneous(@ptrCast(self.routes), 1);
+        for (&self.route_buttons, 0..) |*button, i| {
+            button.* = ui.widget(c.gtk_toggle_button_new());
+            if (i != 0) c.gtk_toggle_button_set_group(@ptrCast(button.*), @ptrCast(self.route_buttons[0]));
+            c.gtk_widget_set_tooltip_text(button.*, if (i == 0) "The route the map suggests first" else "A second way; it is the dashed line on the map");
+            self.signals.connect(button.*, "toggled", onRoute, self);
+            ui.append(self.routes, button.*);
+        }
+        ui.append(root, self.routes);
 
         ui.addClass(self.list, "trip-list");
+        const body = ui.box(c.GTK_ORIENTATION_VERTICAL, 0);
+        ui.append(body, self.list);
+        ui.addClass(self.steps_head, "steps-head");
+        ui.append(body, self.steps_head);
+        ui.addClass(self.steps, "steps");
+        ui.append(body, self.steps);
         c.gtk_scrolled_window_set_policy(@ptrCast(self.scroller), c.GTK_POLICY_NEVER, c.GTK_POLICY_AUTOMATIC);
-        c.gtk_scrolled_window_set_child(@ptrCast(self.scroller), self.list);
+        c.gtk_scrolled_window_set_child(@ptrCast(self.scroller), body);
         c.gtk_widget_set_vexpand(self.scroller, 1);
         ui.append(root, self.scroller);
 
@@ -473,7 +634,12 @@ const DocView = struct {
         _ = try g.RenderEffect.new(owner, self, showName);
         _ = try g.RenderEffect.new(owner, self, showMode);
         _ = try g.RenderEffect.new(owner, self, showOption);
+        // Provided before the effects below, so the ones that read directions register here.
+        self.busy = try g.Suspense.provide(owner);
         _ = try g.RenderEffect.new(owner, self, showSummary);
+        _ = try g.RenderEffect.new(owner, self, showBusy);
+        _ = try g.RenderEffect.new(owner, self, showRoutes);
+        _ = try g.RenderEffect.new(owner, self, showSteps);
         _ = try g.RenderEffect.new(owner, self, showRows);
         _ = try g.RenderEffect.new(owner, self, showFromSaved);
         _ = try g.RenderEffect.new(owner, self, showInspector);
@@ -538,9 +704,9 @@ const DocView = struct {
     }
 
     fn showSummary(self: *DocView) anyerror!void {
+        const n = (try self.trips.sequence.get()).len;
         const legs = try self.trips.legs.get();
         const total = legs.total();
-        const n = legs.seq.len;
         var dist: [32]u8 = undefined;
         var time: [32]u8 = undefined;
         const how: []const u8 = switch (legs.mode) {
@@ -552,6 +718,11 @@ const DocView = struct {
             ui.setText(self.summary, "");
         } else if (n == 1) {
             ui.setText(self.summary, "1 visit \u{00B7} add another for directions");
+        } else if (legs.none) {
+            if (legs.stale) ui.setTextFmt(self.summary, "{d} visits \u{00B7} finding directions\u{2026}", .{n}) else ui.setTextFmt(self.summary, "{d} visits \u{00B7} directions could not be worked out", .{n});
+        } else if (legs.stale) {
+            // The line on the map is the old one. Its numbers are not shown as if they were current.
+            ui.setTextFmt(self.summary, "{d} visits \u{00B7} Previous route \u{00B7} recalculating", .{n});
         } else if (total.missing == 0) {
             ui.setTextFmt(self.summary, "{d} visits \u{00B7} {s} \u{00B7} {s} {s}", .{ n, distance(&dist, total.metres), duration(&time, total.seconds), how });
         } else if (total.routed == 0) {
@@ -564,6 +735,111 @@ const DocView = struct {
         c.gtk_widget_set_visible(self.summary, @intFromBool(n != 0));
         c.gtk_widget_set_visible(self.scroller, @intFromBool(n != 0));
         c.gtk_widget_set_visible(self.empty, @intFromBool(n == 0));
+    }
+
+    /// The spinner. Reading the plan here is what registers this view with it;
+    /// `busy` then counts the loads this view is waiting for.
+    fn showBusy(self: *DocView) anyerror!void {
+        {
+            var plan = try self.trips.plan.read();
+            plan.deinit();
+        }
+        const pending = try self.busy.pending();
+        c.gtk_widget_set_visible(self.spinner, @intFromBool(pending));
+        c.gtk_spinner_set_spinning(@ptrCast(self.spinner), @intFromBool(pending));
+    }
+
+    /// "Route A · 6 min" and "Route B · 8 min", when there is a second way.
+    fn showRoutes(self: *DocView) anyerror!void {
+        const legs = try self.trips.legs.get();
+        const shown = legs.has_alternate and !legs.stale and legs.seq.len >= 2;
+        c.gtk_widget_set_visible(self.routes, @intFromBool(shown));
+        if (!shown) return;
+        var guard = try self.trips.plan.read();
+        defer guard.deinit();
+        const plan = planOf(guard.value) orelse return;
+        self.syncing = true;
+        defer self.syncing = false;
+        for (self.route_buttons, 0..) |button, i| {
+            const total = trip.Legs.totalOf(&plan.choice(i == 1).legs, plan.seq.len);
+            var time: [32]u8 = undefined;
+            var text: [64]u8 = undefined;
+            const label = try std.mem.printSentinel(&text, "Route {c} \u{00B7} {s}", .{ @as(u8, if (i == 0) 'A' else 'B'), duration(&time, total.seconds) }, 0);
+            c.gtk_button_set_label(@ptrCast(button), label.ptr);
+            if ((i == 1) == legs.alternate) c.gtk_toggle_button_set_active(@ptrCast(button), 1);
+        }
+    }
+
+    fn planOf(value: anytype) ?*const route.Plan {
+        if (value.*) |*outcome| switch (outcome.*) {
+            .ok => |*plan| return plan,
+            .err => {},
+        };
+        return null;
+    }
+
+    /// The turn list for the route on show. Each turn is a button that brings
+    /// that corner into view. Hidden while the directions are being worked out again.
+    fn showSteps(self: *DocView) anyerror!void {
+        const legs = try self.trips.legs.get();
+        self.step_signals.disconnectAll();
+        while (c.gtk_widget_get_first_child(self.steps)) |child| c.gtk_box_remove(@ptrCast(self.steps), child);
+        var count: usize = 0;
+        defer {
+            c.gtk_widget_set_visible(self.steps_head, @intFromBool(count != 0));
+            c.gtk_widget_set_visible(self.steps, @intFromBool(count != 0));
+        }
+        if (legs.none or legs.stale or legs.seq.len < 2) return;
+        var guard = try self.trips.plan.read();
+        defer guard.deinit();
+        const plan = planOf(guard.value) orelse return;
+        const steps = plan.choice(legs.alternate).steps;
+        for (steps[0..@min(steps.len, max_steps)], 0..) |step, i| {
+            const button = ui.widget(c.gtk_button_new());
+            ui.addClass(button, "step-row");
+            if (step.maneuver == .arrive) ui.addClass(button, "arrive");
+            const line = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
+            const glyph = ui.label(switch (step.maneuver) {
+                .head, .straight => "\u{2191}",
+                .slight_left => "\u{2196}",
+                .slight_right => "\u{2197}",
+                .left => "\u{2190}",
+                .right => "\u{2192}",
+                .sharp_left => "\u{2199}",
+                .sharp_right => "\u{2198}",
+                .u_turn => "\u{21B6}",
+                .arrive => "\u{25C9}",
+            }, "step-glyph");
+            c.gtk_widget_set_valign(glyph, c.GTK_ALIGN_START);
+            ui.append(line, glyph);
+            const text = ui.label("", "step-text");
+            ui.setText(text, step.text());
+            c.gtk_label_set_wrap(@ptrCast(text), 1);
+            c.gtk_label_set_max_width_chars(@ptrCast(text), 8);
+            c.gtk_label_set_xalign(@ptrCast(text), 0);
+            c.gtk_widget_set_halign(text, c.GTK_ALIGN_FILL);
+            c.gtk_widget_set_hexpand(text, 1);
+            ui.append(line, text);
+            c.gtk_button_set_child(@ptrCast(button), line);
+            c.gtk_widget_set_tooltip_text(button, "Show this turn on the map");
+            c.g_object_set_data(@ptrCast(button), "zk-step", @ptrFromInt(i + 1));
+            self.step_at[i] = step.at;
+            self.step_signals.connect(button, "clicked", onStep, self);
+            ui.append(self.steps, button);
+            count += 1;
+        }
+    }
+
+    fn onStep(button: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        const index = @intFromPtr(c.g_object_get_data(@ptrCast(button), "zk-step")) - 1;
+        ui.report(self.panel.app.lookAt(self.step_at[index]));
+    }
+
+    fn onRoute(button: ?*c.GtkToggleButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        if (self.syncing or c.gtk_toggle_button_get_active(button) == 0) return;
+        ui.report(self.trips.chooseAlternate(ui.widget(button) == self.route_buttons[1]));
     }
 
     fn showFromSaved(self: *DocView) anyerror!void {
@@ -691,10 +967,11 @@ const DocView = struct {
         // Same id is not enough: a visit removed and restored before this effect
         // ran is a new stay in the trip, and the old editor's binding has expired.
         if (self.editor) |editor| if (editor.id == id) {
-            if (editor.note.getUntracked()) |_| return else |err| switch (err) {
-                error.Absent, error.Disposed => {},
+            const live = editor.note.isPresentUntracked() catch |err| switch (err) {
+                error.Disposed => false,
                 else => return err,
-            }
+            };
+            if (live) return;
         };
         self.dropEditor();
         try self.bindEditor(id);
@@ -866,9 +1143,11 @@ fn rowShowText(row: *DocView.Row) anyerror!void {
 /// How you get here from the visit before.
 fn rowShowLeg(row: *DocView.Row) anyerror!void {
     const legs = try row.view.trips.legs.get();
-    const at = legs.seq.indexOf(row.id) orelse 0;
+    const at = (try row.view.trips.sequence.get()).indexOf(row.id) orelse 0;
     c.gtk_widget_set_visible(row.leg, @intFromBool(at != 0));
     if (at == 0) return;
+    // While directions are on their way, no number stands in for them.
+    if (legs.none or legs.stale) return ui.setText(row.leg, "\u{2193} \u{2026}");
     const leg = legs.leg[at - 1];
     var dist: [32]u8 = undefined;
     var time: [32]u8 = undefined;
