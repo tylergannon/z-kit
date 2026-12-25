@@ -548,8 +548,9 @@ pub const Shell = struct {
 // ---------------------------------------------------------------------------
 
 /// A band across the top of the window that says, for as long as it is so,
-/// that what the user saves is not being written to disk: why, that the file
-/// was not touched, and where the file is. A Save that seems to work while
+/// that saved places and settings are not being written to disk: why, that
+/// the file was not touched, and where the file is. Trips have their own
+/// files and are kept all the same, so it does not say "nothing". A Save that seems to work while
 /// nothing is kept would be worse than no Save.
 const SaveNotice = struct {
     app: *App,
@@ -586,7 +587,7 @@ const SaveNotice = struct {
         c.gtk_widget_set_visible(self.root, @intFromBool(saving != .fine));
         if (saving == .fine) return;
         ui.setText(self.title, if (saving.locks())
-            "Nothing you save or change in this window is being kept."
+            "Changes to saved places and settings won\u{2019}t be kept in this window. Trips are still saved."
         else
             "Your last change has not been saved yet.");
         const file_is = "The file that holds your saved places and settings ";
