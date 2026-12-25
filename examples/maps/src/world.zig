@@ -111,7 +111,8 @@ pub const Facts = struct {
 };
 
 pub const max_results = 10;
-pub const max_saved = 48;
+/// Every place kept: the ones under Saved, and the ones a guide, Home or Work points at.
+pub const max_saved = 96;
 pub const max_recents = 8;
 
 pub const Found = struct {
@@ -132,6 +133,10 @@ pub const Saved = struct {
     id: u32,
     place: Place,
     facts: Facts = .{},
+    /// Listed under Saved, with a star. A place kept only because a guide,
+    /// Home or Work points at it is not: taking the star off a place that is
+    /// in a guide leaves it in the guide.
+    starred: bool = true,
 };
 
 /// What is kept between runs.
@@ -257,10 +262,11 @@ pub const Pin = struct {
     x: f64,
     y: f64,
     kind: Kind,
-    /// Which result or which saved place.
+    /// Which result or which kept place.
     index: u8 = 0,
 
-    pub const Kind = enum { result, saved, open };
+    /// A kept place wears one mark: Home or Work before the star, the star before a guide's badge.
+    pub const Kind = enum { result, saved, open, guide, home, work };
 };
 
 pub const Pins = struct {
@@ -609,9 +615,10 @@ pub const World = struct {
             for (guard.value.slice(), 0..) |*entry, i| {
                 saved_ids[i] = entry.place.id();
                 if (entry.place.id() == open_id) continue;
+                const kind = try world.app.guides.markOf(entry) orelse continue;
                 const place = current(entry, &rows);
                 const at = map.fromLatLon(.{ .lat = place.lat, .lon = place.lon });
-                pins.items[pins.len] = .{ .x = at.x, .y = at.y, .kind = .saved, .index = @intCast(i) };
+                pins.items[pins.len] = .{ .x = at.x, .y = at.y, .kind = kind, .index = @intCast(i) };
                 pins.len += 1;
             }
         }
@@ -646,7 +653,7 @@ pub const World = struct {
                 const rows = world.rows.getUntracked() catch return null;
                 return if (pin.index < rows.len) rows.items[pin.index] else null;
             },
-            .saved => {
+            .saved, .guide, .home, .work => {
                 const book = world.book.getUntracked() catch return null;
                 const rows = world.rows.getUntracked() catch return null;
                 return if (pin.index < book.saved.len) current(&book.saved.slice()[pin.index], &rows).* else null;
@@ -662,7 +669,7 @@ pub const World = struct {
                 const rows = try world.rows.getUntracked();
                 if (pin.index < rows.len) try world.open(rows.items[pin.index]);
             },
-            .saved => {
+            .saved, .guide, .home, .work => {
                 const book = try world.book.getUntracked();
                 if (pin.index < book.saved.len) {
                     const rows = try world.rows.getUntracked();
@@ -708,8 +715,11 @@ pub const World = struct {
         if (card.visit != visit_id) return;
         try world.dropDetails();
         // Saved on this visit while it was still only a point: the save is of
-        // this place, so it goes over to the place's own identity. One entry,
-        // never two. A bookmark of the bare point made on an earlier visit stays as it is.
+        // this place, so it goes over to the place's own identity. If that
+        // place is kept already, both stay as they are: nothing the user kept
+        // is taken away or folded into another on its own, and whatever points
+        // at either still finds it. A bookmark of the bare point made on an
+        // earlier visit stays as it is too.
         const was = card.place.id();
         const now = place.id();
         if (card.saved_here and was != now) {
@@ -719,12 +729,10 @@ pub const World = struct {
             } else false;
             for (book.saved.items(), 0..) |*entry, i| {
                 if (entry.place.id() != was) continue;
-                if (known) {
-                    _ = try book.saved.orderedRemove(i);
-                } else {
-                    // The same save, now of the place found there: its own number stays.
-                    entry.* = .{ .id = entry.id, .place = place };
-                }
+                _ = i;
+                if (known) break;
+                // The same save, now of the place found there: its own number and its star stay.
+                entry.* = .{ .id = entry.id, .place = place, .starred = entry.starred };
                 try world.book.patch(book);
                 break;
             }
@@ -909,8 +917,9 @@ pub const World = struct {
     fn computeCardSaved(world: *World) anyerror!bool {
         const card = try world.card.get() orelse return false;
         const id = card.place.id();
-        const saved = try world.book.field(.saved).get();
-        for (saved.slice()) |entry| if (entry.place.id() == id) return true;
+        var guard = try world.book.field(.saved).read();
+        defer guard.deinit();
+        for (guard.value.slice()) |entry| if (entry.place.id() == id) return entry.starred;
         return false;
     }
 
@@ -948,10 +957,15 @@ pub const World = struct {
         const card = try world.card.getUntracked() orelse return true;
         const id = card.place.id();
         var book = try world.book.getUntracked();
-        for (book.saved.slice(), 0..) |entry, i| {
+        for (book.saved.items(), 0..) |*entry, i| {
             if (entry.place.id() != id) continue;
-            _ = try book.saved.orderedRemove(i);
-            try world.book.patch(book);
+            if (!entry.starred) {
+                // Kept for a guide, Home or Work until now: it gains its star.
+                entry.starred = true;
+                try world.book.patch(book);
+                return true;
+            }
+            try world.unstar(&book, i);
             if (card.saved_here) {
                 var mine = card;
                 mine.saved_here = false;
@@ -980,9 +994,90 @@ pub const World = struct {
         var book = try world.book.getUntracked();
         for (book.saved.slice(), 0..) |entry, i| {
             if (entry.place.id() != id) continue;
+            return world.unstar(&book, i);
+        }
+    }
+
+    /// Takes the star off a kept place. If a guide, Home or Work still points
+    /// at it, it stays kept for them; otherwise it goes.
+    fn unstar(world: *World, book: *Book, index: usize) !void {
+        const entry = &book.saved.items()[index];
+        if (try world.app.guides.pointedAt(.{ .kind = .save, .id = entry.id })) {
+            entry.starred = false;
+        } else _ = try book.saved.orderedRemove(index);
+        try world.book.patch(book.*);
+    }
+
+    /// The number of the kept place that is this place, if it is kept.
+    pub fn keptAs(world: *World, place_id: u64) !?u32 {
+        var guard = try world.book.field(.saved).readUntracked();
+        defer guard.deinit();
+        for (guard.value.slice()) |entry| if (entry.place.id() == place_id) return entry.id;
+        return null;
+    }
+
+    /// Keeps a place because a guide, Home or Work is about to point at it:
+    /// without a star, unless it has one already. Its number, or null when the book is full.
+    pub fn keep(world: *World, place: Place) !?u32 {
+        if (try world.keptAs(place.id())) |id| return id;
+        var book = try world.book.getUntracked();
+        if (book.saved.len == max_saved) return null;
+        var entry: Saved = .{ .id = book.take(), .place = place, .starred = false };
+        if (world.savedFacts(place.id())) |facts| entry.facts = facts;
+        if (try world.card.getUntracked()) |card| if (card.place.id() == place.id()) switch (try world.facts.getUntracked()) {
+            .ready => |facts| entry.facts = facts,
+            else => {},
+        };
+        try book.saved.append(entry);
+        try world.book.patch(book);
+        return entry.id;
+    }
+
+    /// Nothing points at this kept place any more. Without a star it goes.
+    pub fn release(world: *World, id: u32) !void {
+        if (try world.app.guides.pointedAt(.{ .kind = .save, .id = id })) return;
+        var book = try world.book.getUntracked();
+        for (book.saved.slice(), 0..) |entry, i| {
+            if (entry.id != id) continue;
+            if (entry.starred) return;
             _ = try book.saved.orderedRemove(i);
             return world.book.patch(book);
         }
+    }
+
+    /// A kept place by its number.
+    pub fn keptById(world: *World, id: u32) !?Saved {
+        var guard = try world.book.field(.saved).read();
+        defer guard.deinit();
+        for (guard.value.slice()) |entry| if (entry.id == id) return entry;
+        return null;
+    }
+
+    /// A place of the bundled map as a place of the world: the same
+    /// OpenStreetMap object, so one kept as either is found as both.
+    pub fn fromBundled(map: *const mapdata.Map, index: mapdata.PlaceIndex) Place {
+        const local = map.places[index];
+        const at = map.world.latLon(.{ .x = local.at.x, .y = local.at.y });
+        var place: Place = .{ .lat = at.lat, .lon = at.lon, .level = 17, .osm = .{ .type = switch (local.key.kind) {
+            .node => .node,
+            .way => .way,
+            .relation => .relation,
+        }, .id = local.key.id } };
+        place.name.set(local.name);
+        place.kind.set(local.kind);
+        place.where.set(local.city);
+        place.address.set(local.street);
+        return place;
+    }
+
+    /// The bundled map's own place that a place of the world is, if it is one.
+    pub fn bundled(map: *const mapdata.Map, place: *const Place) ?mapdata.PlaceIndex {
+        const osm = place.osm orelse return null;
+        return map.find(.{ .kind = switch (osm.type) {
+            .node => .node,
+            .way => .way,
+            .relation => .relation,
+        }, .id = osm.id });
     }
 
     /// Puts a search at the top of the recent ones.

@@ -306,6 +306,9 @@ pub const App = struct {
     world: @import("world.zig").World = undefined,
     /// What the user does to a point by hand: the menu there, pins, measuring.
     tools: @import("tools.zig").Tools = undefined,
+    /// Guides, Home and Work: what points at the pins and places kept above.
+    guides: @import("guides.zig").Guides = undefined,
+    rt: *g.Runtime = undefined,
 
     /// A search or a category chip is narrowing the map.
     focused: g.Memo(bool),
@@ -409,6 +412,8 @@ pub const App = struct {
         _ = try g.watch(owner, app, routeLanded, frameRoute, false);
         try app.trail.init(rt.allocator, owner, map, &app.trips);
         app.anchor = try .new(owner, app, computeAnchor);
+        app.rt = rt;
+        try app.guides.init(app, owner);
         try app.world.init(app, owner, worker);
         try app.tools.init(app, owner, worker);
     }

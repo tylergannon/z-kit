@@ -1412,7 +1412,7 @@ test "a full book with the longest words is written and understood again" {
         }
         var book = try r.app.world.book.getUntracked();
         for (0..world.max_saved) |i| {
-            var place: world.Place = .{ .lat = -@as(f64, @floatFromInt(i)), .lon = 179.5, .osm = .{ .type = .relation, .id = std.math.maxInt(u64) - i } };
+            var place: world.Place = .{ .lat = -0.5 * @as(f64, @floatFromInt(i)), .lon = 179.5, .osm = .{ .type = .relation, .id = std.math.maxInt(u64) - i } };
             place.name.set(times("N", 160));
             place.where.set(times("w", 120));
             var entry: world.Saved = .{ .id = book.take(), .place = place };
