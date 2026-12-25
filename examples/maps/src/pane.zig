@@ -909,20 +909,6 @@ pub const MapPane = struct {
     }
 
     const pin_blue: c.GdkRGBA = .{ .red = 0.11, .green = 0.45, .blue = 0.91, .alpha = 1 };
-    /// The guides' colours, as the map paints them: the same six the sidebar shows.
-    const tints = blk: {
-        var out: [guides_mod.colours.len]c.GdkRGBA = undefined;
-        for (guides_mod.colours, &out) |hex, *slot| {
-            const n = std.fmt.parseInt(u24, hex[1..], 16) catch unreachable;
-            slot.* = .{
-                .red = @as(f32, @floatFromInt(n >> 16)) / 255.0,
-                .green = @as(f32, @floatFromInt((n >> 8) & 0xff)) / 255.0,
-                .blue = @as(f32, @floatFromInt(n & 0xff)) / 255.0,
-                .alpha = 1,
-            };
-        }
-        break :blk out;
-    };
 
     /// Where a world pin stands in this view: the copy of the planet nearest the middle.
     fn pinOnScreen(self: *MapPane, view: pins.View, pin: @import("world.zig").Pin) Point {
@@ -955,7 +941,7 @@ pub const MapPane = struct {
             c.gtk_snapshot_append_color(snapshot, switch (pin.kind) {
                 .saved => &pin_gold,
                 .home, .work => &pin_blue,
-                .guide => &tints[pin.tint % tints.len],
+                .guide => &guides_ui.tints[pin.tint % guides_ui.tints.len],
                 .result, .open => &pin_red,
             }, &box);
             c.gtk_snapshot_pop(snapshot);

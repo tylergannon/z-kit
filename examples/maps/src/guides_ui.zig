@@ -274,6 +274,21 @@ pub const Spots = struct {
     }
 };
 
+/// The guides' colours, as the map paints them: the same six the sidebar shows.
+pub const tints = blk: {
+    var out: [guides.colours.len]c.GdkRGBA = undefined;
+    for (guides.colours, &out) |hex, *slot| {
+        const n = std.fmt.parseInt(u24, hex[1..], 16) catch unreachable;
+        slot.* = .{
+            .red = @as(f32, @floatFromInt(n >> 16)) / 255.0,
+            .green = @as(f32, @floatFromInt((n >> 8) & 0xff)) / 255.0,
+            .blue = @as(f32, @floatFromInt(n & 0xff)) / 255.0,
+            .alpha = 1,
+        };
+    }
+    break :blk out;
+};
+
 /// Draws Home's house or Work's case around a middle, `k` pixels to the unit, in the colour set.
 pub fn drawSpot(cr: *c.cairo_t, spot: guides.Spot, x: f64, y: f64, k: f64) void {
     switch (spot) {
@@ -645,6 +660,9 @@ pub const Panel = struct {
         for (&self.colour_buttons, 0..) |*button, i| {
             button.* = plain("guide-pick");
             const dot = ui.label("", null);
+            // In the middle of its cell, as the symbols above are.
+            c.gtk_label_set_xalign(@ptrCast(dot), 0.5);
+            c.gtk_widget_set_halign(dot, c.GTK_ALIGN_CENTER);
             var markup: [96]u8 = undefined;
             c.gtk_label_set_markup(@ptrCast(dot), zs(&markup, "<span foreground=\"{s}\">\u{25CF}</span>", .{guides.colours[i]}));
             c.gtk_button_set_child(@ptrCast(button.*), dot);

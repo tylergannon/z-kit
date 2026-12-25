@@ -224,6 +224,8 @@ pub const Said = union(enum) {
     guides_full,
     places_full,
     pins_full,
+    /// Undo has a place to keep again and there is no room for it.
+    undo_no_room,
 
     pub fn words(said: Said, buf: []u8) []const u8 {
         return switch (said) {
@@ -235,6 +237,7 @@ pub const Said = union(enum) {
             .guides_full => "There is no room for another guide. Delete one you no longer need, then import again. Nothing was changed.",
             .places_full => "That guide has more new places than there is room to keep. Nothing was changed.",
             .pins_full => "That guide has more new pins than there is room to keep. Nothing was changed.",
+            .undo_no_room => "There is no room to put that back: no more places can be kept. Remove a saved place, then press Undo again. Nothing was changed.",
         };
     }
 };
@@ -287,6 +290,12 @@ pub const Guides = struct {
         const any = guard.value.* != null;
         guard.deinit();
         if (any) try self.undoable.set(null);
+        try self.hush();
+    }
+
+    /// What was last said about a file or an Undo is about a moment that has passed.
+    fn hush(self: *Guides) !void {
+        if (try self.said.getUntracked() != .none) try self.said.set(.none);
     }
 
     /// What kind of thing Undo would put back, and its name. Tracked.
@@ -304,6 +313,11 @@ pub const Guides = struct {
             defer guard.deinit();
             break :blk guard.value.* orelse return false;
         };
+        // All of it or none: with no room for a place, nothing is put back and Undo stays.
+        if (!try self.canRevive(&last)) {
+            try self.said.set(.undo_no_room);
+            return false;
+        }
         try self.app.rt.batch(.{ self, &last }, struct {
             fn run(ctx: anytype) !void {
                 const guides, const was = ctx;
@@ -354,14 +368,31 @@ pub const Guides = struct {
         }
     }
 
-    /// The kept place an entry points at, when taking the entry away would let it go.
-    fn wouldGo(self: *Guides, lib: *const Library, ref: Ref) !?world_mod.Saved {
+    /// The kept place an entry points at, as it is kept now. Taken down for
+    /// every entry that goes, whatever else points at the place at that
+    /// moment: a star, Home or another guide may let go of it before Undo.
+    fn wouldGo(self: *Guides, ref: Ref) !?world_mod.Saved {
         if (ref.kind != .save) return null;
-        const kept = try self.app.world.keptById(ref.id) orelse return null;
-        if (kept.starred) return null;
-        const uses = lib.uses(ref);
-        // Counted before the removal: this entry is one of them.
-        return if (!uses.home and !uses.work and uses.guides <= 1) kept else null;
+        return try self.app.world.keptById(ref.id);
+    }
+
+    /// Whether everything Undo would put back can be: every place is kept
+    /// still, or there is room to keep it again.
+    fn canRevive(self: *Guides, was: *const Undo) !bool {
+        var need: usize = 0;
+        const refs: []const Entry = switch (was.what) {
+            .entry => (&was.entry)[0..1],
+            .guide => was.whole.entries.slice(),
+        };
+        for (refs) |*entry| {
+            if (entry.ref.kind != .save) continue;
+            if (try self.app.world.keptById(entry.ref.id) != null) continue;
+            for (was.places.slice()) |*place| {
+                if (place.id != entry.ref.id) continue;
+                if (try self.app.world.keptAs(place.place.id()) == null) need += 1;
+            }
+        }
+        return need <= world_mod.max_saved - (try self.app.world.book.getUntracked()).saved.len;
     }
 
     // ---- guides ----
@@ -454,10 +485,11 @@ pub const Guides = struct {
         for (lib.list.slice(), 0..) |guide, i| {
             if (guide.id != id) continue;
             var last: Undo = .{ .what = .guide, .index = @intCast(i), .guide = id, .whole = guide };
+            try self.hush();
             {
                 var before = try self.store.readUntracked();
                 defer before.deinit();
-                for (guide.entries.slice()) |entry| if (try self.wouldGo(before.value, entry.ref)) |place| try last.places.append(place);
+                for (guide.entries.slice()) |entry| if (try self.wouldGo(entry.ref)) |place| try last.places.append(place);
             }
             _ = try lib.list.orderedRemove(i);
             try self.app.rt.batch(.{ self, &lib, &guide, id, &last }, struct {
@@ -574,9 +606,9 @@ pub const Guides = struct {
         if (uses.home) return .home;
         if (uses.work) return .work;
         if (entry.starred) return .saved;
-        // Inside the bundled map the place has its own badge already.
-        if (uses.guides != 0) return if (world_mod.World.bundled(self.app.map, &entry.place) == null) .guide else null;
-        return null;
+        // A guide's place wears its guide's badge wherever it is, the bundled map included:
+        // the symbol and colour chosen for a guide are for the map.
+        return if (uses.guides != 0) .guide else null;
     }
 
     /// What to show of a kept thing: its name where it is kept now. Null when it is gone.
@@ -675,24 +707,34 @@ pub const Guides = struct {
     /// the open trip has visits, or the guide has more places than a trip
     /// holds, nothing happens yet: `trip_ask` says what would, and waits.
     pub fn startTrip(self: *Guides, guide_id: u32) !void {
+        const ask = try self.tripAsk(guide_id) orelse return;
+        if (ask.replaces != 0 or ask.places > trip.max_stops) return self.trip_ask.set(ask);
+        try self.makeTrip(guide_id);
+    }
+
+    /// How a trip from this guide stands right now. Null for no guide or an empty one.
+    fn tripAsk(self: *Guides, guide_id: u32) !?TripAsk {
         const places: usize = blk: {
             var guard = try self.store.readUntracked();
             defer guard.deinit();
             for (guard.value.list.slice()) |*guide| if (guide.id == guide_id) break :blk guide.entries.len;
-            return;
+            return null;
         };
-        if (places == 0) return;
+        if (places == 0) return null;
         const now = (try self.app.trips.sequence.getUntracked()).len;
-        if (now != 0 or places > trip.max_stops) {
-            return self.trip_ask.set(.{ .guide = guide_id, .replaces = now, .places = @intCast(places), .fits = @intCast(@min(places, trip.max_stops)) });
-        }
-        try self.makeTrip(guide_id);
+        return .{ .guide = guide_id, .replaces = now, .places = @intCast(places), .fits = @intCast(@min(places, trip.max_stops)) };
     }
 
     /// Yes to what `trip_ask` said, if that is still how things stand.
     pub fn confirmTrip(self: *Guides) !void {
         const ask = try self.trip_ask.getUntracked() orelse return;
         try self.trip_ask.set(null);
+        // The open trip or the guide changed while the question stood: Yes was
+        // to another question, so this one is asked afresh.
+        const now = try self.tripAsk(ask.guide) orelse return;
+        if (now.replaces != ask.replaces or now.places != ask.places) {
+            if (now.replaces != 0 or now.places > trip.max_stops) return self.trip_ask.set(now);
+        }
         try self.makeTrip(ask.guide);
     }
 
@@ -792,6 +834,7 @@ pub const Guides = struct {
         var out: Room = .{};
         var pins = try self.app.tools.pins.readUntracked();
         defer pins.deinit();
+        var claimed: std.StaticBitSet(tools_mod.max_pins) = .empty;
         for (staged.list()) |*item| switch (item.what) {
             .place => |*saved| if (try self.app.world.keptAs(saved.place.id()) != null) {
                 out.known += 1;
@@ -799,8 +842,12 @@ pub const Guides = struct {
                 out.places += 1;
             },
             .pin => |*pin| {
-                const here = for (pins.value.list.slice()) |*mine| {
-                    if (guide_file.samePin(mine, pin)) break true;
+                // A pin here answers for one pin of the file, not for two alike.
+                const here = for (pins.value.list.slice(), 0..) |*mine, i| {
+                    if (!claimed.isSet(i) and guide_file.samePin(mine, pin)) {
+                        claimed.set(i);
+                        break true;
+                    }
                 } else false;
                 if (here) out.known += 1 else out.pins += 1;
             },
@@ -880,6 +927,9 @@ pub const Guides = struct {
             while (cut != 0 and cut < base.len and (base[cut] & 0xC0) == 0x80) cut -= 1;
             guide.name.set(std.fmt.bufPrint(&buf, "{s} {d}", .{ base[0..cut], n }) catch base);
         }
+        // The pins that were here before: each answers for one pin of the file at most.
+        const mine_len = pins.list.len;
+        var claimed: std.StaticBitSet(tools_mod.max_pins) = .empty;
         for (staged.list()) |*item| {
             const ref: Ref = switch (item.what) {
                 .place => |*saved| blk: {
@@ -891,7 +941,8 @@ pub const Guides = struct {
                     break :blk .{ .kind = .save, .id = fresh.id };
                 },
                 .pin => |*pin| blk: {
-                    for (pins.list.items()) |*mine| if (guide_file.samePin(mine, pin)) {
+                    for (pins.list.items()[0..mine_len], 0..) |*mine, i| if (!claimed.isSet(i) and guide_file.samePin(mine, pin)) {
+                        claimed.set(i);
                         // In a guide now, so it is kept between runs.
                         mine.saved = true;
                         break :blk .{ .kind = .pin, .id = mine.id };
@@ -965,7 +1016,8 @@ pub const Guides = struct {
         for (guide.entries.slice(), 0..) |entry, i| {
             if (entry.id != entry_id) continue;
             var last: Undo = .{ .what = .entry, .index = @intCast(i), .guide = guide_id, .entry = entry };
-            if (try self.wouldGo(&lib, entry.ref)) |place| try last.places.append(place);
+            try self.hush();
+            if (try self.wouldGo(entry.ref)) |place| try last.places.append(place);
             _ = try guide.entries.orderedRemove(i);
             try self.app.rt.batch(.{ self, &lib, &entry, &last }, struct {
                 fn run(ctx: anytype) !void {
@@ -1391,6 +1443,53 @@ test "a deleted guide comes back whole in its place: name, look, order, notes an
     try t.expectEqual(3, (try guides.store.getUntracked()).list.len);
 }
 
+test "Undo brings back a place that was Home when its guide went and has been let go since, or says there is no room and stays (#1445)" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const w = &r.app.world;
+    const a = spotAt(48.858, 2.294, "Eiffel Tower", 5013364);
+    const b = spotAt(48.861, 2.336, "Louvre", 5013365);
+    for ([_]bool{ true, false }) |whole_guide| {
+        const guide = (try guides.create("Paris")).?;
+        try t.expect(try guides.add(guide, .{ .place = a }));
+        var made = try guides.store.getUntracked();
+        const entry = made.find(guide).?.entries.slice()[0].id;
+        try guides.setNote(guide, entry, "at dusk");
+        try t.expect(try guides.set(.home, .{ .place = a }));
+        // It goes while the place is still Home, so the place is not let go yet.
+        if (whole_guide) try guides.delete(guide) else try guides.remove(guide, entry);
+        try t.expect(try w.keptAs(a.id()) != null);
+        // Home moves: now nothing points at the place and it is let go.
+        try t.expect(try guides.set(.home, .{ .place = b }));
+        try t.expectEqual(null, try w.keptAs(a.id()));
+
+        // No room to keep it again: said, nothing changed, and Undo is still there.
+        const before = try guides.store.getUntracked();
+        var filled: usize = 0;
+        while ((try w.book.getUntracked()).saved.len < world_mod.max_saved) : (filled += 1) {
+            try t.expect(try w.keep(spotAt(-40, @floatFromInt(filled), "Filler", 900000 + filled)) != null);
+        }
+        try t.expect(!try guides.undo());
+        try t.expectEqual(Said.undo_no_room, try guides.said.getUntracked());
+        try t.expect(std.meta.eql(before, try guides.store.getUntracked()));
+        try t.expect(try guides.undoWhat() != null);
+        for (0..filled) |i| try w.release((try w.keptAs(spotAt(-40, @floatFromInt(i), "Filler", 900000 + i).id())).?);
+
+        try t.expect(try guides.undo());
+        var lib = try guides.store.getUntracked();
+        const back = lib.find(guide).?;
+        try t.expectEqual(1, back.entries.len);
+        try t.expectEqualStrings("at dusk", back.entries.slice()[0].note.text());
+        try t.expectEqualStrings("Eiffel Tower", (try w.keptById(back.entries.slice()[0].ref.id)).?.place.name.text());
+        // The newer Home is left as it is.
+        try t.expect(try guides.is(.home, .{ .place = b }));
+        try guides.delete(guide);
+        try guides.clear(.home);
+    }
+}
+
 test "entries move by one or to a place, keep their numbers and notes, and stop at the ends" {
     var r: world_mod.TestRig = undefined;
     try r.start();
@@ -1510,6 +1609,15 @@ test "Start Trip copies a guide's order once, asks before it replaces a trip or 
     try t.expectEqual(null, try guides.trip_ask.getUntracked());
     try t.expectEqual(mine, try trips.active());
     try t.expectEqualStrings("Eiffel Tower", (try mine.store.getUntracked()).stops.slice()[0].label.slice());
+    // The trip gains a visit while the question stands: Yes was to another
+    // question, so it is asked afresh and nothing is replaced (#1446).
+    try guides.startTrip(guide);
+    _ = try trips.addSpot(.{ .lat = 48.85, .lon = 2.35 }, "Added meanwhile", .end);
+    try guides.confirmTrip();
+    try t.expectEqual(4, (try guides.trip_ask.getUntracked()).?.replaces);
+    try t.expectEqual(mine, try trips.active());
+    try t.expectEqual(4, (try mine.store.getUntracked()).stops.len);
+    try guides.cancelTrip();
     // Yes: the trip is the guide as it stands now.
     try guides.startTrip(guide);
     try guides.confirmTrip();
@@ -1618,7 +1726,8 @@ test "a guide exported and imported on a fresh profile is the same guide: name, 
     try t.expectEqualStrings("\u{5915}\u{66AE}\u{308C}\u{306B} \u{2014} at dusk", back.entries.slice()[1].note.text());
     const pin = (try r.app.tools.pinById(back.entries.slice()[2].ref.id)).?;
     try t.expectEqualStrings("Bench", pin.name.text());
-    try t.expectEqualStrings("the pin's own note", pin.note.text());
+    // The pin's own note is shown nowhere in a guide, so it is not handed on with one.
+    try t.expectEqualStrings("", pin.note.text());
     try t.expect(pin.saved);
     try t.expectEqual(35.659, pin.lat);
     try t.expectEqualStrings("\u{0645}\u{0633}\u{0627}\u{0621}", back.entries.slice()[2].note.text());
@@ -1653,6 +1762,39 @@ test "a guide exported and imported on a fresh profile is the same guide: name, 
     }
     try guides.setNote(both.list.slice()[1].id, both.list.slice()[1].entries.slice()[0].id, "second guide's own");
     try t.expectEqualStrings("", (try guides.store.getUntracked()).list.slice()[0].entries.slice()[0].note.text());
+}
+
+test "two pins alike in a file come in as two: a pin here answers for one of them only (#1445)" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const mine = (try r.app.tools.drop(.{ .lat = 10, .lon = 20 })).?;
+    try r.app.tools.rename(mine, "Locker");
+    var staged: guide_file.Staged = .{};
+    staged.name.set("Station");
+    var locker: tools_mod.Dropped = .{ .id = 0, .lat = 10, .lon = 20, .saved = true };
+    locker.name.set("Locker");
+    staged.items[0] = .{ .what = .{ .pin = locker } };
+    staged.items[0].note.set("left");
+    staged.items[1] = .{ .what = .{ .pin = locker } };
+    staged.items[1].note.set("right");
+    staged.len = 2;
+    try guides.take(&staged);
+    {
+        var asked = try guides.incoming.readUntracked();
+        defer asked.deinit();
+        try t.expectEqual(1, asked.value.*.?.known);
+    }
+    try guides.confirmImport();
+    const lib = try guides.store.getUntracked();
+    const made = lib.list.slice()[0];
+    try t.expectEqual(2, made.entries.len);
+    try t.expectEqualStrings("left", made.entries.slice()[0].note.text());
+    try t.expectEqualStrings("right", made.entries.slice()[1].note.text());
+    try t.expect(made.entries.slice()[0].ref.eql(.{ .kind = .pin, .id = mine }));
+    try t.expect(!made.entries.slice()[1].ref.eql(made.entries.slice()[0].ref));
+    try t.expectEqual(2, (try r.app.tools.pins.getUntracked()).list.len);
 }
 
 test "a guide file that cannot be taken changes nothing: broken, no room for the guide, its places or its pins" {

@@ -120,7 +120,8 @@ pub fn bytes(staged: *const Staged, len: *usize) [*c]u8 {
                 c.g_key_file_set_double(file, at, "lat", pin.lat);
                 c.g_key_file_set_double(file, at, "lon", pin.lon);
                 put(file, at, "name", pin.name.text());
-                put(file, at, "pin_note", pin.note.text());
+                // The pin's own note is not written: it is shown nowhere in the guide,
+                // so it is not handed to whoever gets the file.
                 put(file, at, "address", pin.address.text());
             },
         }
@@ -225,6 +226,9 @@ const fact_keys = blk: {
 /// Reads a guide from the bytes of a file.
 pub fn parse(text: []const u8) Read {
     if (text.len > max_bytes) return .{ .problem = .not_a_guide };
+    // A heading or a key said twice: the reader below would quietly take the
+    // later one, and what the file means would not be what it says.
+    const repeated = repeats(text);
     const file = c.g_key_file_new();
     defer c.g_key_file_free(file);
     if (c.g_key_file_load_from_data(file, text.ptr, text.len, c.G_KEY_FILE_NONE, null) == 0) {
@@ -236,6 +240,7 @@ pub fn parse(text: []const u8) Read {
     const version = r.whole(head, "format", std.math.maxInt(u32));
     if (r.bad or version == 0) return .{ .problem = .damaged };
     if (version > format) return .{ .problem = .newer };
+    if (repeated) return .{ .problem = .damaged };
     // This version ends every line it writes: a last line without its end was cut short.
     if (text.len == 0 or text[text.len - 1] != '\n') return .{ .problem = .damaged };
 
@@ -325,6 +330,33 @@ pub fn parse(text: []const u8) Read {
     return .{ .ok = out };
 }
 
+/// Whether any heading comes twice, or any key twice under one heading.
+fn repeats(text: []const u8) bool {
+    var groups: [guides.max_entries + 4]u64 = undefined;
+    var group_count: usize = 0;
+    var keys: [64]u64 = undefined;
+    var key_count: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const name, const seen, const count = if (line[0] == '[') blk: {
+            key_count = 0;
+            break :blk .{ line, &groups, &group_count };
+        } else blk: {
+            const cut = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+            break :blk .{ std.mem.trim(u8, line[0..cut], " \t"), &keys, &key_count };
+        };
+        const hash = std.hash.Wyhash.hash(0, name);
+        for (seen[0..count.*]) |other| if (other == hash) return true;
+        // More than this app ever writes is counted as wrong by the reader itself.
+        if (count.* == seen.len) return true;
+        seen[count.*] = hash;
+        count.* += 1;
+    }
+    return false;
+}
+
 /// Whether two items of a file are the same place or the same pin.
 fn same(a: *const Item, b: *const Item) bool {
     return switch (a.what) {
@@ -332,10 +364,8 @@ fn same(a: *const Item, b: *const Item) bool {
             .place => |*other| one.place.id() == other.place.id(),
             .pin => false,
         },
-        .pin => |*one| switch (b.what) {
-            .pin => |*other| samePin(one, other),
-            .place => false,
-        },
+        // Two pins alike are still two pins: one spot may hold two of them.
+        .pin => false,
     };
 }
 
@@ -369,9 +399,9 @@ fn sample() Staged {
     out.items[0].note.set("\u{5915}\u{66AE}\u{308C}\u{306B} \u{2014} at dusk; \u{0645}\u{0633}\u{0627}\u{0621}");
     var pin: tools.Dropped = .{ .id = 0, .lat = 35.6590123456789, .lon = 139.7001, .saved = true };
     pin.name.set("Bench = quiet; #1 [best]");
-    pin.note.set("  two spaces kept  ");
     pin.address.set("1 Dogenzaka");
     out.items[1] = .{ .what = .{ .pin = pin } };
+    out.items[1].note.set("  two spaces kept  ");
     out.items[2] = .{ .what = .{ .place = .{ .id = 0, .starred = false, .place = .fromCoordinates(-33.85, 151.21) } } };
     out.items[2].note.set("line one");
     out.len = 3;
@@ -397,9 +427,9 @@ test "a guide written is the guide read: name, look, order, every word of every 
     try t.expectEqual(3, back.len);
     for (out.list(), back.list()) |*was, *now| {
         try t.expectEqualStrings(was.note.text(), now.note.text());
-        try t.expect(same(was, now));
         switch (was.what) {
             .place => |*saved| {
+                try t.expect(same(was, now));
                 const got = &now.what.place;
                 try t.expectEqual(saved.place.lat, got.place.lat);
                 try t.expectEqual(saved.place.lon, got.place.lon);
@@ -411,10 +441,11 @@ test "a guide written is the guide read: name, look, order, every word of every 
             },
             .pin => |*pin| {
                 const got = &now.what.pin;
+                try t.expect(samePin(pin, got));
                 try t.expectEqual(pin.lat, got.lat);
                 try t.expectEqual(pin.lon, got.lon);
                 try t.expectEqualStrings(pin.name.text(), got.name.text());
-                try t.expectEqualStrings(pin.note.text(), got.note.text());
+                try t.expectEqualStrings("", got.note.text());
                 try t.expectEqualStrings(pin.address.text(), got.address.text());
                 try t.expect(got.saved);
             },
@@ -476,6 +507,9 @@ test "a file that is not a whole guide is refused, and the reason is the right o
         .{ "what=pin\n", "" },
         .{ "lat=35.6586\n", "" },
         .{ "lat=35.6586\n", "lat=north\n" },
+        // A key said twice: the later one is not quietly taken (#1445).
+        .{ "lat=35.6586\n", "lat=35.6586\nlat=-77\n" },
+        .{ "symbol=3\n", "symbol=3\nsymbol=3\n" },
         .{ "lat=35.6586\n", "lat=91\n" },
         .{ "lat=35.6586\n", "lat=nan\n" },
         .{ "lon=139.74539999999999\n", "lon=181\n" },
@@ -496,6 +530,17 @@ test "a file that is not a whole guide is refused, and the reason is the right o
     var nameless: [8192]u8 = undefined;
     const name_line = good[std.mem.indexOf(u8, good, "name=").?..];
     try t.expectEqual(.damaged, try problem(swapped(&nameless, good, name_line[0 .. std.mem.indexOfScalar(u8, name_line, '\n').? + 1], "")));
+    // Two pins alike on one spot are two pins, written and read as two, and
+    // the pin's own note is not in the file at all.
+    var twins = sample();
+    twins.items[1].what.pin.note.set("private");
+    twins.items[2] = twins.items[1];
+    twins.items[2].note.set("the right-hand one");
+    const twin_text = asText(&twins, &scratch);
+    try t.expect(std.mem.indexOf(u8, twin_text, "private") == null);
+    const twin_read = parse(twin_text);
+    try t.expectEqual(3, twin_read.ok.len);
+    try t.expectEqualStrings("the right-hand one", twin_read.ok.items[2].note.text());
     // The same place twice.
     var twice = sample();
     twice.items[2] = twice.items[0];
