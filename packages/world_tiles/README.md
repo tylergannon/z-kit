@@ -135,6 +135,16 @@ if (progress.complete()) {
 
 ## Verification
 
+For local integration tests set `store.Options.tilejson_url` to an HTTP
+URL such as `http://127.0.0.1:8080/planet`. The only accepted hosts are
+`127.0.0.1`, `[::1]` and `localhost`, with an explicit port. Invalid
+overrides fail at initialization with `error.InvalidTileJsonUrl`.
+Serve an absolute XYZ template such as
+`http://127.0.0.1:8080/tiles/{z}/{x}/{y}.pbf` on the exact same origin.
+The override uses direct loopback sockets without DNS or redirects.
+Use a separate disposable cache directory since payloads are keyed by
+coordinate. With the default null option only OpenFreeMap is accepted.
+
 `zig build test` and the same command with `-Doptimize=ReleaseSafe` or
 `-Doptimize=ReleaseFast` run entirely offline. An optional live Portland
 check can be run with a dedicated disposable XDG cache as follows.
