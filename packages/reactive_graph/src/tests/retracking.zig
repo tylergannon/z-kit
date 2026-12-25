@@ -157,7 +157,7 @@ fn expectSettled(rt: *const g.Runtime, memos: anytype) !void {
     for (memos) |memo| {
         const n = memo.ref.get().?.get();
         try t.expect(!n.checking and !n.running);
-        try t.expect(n.pull.parent == null and n.pull.index == 0);
+        try t.expect(n.pull.parent == null and n.pull.index == 0 and n.pull.push_id == 0);
         try t.expectEqual(0, n.source_marks);
         try t.expectEqual(0, n.next.count());
     }
@@ -625,4 +625,107 @@ test "pulls nested past the mark limit keep wide shared sources distinct" {
         try t.expectEqual(depth, node.subscribers.count());
     }
     try expectSettled(&rt, n.memos);
+}
+
+test "a write to an input the check already passed reaches memos and effects" {
+    const Kind = enum { memo, render, immediate };
+    for ([_]Kind{ .memo, .render, .immediate }) |kind| for ([_]bool{ false, true }) |derived| {
+        var rt = g.Runtime.init(t.allocator);
+        defer rt.deinit();
+        const root = try g.Owner.new(&rt);
+        defer root.deinit();
+        const C = struct {
+            early: g.RwSignal(i32),
+            trigger: g.RwSignal(i32),
+            derived: bool,
+            double: g.Memo(i32) = undefined,
+            writer: g.Memo(i32) = undefined,
+            reader: g.Memo(i32) = undefined,
+            shown: i32 = -1,
+            runs: usize = 0,
+
+            fn twice(c: *@This()) anyerror!i32 {
+                return 2 * try c.early.get();
+            }
+            // Its own value never changes, so only the write is visible.
+            fn write(c: *@This()) anyerror!i32 {
+                const value = try c.trigger.get();
+                if (value > 0) try c.early.set(value);
+                return 0;
+            }
+            fn read(c: *@This()) anyerror!i32 {
+                c.runs += 1;
+                const early = if (c.derived) try c.double.get() else try c.early.get();
+                return early + try c.writer.get();
+            }
+            fn show(c: *@This()) anyerror!void {
+                c.shown = try c.read();
+            }
+        };
+        var c = C{ .early = try .new(root, 0), .trigger = try .new(root, 0), .derived = derived };
+        c.double = try .new(root, &c, C.twice);
+        c.writer = try .new(root, &c, C.write);
+        c.reader = try .new(root, &c, C.read);
+        // The reader is also checked through a memo waiting above it.
+        const top = try g.Memo(i32).new(root, &c.reader, struct {
+            fn next(reader: *g.Memo(i32)) anyerror!i32 {
+                return reader.get();
+            }
+        }.next);
+        switch (kind) {
+            .memo => _ = try top.get(),
+            .render => _ = try g.RenderEffect.new(root, &c, C.show),
+            .immediate => _ = try g.ImmediateEffect.new(root, &c, C.show),
+        }
+        for (1..4) |i| {
+            const value: i32 = @intCast(i);
+            const expected = if (derived) 2 * value else value;
+            try c.trigger.set(value);
+            try rt.executor.runUntilIdle();
+            // The first pull after the edit is already right.
+            try t.expectEqual(expected, if (kind == .memo) try top.get() else c.shown);
+            try t.expectEqual(i + 1, c.runs);
+        }
+        if (kind == .memo) try expectSettled(&rt, [_]g.Memo(i32){ c.writer, c.reader, top });
+    };
+}
+
+test "writes during a check that leave settled inputs alone cause no extra runs" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const C = struct {
+        early: g.RwSignal(i32),
+        trigger: g.RwSignal(i32),
+        own: g.RwSignal(i32),
+        writer: g.Memo(i32) = undefined,
+        reader: g.Memo(i32) = undefined,
+        writer_runs: usize = 0,
+        reader_runs: usize = 0,
+
+        // Reads what it writes, so every run leaves it due for another.
+        fn write(c: *@This()) anyerror!i32 {
+            c.writer_runs += 1;
+            _ = try c.trigger.get();
+            try c.own.set(1 + try c.own.get());
+            return 0;
+        }
+        fn read(c: *@This()) anyerror!i32 {
+            c.reader_runs += 1;
+            return try c.early.get() + try c.writer.get();
+        }
+    };
+    var c = C{ .early = try .new(root, 5), .trigger = try .new(root, 0), .own = try .new(root, 0) };
+    c.writer = try .new(root, &c, C.write);
+    c.reader = try .new(root, &c, C.read);
+    try t.expectEqual(5, try c.reader.get());
+    for (1..4) |i| {
+        try c.trigger.set(@intCast(i));
+        try t.expectEqual(5, try c.reader.get());
+        try t.expectEqual(5, try c.reader.get());
+        try t.expectEqual(i + 1, c.writer_runs);
+        try t.expectEqual(1, c.reader_runs);
+    }
+    try expectSettled(&rt, [_]g.Memo(i32){ c.writer, c.reader });
 }

@@ -79,6 +79,9 @@ const Pull = struct {
     /// changes when the node itself computes, so the index and the recorded
     /// version stay valid while inputs run arbitrary code.
     index: usize = 0,
+    /// The runtime's push when the frame opened. A later one means some
+    /// computation wrote a signal during this check.
+    push_id: u64 = 0,
     /// The node waiting on this one. Null where the pull began. Every other
     /// frame's node is held by a strong reference, released on ascent. The
     /// caller holds the node where the pull began.
@@ -103,6 +106,8 @@ pub const Node = struct {
     last_push: u64 = 0,
     traversal: push.Traversal = .{},
     pull: Pull = .{},
+    /// The runtime's push when a pull last brought this node up to date.
+    settled_push: u64 = 0,
     source_marks: u64 = 0,
     state: enum { dirty, check, clean } = .dirty,
     running: bool = false,
@@ -230,7 +235,7 @@ pub const Node = struct {
     ///   Reading the deep input first keeps such a chain iterative.
     pub fn refresh(handle: Observer) anyerror!void {
         if (!try handle.get().needsPull()) return;
-        handle.get().checking = true;
+        handle.get().openPull(null);
         var current = handle;
         errdefer abandonPull(current);
         while (true) {
@@ -246,8 +251,7 @@ pub const Node = struct {
                     return err;
                 };
                 if (stale) {
-                    s.checking = true;
-                    s.pull.parent = current;
+                    s.openPull(current);
                     current = source;
                 } else {
                     n.settleInput(s);
@@ -256,7 +260,9 @@ pub const Node = struct {
                 continue;
             }
             n.checking = false;
-            if (n.state == .check) n.state = .clean else try recompute(current);
+            if (n.state == .check) n.state = if (n.inputMoved()) .dirty else .clean;
+            if (n.state == .dirty) try recompute(current);
+            n.settled_push = n.rt.push_id;
             const parent = n.pull.parent;
             n.pull = .{};
             const reader = parent orelse return;
@@ -273,6 +279,31 @@ pub const Node = struct {
         if (n.stopped) return error.Disposed;
         if (n.running or n.checking) return error.ReactiveCycle;
         return n.compute != null and n.state != .clean;
+    }
+
+    fn openPull(n: *Node, parent: ?Observer) void {
+        n.checking = true;
+        n.pull = .{ .push_id = n.rt.push_id, .parent = parent };
+    }
+
+    /// Whether an input changed after this check had already passed it,
+    /// because a later input's computation wrote to it or to its sources.
+    /// The push found this node already `.check` and left no other mark.
+    ///
+    /// The caller answers with one run rather than another check. The run
+    /// reads current values, and it cannot repeat forever when an input
+    /// writes on every pull. An input that writes to its own sources was
+    /// pushed before it settled, so that alone does not count as a move.
+    fn inputMoved(n: *const Node) bool {
+        if (n.rt.push_id == n.pull.push_id) return false;
+        for (n.sources.reads.items) |e| {
+            const source = e.source.upgrade() orelse continue;
+            defer source.deinit();
+            const s = source.get();
+            if (s.version != e.version) return true;
+            if (s.compute != null and s.state != .clean and s.last_push > s.settled_push) return true;
+        }
+        return false;
     }
 
     /// Accounts for the input at the frame's index once it is up to date. The
