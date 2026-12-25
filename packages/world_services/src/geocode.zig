@@ -52,12 +52,12 @@ pub const SearchOptions = struct {
 pub fn categoryTags(query: []const u8) []const []const u8 {
     const text = std.mem.trim(u8, query, trim);
     const categories = [_]struct { terms: []const u8, tags: []const []const u8 }{
-        .{ .terms = "coffee|coffee shop|cafe|café|cafés|カフェ", .tags = &.{"amenity:cafe"} },
-        .{ .terms = "bakery|bakeries|boulangerie|boulangeries|panadería|パン屋", .tags = &.{"shop:bakery"} },
-        .{ .terms = "pharmacy|pharmacies|pharmacie|farmacia|薬局", .tags = &.{"amenity:pharmacy"} },
-        .{ .terms = "restaurant|restaurants|restaurante|レストラン", .tags = &.{"amenity:restaurant"} },
-        .{ .terms = "hotel|hotels|hôtel|ホテル", .tags = &.{"tourism:hotel"} },
-        .{ .terms = "hospital|hôpital|病院", .tags = &.{"amenity:hospital"} },
+        .{ .terms = "coffee|coffee shop|cafe|café|cafés|kaffee|cafetería|caffè|مقهى|كافيه|カフェ|喫茶店", .tags = &.{"amenity:cafe"} },
+        .{ .terms = "bakery|bakeries|boulangerie|boulangeries|bäckerei|panadería|panificio|مخبز|مخابز|パン屋|ベーカリー", .tags = &.{"shop:bakery"} },
+        .{ .terms = "pharmacy|pharmacies|pharmacie|apotheke|farmacia|صيدلية|薬局", .tags = &.{"amenity:pharmacy"} },
+        .{ .terms = "restaurant|restaurants|restaurante|مطعم|レストラン", .tags = &.{"amenity:restaurant"} },
+        .{ .terms = "hotel|hotels|hôtel|فندق|ホテル", .tags = &.{"tourism:hotel"} },
+        .{ .terms = "hospital|hôpital|مستشفى|病院", .tags = &.{"amenity:hospital"} },
         .{ .terms = "supermarket|supermarkets|supermarché|スーパーマーケット", .tags = &.{"shop:supermarket"} },
         .{ .terms = "grocery|groceries|grocery store|épicerie", .tags = &.{ "shop:supermarket", "shop:convenience" } },
         .{ .terms = "park|parks|parc|公園", .tags = &.{"leisure:park"} },
@@ -498,6 +498,26 @@ test "Photon sends bounded name searches and category-only filters" {
     try std.testing.expect(std.mem.endsWith(u8, drinks, "&include=osm.amenity.bar,osm.amenity.pub"));
     try std.testing.expectEqual(@as(usize, 0), categoryTags("Tokyo Tower").len);
     try std.testing.expectError(error.InvalidInput, searchUrl(a, endpoint, .{ .osm_tags = &.{"amenity:cafe&limit=50"} }, null, paris));
+}
+
+test "common multilingual category terms map to their OSM tags" {
+    const testing = std.testing;
+    const categories = [_]struct { tag: []const u8, terms: []const []const u8 }{
+        .{ .tag = "shop:bakery", .terms = &.{ "مخبز", "مخابز", "パン屋", "ベーカリー", "Bäckerei", "panadería", "panificio" } },
+        .{ .tag = "amenity:cafe", .terms = &.{ "مقهى", "كافيه", "カフェ", "喫茶店", "Kaffee", "cafetería", "caffè" } },
+        .{ .tag = "amenity:pharmacy", .terms = &.{ "صيدلية", "薬局", "Apotheke", "farmacia" } },
+        .{ .tag = "amenity:restaurant", .terms = &.{ "مطعم", "レストラン" } },
+        .{ .tag = "tourism:hotel", .terms = &.{ "فندق", "ホテル" } },
+        .{ .tag = "amenity:hospital", .terms = &.{ "مستشفى", "病院" } },
+    };
+    for (categories) |category| {
+        for (category.terms) |term| {
+            const tags = categoryTags(term);
+            try testing.expectEqual(@as(usize, 1), tags.len);
+            try testing.expectEqualStrings(category.tag, tags[0]);
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), categoryTags("مخبز القاهرة").len);
 }
 
 test "bounded Photon replies drop out-of-area hits and wrong categories before deduplication" {

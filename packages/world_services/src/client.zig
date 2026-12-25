@@ -201,11 +201,12 @@ pub const Client = struct {
             }
         }
 
-        const outcome = self.fetchBounded(allocator, url, deadline, token, transport, context);
+        const outcome = self.fetchWithRetry(allocator, service, url, deadline, token, transport, context);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         defer {
-            state.next_ms = self.nowMs() + if (service == .overpass) @as(i64, 2_000) else @as(i64, 1_000);
+            const spacing: i64 = if (service == .overpass) 2_000 else 1_000;
+            state.next_ms = @max(state.next_ms, self.nowMs() + spacing);
             state.busy = false;
             self.active -= 1;
             self.changed.broadcast(self.io);
@@ -290,6 +291,42 @@ pub const Client = struct {
 
     const Transport = *const fn (*anyopaque, Allocator, []const u8) Error!Response;
 
+    fn fetchWithRetry(
+        self: *Client,
+        allocator: Allocator,
+        service: Service,
+        url: []const u8,
+        deadline_ms: i64,
+        token: ?*const CancelFlag,
+        transport: Transport,
+        context: *anyopaque,
+    ) Error!Response {
+        const response = try self.fetchBounded(allocator, url, deadline_ms, token, transport, context);
+        if (service != .overpass or (response.status != 502 and response.status != 504)) return response;
+
+        const retry_after_ms = @as(i64, response.retry_after_seconds orelse 0) * std.time.ms_per_s;
+        const retry_at = self.nowMs() + @max(1_500, retry_after_ms);
+        if (retry_at >= deadline_ms) return response;
+        allocator.free(response.body);
+
+        // Keep the service slot across the pause so competing requests cannot
+        // send before Retry-After. Offline changes can still wake this waiter.
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const state = &self.states[@backingInt(Service.overpass)];
+            state.next_ms = @max(state.next_ms, retry_at);
+            while (true) {
+                try self.checkLocked(token);
+                const now = self.nowMs();
+                if (now >= deadline_ms) return error.Timeout;
+                if (now >= retry_at) break;
+                try self.waitLocked(retry_at, token);
+            }
+        }
+        return self.fetchBounded(allocator, url, deadline_ms, token, transport, context);
+    }
+
     fn fetchBounded(
         self: *Client,
         allocator: Allocator,
@@ -309,7 +346,7 @@ pub const Client = struct {
             .interrupted => {},
         };
         select.concurrent(.interrupted, monitor, .{ self, deadline_ms, token }) catch return error.Unavailable;
-        select.concurrent(.response, runTransport, .{ self, token, transport, context, allocator, url }) catch
+        select.concurrent(.response, runTransport, .{ self, deadline_ms, token, transport, context, allocator, url }) catch
             return error.Unavailable;
         return switch (try select.await()) {
             .response => |response| response,
@@ -319,6 +356,7 @@ pub const Client = struct {
 
     fn runTransport(
         self: *Client,
+        deadline_ms: i64,
         token: ?*const CancelFlag,
         transport: Transport,
         context: *anyopaque,
@@ -329,6 +367,7 @@ pub const Client = struct {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
             try self.checkLocked(token);
+            if (self.nowMs() >= deadline_ms) return error.Timeout;
         }
         return transport(context, allocator, url);
     }
@@ -431,21 +470,26 @@ const FakeTransport = struct {
     started: Io.Event = .unset,
     finished: Io.Event = .unset,
     block: bool = false,
+    block_retry: bool = false,
     status: u16 = 200,
+    retry_status: ?u16 = null,
+    retry_after_seconds: ?u32 = 45,
+    failure: ?Error = null,
     service: Service = .overpass,
 
     fn send(context: *anyopaque, allocator: Allocator, url: []const u8) Error!Response {
         const self: *FakeTransport = @ptrCast(@alignCast(context));
-        _ = self.calls.fetchAdd(1, .monotonic);
+        const call = self.calls.fetchAdd(1, .monotonic);
         self.started.set(std.testing.io);
         defer self.finished.set(std.testing.io);
-        if (self.block) {
+        if (self.block or (call == 1 and self.block_retry)) {
             var blocked: Io.Event = .unset;
             try blocked.wait(std.testing.io);
         }
+        if (self.failure) |err| return err;
         return .{
-            .status = self.status,
-            .retry_after_seconds = 45,
+            .status = if (call == 0) self.status else self.retry_status orelse self.status,
+            .retry_after_seconds = self.retry_after_seconds,
             .body = try allocator.dupe(u8, url),
         };
     }
@@ -453,7 +497,108 @@ const FakeTransport = struct {
     fn request(client: *Client, fake: *FakeTransport, token: ?*const CancelFlag) Error!Response {
         return client.getWith(std.testing.allocator, fake.service, "fixture", token, send, fake);
     }
+
+    fn waitForRetryPause(client: *Client) !void {
+        const deadline = client.nowMs() + 1_000;
+        while (client.nowMs() < deadline) {
+            {
+                try client.mutex.lock(client.io);
+                defer client.mutex.unlock(client.io);
+                const state = &client.states[@backingInt(Service.overpass)];
+                if (state.busy and state.next_ms > client.nowMs()) return;
+            }
+            try client.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.NoRetryPause;
+    }
 };
+
+test "Overpass retries a gateway failure once after the polite pause" {
+    const testing = std.testing;
+    for ([_]u16{ 502, 504 }) |status| {
+        var client = Client.init(testing.allocator, testing.io, .{});
+        defer client.deinit();
+        var fake: FakeTransport = .{ .status = status, .retry_status = 200, .retry_after_seconds = null };
+        const start = client.nowMs();
+        const response = try FakeTransport.request(&client, &fake, null);
+        defer testing.allocator.free(response.body);
+        try testing.expectEqual(@as(u16, 200), response.status);
+        try testing.expectEqual(@as(usize, 2), fake.calls.load(.monotonic));
+        try testing.expect(client.nowMs() - start >= 1_500);
+        try testing.expectEqual(@as(usize, 0), client.active);
+    }
+}
+
+test "a persistent Overpass gateway failure stops after its retry and enters backoff" {
+    const testing = std.testing;
+    var client = Client.init(testing.allocator, testing.io, .{});
+    defer client.deinit();
+    var fake: FakeTransport = .{ .status = 502, .retry_after_seconds = null };
+    try testing.expectError(error.Unavailable, FakeTransport.request(&client, &fake, null));
+    try testing.expectError(error.Unavailable, FakeTransport.request(&client, &fake, null));
+    try testing.expectEqual(@as(usize, 2), fake.calls.load(.monotonic));
+}
+
+test "the Overpass retry shares the first attempt's deadline" {
+    const testing = std.testing;
+    const budget_ms = 2_000;
+    var client = Client.init(testing.allocator, testing.io, .{ .overpass_timeout_ms = budget_ms });
+    defer client.deinit();
+    var fake: FakeTransport = .{ .status = 502, .retry_after_seconds = null, .block_retry = true };
+    const start = client.nowMs();
+    try testing.expectError(error.Timeout, FakeTransport.request(&client, &fake, null));
+    try testing.expect(client.nowMs() - start < budget_ms + 1_000);
+    try testing.expectEqual(@as(usize, 2), fake.calls.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), client.active);
+}
+
+test "an Overpass Retry-After outside the deadline prevents the automatic retry" {
+    const testing = std.testing;
+    var client = Client.init(testing.allocator, testing.io, .{});
+    defer client.deinit();
+    var fake: FakeTransport = .{ .status = 504, .retry_after_seconds = 30 };
+    const start = client.nowMs();
+    try testing.expectError(error.Timeout, FakeTransport.request(&client, &fake, null));
+    try testing.expectEqual(@as(usize, 1), fake.calls.load(.monotonic));
+    try testing.expect(client.states[@backingInt(Service.overpass)].retry_ms >= start + 30_000);
+}
+
+test "rate limits, invalid responses, and other services bypass the Overpass retry" {
+    const testing = std.testing;
+    const cases = [_]struct { fake: FakeTransport, expected: Error }{
+        .{ .fake = .{ .status = 429, .retry_after_seconds = null }, .expected = error.RateLimited },
+        .{ .fake = .{ .failure = error.InvalidResponse }, .expected = error.InvalidResponse },
+        .{ .fake = .{ .service = .photon, .status = 502, .retry_after_seconds = null }, .expected = error.Unavailable },
+    };
+    for (cases) |case| {
+        var client = Client.init(testing.allocator, testing.io, .{});
+        defer client.deinit();
+        var fake = case.fake;
+        try testing.expectError(case.expected, FakeTransport.request(&client, &fake, null));
+        try testing.expectEqual(@as(usize, 1), fake.calls.load(.monotonic));
+    }
+}
+
+test "borrowed cancellation and offline mode interrupt the Overpass retry pause" {
+    const testing = std.testing;
+    for ([_]bool{ false, true }) |offline| {
+        var client = Client.init(testing.allocator, testing.io, .{});
+        defer client.deinit();
+        var fake: FakeTransport = .{ .status = 502, .retry_after_seconds = null };
+        var flag = CancelFlag.init(false);
+        var task = try testing.io.concurrent(FakeTransport.request, .{ &client, &fake, if (offline) null else &flag });
+        defer if (task.cancel(testing.io)) |response| {
+            testing.allocator.free(response.body);
+        } else |_| {};
+        try FakeTransport.waitForRetryPause(&client);
+        const interrupted_at = client.nowMs();
+        if (offline) client.setOffline(true) else flag.store(true, .monotonic);
+        try testing.expectError(if (offline) error.Offline else error.Canceled, task.await(testing.io));
+        try testing.expect(client.nowMs() - interrupted_at < 1_000);
+        try testing.expectEqual(@as(usize, 1), fake.calls.load(.monotonic));
+        try testing.expectEqual(@as(usize, 0), client.active);
+    }
+}
 
 test "offline gate, cache hit and retry-after need zero transport calls" {
     const testing = std.testing;
