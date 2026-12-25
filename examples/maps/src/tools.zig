@@ -39,10 +39,10 @@ pub const Dropped = struct {
     /// Kept between runs. An unsaved pin lasts until the app closes.
     saved: bool = false,
 
-    /// What to call it: the user's name, else the street it is on, else what it is.
+    /// What to call it: the user's name, else what it is. Never the name of
+    /// whatever stands nearest: a pin on the riverbank is not the café beside it.
     pub fn title(pin: *const Dropped) []const u8 {
         if (pin.name.len != 0) return pin.name.text();
-        if (pin.address.len != 0) return world_mod.nearestParts(pin.address.text(), 1);
         return "Dropped Pin";
     }
 };
@@ -942,7 +942,7 @@ test "a pin drops exactly where asked, opens its card and learns its address" {
     Fake.release.store(true, .seq_cst);
     try rig.host.settle();
     try t.expectEqualStrings("Near 46.87, -110.36 (call 0)", (try tools.pin_here.get()).ready.text());
-    try t.expectEqualStrings("Near 46.87", (try tools.pinById(id)).?.title());
+    try t.expectEqualStrings("Dropped Pin", (try tools.pinById(id)).?.title());
 
     // A name is the user's and stays; saving keeps it.
     try tools.rename(id, "  Trailhead ");

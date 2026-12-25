@@ -37,6 +37,8 @@ const white: Rgba = .{ .red = 1, .green = 1, .blue = 1, .alpha = 1 };
 const shade: Rgba = .{ .red = 0, .green = 0, .blue = 0, .alpha = 0.35 };
 const berry: Rgba = .{ .red = 0.76, .green = 0.13, .blue = 0.44, .alpha = 1 };
 const line_blue: Rgba = .{ .red = 0.04, .green = 0.48, .blue = 1.0, .alpha = 1 };
+/// The measured line: a colour no map style draws roads, rails or water in.
+const line_measure: Rgba = .{ .red = 1.0, .green = 0.33, .blue = 0.10, .alpha = 1 };
 const line_edge: Rgba = .{ .red = 1, .green = 1, .blue = 1, .alpha = 0.95 };
 const line_edge_dark: Rgba = .{ .red = 0.05, .green = 0.07, .blue = 0.10, .alpha = 0.9 };
 
@@ -440,7 +442,7 @@ pub const Marks = struct {
                 c.gtk_snapshot_save(snapshot);
                 c.gtk_snapshot_translate(snapshot, &c.graphene_point_t{ .x = dx, .y = 0 });
                 c.gtk_snapshot_append_stroke(snapshot, path, wide, edge);
-                c.gtk_snapshot_append_stroke(snapshot, path, thin, &line_blue);
+                c.gtk_snapshot_append_stroke(snapshot, path, thin, &line_measure);
                 c.gtk_snapshot_restore(snapshot);
             }
         }
@@ -472,7 +474,7 @@ pub const Marks = struct {
             defer c.gsk_stroke_free(dashed);
             c.gsk_stroke_set_dash(dashed, &[2]f32{ 7, 5 }, 2);
             c.gtk_snapshot_append_stroke(snapshot, path, wide, edge);
-            c.gtk_snapshot_append_stroke(snapshot, path, dashed, &line_blue);
+            c.gtk_snapshot_append_stroke(snapshot, path, dashed, &line_measure);
         };
 
         for (m.list(), 0..) |point, i| {
@@ -481,7 +483,7 @@ pub const Marks = struct {
                 const here: Point = .{ .x = at.x + dx, .y = at.y };
                 if (here.x < -20 or here.x > view.size.w + 20) continue;
                 // The last point is the one the next leg starts from: it is filled.
-                if (i + 1 == m.len) disc(snapshot, here, point_radius, &line_blue, 2.5, &white, true) else disc(snapshot, here, point_radius, &white, 2.5, &line_blue, true);
+                if (i + 1 == m.len) disc(snapshot, here, point_radius, &line_measure, 2.5, &white, true) else disc(snapshot, here, point_radius, &white, 2.5, &line_measure, true);
             }
         }
     }
@@ -507,6 +509,9 @@ pub const Marks = struct {
         if (pane.dragging.getUntracked() catch false) return;
         const to = (pane.pointer.getUntracked() catch null) orelse return;
         if (m.len == 0 or m.len == tools_mod.max_points) return;
+        // Still on the point just set: "+0 m" says nothing until the pointer has left it.
+        const last = self.onScreen(view, m.points[m.len - 1]);
+        if (std.math.hypot(last.x - to.x, last.y - to.y) < point_radius + 6) return;
         const next = tools_mod.between(m.points[m.len - 1], self.latLon(view, to));
         var words_buf: [80]u8 = undefined;
         const words = if (m.len >= 2)

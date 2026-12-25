@@ -233,3 +233,6 @@ button.world-tool:hover { background: alpha(var(--ink), 0.06); }
 /* The menu must not change size when the address arrives, in any script: a popup that resizes is taken down. */
 .point-menu .point-coords { line-height: 18px; }
 .point-menu .point-here { line-height: 16px; }
+/* Where the keyboard is, on every card: unmistakable in light and in dark. */
+.card button:focus-visible, .card entry:focus-within { outline: 2px solid #0a84ff; outline-offset: 1px; }
+.measure-bar button:focus-visible, .tool-toast button:focus-visible { outline: 2px solid #0a84ff; outline-offset: 1px; }

@@ -49,7 +49,7 @@ fn hereText(label: *c.GtkWidget, here: tools.Here) void {
 /// so the address arriving moves nothing.
 pub const Menu = struct {
     pub const width = 250;
-    const here_height = 20;
+    const here_height = 24;
 
     app: *App,
     index: u8,

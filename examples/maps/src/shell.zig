@@ -442,6 +442,7 @@ pub const Shell = struct {
 
     fn focusSearch(self: *Shell, serial: u32, _: ?u32) anyerror!void {
         if (serial == 0) return;
+        if (!try self.app.sidebarOn()) try self.app.toggleSidebar();
         // Not this instant: the menu is still closing, and when it has closed
         // the keyboard is handed back to the map it was opened on.
         if (self.focus_later == 0) self.focus_later = c.g_idle_add_full(c.G_PRIORITY_LOW, focusSearchNow, self, null);

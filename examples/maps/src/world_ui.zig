@@ -682,7 +682,12 @@ pub const Card = struct {
             // The line with Retry on it says the rest.
             .unavailable => .{ .line = "", .site = "This place's website could not be looked up. Press Retry.", .address = "This place's address could not be looked up. Press Retry." },
             // No record to ask, nobody to ask, or a record that answered with nothing to add.
-            .none => if (card.place.osm == null) .{
+            .none => if (card.place.osm == null and !std.mem.eql(u8, card.place.kind.text(), "Coordinates")) .{
+                // A name read off the map: a real place, of which the map says no more.
+                .line = "The map says no more about this place.",
+                .site = "The map gives no website for this place",
+                .address = "The map gives no address for this place",
+            } else if (card.place.osm == null) .{
                 .line = if (has_address) "No website is available for this point." else "No address or website is available for this point.",
                 .site = "No website is available for this point",
                 .address = "No address is available for this point",
