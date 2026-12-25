@@ -909,3 +909,166 @@ test "external publication errors preserve the first failure until checked or ba
     try t.expectError(error.First, rt.batch(&rt, publish));
     try rt.checkImmediate();
 }
+
+test "wide nested memos deduplicate shared sources and replace reordered equal branches" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const Wide = struct {
+        inputs: [1024]g.RwSignal(u32) = undefined,
+        reverse: g.RwSignal(bool),
+        narrow: bool = false,
+        inner: g.Memo(u32) = undefined,
+        inner_runs: usize = 0,
+        outer_runs: usize = 0,
+
+        fn constant(w: *@This()) !u32 {
+            w.inner_runs += 1;
+            for (w.inputs) |s| try s.track();
+            return 0;
+        }
+
+        fn sum(w: *@This()) !u32 {
+            w.outer_runs += 1;
+            const reverse = try w.reverse.get();
+            if (w.narrow) return w.inputs[0].get();
+            const first: usize = if (reverse) 256 else 0;
+            // The inner memo touches all the sources read so far, as well
+            // as those the outer memo is about to read for the first time.
+            for (w.inputs[first..][0..512]) |s| try s.track();
+            var total = try w.inner.get();
+            for (0..768) |i| total += try w.inputs[if (reverse) 1023 - i else i].get();
+            return total;
+        }
+    };
+    var w = Wide{ .reverse = try .new(root, false) };
+    for (&w.inputs) |*s| s.* = try .new(root, 1);
+    w.inner = try .new(root, &w, Wide.constant);
+    const outer = try g.Memo(u32).new(root, &w, Wide.sum);
+    try t.expectEqual(768, try outer.get());
+    try w.inputs[0].set(2);
+    try w.reverse.set(true);
+    try t.expectEqual(768, try outer.get());
+    try t.expectEqual(2, w.inner_runs);
+    try t.expectEqual(2, w.outer_runs);
+    try t.expectEqual(770, outer.ref.get().?.get().sources.edges.items.len);
+    try w.inputs[0].set(3);
+    try t.expectEqual(768, try outer.get());
+    try t.expectEqual(3, w.inner_runs);
+    try t.expectEqual(2, w.outer_runs);
+    try w.inputs[1023].set(5);
+    try t.expectEqual(772, try outer.get());
+    try t.expectEqual(3, w.outer_runs);
+    w.narrow = true;
+    try w.reverse.notify();
+    try t.expectEqual(3, try outer.get());
+    try w.inputs[1023].set(6);
+    try t.expectEqual(3, try outer.get());
+    try t.expectEqual(4, w.outer_runs);
+    w.narrow = false;
+    try w.reverse.notify();
+    try t.expectEqual(773, try outer.get());
+}
+
+test "a failed branch change releases partial subscriptions and retries on the old branch" {
+    var allocator = t.FailingAllocator.init(t.allocator, .{});
+    var rt = g.Runtime.init(allocator.allocator());
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const View = struct {
+        allocator: *t.FailingAllocator,
+        common: [8]g.Trigger = undefined,
+        use_new: g.RwSignal(bool),
+        old: g.RwSignal(u32),
+        first: g.RwSignal(u32),
+        second: g.RwSignal(u32),
+        fail: bool = true,
+        value: u32 = 0,
+
+        fn render(v: *@This()) !void {
+            for (v.common) |trigger| try trigger.track();
+            if (!try v.use_new.get()) {
+                v.value = try v.old.get();
+                return;
+            }
+            const first = try v.first.get();
+            if (v.fail) v.allocator.fail_index = v.allocator.alloc_index;
+            defer v.allocator.fail_index = std.math.maxInt(usize);
+            v.value = first + try v.second.get();
+        }
+    };
+    var v = View{
+        .allocator = &allocator,
+        .use_new = try .new(root, false),
+        .old = try .new(root, 1),
+        .first = try .new(root, 2),
+        .second = try .new(root, 3),
+    };
+    for (&v.common) |*trigger| trigger.* = try .new(root);
+    _ = try g.RenderEffect.new(root, &v, View.render);
+    try v.use_new.set(true);
+    try t.expectError(error.OutOfMemory, rt.executor.runUntilIdle());
+    try t.expectEqual(1, v.value);
+    try t.expectEqual(0, v.first.ref.get().?.get().source_marks);
+    try t.expectEqual(0, v.old.ref.get().?.get().source_marks);
+    try v.first.set(4);
+    try t.expect(!rt.executor.hasWork());
+    v.fail = false;
+    try v.old.notify();
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(7, v.value);
+    try v.old.notify();
+    try t.expect(!rt.executor.hasWork());
+    try v.first.set(5);
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(8, v.value);
+}
+
+test "deep nesting and a reentrant immediate effect preserve each observer's reads" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const Layer = struct {
+        shared: g.RwSignal(u32),
+        common: []const g.Trigger,
+        pulse: g.Trigger,
+        child: ?g.Memo(u32),
+        runs: usize = 0,
+
+        fn compute(l: *@This()) !u32 {
+            for (l.common) |trigger| try trigger.track();
+            try l.shared.track();
+            const sum = if (l.child) |m| try m.get() else 0;
+            if (l.child == null) try l.pulse.notify();
+            return sum + try l.shared.get();
+        }
+
+        fn observe(l: *@This()) !void {
+            for (l.common) |trigger| try trigger.track();
+            try l.pulse.track();
+            try l.shared.track();
+            l.runs += 1;
+        }
+    };
+    const shared = try g.RwSignal(u32).new(root, 1);
+    const pulse = try g.Trigger.new(root);
+    var common: [8]g.Trigger = undefined;
+    for (&common) |*trigger| trigger.* = try .new(root);
+    var layers: [36]Layer = undefined;
+    var head: ?g.Memo(u32) = null;
+    for (&layers) |*l| {
+        l.* = .{ .shared = shared, .common = &common, .pulse = pulse, .child = head };
+        head = try g.Memo(u32).new(root, l, Layer.compute);
+    }
+    _ = try g.ImmediateEffect.new(root, &layers[0], Layer.observe);
+    try t.expectEqual(36, try head.?.get());
+    try t.expectEqual(2, layers[0].runs);
+    try shared.set(2);
+    try t.expectEqual(72, try head.?.get());
+    try t.expectEqual(4, layers[0].runs);
+    try t.expectEqual(37, shared.ref.get().?.get().subscribers.edges.items.len);
+    try t.expectEqual(0, shared.ref.get().?.get().source_marks);
+}
