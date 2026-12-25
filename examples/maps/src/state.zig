@@ -179,6 +179,8 @@ pub const App = struct {
 
     /// The simulated GPS trail along the trip's route.
     trail: Trail,
+    /// Where map views get their worker-drawn tiles. Set by `main`; without it views draw directly.
+    tile_hub: ?*@import("tiles.zig").Hub = null,
     /// Offline region packs.
     regions: regions.Regions,
 

@@ -19,7 +19,8 @@ Needs Zig 0.17.1 and GTK 4 development files (`pkg-config gtk4`).
 | Scroll, double-click, `+` / `−` | Zoom about the pointer |
 | Arrow keys, `0` | Nudge the map, go back to the start |
 | Click a pin or a sidebar row | Open the place's details. A row also brings it into view. |
-| Type in the search box (`/` or Ctrl+F) | Filter pins and list by name, street, kind, cuisine or amenity |
+| Type in the search box (`/` or Ctrl+F) | Filter pins and list by name, street, kind, cuisine or amenity. Matching street names are listed first; clicking one shows that street. |
+| **Regions** | Make offline packs of four neighbourhoods, several at once, each with its own progress, Cancel and Remove |
 | Category chips (Coffee, Food, Bars, …) | Show only those categories. Several chips combine. Typed words search every category, and the chips fade while they do. |
 | **Saved** | List every place you saved from a details card. Only the search narrows it. |
 | **Copy Address**, **Copy Coordinates** | Put that text on the clipboard |
@@ -35,8 +36,15 @@ Saved places, the map position and the panel switches are kept in
 node counts at exit; all zero means nothing leaked.
 
 The base map (land, buildings, streets) is drawn once into 256-pixel tiles per zoom and
-reused while you pan, so a drag repaints only names and pins. `ZKIT_MAPS_TILES=off`
-draws it afresh every frame, for comparing speed.
+reused while you pan, so a drag repaints only names and pins. The tiles are drawn on
+background threads. Until one arrives, that ground is shown from the previous zoom's
+tiles, stretched, over a small picture of the whole map, so zooming shows a softer map
+for a moment instead of stalling. One view holds at most 64 MiB of tiles.
+`ZKIT_MAPS_TILES=off` draws the base map afresh on every frame instead, for comparing speed.
+
+Searching, region packs, directions and tile drawing all run on background threads; the
+window never waits for them. Region packs are a stand-in: they are cut from the map that
+ships with the app, nothing is fetched, and each part waits a little so the progress shows.
 
 A details card says "Open · Closes 9 PM" or "Closed · Opens 7 AM" only when the place's
 OpenStreetMap `opening_hours` are in a form the app fully understands (weekday and time
@@ -65,6 +73,15 @@ time for each leg and for the whole trip. Directions come from
 [`packages/maps_routing`](../../packages/maps_routing), whose street data is a separate
 OpenStreetMap extract of the same area. Times are estimates from typical speeds, not live traffic.
 
+Directions are worked out in the background. While they are, the map keeps the last route,
+washed out, the panel says "Previous route · recalculating", and both show a spinner.
+Several quick edits are answered once, for the newest trip. When there is a second
+sensible way, it is drawn dashed: click it, or **Route B**, to take it. Under the visits is
+the turn-by-turn list; clicking a step shows that turn on the map.
+
+**Record** walks the route on show at 30 times normal speed and draws where it has been.
+It is a simulated GPS trail, not a real position. **Export…** writes it as a GPX file.
+
 | Button | What it does |
 | --- | --- |
 | **Save** | Writes the trip to `trip.zktrip` beside the session file. It opens again next time. |
@@ -74,6 +91,18 @@ OpenStreetMap extract of the same area. Times are estimates from typical speeds,
 
 `ZKIT_MAPS_TRIP=<path>` moves the trip file and `ZKIT_MAPS_TRIP=none` turns saving off.
 A trip holds up to 24 visits. The file is plain text, one `stop=` line per visit.
+
+## Knobs for testing
+
+These make background work slow enough to watch. All are milliseconds.
+
+| Variable | Effect |
+| --- | --- |
+| `ZKIT_MAPS_SEARCH_DELAY_MS` | Every search waits this long |
+| `ZKIT_MAPS_SEARCH_SLOW=<text>` | With the above, only a search for exactly this text waits. Type `po` then `pow` to see an older, slower search finish last and not replace the newer one. |
+| `ZKIT_MAPS_REGION_DELAY_MS` | Wait per part of a region pack (350 when unset) |
+| `ZKIT_MAPS_ROUTE_DELAY_MS` | Directions wait this long |
+| `ZKIT_MAPS_TILE_DELAY_MS` | Each map tile waits this long, which shows the stretched stand-in |
 
 ## Map data
 
@@ -89,8 +118,12 @@ the query and what was changed. Place details are copied from OSM tags; nothing 
 | `src/pane.zig` | One map view: pointer and key handlers, animation, its effects |
 | `src/shell.zig` | Window, sidebar, details card, overview, comparison pane |
 | `src/render.zig`, `src/pins.zig` | Cairo and Pango drawing; pin layout and hit-testing |
-| `src/tiles.zig` | The base map kept as image tiles while panning |
-| `src/bridge.zig` | Runs the reactive executor from a GLib main-loop source |
+| `src/tiles.zig` | The base map as image tiles drawn by worker threads |
+| `src/bridge.zig` | Runs the reactive executor and delivers finished background work from a GLib main-loop source |
+| `src/search.zig` | Search for places and streets, as background work |
+| `src/regions.zig`, `src/regions_panel.zig` | Region packs and their popover |
+| `src/route.zig` | Directions for a whole trip, with an alternate and turn list, as background work |
+| `src/trail.zig` | The simulated GPS trail and its GPX export |
 | `src/trip.zig` | The trip as a `reactive_stores` Store, its directions, the trip file format. No GTK. |
 | `src/trip_panel.zig`, `src/trip_file.zig` | Trip panel and inspector; reading and writing the trip file |
 | `src/hours.zig`, `src/clock.zig` | Opening hours, and the Portland clock they are checked against |
@@ -105,3 +138,18 @@ The trip is one [`packages/reactive_stores`](../../packages/reactive_stores) Sto
 Owner. **New** and **Reopen** make a fresh Owner and Store and dispose the old ones;
 **Merge…** patches the open Store in place. The inspector's note and time fields are bound
 to one visit with `attached()` and scoped to the inspector with `erase(owner)`.
+
+Background work uses the package's own pieces, each where upstream Leptos uses its namesake:
+
+| Feature | Primitive | Why that one |
+| --- | --- | --- |
+| Search | `Action` | Only the newest answer counts; an older one finishing late is ignored |
+| Region packs | `MultiAction` | Every download counts and is tracked on its own |
+| Directions | `AsyncDerived` + `Suspense` | A value that follows the trip, keeps the old answer while reloading, and tells each view it is waiting |
+| GPS trail | `Stream` | Points arrive one by one until the recording closes |
+| Map tiles | raw `Worker.submit` | Hundreds of small jobs whose results are pixels, not state |
+
+The tile path is this app's own design, not an upstream one. Finished tiles come back to a
+hub in `main` that outlives the worker, and name their view by a seat number and generation,
+so a tile for a closed view is dropped. A view learns of new tiles through one signal that
+its repaint effect reads.

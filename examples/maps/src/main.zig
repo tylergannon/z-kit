@@ -5,6 +5,7 @@ const g = @import("reactive_graph");
 const mapdata = @import("mapdata.zig");
 const state = @import("state.zig");
 const route = @import("route.zig");
+const tiles = @import("tiles.zig");
 const Bridge = @import("bridge.zig").Bridge;
 const Clock = @import("clock.zig").Clock;
 const Session = @import("persist.zig").Session;
@@ -54,6 +55,9 @@ pub fn main() !void {
     // The street network for directions, loaded by a worker and freed after the last one has stopped.
     var box: route.Box = .{};
     defer box.deinit();
+    // Where worker-drawn map tiles come back to. It outlives the worker for the same reason.
+    var tile_hub: tiles.Hub = .{};
+    defer tile_hub.deinit();
     var pool = std.Io.Threaded.init(gpa, .{ .concurrent_limit = .unlimited });
     defer pool.deinit();
     var rt = g.Runtime.init(gpa);
@@ -66,7 +70,9 @@ pub fn main() !void {
     defer bridge.detach();
 
     var app: state.App = undefined;
+    tile_hub.open(&worker, &map, envNumber("ZKIT_MAPS_TILE_DELAY_MS"));
     try app.init(&rt, &map, &worker, &box, config());
+    app.tile_hub = &tile_hub;
     var app_open = true;
     defer if (app_open) app.deinit();
     var session = Session.init(&app);

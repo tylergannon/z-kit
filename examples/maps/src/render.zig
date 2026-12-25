@@ -226,6 +226,12 @@ pub fn drawBase(cr: *c.cairo_t, map: *const Map, cam: Camera, size: geo.Size) vo
     drawRoads(cr, view, map, cam.zoom, false);
 }
 
+/// The plain ground colour, under a base map that is still being drawn.
+pub fn paintLand(cr: *c.cairo_t) void {
+    color(cr, palette.land, 1);
+    c.cairo_paint(cr);
+}
+
 /// Draws one map view. With `base_done` the caller has already painted the base map.
 pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View, overlay: ?TripOverlay, base_done: bool) void {
     const map = scene.map;

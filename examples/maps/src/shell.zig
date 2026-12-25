@@ -118,8 +118,8 @@ pub const Shell = struct {
     /// Call before `App.deinit`, which owns the scopes these views were created under.
     pub fn closeViews(self: *Shell) void {
         if (c.g_getenv("ZKIT_MAPS_STATS") != null and self.main.draws != 0) {
-            std.debug.print("main map: {d} frames drawn, {d:.2} ms each on average, {d} base tiles rendered\n", .{
-                self.main.draws, @as(f64, @floatFromInt(self.main.draw_micros)) / 1000.0 / @as(f64, @floatFromInt(self.main.draws)), self.main.tiles.rendered,
+            std.debug.print("main map: {d} frames drawn, {d:.2} ms each on average, {d} base tiles drawn by workers, {d} frames showed a stand-in\n", .{
+                self.main.draws, @as(f64, @floatFromInt(self.main.draw_micros)) / 1000.0 / @as(f64, @floatFromInt(self.main.draws)), self.main.tiles.rendered, self.main.tiles.soft_frames,
             });
         }
         self.details.deinit();

@@ -48,6 +48,7 @@ pub const MapPane = struct {
     draw_micros: i64 = 0,
     /// The base map as cached tiles. Only the draw callback touches it.
     tiles: tiles.Cache = .{},
+    tiles_open: bool = false,
     use_tiles: bool = true,
     /// Screen width on the left that a floating card covers; fly-to aims clear of it.
     covered_left: f32 = 0,
@@ -83,6 +84,11 @@ pub const MapPane = struct {
         errdefer self.state.deinit();
 
         const owner = self.state.owner;
+        if (self.use_tiles) if (app.tile_hub) |hub| {
+            try self.tiles.init(owner, hub);
+            self.tiles_open = true;
+        };
+        errdefer if (self.tiles_open) self.tiles.deinit();
         // This pane's own count of loads it is waiting for. It goes with the pane.
         self.busy = try g.Suspense.provide(owner);
         _ = try g.RenderEffect.new(owner, self, showBusy);
@@ -101,7 +107,7 @@ pub const MapPane = struct {
         if (self.tick != 0) c.gtk_widget_remove_tick_callback(self.area, self.tick);
         self.state.deinit();
         self.signals.disconnectAll();
-        self.tiles.deinit();
+        if (self.tiles_open) self.tiles.deinit();
         c.gtk_drawing_area_set_draw_func(@ptrCast(self.area), null, null, null);
         c.gtk_drawing_area_set_draw_func(@ptrCast(self.scale_area), null, null, null);
         c.g_object_unref(self.root);
@@ -242,6 +248,8 @@ pub const MapPane = struct {
         _ = try self.app.trail.count.get();
         _ = try self.app.trips.inspected.get();
         _ = try self.isMarked();
+        // Base-map tiles drawn by a worker that have just arrived.
+        if (self.tiles_open) _ = try self.tiles.arrived.get();
         c.gtk_widget_queue_draw(self.area);
     }
 
@@ -414,7 +422,13 @@ pub const MapPane = struct {
             .err => null,
         } else null;
         // ZKIT_MAPS_TILES=off draws the base map afresh every frame, for comparing speed.
-        const based = self.use_tiles and self.tiles.paint(cr.?, self.app.map, view.cam, view.size, self.displayScale());
+        // While the zoom is animating the tiles on hand are stretched; new ones are ordered once it rests.
+        const zooming = if (self.anim) |anim| switch (anim) {
+            .zoom => true,
+            .fly => |to| to.zoom != view.cam.zoom,
+            else => false,
+        } else false;
+        const based = self.tiles_open and self.tiles.paint(cr.?, view.cam, view.size, self.displayScale(), zooming);
         render.drawMap(cr.?, self.fonts, view, .{
             .seq = &seq,
             .legs = &legs,
