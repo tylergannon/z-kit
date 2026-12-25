@@ -24,6 +24,47 @@ pub const Stop = struct {
     name: []const u8 = "",
 };
 
+pub const ManeuverKind = enum {
+    depart,
+    arrive,
+    turn,
+    merge,
+    fork,
+    on_ramp,
+    off_ramp,
+    end_of_road,
+    new_name,
+    @"continue",
+    notification,
+    roundabout,
+    rotary,
+    roundabout_turn,
+    exit_roundabout,
+    exit_rotary,
+    unknown,
+};
+
+pub const ManeuverModifier = enum {
+    uturn,
+    sharp_right,
+    right,
+    slight_right,
+    straight,
+    slight_left,
+    left,
+    sharp_left,
+};
+
+pub const Maneuver = struct {
+    kind: ManeuverKind = .unknown,
+    modifier: ?ManeuverModifier = null,
+    exit: ?u32 = null,
+    bearing_after: u16 = 0,
+};
+
+/// OSRM may omit toll classes even when a route uses a toll road.
+pub const TollEvidence = enum { unknown, reported };
+
 pub const Step = struct {
     position: LatLon,
     road_name: []const u8,
@@ -31,6 +72,15 @@ pub const Step = struct {
     instruction: []const u8,
     distance_m: f64,
     duration_s: f64,
+    maneuver: Maneuver = .{},
+    toll: TollEvidence = .unknown,
+};
+
+pub const Waypoint = struct {
+    /// The snapped road position, when reported by OSRM.
+    position: ?LatLon,
+    /// Distance from the requested stop to the snapped position.
+    distance_m: f64,
 };
 
 pub const Leg = struct {
@@ -53,6 +103,8 @@ pub const Results = struct {
     arena: Arena,
     mode: Mode,
     routes: []const Route,
+    /// OSRM snaps in input order, including repeat stops. Empty if omitted.
+    waypoints: []const Waypoint = &.{},
 
     pub fn deinit(self: *Results) void {
         self.arena.deinit();
@@ -98,7 +150,7 @@ fn validateStops(stops: []const Stop) net.Error!void {
     for (stops) |stop| if (!stop.position.valid()) return error.InvalidInput;
 }
 
-const Maneuver = struct {
+const WireManeuver = struct {
     type: []const u8,
     modifier: ?[]const u8 = null,
     bearing_after: u16,
@@ -106,19 +158,22 @@ const Maneuver = struct {
     exit: ?u32 = null,
 };
 
+const WireIntersection = struct { classes: ?[]const []const u8 = null };
+
 const WireStep = struct {
     name: []const u8,
     ref: []const u8 = "",
     mode: []const u8,
     distance: f64,
     duration: f64,
-    maneuver: Maneuver,
+    maneuver: WireManeuver,
+    intersections: ?[]const WireIntersection = null,
 };
 
 const WireLeg = struct { distance: f64, duration: f64, steps: []const WireStep };
 const WireRoute = struct { distance: f64, duration: f64, geometry: []const u8, legs: []const WireLeg };
-const Waypoint = struct { distance: f64 };
-const Wire = struct { code: []const u8, routes: ?[]const WireRoute = null, waypoints: ?[]const Waypoint = null };
+const WireWaypoint = struct { distance: f64, location: ?[2]f64 = null };
+const Wire = struct { code: []const u8, routes: ?[]const WireRoute = null, waypoints: ?[]const WireWaypoint = null };
 
 /// Parse OSRM JSON using the original stop names and order.
 pub fn parseResponse(allocator: Allocator, mode: Mode, stops: []const Stop, json: []const u8) net.Error!Results {
@@ -133,15 +188,7 @@ pub fn parseResponse(allocator: Allocator, mode: Mode, stops: []const Stop, json
 
     if (eq(wire.code, "NoRoute") or eq(wire.code, "NoSegment")) return error.NoRoute;
     if (!eq(wire.code, "Ok")) return error.Unavailable;
-    if (wire.waypoints) |waypoints| {
-        if (waypoints.len != stops.len) return error.InvalidResponse;
-        for (waypoints) |waypoint| {
-            if (!quantity(waypoint.distance)) return error.InvalidResponse;
-            // Avoid presenting routes between faraway snapped positions when
-            // the requested point is offshore or far from the mode's network.
-            if (waypoint.distance > 1_000) return error.NoRoute;
-        }
-    }
+    const waypoints = if (wire.waypoints) |points| try parseWaypoints(a, points, stops.len) else &.{};
     const routes = wire.routes orelse return error.InvalidResponse;
     if (routes.len == 0) return error.NoRoute;
     const parsed = try a.alloc(Route, routes.len);
@@ -164,7 +211,26 @@ pub fn parseResponse(allocator: Allocator, mode: Mode, stops: []const Stop, json
             .legs = legs,
         };
     }
-    return .{ .arena = arena, .mode = mode, .routes = parsed };
+    return .{ .arena = arena, .mode = mode, .routes = parsed, .waypoints = waypoints };
+}
+
+fn parseWaypoints(a: Allocator, points: []const WireWaypoint, stop_count: usize) net.Error![]const Waypoint {
+    if (points.len != stop_count) return error.InvalidResponse;
+    const parsed = try a.alloc(Waypoint, points.len);
+    errdefer a.free(parsed);
+    for (points, parsed) |point, *output| {
+        if (!quantity(point.distance)) return error.InvalidResponse;
+        // Avoid silently routing from a distant snap, such as a point offshore.
+        if (point.distance > 1_000) return error.NoRoute;
+        output.* = .{
+            .position = if (point.location) |location|
+                LatLon.fromLonLat(&location) orelse return error.InvalidResponse
+            else
+                null,
+            .distance_m = point.distance,
+        };
+    }
+    return parsed;
 }
 
 fn eq(a: []const u8, b: []const u8) bool {
@@ -184,22 +250,51 @@ fn parseSteps(a: Allocator, mode: Mode, steps: []const WireStep, destination: []
         if (!modeMatches(mode, step.mode)) return error.Unavailable;
         const position = LatLon.fromLonLat(&step.maneuver.location) orelse return error.InvalidResponse;
         const road = if (step.name.len != 0) step.name else step.ref;
-        if (count != 0 and eq(parsed[count - 1].travel_mode, step.mode) and isMicroSegment(step, road)) {
+        const turn: Maneuver = .{
+            .kind = maneuverEnum(ManeuverKind, step.maneuver.type) orelse .unknown,
+            .modifier = if (step.maneuver.modifier) |modifier| maneuverEnum(ManeuverModifier, modifier) else null,
+            .exit = step.maneuver.exit,
+            .bearing_after = step.maneuver.bearing_after,
+        };
+        const toll = tollEvidence(step.intersections orelse &.{}, turn.kind);
+        const previous_mode = if (count != 0) parsed[count - 1].travel_mode else "";
+        if (count != 0 and eq(previous_mode, step.mode) and parsed[count - 1].toll == toll and isMicroSegment(step.distance, road, turn)) {
             parsed[count - 1].distance_m += step.distance;
             parsed[count - 1].duration_s += step.duration;
             continue;
         }
+        const text = try instruction(a, turn, road, destination, step.mode, previous_mode);
         parsed[count] = .{
             .position = position,
             .road_name = road,
             .travel_mode = step.mode,
-            .instruction = try instruction(a, step.maneuver, road, destination),
+            .instruction = if (toll == .reported) try std.fmt.allocPrint(a, "{s}. Toll reported.", .{text}) else text,
             .distance_m = step.distance,
             .duration_s = step.duration,
+            .maneuver = turn,
+            .toll = toll,
         };
         count += 1;
     }
     return parsed[0..count];
+}
+
+fn maneuverEnum(comptime T: type, raw: []const u8) ?T {
+    var buffer: [32]u8 = undefined;
+    if (raw.len > buffer.len) return null;
+    const name = buffer[0..raw.len];
+    for (raw, name) |ch, *out| out.* = if (ch == ' ') '_' else ch;
+    return std.meta.stringToEnum(T, name);
+}
+
+fn tollEvidence(intersections: []const WireIntersection, kind: ManeuverKind) TollEvidence {
+    if (kind == .arrive) return .unknown;
+    for (intersections) |intersection| {
+        for (intersection.classes orelse &.{}) |class| {
+            if (eq(class, "toll")) return .reported;
+        }
+    }
+    return .unknown;
 }
 
 fn modeMatches(mode: Mode, travel_mode: []const u8) bool {
@@ -209,63 +304,64 @@ fn modeMatches(mode: Mode, travel_mode: []const u8) bool {
     return eq(@tagName(mode), travel_mode);
 }
 
-fn isMicroSegment(step: WireStep, road: []const u8) bool {
-    if (road.len != 0 or step.distance > 25) return false;
-    const kind = step.maneuver.type;
-    if (!eq(kind, "continue") and !eq(kind, "new name") and !eq(kind, "turn")) return false;
-    const modifier = step.maneuver.modifier orelse "";
-    return eq(modifier, "straight") or eq(modifier, "slight left") or eq(modifier, "slight right");
+fn isMicroSegment(distance: f64, road: []const u8, turn: Maneuver) bool {
+    if (road.len != 0 or distance > 25) return false;
+    if (turn.kind != .@"continue" and turn.kind != .new_name and turn.kind != .turn) return false;
+    return turn.modifier == .straight or turn.modifier == .slight_left or turn.modifier == .slight_right;
 }
 
-const ManeuverKind = enum {
-    depart,
-    arrive,
-    turn,
-    merge,
-    fork,
-    @"on ramp",
-    @"off ramp",
-    @"end of road",
-    @"new name",
-    @"continue",
-    roundabout,
-    rotary,
-    @"roundabout turn",
-    @"exit roundabout",
-    @"exit rotary",
-};
-
-fn instruction(a: Allocator, turn: Maneuver, road: []const u8, destination: []const u8) Allocator.Error![]const u8 {
-    const modifier = turn.modifier orelse "";
-    const side = if (std.mem.endsWith(u8, modifier, "left")) "left" else if (std.mem.endsWith(u8, modifier, "right")) "right" else "";
-    const kind = std.meta.stringToEnum(ManeuverKind, turn.type) orelse .@"continue";
-    const heading: []const u8, const onto: []const u8 = switch (kind) {
+fn instruction(a: Allocator, turn: Maneuver, road: []const u8, destination: []const u8, mode: []const u8, previous_mode: []const u8) Allocator.Error![]const u8 {
+    if (turn.kind == .arrive) {
+        if (destination.len != 0) return std.fmt.allocPrint(a, "Arrive at {s}", .{destination});
+        return "Arrive at your destination";
+    }
+    if (eq(mode, "ferry")) {
+        const action = if (eq(previous_mode, "ferry")) "Continue on the ferry" else "Take the ferry";
+        return if (road.len == 0) action else std.fmt.allocPrint(a, "{s} ({s})", .{ action, road });
+    }
+    if (turn.kind == .notification and eq(previous_mode, "ferry")) {
+        return if (road.len == 0) "Leave the ferry" else std.fmt.allocPrint(a, "Leave the ferry and continue on {s}", .{road});
+    }
+    const side: []const u8 = switch (turn.modifier orelse .straight) {
+        .left, .slight_left, .sharp_left => "left",
+        .right, .slight_right, .sharp_right => "right",
+        .straight, .uturn => "",
+    };
+    const heading: []const u8, const onto: []const u8 = switch (turn.kind) {
         .depart => .{ try std.fmt.allocPrint(a, "Head {s}", .{cardinal(turn.bearing_after)}), " on " },
-        .arrive => {
-            if (destination.len != 0) return std.fmt.allocPrint(a, "Arrive at {s}", .{destination});
-            return "Arrive at your destination";
-        },
-        .roundabout, .rotary, .@"roundabout turn" => .{
-            if (turn.exit) |exit| try std.fmt.allocPrint(a, "At the roundabout, take exit {d}", .{exit}) else "Enter the roundabout",
+        .arrive => unreachable,
+        .roundabout, .rotary, .roundabout_turn => .{
+            if (turn.exit) |exit|
+                try std.fmt.allocPrint(a, "At the roundabout, take exit {d}", .{exit})
+            else if (turn.kind == .roundabout_turn and side.len != 0)
+                try std.fmt.allocPrint(a, "At the roundabout, turn {s}", .{side})
+            else
+                "Enter the roundabout",
             " onto ",
         },
-        .@"exit roundabout", .@"exit rotary" => .{ "Exit the roundabout", " onto " },
-        .@"on ramp" => .{ if (side.len != 0) try std.fmt.allocPrint(a, "Take the ramp on the {s}", .{side}) else "Take the ramp", " onto " },
-        .@"off ramp" => .{ if (side.len != 0) try std.fmt.allocPrint(a, "Take the exit on the {s}", .{side}) else "Take the exit", " onto " },
+        .exit_roundabout, .exit_rotary => .{ "Exit the roundabout", " onto " },
+        .on_ramp => .{ if (side.len != 0) try std.fmt.allocPrint(a, "Take the ramp on the {s}", .{side}) else "Take the ramp", " onto " },
+        .off_ramp => .{ if (side.len != 0) try std.fmt.allocPrint(a, "Take the exit on the {s}", .{side}) else "Take the exit", " onto " },
         .merge => .{ "Merge", " onto " },
         .fork => .{ if (side.len != 0) try std.fmt.allocPrint(a, "Keep {s}", .{side}) else "Continue at the fork", " onto " },
-        .turn, .@"end of road", .@"continue", .@"new name" => .{ try turnAction(a, kind, modifier, side), if (kind == .@"continue") " on " else " onto " },
+        .turn, .end_of_road, .@"continue", .new_name, .notification, .unknown => .{
+            try turnAction(a, turn, side),
+            if (turn.kind == .@"continue" or turn.kind == .notification) " on " else " onto ",
+        },
     };
     return if (road.len == 0) heading else std.fmt.allocPrint(a, "{s}{s}{s}", .{ heading, onto, road });
 }
 
-fn turnAction(a: Allocator, kind: ManeuverKind, modifier: []const u8, side: []const u8) Allocator.Error![]const u8 {
-    if (eq(modifier, "uturn")) return "Make a U-turn";
+fn turnAction(a: Allocator, turn: Maneuver, side: []const u8) Allocator.Error![]const u8 {
+    if (turn.modifier == .uturn) return "Make a U-turn";
     if (side.len == 0) return "Continue";
-    if (std.mem.startsWith(u8, modifier, "slight")) return std.fmt.allocPrint(a, "Bear {s}", .{side});
-    if (std.mem.startsWith(u8, modifier, "sharp")) return std.fmt.allocPrint(a, "Turn sharply {s}", .{side});
-    if (kind == .@"new name") return std.fmt.allocPrint(a, "Bear {s}", .{side});
-    return std.fmt.allocPrint(a, "Turn {s}", .{side});
+    const verb: []const u8 = if (turn.modifier == .sharp_left or turn.modifier == .sharp_right)
+        "Turn sharply"
+    else if (turn.modifier == .slight_left or turn.modifier == .slight_right or turn.kind == .new_name)
+        "Bear"
+    else
+        "Turn";
+    return std.fmt.allocPrint(a, "{s} {s}", .{ verb, side });
 }
 
 fn cardinal(bearing: u16) []const u8 {
@@ -381,4 +477,21 @@ test "unnamed micro-segments fold into the preceding instruction without hiding 
     try testing.expectEqual(@as(f64, 12), parsed[0].duration_s);
     try testing.expectEqualStrings("Turn right", parsed[1].instruction);
     try testing.expectEqualStrings("Arrive at Louvre Museum", parsed[2].instruction);
+
+    var toll_steps = steps;
+    toll_steps[1].intersections = &.{.{ .classes = &.{"toll"} }};
+    const separated = try parseSteps(arena.allocator(), .driving, &toll_steps, "Louvre Museum");
+    try testing.expectEqual(@as(usize, 4), separated.len);
+    try testing.expectEqual(TollEvidence.unknown, separated[0].toll);
+    try testing.expectEqual(TollEvidence.reported, separated[1].toll);
+    try testing.expectEqualStrings("Bear right. Toll reported.", separated[1].instruction);
+}
+
+test "distant or malformed waypoint snaps fail before a route is returned" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.NoRoute, parseWaypoints(a, &.{.{ .distance = 1_001, .location = .{ 2, 48 } }}, 1));
+    try std.testing.expectError(error.InvalidResponse, parseWaypoints(a, &.{.{ .distance = 12, .location = .{ 185, 48 } }}, 1));
+    const points = try parseWaypoints(a, &.{.{ .distance = 12 }}, 1);
+    defer a.free(points);
+    try std.testing.expectEqual(Waypoint{ .position = null, .distance_m = 12 }, points[0]);
 }
