@@ -55,6 +55,8 @@ pub fn refusal(buf: []u8, action: []const u8, err: anyerror) []const u8 {
         error.OutOfMemory => "there is not enough memory",
         error.OutOfBounds => "it would run off the edge of the sheet",
         error.TooLarge => "the selection is too large",
+        error.CutChanged => "the cut cells have changed since they were cut",
+        error.NothingCopied => "nothing has been copied here",
         else => @errorName(err),
     };
     return std.fmt.bufPrint(buf, "{s} was not applied: {s}. Nothing was changed.", .{ action, reason }) catch buf[0..0];
@@ -317,6 +319,14 @@ pub fn sourceText(arena: std.mem.Allocator, cell: t.Cell) ![]const u8 {
     }
 }
 
+/// The longest prefix of at most `max` bytes that ends on a whole character.
+pub fn prefix(text: []const u8, max: usize) []const u8 {
+    if (text.len <= max) return text;
+    var end = max;
+    while (end > 0 and text[end] & 0xC0 == 0x80) end -= 1;
+    return text[0..end];
+}
+
 pub fn valueEql(a: t.Value, b: t.Value) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
     return switch (a) {
@@ -354,7 +364,12 @@ pub const Editor = struct {
         return if (self.editing == null) .navigating else .editing;
     }
 
-    pub fn begin(self: *Editor, at: t.Address, entry: Entry) !void {
+    /// Opens the cell to be typed over.
+    pub fn begin(self: *Editor, at: t.Address) !void {
+        return self.beginAs(at, .replace);
+    }
+
+    pub fn beginAs(self: *Editor, at: t.Address, entry: Entry) !void {
         if (self.editing != null) return error.AlreadyEditing;
         self.editing = at;
         self.entry = entry;
@@ -367,8 +382,19 @@ pub const Editor = struct {
 
     /// Turns the text into one undo step on the cell being edited. On any
     /// error the edit stays open with nothing changed, so no typing is lost.
-    pub fn commit(self: *Editor, doc: Document, text: []const u8, selection_before: t.Range, selection_after: t.Range) !Committed {
+    ///
+    /// `offered` is the text the edit opened with, or null when it opened
+    /// empty. Text that still equals it leaves the cell exactly as it is: the
+    /// offered text is a rendering, and reading it back could lose digits or
+    /// turn an error or a long number into text.
+    pub fn commit(self: *Editor, doc: Document, text: []const u8, offered: ?[]const u8, selection_before: t.Range, selection_after: t.Range) !Committed {
         const at = self.editing orelse return error.NotEditing;
+        if (offered) |shown| {
+            if (std.mem.eql(u8, shown, text)) {
+                self.editing = null;
+                return .{ .changed = false, .kept = null };
+            }
+        }
         const before = try doc.grid.read(at);
         const recognized = recognize(text);
         var after: t.Cell = .{ .content = recognized.content, .format = before.format };

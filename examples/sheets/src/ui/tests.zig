@@ -18,7 +18,7 @@ fn cell(row: u32, col: u16) t.CellCoord {
 }
 
 fn sized(width: f64, height: f64) vp.Viewport {
-    var v = vp.Viewport.init(std.testing.allocator);
+    var v: vp.Viewport = .{};
     v.setSize(width, height);
     return v;
 }
@@ -75,12 +75,12 @@ test "the go-to box takes any case, dollar signs and a range, and refuses what i
 
 test "a resized row or column moves everything after it and nothing before it" {
     var v = sized(1000, 700);
-    defer v.deinit();
+    defer v.deinit(std.testing.allocator);
     try expectEqual(104 * 16_384, v.cols.total());
     try expectEqual(26 * 1_000_000, v.rows.total());
 
-    try v.resizeCol(2, 200);
-    try v.resizeCol(10, 40);
+    try v.resizeCol(std.testing.allocator, 2, 200);
+    try v.resizeCol(std.testing.allocator, 10, 40);
     try expectEqual(208, v.cols.offset(2));
     try expectEqual(408, v.cols.offset(3));
     try expectEqual(408 + 7 * 104, v.cols.offset(10));
@@ -99,35 +99,35 @@ test "a resized row or column moves everything after it and nothing before it" {
     try expectEqual(16_383, v.cols.indexAt(v.cols.total() + 5000));
 
     // Going back to the default drops the override rather than storing it.
-    try v.resizeCol(2, 104);
-    try v.resizeCol(10, 104);
+    try v.resizeCol(std.testing.allocator, 2, 104);
+    try v.resizeCol(std.testing.allocator, 10, 104);
     try expectEqual(0, v.cols.overrides.items.len);
     try expectEqual(104 * 16_384, v.cols.total());
 
-    try v.resizeRow(999_999, 60);
+    try v.resizeRow(std.testing.allocator, 999_999, 60);
     try expectEqual(26 * 1_000_000 + 34, v.rows.total());
     try expectEqual(999_999, v.rows.indexAt(v.rows.total() - 1));
 }
 
 test "a resize is held between the smallest and largest size, whatever is asked for" {
     var v = sized(1000, 700);
-    defer v.deinit();
-    try v.resizeCol(0, -50);
+    defer v.deinit(std.testing.allocator);
+    try v.resizeCol(std.testing.allocator, 0, -50);
     try expectEqual(v.metrics.min_size, v.cols.size(0));
-    try v.resizeCol(0, 1e12);
+    try v.resizeCol(std.testing.allocator, 0, 1e12);
     try expectEqual(v.metrics.max_size, v.cols.size(0));
-    try v.resizeRow(3, std.math.nan(f64));
+    try v.resizeRow(std.testing.allocator, 3, std.math.nan(f64));
     try expectEqual(v.metrics.min_size, v.rows.size(3));
 }
 
 test "many scattered overrides keep offsets and lookups consistent" {
     var v = sized(1000, 700);
-    defer v.deinit();
+    defer v.deinit(std.testing.allocator);
     var prng = std.Random.DefaultPrng.init(7);
     const random = prng.random();
     var i: usize = 0;
     while (i < 400) : (i += 1) {
-        try v.resizeRow(random.uintLessThan(u32, vp.row_count), @floatFromInt(random.intRangeAtMost(u32, 12, 300)));
+        try v.resizeRow(std.testing.allocator, random.uintLessThan(u32, vp.row_count), @floatFromInt(random.intRangeAtMost(u32, 12, 300)));
     }
     var expected: u64 = 0;
     var previous: u32 = 0;
@@ -146,15 +146,15 @@ test "many scattered overrides keep offsets and lookups consistent" {
 
 test "scrolling stops at both ends of the sheet and lands on whole pixels" {
     var v = sized(1000, 700);
-    defer v.deinit();
-    v.scrollTo(-500, -1);
+    defer v.deinit(std.testing.allocator);
+    v.scrollToPx(-500, -1);
     try expectEqual(0, v.scroll_x);
     try expectEqual(0, v.scroll_y);
     v.scrollBy(10.4, 25.6);
     try expectEqual(10, v.scroll_x);
     try expectEqual(26, v.scroll_y);
 
-    v.scrollTo(1e15, 1e15);
+    v.scrollToPx(1e15, 1e15);
     try expectEqual(v.maxScrollX(), v.scroll_x);
     try expectEqual(v.maxScrollY(), v.scroll_y);
     // The last cell ends exactly at the widget's far edges.
@@ -162,7 +162,7 @@ test "scrolling stops at both ends of the sheet and lands on whole pixels" {
     try expectEqual(1000, last.x + last.w);
     try expectEqual(700, last.y + last.h);
 
-    v.scrollTo(std.math.nan(f64), std.math.inf(f64));
+    v.scrollToPx(std.math.nan(f64), std.math.inf(f64));
     try expectEqual(0, v.scroll_x);
     try expectEqual(v.maxScrollY(), v.scroll_y);
 
@@ -175,15 +175,15 @@ test "scrolling stops at both ends of the sheet and lands on whole pixels" {
 
 test "the row header widens for long row numbers and the last cell still ends at the edge" {
     var v = sized(1000, 700);
-    defer v.deinit();
+    defer v.deinit(std.testing.allocator);
     try expectEqual(54, v.metrics.header_width);
-    v.scrollTo(0, 26 * 99_990);
+    v.scrollToPx(0, 26 * 99_990);
     try expectEqual(66, v.metrics.header_width);
     try expectEqual(vp.Hit{ .row_header = 99_990 }, v.hit(60, 30));
     try expectEqual(vp.Hit{ .cell = cell(99_990, 0) }, v.hit(66, 30));
 
     // One jump from the first cell to the last shows the whole last cell.
-    v.scrollTo(0, 0);
+    v.scrollToPx(0, 0);
     v.goTo(cell(999_999, 16_383));
     try expectEqual(74, v.metrics.header_width);
     const last = v.cellRect(cell(999_999, 16_383));
@@ -195,7 +195,7 @@ test "the row header widens for long row numbers and the last cell still ends at
 
 test "the rows and columns on screen are exactly those with a visible pixel" {
     var v = sized(54 + 3 * 104 + 10, 28 + 2 * 26);
-    defer v.deinit();
+    defer v.deinit(std.testing.allocator);
     var cols = v.visibleCols();
     var seen: u32 = 0;
     while (cols.next()) |span| : (seen += 1) {
@@ -208,7 +208,7 @@ test "the rows and columns on screen are exactly those with a visible pixel" {
     while (rows.next()) |_| seen += 1;
     try expectEqual(2, seen);
 
-    v.scrollTo(104 * 5 + 50, 26 * 1000);
+    v.scrollToPx(104 * 5 + 50, 26 * 1000);
     cols = v.visibleCols();
     const first = cols.next().?;
     try expectEqual(5, first.index);
@@ -217,7 +217,7 @@ test "the rows and columns on screen are exactly those with a visible pixel" {
     try expectEqual(1000, rows.next().?.index);
 
     // At the very end the iterator stops with the sheet, not past it.
-    v.scrollTo(1e15, 1e15);
+    v.scrollToPx(1e15, 1e15);
     cols = v.visibleCols();
     var last: u32 = 0;
     while (cols.next()) |span| last = span.index;
@@ -229,10 +229,10 @@ test "the rows and columns on screen are exactly those with a visible pixel" {
 
 test "frozen rows and columns stay put while the rest scrolls beneath them" {
     var v = sized(800, 400);
-    defer v.deinit();
+    defer v.deinit(std.testing.allocator);
     v.frozen_cols = 1;
     v.frozen_rows = 2;
-    v.scrollTo(104 * 10, 26 * 100);
+    v.scrollToPx(104 * 10, 26 * 100);
     try expectEqual(54, v.colX(0));
     try expectEqual(28, v.rowY(0));
     try expectEqual(28 + 26, v.rowY(1));
@@ -258,7 +258,7 @@ test "frozen rows and columns stay put while the rest scrolls beneath them" {
 
 test "showing a cell scrolls the least distance and leaves a visible cell alone" {
     var v = sized(54 + 4 * 104, 28 + 10 * 26);
-    defer v.deinit();
+    defer v.deinit(std.testing.allocator);
     v.ensureVisible(cell(3, 2));
     try expectEqual(0, v.scroll_x);
     try expectEqual(0, v.scroll_y);
@@ -276,7 +276,7 @@ test "showing a cell scrolls the least distance and leaves a visible cell alone"
     try expectEqual(v.maxScrollY(), v.scroll_y);
 
     // A column wider than the page shows its left edge.
-    try v.resizeCol(7, 900);
+    try v.resizeCol(std.testing.allocator, 7, 900);
     v.ensureVisible(cell(0, 7));
     try expectEqual(@as(f64, @floatFromInt(v.cols.offset(7))), v.scroll_x);
 }
@@ -285,7 +285,7 @@ test "showing a cell scrolls the least distance and leaves a visible cell alone"
 
 test "a point resolves to the corner, a header, a divider, the fill handle or one exact cell" {
     var v = sized(1000, 700);
-    defer v.deinit();
+    defer v.deinit(std.testing.allocator);
     try expectEqual(vp.Hit.corner, v.hit(10, 10));
     try expectEqual(vp.Hit{ .col_header = 0 }, v.hit(54 + 50, 10));
     try expectEqual(vp.Hit{ .col_header = 2 }, v.hit(54 + 2 * 104 + 50, 10));
@@ -318,8 +318,8 @@ test "a point resolves to the corner, a header, a divider, the fill handle or on
 
     // Hit testing follows a scroll and a resize.
     v.select(.single(cell(0, 0)));
-    try v.resizeCol(0, 300);
-    v.scrollTo(310, 26 * 500 + 5);
+    try v.resizeCol(std.testing.allocator, 0, 300);
+    v.scrollToPx(310, 26 * 500 + 5);
     try expectEqual(vp.Hit{ .cell = cell(500, 1) }, v.hit(54, 28));
     try expectEqual(vp.Hit{ .cell = cell(501, 2) }, v.hit(54 + 94, 28 + 21));
     try expectEqual(vp.Hit{ .col_resize = 1 }, v.hit(54 + 94 - 1, 5));
@@ -327,7 +327,7 @@ test "a point resolves to the corner, a header, a divider, the fill handle or on
 
 test "a drag that leaves the cells still names the nearest one" {
     var v = sized(1000, 700);
-    defer v.deinit();
+    defer v.deinit(std.testing.allocator);
     try expectEqual(cell(0, 0), v.nearestCell(-400, -400));
     try expectEqual(cell(2, 0), v.nearestCell(3, 28 + 2 * 26 + 1));
     const far = v.nearestCell(5000, 5000);
@@ -366,13 +366,13 @@ test "whole rows, whole columns and select-all cover the full sheet" {
 
 test "arrow keys stop at the sheet edges and bring an offscreen active cell back into view" {
     var v = sized(54 + 4 * 104, 28 + 10 * 26);
-    defer v.deinit();
+    defer v.deinit(std.testing.allocator);
     try expectEqual(10, v.pageRows());
     v.moveActive(-1, -1);
     try expectEqual(cell(0, 0), v.selection.active);
 
     // Free scrolling leaves the active cell behind. The next move returns to it.
-    v.scrollTo(104 * 50, 26 * 5000);
+    v.scrollToPx(104 * 50, 26 * 5000);
     try expectEqual(cell(0, 0), v.selection.active);
     v.moveActive(1, 0);
     try expectEqual(cell(1, 0), v.selection.active);
@@ -387,7 +387,7 @@ test "arrow keys stop at the sheet edges and bring an offscreen active cell back
 
 test "shift-arrows grow and shrink the rectangle around a fixed anchor" {
     var v = sized(1000, 700);
-    defer v.deinit();
+    defer v.deinit(std.testing.allocator);
     v.goTo(cell(5, 5));
     v.extend(2, 0);
     v.extend(0, -3);
@@ -410,7 +410,7 @@ test "shift-arrows grow and shrink the rectangle around a fixed anchor" {
 
 test "enter and tab walk a multi-cell selection and wrap, or move a single cell" {
     var v = sized(1000, 700);
-    defer v.deinit();
+    defer v.deinit(std.testing.allocator);
     v.select(.span(cell(1, 1), cell(2, 2)));
     v.advance(.down);
     try expectEqual(cell(2, 1), v.selection.active);
@@ -689,8 +689,8 @@ const Workbook = struct {
         self.worker = .{ .rt = &self.rt, .gpa = std.testing.allocator, .io = std.testing.io, .limit = 1, .host = &self.rt, .wake = struct {
             fn wake(_: *anyopaque) void {}
         }.wake };
-        self.grid = try Grid.init(self.owner, .{ .max_cells = 1000, .max_cell_bytes = 1 << 16, .max_history_bytes = 1 << 20, .max_import_bytes = 1 << 16 });
-        self.history = try History.init(std.testing.allocator, 1 << 20);
+        self.grid = try Grid.init(self.owner, .{ .max_cells = 100_000, .max_cell_bytes = 8 << 20, .max_history_bytes = 64 << 20, .max_import_bytes = 1 << 16 });
+        self.history = try History.init(std.testing.allocator, 64 << 20);
         self.engine = try Engine.init(self.owner, &self.worker, &self.grid);
     }
 
@@ -706,23 +706,123 @@ const Workbook = struct {
     fn doc(self: *Workbook) ed.Document {
         return .{ .grid = &self.grid, .history = &self.history, .engine = &self.engine };
     }
+
+    fn at(_: *Workbook, coord: t.CellCoord) t.Address {
+        return .{ .sheet = .first, .cell = coord };
+    }
+
+    /// Stores typed text in a cell. A model that cannot store yet skips the test.
+    fn put(self: *Workbook, coord: t.CellCoord, text: []const u8) !void {
+        try self.set(coord, .{ .content = ed.recognize(text).content });
+    }
+
+    fn set(self: *Workbook, coord: t.CellCoord, after: t.Cell) !void {
+        const range = t.Range.init(.first, coord, coord);
+        self.doc().submit(.{
+            .changes = &.{.{ .address = self.at(coord), .before = try self.grid.read(self.at(coord)), .after = after }},
+            .selection_before = range,
+            .selection_after = range,
+        }) catch |err| return if (err == error.Unsupported) error.SkipZigTest else err;
+    }
+
+    fn textAt(self: *Workbook, coord: t.CellCoord) ![]const u8 {
+        return switch ((try self.grid.read(self.at(coord))).content) {
+            .formula => |source| source,
+            .literal => |value| switch (value) {
+                .text => |text| text,
+                .blank => "",
+                else => "(other)",
+            },
+        };
+    }
 };
 
-test "free scrolling does not retarget an active edit, and cancel leaves the cell untouched" {
+test "free scrolling does not retarget an active edit" {
+    var viewport: vp.Viewport = .{};
+    var editor: ed.Editor = .{};
+    const address: t.Address = .{ .sheet = .first, .cell = viewport.origin };
+    try editor.begin(address);
+    try viewport.scrollTo(999_999, 16_383);
+    try std.testing.expectError(error.OutOfBounds, viewport.scrollTo(1_000_000, 0));
+    try std.testing.expectEqual(999_999, viewport.origin.row);
+    try std.testing.expectEqual(address, editor.editing.?);
+    editor.cancel();
+    try std.testing.expect(editor.editing == null);
+}
+
+test "scrolling to a cell puts it at the top-left, or as near as the end of the sheet allows" {
+    var v = sized(1000, 700);
+    defer v.deinit(std.testing.allocator);
+    try v.scrollTo(500, 7);
+    try expectEqual(cell(500, 7), v.origin);
+    try expectEqual(vp.Hit{ .cell = cell(500, 7) }, v.hit(54, 28));
+    v.scrollBy(10, 30);
+    try expectEqual(cell(501, 7), v.origin);
+    try v.scrollTo(999_999, 16_383);
+    try expectEqual(v.maxScrollY(), v.scroll_y);
+    try expect(v.origin.row < 999_999 and v.origin.col < 16_383);
+    try std.testing.expectError(error.OutOfBounds, v.scrollTo(0, 16_384));
+}
+
+test "an edit left untouched keeps the cell exactly, even when its text would read back differently" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var book: Workbook = undefined;
+    try book.init();
+    defer book.deinit();
+    const where = book.at(cell(0, 0));
+    const range = t.Range.init(.first, where.cell, where.cell);
+    var third: f64 = 3;
+    _ = &third;
+    // Each of these shows as text that does not read back as the same cell.
+    const awkward = [_]t.Cell{
+        .{ .content = .{ .literal = .{ .number = 1234567890123456 } } },
+        .{ .content = .{ .literal = .{ .number = 1 / third } }, .format = .{ .number = .percent } },
+        .{ .content = .{ .literal = .{ .err = .{ .code = .div_zero } } } },
+        .{ .content = .{ .literal = .{ .number = std.math.inf(f64) } } },
+    };
+    for (awkward) |before| {
+        const offered = try ed.sourceText(arena, before);
+        const again = ed.recognize(offered);
+        var reread: t.Cell = .{ .content = again.content, .format = before.format };
+        if (again.format) |format| reread.format.number = format;
+        try expect(!ed.cellEql(before, reread));
+
+        // The grid here holds no such cell, so any attempt to write would show as a change.
+        var editor: ed.Editor = .{};
+        try editor.beginAs(where, .in_place);
+        const done = try editor.commit(book.doc(), offered, offered, range, range);
+        try expect(!done.changed and done.kept == null);
+        try expectEqual(ed.Mode.navigating, editor.mode());
+    }
+    const nothing: ?t.EditDelta = try book.doc().undo();
+    try expect(nothing == null);
+}
+
+test "text is cut for display only on a whole character" {
+    try expectEqualStrings("ab", ed.prefix("ab", 5));
+    try expectEqualStrings("a", ed.prefix("a\u{00E9}b", 2));
+    try expectEqualStrings("a\u{00E9}", ed.prefix("a\u{00E9}b", 3));
+    try expectEqualStrings("", ed.prefix("\u{6771}\u{4EAC}", 2));
+    try expectEqualStrings("\u{6771}", ed.prefix("\u{6771}\u{4EAC}", 5));
+}
+
+test "free scrolling leaves the edit and the active cell alone, and cancel leaves the cell untouched" {
     var book: Workbook = undefined;
     try book.init();
     defer book.deinit();
     var v = sized(1000, 700);
-    defer v.deinit();
+    defer v.deinit(std.testing.allocator);
     var editor: ed.Editor = .{};
     try expectEqual(ed.Mode.navigating, editor.mode());
 
     const at: t.Address = .{ .sheet = .first, .cell = v.selection.active };
-    try editor.begin(at, .replace);
+    try editor.begin(at);
     try expectEqual(ed.Mode.editing, editor.mode());
-    try std.testing.expectError(error.AlreadyEditing, editor.begin(at, .in_place));
+    try std.testing.expectError(error.AlreadyEditing, editor.beginAs(at, .in_place));
 
-    v.scrollTo(1e15, 1e15);
+    v.scrollToPx(1e15, 1e15);
     try expectEqual(at, editor.editing.?);
     try expectEqual(at.cell, v.selection.active);
 
@@ -730,7 +830,7 @@ test "free scrolling does not retarget an active edit, and cancel leaves the cel
     try expectEqual(ed.Mode.navigating, editor.mode());
     try expect((try book.grid.read(at)).content.literal == .blank);
     const range = v.selection.range(.first);
-    try std.testing.expectError(error.NotEditing, editor.commit(book.doc(), "5", range, range));
+    try std.testing.expectError(error.NotEditing, editor.commit(book.doc(), "5", null, range, range));
 }
 
 test "committing text that changes nothing ends the edit without an undo step" {
@@ -740,8 +840,8 @@ test "committing text that changes nothing ends the edit without an undo step" {
     var editor: ed.Editor = .{};
     const at: t.Address = .{ .sheet = .first, .cell = cell(3, 3) };
     const range = t.Range.init(.first, at.cell, at.cell);
-    try editor.begin(at, .in_place);
-    const done = try editor.commit(book.doc(), "", range, range);
+    try editor.beginAs(at, .in_place);
+    const done = try editor.commit(book.doc(), "", null, range, range);
     try expect(!done.changed);
     try expectEqual(ed.Mode.navigating, editor.mode());
     const nothing: ?t.EditDelta = try book.doc().undo();
@@ -758,14 +858,162 @@ test "a refused commit keeps the edit open and says why in plain words" {
     var editor: ed.Editor = .{};
     const at: t.Address = .{ .sheet = .first, .cell = cell(0, 0) };
     const range = t.Range.init(.first, at.cell, at.cell);
-    try editor.begin(at, .replace);
-    try std.testing.expectError(error.HistoryLimit, editor.commit(book.doc(), "007", range, range));
+    try editor.begin(at);
+    try std.testing.expectError(error.HistoryLimit, editor.commit(book.doc(), "007", null, range, range));
     try expectEqual(ed.Mode.editing, editor.mode());
     try expect((try book.grid.read(at)).content.literal == .blank);
 
     var buf: [200]u8 = undefined;
     try expectEqualStrings("Edit was not applied: it is too large to undo. Nothing was changed.", ed.refusal(&buf, "Edit", error.HistoryLimit));
     try expectEqualStrings("Paste was not applied: the workbook is full. Nothing was changed.", ed.refusal(&buf, "Paste", error.CellLimit));
+}
+
+// Copy, cut and paste
+
+test "a paste finds each copied cell in one forward pass, however many rows there are" {
+    // 50,000 rows of three columns with the middle one blank, as a copied table has gaps.
+    const rows = 50_000;
+    const offsets = try std.testing.allocator.alloc(u64, rows * 2);
+    defer std.testing.allocator.free(offsets);
+    for (0..rows) |r| {
+        offsets[2 * r] = r * 3;
+        offsets[2 * r + 1] = r * 3 + 2;
+    }
+    var walker: view.ClipWalker = .{ .offsets = offsets, .cols = 3 };
+    // Two copies down and two across, the way a tiled paste asks.
+    for (0..2 * rows) |r| {
+        for (0..6) |col| {
+            const found = walker.find(r % rows, col % 3);
+            if (col % 3 == 1) {
+                try expect(found == null);
+            } else {
+                try expectEqual((r % rows) * 2 + col % 3 / 2, found.?);
+            }
+        }
+    }
+    // Each entry is passed a few times per copy, never once per row.
+    try expect(walker.steps <= 8 * offsets.len);
+}
+
+const Sheet = struct {
+    book: Workbook,
+    gv: view.GridView,
+
+    fn init(self: *Sheet) !void {
+        try self.book.init();
+        self.gv = try view.GridView.init(self.book.owner, &self.book.grid, &self.book.history, &self.book.engine);
+    }
+
+    fn deinit(self: *Sheet) void {
+        self.gv.deinit();
+        self.book.deinit();
+    }
+
+    fn select(self: *Sheet, from: t.CellCoord, to: t.CellCoord) void {
+        self.gv.viewport.select(.span(from, to));
+    }
+};
+
+test "cells edited after a cut are not deleted by the paste" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    try sheet.book.put(cell(0, 0), "old");
+    sheet.select(cell(0, 0), cell(0, 0));
+    try sheet.gv.snapshotSelection(true);
+    try expect(sheet.gv.hasPendingCut());
+
+    // The cell changes behind the view's back, as an import or another window would do it.
+    try sheet.book.put(cell(0, 0), "new");
+    sheet.select(cell(0, 1), cell(0, 1));
+    try std.testing.expectError(error.CutChanged, sheet.gv.pasteOwn(false));
+    try expectEqualStrings("new", try sheet.book.textAt(cell(0, 0)));
+    try expectEqualStrings("", try sheet.book.textAt(cell(0, 1)));
+    try expect(!sheet.gv.hasPendingCut());
+    try std.testing.expectError(error.NothingCopied, sheet.gv.pasteOwn(false));
+}
+
+test "any change made through the view ends a pending cut" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    try sheet.book.put(cell(0, 0), "old");
+    try sheet.book.put(cell(5, 5), "other");
+    sheet.select(cell(0, 0), cell(0, 0));
+    try sheet.gv.snapshotSelection(true);
+    sheet.select(cell(5, 5), cell(5, 5));
+    sheet.gv.clearContents();
+    try expect(!sheet.gv.hasPendingCut());
+    try expectEqualStrings("old", try sheet.book.textAt(cell(0, 0)));
+
+    // A copy is a picture of what was there, so it outlives later changes.
+    sheet.select(cell(0, 0), cell(0, 0));
+    try sheet.gv.snapshotSelection(false);
+    sheet.gv.clearContents();
+    sheet.select(cell(1, 0), cell(1, 0));
+    try sheet.gv.pasteOwn(false);
+    try expectEqualStrings("old", try sheet.book.textAt(cell(1, 0)));
+}
+
+test "a cut and paste moves the cells in one undo step" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    try sheet.book.put(cell(0, 0), "left");
+    try sheet.book.put(cell(0, 1), "=A1");
+    sheet.select(cell(0, 0), cell(0, 1));
+    try sheet.gv.snapshotSelection(true);
+    sheet.select(cell(3, 1), cell(3, 1));
+    try sheet.gv.pasteOwn(false);
+    try expectEqualStrings("", try sheet.book.textAt(cell(0, 0)));
+    try expectEqualStrings("", try sheet.book.textAt(cell(0, 1)));
+    try expectEqualStrings("left", try sheet.book.textAt(cell(3, 1)));
+    try expectEqualStrings("=B4", try sheet.book.textAt(cell(3, 2)));
+    try expect(!sheet.gv.hasPendingCut());
+    try expectEqual(cell(3, 1), sheet.gv.viewport.selection.range(.first).first);
+    try expectEqual(cell(3, 2), sheet.gv.viewport.selection.range(.first).last);
+
+    const undone = (try sheet.book.doc().undo()).?;
+    try expectEqual(4, undone.changes.len);
+    try expectEqualStrings("left", try sheet.book.textAt(cell(0, 0)));
+    try expectEqualStrings("", try sheet.book.textAt(cell(3, 1)));
+}
+
+test "a copy pasted over a larger selection fills it with whole copies and shifts each formula" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    try sheet.book.put(cell(0, 0), "=B1*$C$1");
+    sheet.select(cell(0, 0), cell(0, 0));
+    try sheet.gv.snapshotSelection(false);
+    sheet.select(cell(1, 0), cell(3, 1));
+    try sheet.gv.pasteOwn(false);
+    try expectEqualStrings("=B2*$C$1", try sheet.book.textAt(cell(1, 0)));
+    try expectEqualStrings("=C4*$C$1", try sheet.book.textAt(cell(3, 1)));
+    try expectEqualStrings("=B1*$C$1", try sheet.book.textAt(cell(0, 0)));
+}
+
+test "text from another application lands where the paste was asked for and never as a formula" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    try sheet.book.put(cell(9, 9), "probe");
+    // The selection has moved on by the time the text arrives.
+    sheet.select(cell(20, 20), cell(20, 20));
+    const asked = t.Range.init(.first, cell(2, 2), cell(2, 2));
+    try sheet.gv.pasteForeign("=SUM(A1:A3)\t007\r\n12.5%\t\r\n", asked);
+    try expectEqualStrings("=SUM(A1:A3)", (try sheet.book.grid.read(sheet.book.at(cell(2, 2)))).content.literal.text);
+    try expectEqualStrings("007", try sheet.book.textAt(cell(2, 3)));
+    const percent = try sheet.book.grid.read(sheet.book.at(cell(3, 2)));
+    try expectEqual(0.125, percent.content.literal.number);
+    try expectEqual(t.NumberFormat.percent, percent.format.number);
+    try expectEqualStrings("", try sheet.book.textAt(cell(20, 20)));
+    try expectEqual(cell(2, 2), sheet.gv.viewport.selection.range(.first).first);
+    try expectEqual(cell(3, 3), sheet.gv.viewport.selection.range(.first).last);
+
+    // A paste that would run off the sheet is refused whole.
+    const corner = t.Range.init(.first, cell(999_999, 16_383), cell(999_999, 16_383));
+    try std.testing.expectError(error.OutOfBounds, sheet.gv.pasteForeign("a\tb\n", corner));
 }
 
 // What a cell shows
@@ -806,6 +1054,7 @@ test "the status bar totals count numbers only and average what they counted" {
         totals.add(value);
     }
     try expectEqual(3.5, totals.sum());
+    // Count in the status bar is this: the cells that hold a number.
     try expectEqual(4, totals.numbers);
     try expectEqual(6, totals.filled);
     try expectEqual(0.875, totals.average().?);
@@ -831,6 +1080,48 @@ test "the whole widget tree mounts and tears down with no live reactive state" {
         try book.rt.executor.runUntilIdle();
         try expect(c.gtk_window_get_child(window) != null);
         try expectEqual(ed.Mode.navigating, grid_view.editor.mode());
+    }
+    try book.rt.executor.runUntilIdle();
+    try expectEqual(before.owners, book.rt.stats.owners);
+    try expectEqual(before.nodes, book.rt.stats.nodes);
+    try expectEqual(before.effects, book.rt.stats.effects);
+    try expectEqual(before.guards, book.rt.stats.guards);
+}
+
+test "a cell too long for the edit field is not opened, and an untouched edit changes nothing" {
+    const c = @import("c");
+    if (c.gtk_init_check() == 0) return error.SkipZigTest;
+    var book: Workbook = undefined;
+    try book.init();
+    defer book.deinit();
+    const long = try std.testing.allocator.alloc(u8, 70_000);
+    defer std.testing.allocator.free(long);
+    @memset(long, 'x');
+    try book.put(cell(0, 0), long);
+    try book.set(cell(1, 0), .{ .content = .{ .literal = .{ .number = 1234567890123456 } } });
+    const before = book.rt.stats;
+    {
+        var grid_view = try view.GridView.init(book.owner, &book.grid, &book.history, &book.engine);
+        defer grid_view.deinit();
+        const window: *c.GtkWindow = @ptrCast(c.gtk_window_new());
+        defer c.gtk_window_destroy(window);
+        grid_view.mount(window);
+        try book.rt.executor.runUntilIdle();
+
+        // F2 on the long cell: refused, with the reason on the status bar and every byte still there.
+        grid_view.editInPlace();
+        try expectEqual(ed.Mode.navigating, grid_view.editor.mode());
+        try expect(std.mem.indexOf(u8, grid_view.notice.buf[0..grid_view.notice.len], "too long to edit") != null);
+        try expectEqual(70_000, (try book.textAt(cell(0, 0))).len);
+
+        // F2 then Enter on a number that would read back as text: still that number, and no undo step.
+        grid_view.viewport.select(.single(cell(1, 0)));
+        grid_view.editInPlace();
+        try expectEqual(ed.Mode.editing, grid_view.editor.mode());
+        try expect(grid_view.commitEdit());
+        try expectEqual(ed.Mode.navigating, grid_view.editor.mode());
+        try expectEqual(1234567890123456, (try book.grid.read(book.at(cell(1, 0)))).content.literal.number);
+        try book.rt.executor.runUntilIdle();
     }
     try book.rt.executor.runUntilIdle();
     try expectEqual(before.owners, book.rt.stats.owners);

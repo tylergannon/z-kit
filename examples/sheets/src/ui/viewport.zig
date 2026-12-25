@@ -210,33 +210,27 @@ pub const Hit = union(enum) {
 
 pub const Direction = enum { up, down, left, right };
 
+/// Starts empty and usable as `.{}`. Only a resize allocates, with the
+/// allocator the caller passes, and `deinit` must get that same allocator.
 pub const Viewport = struct {
-    gpa: std.mem.Allocator,
     metrics: Metrics = .{},
     sheet: t.SheetId = .first,
-    cols: Axis,
-    rows: Axis,
+    cols: Axis = .{ .count = col_count, .default = (Metrics{}).col_width },
+    rows: Axis = .{ .count = row_count, .default = (Metrics{}).row_height },
     width: f64 = 0,
     height: f64 = 0,
     /// How far the unfrozen cells have moved under the frozen ones.
     scroll_x: f64 = 0,
     scroll_y: f64 = 0,
+    /// The first row and column that scroll, as they are on screen now.
+    origin: t.CellCoord = .{ .row = 0, .col = 0 },
     frozen_rows: u32 = 0,
     frozen_cols: u16 = 0,
     selection: Selection = .{},
 
-    pub fn init(gpa: std.mem.Allocator) Viewport {
-        const metrics: Metrics = .{};
-        return .{
-            .gpa = gpa,
-            .cols = .{ .count = col_count, .default = metrics.col_width },
-            .rows = .{ .count = row_count, .default = metrics.row_height },
-        };
-    }
-
-    pub fn deinit(self: *Viewport) void {
-        self.cols.deinit(self.gpa);
-        self.rows.deinit(self.gpa);
+    pub fn deinit(self: *Viewport, gpa: std.mem.Allocator) void {
+        self.cols.deinit(gpa);
+        self.rows.deinit(gpa);
     }
 
     // Layout
@@ -286,15 +280,24 @@ pub const Viewport = struct {
     pub fn setSize(self: *Viewport, width: f64, height: f64) void {
         self.width = @max(0, width);
         self.height = @max(0, height);
-        self.scrollTo(self.scroll_x, self.scroll_y);
+        self.scrollToPx(self.scroll_x, self.scroll_y);
+    }
+
+    /// Puts a cell at the top-left of the scrolling area, or as near as the end of the sheet allows.
+    pub fn scrollTo(self: *Viewport, row: usize, col: usize) !void {
+        const at = try t.CellCoord.init(row, col);
+        const x = @as(f64, @floatFromInt(self.cols.offset(@max(at.col, self.frozen_cols)))) - self.frozenW();
+        const y = @as(f64, @floatFromInt(self.rows.offset(@max(at.row, self.frozen_rows)))) - self.frozenH();
+        self.scrollToPx(x, y);
     }
 
     /// Whole pixels only, so gridlines stay sharp. Out-of-range and non-finite values are held to the ends.
-    pub fn scrollTo(self: *Viewport, x: f64, y: f64) void {
+    pub fn scrollToPx(self: *Viewport, x: f64, y: f64) void {
         self.scroll_y = clampScroll(y, self.maxScrollY());
         // The rows decide the header's width, and that decides how far the columns can scroll.
         self.fitHeader();
         self.scroll_x = clampScroll(x, self.maxScrollX());
+        self.origin = .{ .row = self.firstVisibleRow(), .col = self.firstVisibleCol() };
     }
 
     /// Makes the row header wide enough for the longest row number on screen.
@@ -312,7 +315,7 @@ pub const Viewport = struct {
     }
 
     pub fn scrollBy(self: *Viewport, dx: f64, dy: f64) void {
-        self.scrollTo(self.scroll_x + dx, self.scroll_y + dy);
+        self.scrollToPx(self.scroll_x + dx, self.scroll_y + dy);
     }
 
     pub fn colX(self: *const Viewport, col: u32) f64 {
@@ -483,14 +486,14 @@ pub const Viewport = struct {
         return @intFromFloat(@round(std.math.clamp(size, lo, hi)));
     }
 
-    pub fn resizeCol(self: *Viewport, col: u16, size: f64) !void {
-        try self.cols.resize(self.gpa, col, self.clampSize(size));
-        self.scrollTo(self.scroll_x, self.scroll_y);
+    pub fn resizeCol(self: *Viewport, gpa: std.mem.Allocator, col: u16, size: f64) !void {
+        try self.cols.resize(gpa, col, self.clampSize(size));
+        self.scrollToPx(self.scroll_x, self.scroll_y);
     }
 
-    pub fn resizeRow(self: *Viewport, row: u32, size: f64) !void {
-        try self.rows.resize(self.gpa, row, self.clampSize(size));
-        self.scrollTo(self.scroll_x, self.scroll_y);
+    pub fn resizeRow(self: *Viewport, gpa: std.mem.Allocator, row: u32, size: f64) !void {
+        try self.rows.resize(gpa, row, self.clampSize(size));
+        self.scrollToPx(self.scroll_x, self.scroll_y);
     }
 
     // Scrolling to a cell
@@ -507,14 +510,14 @@ pub const Viewport = struct {
             if (start < y) y = start;
         }
         // Rows first: a longer row number widens the header and narrows the page.
-        self.scrollTo(x, y);
+        self.scrollToPx(x, y);
         if (at.col >= self.frozen_cols) {
             const start = @as(f64, @floatFromInt(self.cols.offset(at.col))) - self.frozenW();
             const end = start + @as(f64, @floatFromInt(self.cols.size(at.col)));
             if (end > x + self.pageWidth()) x = end - self.pageWidth();
             if (start < x) x = start;
         }
-        self.scrollTo(x, y);
+        self.scrollToPx(x, y);
     }
 
     // Selection

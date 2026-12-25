@@ -32,6 +32,9 @@ const bulk_cells = 1_000_000;
 const totals_cells = 100_000;
 /// A cell shows at most this much of a long text. The full text stays in the workbook.
 const shown_bytes = 1024;
+/// The longest text the edit fields take. GTK's own text buffer stops a little
+/// above this and would drop the rest without a word, so the view refuses first.
+const edit_chars = 65_000;
 const max_spans = 1024;
 const pad = 6;
 
@@ -239,16 +242,51 @@ const Frame = struct {
     cells: []Shown = &.{},
 };
 
+/// What this view last copied or cut.
 const Clip = struct {
     arena: std.heap.ArenaAllocator,
-    /// What was put on the system clipboard, to tell our own copy from someone else's.
+    /// The text offered to other applications.
     text: [:0]const u8,
     range: t.Range,
-    /// Row by row. Cells that were blank and unformatted are left out.
-    entries: []const Entry,
+    /// Row by row, as positions in the range. Cells that were blank and unformatted are left out.
+    offsets: []const u64,
+    cells: []const t.Cell,
+    values: []const t.Value,
     cut: bool,
+    /// What this view put on the system clipboard. The copy counts as ours
+    /// only while the clipboard still holds this very object.
+    provider: ?*c.GdkContentProvider = null,
 
-    const Entry = struct { offset: u64, cell: t.Cell, value: t.Value };
+    fn deinit(self: *Clip) void {
+        if (self.provider) |provider| c.g_object_unref(provider);
+        self.arena.deinit();
+    }
+};
+
+/// Finds the copied cell behind each destination cell while a paste walks its
+/// rows in order. The cursor only moves forward within one pass over the
+/// source rows, so a paste costs its own size and not rows times cells.
+pub const ClipWalker = struct {
+    offsets: []const u64,
+    cols: u64,
+    row: u64 = 0,
+    /// The first entry at or after the start of `row`.
+    row_at: usize = 0,
+    at: usize = 0,
+    /// Entries stepped over, for the test that guards the cost.
+    steps: u64 = 0,
+
+    pub fn find(self: *ClipWalker, row: u64, col: u64) ?usize {
+        if (row < self.row) self.row_at = 0;
+        if (row != self.row or col == 0) {
+            self.row = row;
+            while (self.row_at < self.offsets.len and self.offsets[self.row_at] < row * self.cols) : (self.steps += 1) self.row_at += 1;
+            self.at = self.row_at;
+        }
+        const offset = row * self.cols + col;
+        while (self.at < self.offsets.len and self.offsets[self.at] < offset) : (self.steps += 1) self.at += 1;
+        return if (self.at < self.offsets.len and self.offsets[self.at] == offset) self.at else null;
+    }
 };
 
 const Drag = union(enum) {
@@ -342,7 +380,8 @@ pub const GridView = struct {
     grid: *Grid,
     history: *History,
     engine: *Engine,
-    viewport: Viewport,
+    gpa: std.mem.Allocator,
+    viewport: Viewport = .{},
     editor: Editor = .{},
 
     // Written by GTK callbacks, read by the effects.
@@ -372,8 +411,13 @@ pub const GridView = struct {
     fill_to: ?t.Range = null,
     tick: c_uint = 0,
     syncing: bool = false,
-    paste_values: bool = false,
+    /// The text the open edit began with, when it began with the cell's content.
+    edit_offered: std.ArrayList(u8) = .empty,
+    edit_has_offer: bool = false,
+    /// A clipboard read in flight, with where and how it will land.
     paste_cancel: ?*c.GCancellable = null,
+    paste_target: t.Range = undefined,
+    paste_values: bool = false,
     widgets: ?Widgets = null,
     connections: Connections = .{},
 
@@ -386,7 +430,7 @@ pub const GridView = struct {
             .grid = grid,
             .history = history,
             .engine = engine,
-            .viewport = .init(gpa),
+            .gpa = gpa,
             .layout = try .new(scope),
             .selected = try .new(scope),
             .document = try .new(scope),
@@ -400,10 +444,11 @@ pub const GridView = struct {
     pub fn deinit(self: *GridView) void {
         self.unmount();
         self.owner.deinit();
-        if (self.clip) |*clip| clip.arena.deinit();
+        if (self.clip) |*clip| clip.deinit();
+        self.edit_offered.deinit(self.gpa);
         self.frame.arena.deinit();
         self.scratch.deinit();
-        self.viewport.deinit();
+        self.viewport.deinit(self.gpa);
     }
 
     /// The window owns all child widgets until destruction.
@@ -417,11 +462,7 @@ pub const GridView = struct {
     fn unmount(self: *GridView) void {
         const w = self.widgets orelse return;
         self.stopTick();
-        if (self.paste_cancel) |cancel| {
-            c.g_cancellable_cancel(cancel);
-            c.g_object_unref(cancel);
-            self.paste_cancel = null;
-        }
+        self.cancelPaste();
         c.gtk_drawing_area_set_draw_func(@ptrCast(w.area), null, null, null);
         self.connections.disconnectAll();
         self.widgets = null;
@@ -634,6 +675,10 @@ pub const GridView = struct {
             on.connect(field_keys, "key-pressed", onEditKey, self);
             c.gtk_widget_add_controller(field, field_keys);
         }
+        // Text that would not fit whole is turned away rather than cut short.
+        on.connect(cell_text, "insert-text", onInsertText, self);
+        if (c.gtk_editable_get_delegate(@ptrCast(formula))) |inner| on.connect(inner, "insert-text", onInsertText, self);
+        on.connect(c.gtk_widget_get_clipboard(area), "changed", onClipboardChanged, self);
         const bar_focus = c.gtk_event_controller_focus_new();
         on.connect(bar_focus, "enter", onFormulaFocus, self);
         c.gtk_widget_add_controller(formula, bar_focus);
@@ -768,12 +813,9 @@ pub const GridView = struct {
                 const cell = self.grid.read(at) catch continue;
                 const value = self.valueOf(at, cell);
                 if (value == .blank and std.meta.eql(cell.format, t.Format{})) continue;
-                var text = displayText(&buf, value, cell.format);
-                if (text.len > shown_bytes) {
-                    var end: usize = shown_bytes;
-                    while (end > 0 and text[end] & 0xC0 == 0x80) end -= 1;
-                    text = text[0..end];
-                }
+                var text = ed.prefix(displayText(&buf, value, cell.format), shown_bytes);
+                // Bytes that are not text would make Pango complain on every frame.
+                if (!std.unicode.utf8ValidateSlice(text)) text = "\u{FFFD}";
                 try cells.append(arena, .{
                     .at = at.cell,
                     .col = @intCast(ci),
@@ -825,8 +867,9 @@ pub const GridView = struct {
         _ = self.scratch.reset(.retain_capacity);
         const arena = self.scratch.allocator();
         if (self.editor.editing == null) {
+            // Display only. Editing reads the cell again and refuses what it cannot hold whole.
             const source = ed.sourceText(arena, cell) catch "";
-            c.gtk_editable_set_text(@ptrCast(w.formula), zText(arena, source).ptr);
+            c.gtk_editable_set_text(@ptrCast(w.formula), zText(arena, if (fitsField(source)) source else ed.prefix(source, shown_bytes)).ptr);
         }
         c.gtk_toggle_button_set_active(@ptrCast(w.bold), @intFromBool(cell.format.style.bold));
         c.gtk_toggle_button_set_active(@ptrCast(w.italic), @intFromBool(cell.format.style.italic));
@@ -841,9 +884,9 @@ pub const GridView = struct {
         const text = displayText(&buf, self.valueOf(at, cell), cell.format);
         const spoken = std.fmt.allocPrintSentinel(arena, "{s}, {s}{s}{s}", .{
             vp.cellLabel(&name, sel.active),
-            if (text.len == 0) "blank" else text[0..@min(text.len, 200)],
+            if (text.len == 0) "blank" else ed.prefix(text, 200),
             if (cell.content == .formula) ", formula " else "",
-            if (cell.content == .formula) cell.content.formula[0..@min(cell.content.formula.len, 200)] else "",
+            if (cell.content == .formula) ed.prefix(cell.content.formula, 200) else "",
         }, 0) catch "";
         c.gtk_accessible_update_property(@ptrCast(w.area), c.GTK_ACCESSIBLE_PROPERTY_LABEL, spoken.ptr, @as(c_int, -1));
         c.gtk_widget_queue_draw(w.area);
@@ -872,11 +915,12 @@ pub const GridView = struct {
         if (numeric) {
             setStat(w.sum, "Sum", grouped(&digits, totals.sum()));
             setStat(w.average, "Average", grouped(&digits, totals.average().?));
+            setStat(w.count, "Count", grouped(&digits, @floatFromInt(totals.numbers)));
         }
         c.gtk_widget_set_visible(w.sum, @intFromBool(numeric));
         c.gtk_widget_set_visible(w.average, @intFromBool(numeric));
-        if (several and !totals.unread) setStat(w.count, "Count", grouped(&digits, @floatFromInt(totals.filled)));
-        c.gtk_widget_set_visible(w.count, @intFromBool(several and !totals.unread));
+        c.gtk_widget_set_visible(w.count, @intFromBool(numeric));
+        c.gtk_widget_set_tooltip_text(w.count, "How many of the selected cells hold a number");
         if (several) setStat(w.size, "Cells", grouped(&digits, @floatFromInt(totals.cells)));
         c.gtk_widget_set_visible(w.size, @intFromBool(several));
         c.gtk_widget_set_tooltip_text(w.size, if (totals.unread) "Sum, Average and Count are shown for selections of up to 100,000 cells." else null);
@@ -965,24 +1009,50 @@ pub const GridView = struct {
         return std.mem.span(@as([*:0]const u8, c.gtk_editable_get_text(@ptrCast(w.cell_text))));
     }
 
-    /// Opens the active cell for editing: empty to type over it, or holding its current content.
+    /// Whether the edit fields can hold this text and hand it back unchanged.
+    fn fitsField(text: []const u8) bool {
+        if (text.len > 4 * edit_chars or std.mem.indexOfScalar(u8, text, 0) != null) return false;
+        const chars = std.unicode.utf8CountCodepoints(text) catch return false;
+        return chars <= edit_chars;
+    }
+
+    /// F2: opens the active cell with its current content.
+    pub fn editInPlace(self: *GridView) void {
+        self.beginEdit(.in_place, false);
+    }
+
+    /// Opens the active cell for editing: empty to type over it, or holding its
+    /// current content. A cell the fields cannot hold whole is not opened at
+    /// all, so it can never be saved back shorter than it was.
     fn beginEdit(self: *GridView, entry: ed.Entry, from_bar: bool) void {
         const w = self.widgets orelse return;
+        if (self.editor.editing != null) return;
+        self.cancelPaste();
         const at = self.address(self.viewport.selection.active);
-        self.editor.begin(at, entry) catch return;
-        self.viewport.select(.single(at.cell));
-        self.viewport.ensureVisible(at.cell);
         _ = self.scratch.reset(.retain_capacity);
         const arena = self.scratch.allocator();
-        const cell = self.grid.read(at) catch t.Cell{};
-        const source: []const u8 = if (entry == .replace) "" else ed.sourceText(arena, cell) catch "";
-        const text = zText(arena, source);
+        const cell = self.grid.read(at) catch |err| return self.declineEdit(from_bar, err);
+        const offered: []const u8 = if (entry == .replace) "" else ed.sourceText(arena, cell) catch |err| return self.declineEdit(from_bar, err);
+        if (!fitsField(offered)) return self.declineEdit(from_bar, error.TooLongToEdit);
+        const text = arena.dupeSentinel(u8, offered, 0) catch |err| return self.declineEdit(from_bar, err);
+        self.edit_offered.clearRetainingCapacity();
+        self.edit_offered.appendSlice(self.gpa, offered) catch |err| return self.declineEdit(from_bar, err);
+        self.edit_has_offer = entry == .in_place;
+        self.editor.beginAs(at, entry) catch return;
         {
             self.syncing = true;
             defer self.syncing = false;
             c.gtk_editable_set_text(@ptrCast(w.cell_text), text.ptr);
-            if (!from_bar) c.gtk_editable_set_text(@ptrCast(w.formula), text.ptr);
+            const bar = std.mem.span(@as([*:0]const u8, c.gtk_editable_get_text(@ptrCast(w.formula))));
+            if (!from_bar or !std.mem.eql(u8, bar, offered)) c.gtk_editable_set_text(@ptrCast(w.formula), text.ptr);
         }
+        // The field must hand back exactly what it was given, or an untouched Enter would rewrite the cell.
+        if (!std.mem.eql(u8, self.editorText(), offered)) {
+            self.editor.cancel();
+            return self.declineEdit(from_bar, error.TooLongToEdit);
+        }
+        self.viewport.select(.single(at.cell));
+        self.viewport.ensureVisible(at.cell);
         const style = cell.format.style;
         if (style.bold) c.gtk_widget_add_css_class(w.cell_text, "bold") else c.gtk_widget_remove_css_class(w.cell_text, "bold");
         if (style.italic) c.gtk_widget_add_css_class(w.cell_text, "italic") else c.gtk_widget_remove_css_class(w.cell_text, "italic");
@@ -996,6 +1066,18 @@ pub const GridView = struct {
         self.touch(self.status);
         self.touch(self.selected);
         self.touch(self.layout);
+    }
+
+    /// The cell stays as it is and the reason goes to the status bar.
+    fn declineEdit(self: *GridView, from_bar: bool, err: anyerror) void {
+        const w = self.widgets orelse return;
+        if (err == error.TooLongToEdit) {
+            self.say(true, "This cell is too long to edit here (the limit is {d} characters), so it was left as it is.", .{edit_chars});
+            c.gtk_widget_error_bell(w.area);
+        } else self.refuse("Edit", err);
+        // The formula bar goes back to showing the cell, and the grid takes the keys again.
+        if (from_bar) _ = c.gtk_widget_grab_focus(w.area);
+        self.touch(self.selected);
     }
 
     fn closeEditor(self: *GridView) void {
@@ -1012,19 +1094,24 @@ pub const GridView = struct {
         self.closeEditor();
     }
 
-    /// True when no edit is left open. A refused commit keeps the edit and its text.
-    fn commitEdit(self: *GridView) bool {
+    /// Enter without moving: true when no edit is left open. A refused commit
+    /// keeps the edit and its text.
+    pub fn commitEdit(self: *GridView) bool {
         if (self.editor.editing == null) return true;
         const at = self.editor.editing.?;
         const range = t.Range.init(at.sheet, at.cell, at.cell);
-        const done = self.editor.commit(self.doc(), self.editorText(), range, range) catch |err| {
+        const offered: ?[]const u8 = if (self.edit_has_offer) self.edit_offered.items else null;
+        const done = self.editor.commit(self.doc(), self.editorText(), offered, range, range) catch |err| {
             self.refuse("Edit", err);
             return false;
         };
         self.grow(at.cell);
         if (done.kept) |kept| self.say(false, "{s}", .{kept.message()}) else self.quiet();
         self.closeEditor();
-        if (done.changed) self.touch(self.document);
+        if (done.changed) {
+            self.staleCut();
+            self.touch(self.document);
+        }
         return true;
     }
 
@@ -1050,6 +1137,7 @@ pub const GridView = struct {
             for (changes) |change| {
                 if (!ed.cellEql(change.after, .{})) self.grow(change.address.cell);
             }
+            self.staleCut();
             self.touch(self.document);
         }
         self.viewport.select(after);
@@ -1067,7 +1155,8 @@ pub const GridView = struct {
         return range;
     }
 
-    fn clearContents(self: *GridView) void {
+    /// Delete: empties the selected cells and keeps their formats.
+    pub fn clearContents(self: *GridView) void {
         const range = self.actionRange("Delete") orelse return;
         _ = self.scratch.reset(.retain_capacity);
         const arena = self.scratch.allocator();
@@ -1142,6 +1231,7 @@ pub const GridView = struct {
         const range = if (forward) step.selection_after else step.selection_before;
         self.viewport.select(.span(range.first, range.last));
         self.viewport.ensureVisible(range.first);
+        self.staleCut();
         self.quiet();
         self.touch(self.document);
         self.touch(self.selected);
@@ -1150,33 +1240,18 @@ pub const GridView = struct {
 
     // Clipboard
 
-    fn copy(self: *GridView, cut: bool) void {
-        const w = self.widgets orelse return;
-        const action: []const u8 = if (cut) "Cut" else "Copy";
-        const range = self.actionRange(action) orelse return;
-        var arena_state = std.heap.ArenaAllocator.init(self.owner.rt.allocator);
+    /// Remembers the selection as copied or cut. Putting it on the system clipboard is `copy`'s part.
+    pub fn snapshotSelection(self: *GridView, is_cut: bool) !void {
+        const range = self.viewport.selection.range(self.viewport.sheet);
+        if (range.count() > bulk_cells) return error.TooLarge;
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer arena_state.deinit();
         const arena = arena_state.allocator();
-        const made = self.snapshot(arena, range) catch |err| {
-            arena_state.deinit();
-            return self.refuse(action, err);
-        };
-        if (self.clip) |*old| old.arena.deinit();
-        self.clip = .{ .arena = arena_state, .text = made.text, .range = range, .entries = made.entries, .cut = cut };
-        c.gdk_clipboard_set_text(c.gtk_widget_get_clipboard(w.area), made.text.ptr);
-        var label: [2 * vp.max_cell_label + 1]u8 = undefined;
-        self.say(false, "{s} {s}. {s}", .{
-            if (cut) "Cut" else "Copied",
-            vp.rangeLabel(&label, range),
-            if (cut) "Paste to move it; Esc to keep it here." else "",
-        });
-        c.gtk_widget_queue_draw(w.area);
-    }
 
-    const Snapshot = struct { text: [:0]const u8, entries: []const Clip.Entry };
-
-    fn snapshot(self: *GridView, arena: std.mem.Allocator, range: t.Range) !Snapshot {
         var text: std.ArrayList(u8) = .empty;
-        var entries: std.ArrayList(Clip.Entry) = .empty;
+        var offsets: std.ArrayList(u64) = .empty;
+        var cells: std.ArrayList(t.Cell) = .empty;
+        var values: std.ArrayList(t.Value) = .empty;
         var buf: [display_max]u8 = undefined;
         var offset: u64 = 0;
         var row = range.first.row;
@@ -1192,11 +1267,70 @@ pub const GridView = struct {
                 if (ed.cellEql(cell, .{})) continue;
                 const value = self.valueOf(at, cell);
                 try ed.appendTsvField(arena, &text, displayText(&buf, value, cell.format));
-                try entries.append(arena, .{ .offset = offset, .cell = try dupeCell(arena, cell), .value = try dupeValue(arena, value) });
+                try offsets.append(arena, offset);
+                try cells.append(arena, try dupeCell(arena, cell));
+                try values.append(arena, try dupeValue(arena, value));
             }
             try text.append(arena, '\n');
         }
-        return .{ .text = try text.toOwnedSliceSentinel(arena, 0), .entries = entries.items };
+        const made: Clip = .{
+            .arena = arena_state,
+            .text = try text.toOwnedSliceSentinel(arena, 0),
+            .range = range,
+            .offsets = offsets.items,
+            .cells = cells.items,
+            .values = values.items,
+            .cut = is_cut,
+        };
+        self.forgetClip();
+        self.clip = made;
+        self.clip.?.arena = arena_state;
+    }
+
+    pub fn hasPendingCut(self: *const GridView) bool {
+        return if (self.clip) |clip| clip.cut else false;
+    }
+
+    fn forgetClip(self: *GridView) void {
+        if (self.clip) |*clip| clip.deinit();
+        self.clip = null;
+        if (self.widgets) |w| c.gtk_widget_queue_draw(w.area);
+    }
+
+    /// Any change to the workbook ends a pending cut: what was cut may no longer be what is there.
+    fn staleCut(self: *GridView) void {
+        if (self.hasPendingCut()) self.forgetClip();
+    }
+
+    fn copy(self: *GridView, is_cut: bool) void {
+        const w = self.widgets orelse return;
+        const action: []const u8 = if (is_cut) "Cut" else "Copy";
+        self.snapshotSelection(is_cut) catch |err| return self.refuse(action, err);
+        const clip = &self.clip.?;
+        const clipboard = c.gtk_widget_get_clipboard(w.area);
+        c.gdk_clipboard_set_text(clipboard, clip.text.ptr);
+        if (c.gdk_clipboard_get_content(clipboard)) |provider| clip.provider = @ptrCast(@alignCast(c.g_object_ref(provider)));
+        var label: [2 * vp.max_cell_label + 1]u8 = undefined;
+        self.say(false, "{s} {s}. {s}", .{
+            if (is_cut) "Cut" else "Copied",
+            vp.rangeLabel(&label, clip.range),
+            if (is_cut) "Paste to move it; Esc to keep it here." else "",
+        });
+    }
+
+    /// True while the system clipboard still holds what this view last put there.
+    fn ownsClipboard(self: *GridView) bool {
+        const w = self.widgets orelse return false;
+        const clip = self.clip orelse return false;
+        const provider = clip.provider orelse return false;
+        return c.gdk_clipboard_get_content(c.gtk_widget_get_clipboard(w.area)) == provider;
+    }
+
+    /// Another copy, here or in another application, retires ours.
+    fn onClipboardChanged(_: ?*c.GdkClipboard, data: ?*anyopaque) callconv(.c) void {
+        const self: *GridView = @ptrCast(@alignCast(data));
+        const clip = self.clip orelse return;
+        if (clip.provider != null and !self.ownsClipboard()) self.forgetClip();
     }
 
     fn dupeValue(arena: std.mem.Allocator, value: t.Value) !t.Value {
@@ -1218,13 +1352,21 @@ pub const GridView = struct {
 
     fn paste(self: *GridView, values_only: bool) void {
         const w = self.widgets orelse return;
-        if (self.paste_cancel) |old| {
-            c.g_cancellable_cancel(old);
-            c.g_object_unref(old);
-        }
+        self.cancelPaste();
+        if (self.ownsClipboard()) return self.pasteOwn(values_only) catch |err| self.refuse("Paste", err);
+        // Someone else's text arrives later. Where it lands is fixed now, not when it arrives.
         self.paste_cancel = c.g_cancellable_new();
+        self.paste_target = self.viewport.selection.range(self.viewport.sheet);
         self.paste_values = values_only;
         c.gdk_clipboard_read_text_async(c.gtk_widget_get_clipboard(w.area), self.paste_cancel, onPasteText, self);
+    }
+
+    /// Esc, a new edit or closing the view withdraws a read that has not landed.
+    fn cancelPaste(self: *GridView) void {
+        const cancel = self.paste_cancel orelse return;
+        c.g_cancellable_cancel(cancel);
+        c.g_object_unref(cancel);
+        self.paste_cancel = null;
     }
 
     fn onPasteText(source: ?*c.GObject, result: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
@@ -1239,118 +1381,126 @@ pub const GridView = struct {
         }
         const self: *GridView = @ptrCast(@alignCast(data));
         if (self.widgets == null) return;
-        if (self.paste_cancel) |cancel| {
-            c.g_object_unref(cancel);
-            self.paste_cancel = null;
-        }
+        // Only the read this view is still waiting for may write.
+        const cancel = self.paste_cancel orelse return;
+        c.g_object_unref(cancel);
+        self.paste_cancel = null;
         if (text == null) return self.say(true, "Nothing was pasted: the clipboard holds no text.", .{});
-        self.pasteText(std.mem.span(@as([*:0]const u8, text))) catch |err| self.refuse("Paste", err);
+        self.pasteForeign(std.mem.span(@as([*:0]const u8, text)), self.paste_target) catch |err| self.refuse("Paste", err);
     }
 
-    fn pasteText(self: *GridView, text: []const u8) !void {
-        _ = self.scratch.reset(.retain_capacity);
-        const arena = self.scratch.allocator();
-        const target = self.viewport.selection.range(self.viewport.sheet);
-        var changes: std.ArrayList(t.EditDelta.Change) = .empty;
-        var after: vp.Selection = undefined;
-
-        if (self.clip != null and std.mem.eql(u8, self.clip.?.text, text)) {
-            // Our own copy: contents, formulas and formats, or values alone.
-            const clip = &self.clip.?;
-            const rows: u64 = clip.range.last.row - clip.range.first.row + 1;
-            const cols: u64 = clip.range.last.col - clip.range.first.col + 1;
-            // A selection that is a whole number of copies is filled with them.
-            const t_rows: u64 = target.last.row - target.first.row + 1;
-            const t_cols: u64 = target.last.col - target.first.col + 1;
-            const tiles = !clip.cut and t_rows % rows == 0 and t_cols % cols == 0;
-            const out_rows = if (tiles) t_rows else rows;
-            const out_cols = if (tiles) t_cols else cols;
-            const last = try t.CellCoord.init(target.first.row + out_rows - 1, target.first.col + out_cols - 1);
-            if (out_rows * out_cols > bulk_cells) return error.TooLarge;
-            const dest = t.Range.init(target.sheet, target.first, last);
-
-            var r: u64 = 0;
-            while (r < out_rows) : (r += 1) {
-                var next: usize = 0;
-                const src_row = r % rows;
-                // Entries are in row order, so each row's run is found once.
-                while (next < clip.entries.len and clip.entries[next].offset < src_row * cols) next += 1;
-                var col_in_tile: u64 = 0;
-                var run = next;
-                var col: u64 = 0;
-                while (col < out_cols) : (col += 1) {
-                    col_in_tile = col % cols;
-                    if (col_in_tile == 0) run = next;
-                    const offset = src_row * cols + col_in_tile;
-                    while (run < clip.entries.len and clip.entries[run].offset < offset) run += 1;
-                    const entry: ?Clip.Entry = if (run < clip.entries.len and clip.entries[run].offset == offset) clip.entries[run] else null;
-                    const at = self.address(.{ .row = @intCast(target.first.row + r), .col = @intCast(target.first.col + col) });
-                    const before = try self.grid.read(at);
-                    var cell: t.Cell = if (entry) |e| e.cell else .{};
-                    if (self.paste_values) {
-                        cell = .{ .content = .{ .literal = if (entry) |e| e.value else .blank }, .format = before.format };
-                    } else if (cell.content == .formula) {
-                        const d_row = @as(i64, at.cell.row) - @as(i64, @intCast(clip.range.first.row + src_row));
-                        const d_col = @as(i64, at.cell.col) - @as(i64, @intCast(clip.range.first.col + col_in_tile));
-                        cell.content = .{ .formula = try ed.shiftFormula(arena, cell.content.formula, d_row, d_col) };
-                    }
-                    if (!ed.cellEql(before, cell)) try changes.append(arena, .{ .address = at, .before = before, .after = cell });
-                }
-            }
-            if (clip.cut) {
-                // The move is one step: the source empties only if the paste lands.
-                var cells = Cells.over(clip.range);
-                while (cells.next()) |at| {
-                    if (at.row >= dest.first.row and at.row <= dest.last.row and at.col >= dest.first.col and at.col <= dest.last.col) continue;
-                    const before = try self.grid.read(self.address(at));
-                    if (!ed.cellEql(before, .{})) try changes.append(arena, .{ .address = self.address(at), .before = before, .after = .{} });
-                }
-            }
-            after = .span(dest.first, dest.last);
-            if (!self.apply("Paste", changes.items, after)) return;
-            if (self.clip.?.cut) {
-                self.clip.?.arena.deinit();
-                self.clip = null;
-            }
-        } else {
-            // Text from elsewhere: every field is a literal, never a formula.
-            const rows = try ed.splitTsv(arena, text);
-            if (rows.len == 0) return self.say(true, "Nothing was pasted: the clipboard holds no text.", .{});
-            var width: usize = 0;
-            for (rows) |fields| width = @max(width, fields.len);
-            const last = try t.CellCoord.init(target.first.row + rows.len - 1, target.first.col + width - 1);
-            if (rows.len * width > bulk_cells) return error.TooLarge;
-            for (rows, 0..) |fields, r| {
-                var col: usize = 0;
-                while (col < width) : (col += 1) {
-                    const at = self.address(.{ .row = @intCast(target.first.row + r), .col = @intCast(target.first.col + col) });
-                    const before = try self.grid.read(at);
-                    const got = ed.recognizeLiteral(if (col < fields.len) fields[col] else "");
-                    var cell: t.Cell = .{ .content = got.content, .format = before.format };
-                    if (got.format) |format| {
-                        if (cell.format.number == .general) cell.format.number = format;
-                    }
-                    if (!ed.cellEql(before, cell)) try changes.append(arena, .{ .address = at, .before = before, .after = cell });
-                }
-            }
-            after = .span(target.first, last);
-            if (!self.apply("Paste", changes.items, after)) return;
-        }
+    fn reveal(self: *GridView, after: vp.Selection) void {
         self.viewport.ensureVisible(after.cursor);
         self.viewport.ensureVisible(after.anchor);
         self.quiet();
         self.touch(self.layout);
-        if (self.widgets) |w| c.gtk_widget_queue_draw(w.area);
     }
 
-    fn dropClip(self: *GridView) void {
-        if (self.clip) |*clip| {
-            if (!clip.cut) return;
-            clip.arena.deinit();
-            self.clip = null;
-            self.say(false, "Cut cancelled. Nothing was moved.", .{});
-            if (self.widgets) |w| c.gtk_widget_queue_draw(w.area);
+    /// Pastes this view's own copy at the selection: contents, formulas and
+    /// formats, or values alone. A cut moves the cells in the same undo step.
+    pub fn pasteOwn(self: *GridView, values_only: bool) !void {
+        const clip = if (self.clip) |*held| held else return error.NothingCopied;
+        _ = self.scratch.reset(.retain_capacity);
+        const arena = self.scratch.allocator();
+        const target = self.viewport.selection.range(self.viewport.sheet);
+        const rows: u64 = clip.range.last.row - clip.range.first.row + 1;
+        const cols: u64 = clip.range.last.col - clip.range.first.col + 1;
+
+        if (clip.cut) {
+            // A move is only safe if the cells are still what was cut.
+            var walker: ClipWalker = .{ .offsets = clip.offsets, .cols = cols };
+            var source = Cells.over(clip.range);
+            while (source.next()) |at| {
+                const entry = walker.find(at.row - clip.range.first.row, at.col - clip.range.first.col);
+                const expected: t.Cell = if (entry) |i| clip.cells[i] else .{};
+                if (!ed.cellEql(try self.grid.read(self.address(at)), expected)) {
+                    self.forgetClip();
+                    return error.CutChanged;
+                }
+            }
         }
+
+        // A selection that is a whole number of copies is filled with them.
+        const t_rows: u64 = target.last.row - target.first.row + 1;
+        const t_cols: u64 = target.last.col - target.first.col + 1;
+        const tiles = !clip.cut and t_rows % rows == 0 and t_cols % cols == 0;
+        const out_rows = if (tiles) t_rows else rows;
+        const out_cols = if (tiles) t_cols else cols;
+        const last = try t.CellCoord.init(target.first.row + out_rows - 1, target.first.col + out_cols - 1);
+        if (out_rows * out_cols > bulk_cells) return error.TooLarge;
+        const dest = t.Range.init(target.sheet, target.first, last);
+
+        var changes: std.ArrayList(t.EditDelta.Change) = .empty;
+        var walker: ClipWalker = .{ .offsets = clip.offsets, .cols = cols };
+        var r: u64 = 0;
+        while (r < out_rows) : (r += 1) {
+            var col: u64 = 0;
+            while (col < out_cols) : (col += 1) {
+                const entry = walker.find(r % rows, col % cols);
+                const at = self.address(.{ .row = @intCast(target.first.row + r), .col = @intCast(target.first.col + col) });
+                const before = try self.grid.read(at);
+                var cell: t.Cell = if (entry) |i| clip.cells[i] else .{};
+                if (values_only) {
+                    cell = .{ .content = .{ .literal = if (entry) |i| clip.values[i] else .blank }, .format = before.format };
+                } else if (cell.content == .formula) {
+                    const d_row = @as(i64, at.cell.row) - @as(i64, @intCast(clip.range.first.row + r % rows));
+                    const d_col = @as(i64, at.cell.col) - @as(i64, @intCast(clip.range.first.col + col % cols));
+                    cell.content = .{ .formula = try ed.shiftFormula(arena, cell.content.formula, d_row, d_col) };
+                }
+                if (!ed.cellEql(before, cell)) try changes.append(arena, .{ .address = at, .before = before, .after = cell });
+            }
+        }
+        const after: vp.Selection = .span(dest.first, dest.last);
+        if (!clip.cut) {
+            if (self.apply("Paste", changes.items, after)) self.reveal(after);
+            return;
+        }
+        // The move is one step: the source empties only if the paste lands.
+        var source = Cells.over(clip.range);
+        while (source.next()) |at| {
+            if (at.row >= dest.first.row and at.row <= dest.last.row and at.col >= dest.first.col and at.col <= dest.last.col) continue;
+            const before = try self.grid.read(self.address(at));
+            if (!ed.cellEql(before, .{})) try changes.append(arena, .{ .address = self.address(at), .before = before, .after = .{} });
+        }
+        // The changes borrow the clip, so it is set aside rather than freed until they are applied.
+        var taken = self.clip.?;
+        self.clip = null;
+        if (self.apply("Paste", changes.items, after)) {
+            taken.deinit();
+            self.reveal(after);
+        } else {
+            // Refused: the cut is still pending and its source untouched.
+            self.clip = taken;
+        }
+    }
+
+    /// Pastes text from elsewhere with its top-left cell at `target`. Every
+    /// field is a literal: nothing from outside becomes a formula.
+    pub fn pasteForeign(self: *GridView, text: []const u8, target: t.Range) !void {
+        _ = self.scratch.reset(.retain_capacity);
+        const arena = self.scratch.allocator();
+        const rows = try ed.splitTsv(arena, text);
+        if (rows.len == 0) return self.say(true, "Nothing was pasted: the clipboard holds no text.", .{});
+        var width: usize = 0;
+        for (rows) |fields| width = @max(width, fields.len);
+        const last = try t.CellCoord.init(target.first.row + rows.len - 1, target.first.col + width - 1);
+        if (rows.len * width > bulk_cells) return error.TooLarge;
+        var changes: std.ArrayList(t.EditDelta.Change) = .empty;
+        for (rows, 0..) |fields, r| {
+            var col: usize = 0;
+            while (col < width) : (col += 1) {
+                const at = self.address(.{ .row = @intCast(target.first.row + r), .col = @intCast(target.first.col + col) });
+                const before = try self.grid.read(at);
+                const got = ed.recognizeLiteral(if (col < fields.len) fields[col] else "");
+                var cell: t.Cell = .{ .content = got.content, .format = before.format };
+                if (got.format) |format| {
+                    if (cell.format.number == .general) cell.format.number = format;
+                }
+                if (!ed.cellEql(before, cell)) try changes.append(arena, .{ .address = at, .before = before, .after = cell });
+            }
+        }
+        const after: vp.Selection = .span(target.first, last);
+        if (self.apply("Paste", changes.items, after)) self.reveal(after);
     }
 
     // Fill handle
@@ -1545,10 +1695,13 @@ pub const GridView = struct {
                 self.moved();
             },
             c.GDK_KEY_Delete, c.GDK_KEY_KP_Delete, c.GDK_KEY_BackSpace => self.clearContents(),
-            c.GDK_KEY_F2 => self.beginEdit(.in_place, false),
+            c.GDK_KEY_F2 => self.editInPlace(),
             c.GDK_KEY_Escape => {
-                self.dropClip();
-                self.quiet();
+                // Withdraws a paste still on its way and ends a copy or cut.
+                self.cancelPaste();
+                const was_cut = self.hasPendingCut();
+                self.forgetClip();
+                if (was_cut) self.say(false, "Cut cancelled. Nothing was moved.", .{}) else self.quiet();
             },
             c.GDK_KEY_space => {
                 if (!shift) return self.typeOver(controller, keyval);
@@ -1723,6 +1876,18 @@ pub const GridView = struct {
         c.gtk_widget_queue_allocate(w.overlay);
     }
 
+    /// Typing or pasting that would pass the limit adds nothing, and says so.
+    fn onInsertText(editable_field: ?*c.GtkEditable, text: [*c]const u8, length: c_int, _: ?*c_int, data: ?*anyopaque) callconv(.c) void {
+        const self: *GridView = @ptrCast(@alignCast(data));
+        const w = self.widgets orelse return;
+        if (self.syncing) return;
+        const have: i64 = c.gtk_text_get_text_length(@ptrCast(@alignCast(editable_field)));
+        if (have + c.g_utf8_strlen(text, length) <= edit_chars) return;
+        c.g_signal_stop_emission_by_name(@ptrCast(editable_field), "insert-text");
+        self.say(true, "A cell holds at most {d} characters here, so nothing was added.", .{edit_chars});
+        c.gtk_widget_error_bell(w.area);
+    }
+
     /// Lays the in-cell editor exactly over the cell being edited, widening it as the text grows.
     fn onPlaceEditor(_: ?*c.GtkOverlay, child: ?*c.GtkWidget, allocation: ?*c.GdkRectangle, data: ?*anyopaque) callconv(.c) c.gboolean {
         const self: *GridView = @ptrCast(@alignCast(data));
@@ -1775,7 +1940,7 @@ pub const GridView = struct {
         const self: *GridView = @ptrCast(@alignCast(data));
         const w = self.widgets orelse return;
         if (self.syncing) return;
-        self.viewport.scrollTo(c.gtk_adjustment_get_value(w.hbar), c.gtk_adjustment_get_value(w.vbar));
+        self.viewport.scrollToPx(c.gtk_adjustment_get_value(w.hbar), c.gtk_adjustment_get_value(w.vbar));
         self.touch(self.layout);
     }
 
@@ -1847,7 +2012,7 @@ pub const GridView = struct {
             .cell => if (self.editor.editing == null) self.beginEdit(.in_place, false),
             .col_resize => |col| self.fitColumn(col),
             .row_resize => |row| {
-                self.viewport.resizeRow(row, @floatFromInt(self.viewport.metrics.row_height)) catch {};
+                self.viewport.resizeRow(self.gpa, row, @floatFromInt(self.viewport.metrics.row_height)) catch {};
                 self.touch(self.layout);
             },
             else => {},
@@ -1870,7 +2035,7 @@ pub const GridView = struct {
             widest = @max(widest, text_w);
         }
         const size: f64 = if (widest == 0) @floatFromInt(self.viewport.metrics.col_width) else @as(f64, @floatFromInt(widest)) + 2 * pad + 2;
-        self.viewport.resizeCol(col, size) catch {};
+        self.viewport.resizeCol(self.gpa, col, size) catch {};
         self.touch(self.layout);
     }
 
@@ -1936,8 +2101,8 @@ pub const GridView = struct {
         switch (self.drag) {
             .none => return,
             .cells, .rows, .columns => v.extendTo(v.nearestCell(x, y)),
-            .resize_col => |from| v.resizeCol(from.col, from.size + (x - self.drag_start_x)) catch {},
-            .resize_row => |from| v.resizeRow(from.row, from.size + (y - self.drag_start_y)) catch {},
+            .resize_col => |from| v.resizeCol(self.gpa, from.col, from.size + (x - self.drag_start_x)) catch {},
+            .resize_row => |from| v.resizeRow(self.gpa, from.row, from.size + (y - self.drag_start_y)) catch {},
             .fill => |source| {
                 self.fill_to = fillTarget(source, v.nearestCell(x, y));
                 v.ensureVisible(v.nearestCell(x, y));
@@ -1985,7 +2150,7 @@ pub const GridView = struct {
         const before_y = v.scroll_y;
         self.dragTo(self.drag_x, self.drag_y);
         // Extending the selection must not snap the view back from where the drag has taken it.
-        if (self.drag != .fill) v.scrollTo(before_x, before_y);
+        if (self.drag != .fill) v.scrollToPx(before_x, before_y);
         return 1;
     }
 };
