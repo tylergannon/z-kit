@@ -244,15 +244,21 @@ pub const Motion = struct {
         const now = c.gdk_frame_clock_get_frame_time(clock);
         const dt: f32 = if (self.tick_time == 0) 1.0 / 60.0 else std.math.clamp(@as(f32, @floatFromInt(now - self.tick_time)) / 1e6, 0.001, 0.05);
         self.tick_time = now;
+        if (!self.advance(dt)) return 1;
+        self.tick = 0;
+        return 0;
+    }
+
+    /// One frame of the running animation. True when it has ended, which leaves the map at rest.
+    fn advance(self: *Motion, dt: f32) bool {
         const done = self.step(dt) catch |err| blk: {
             std.log.err("maps: {t}", .{err});
             break :blk true;
         };
-        if (!done) return 1;
+        if (!done) return false;
         self.anim = null;
         self.rested();
-        self.tick = 0;
-        return 0;
+        return true;
     }
 
     /// Advances the running animation by writing the camera signal. True when it has settled.
@@ -326,7 +332,10 @@ pub const Motion = struct {
     pub fn zoomNow(self: *Motion, zoom: f32, anchor: Point) void {
         const cam = self.view.camera.getUntracked() catch return;
         const size = self.view.size.getUntracked() catch return;
-        ui.report(self.view.moveTo(cam.zoomedAbout(size, anchor, zoom)));
+        // Held to what the map allows before the anchor is worked out. Past the
+        // limit the zoom is cut back afterwards, and the ground would slide under the anchor.
+        const allowed = (self.view.limit(.{ .x = cam.x, .y = cam.y, .zoom = zoom }) catch return).zoom;
+        ui.report(self.view.moveTo(cam.zoomedAbout(size, anchor, allowed)));
     }
 
     pub fn centre(self: *Motion) Point {
@@ -334,3 +343,444 @@ pub const Motion = struct {
         return .{ .x = size.w / 2, .y = size.h / 2 };
     }
 };
+
+const testing = @import("../testing.zig");
+const route = @import("../trips/route.zig");
+
+/// One map view with no window. `tick` is set as if the frame callback were
+/// already on, so nothing here reaches GTK, and the tests are the frame clock.
+const Rig = struct {
+    map: mapdata.Map,
+    box: route.Box,
+    host: testing.Host,
+    app: state.App,
+    view: state.Pane,
+    motion: Motion,
+
+    const size: geo.Size = .{ .w = 900, .h = 700 };
+    const frame: f32 = 1.0 / 60.0;
+
+    /// `rig` must stay at this address.
+    fn init(rig: *Rig) !void {
+        rig.map = try .load(std.testing.allocator, mapdata.Map.embedded);
+        errdefer rig.map.deinit();
+        rig.box = .{};
+        errdefer rig.box.deinit();
+        rig.host.init();
+        errdefer rig.host.deinit();
+        try rig.app.init(&rig.host.rt, &rig.map, &rig.host.worker, &rig.box, .{});
+        errdefer rig.app.deinit();
+        try rig.view.init(&rig.app, 0, state.App.home);
+        errdefer rig.view.deinit();
+        try rig.view.resize(size);
+        rig.motion = .{ .app = &rig.app, .view = &rig.view, .area = undefined, .ground = undefined, .tick = 1 };
+        try rig.motion.watch(rig.view.owner);
+        try rig.host.settle();
+    }
+
+    fn deinit(rig: *Rig) void {
+        rig.view.deinit();
+        rig.app.deinit();
+        rig.host.deinit();
+        rig.box.deinit();
+        rig.map.deinit();
+    }
+
+    fn cam(rig: *Rig) !Camera {
+        return rig.view.camera.getUntracked();
+    }
+
+    /// Frames until the map is at rest.
+    fn run(rig: *Rig) !usize {
+        for (1..2000) |n| if (rig.motion.advance(frame)) return n;
+        return error.StillMoving;
+    }
+
+    fn world(rig: *Rig) geo.World {
+        return rig.app.map.world;
+    }
+};
+
+fn expectCamera(want: Camera, got: Camera) !void {
+    try std.testing.expectApproxEqAbs(want.x, got.x, 1e-6);
+    try std.testing.expectApproxEqAbs(want.y, got.y, 1e-6);
+    try std.testing.expectApproxEqRel(want.zoom, got.zoom, 1e-6);
+}
+
+/// The ground under `at` is the ground that was there: `spot`, to a hundredth of a pixel.
+fn expectUnder(spot: geo.World.Spot, at: Point, cam: Camera) !void {
+    const now = cam.spotToScreen(Rig.size, spot);
+    try std.testing.expectApproxEqAbs(at.x, now.x, 0.01);
+    try std.testing.expectApproxEqAbs(at.y, now.y, 0.01);
+}
+
+test "a map at rest is not moving and is going nowhere" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const cam = try rig.cam();
+    try std.testing.expect(!rig.motion.moving());
+    try std.testing.expectEqual(null, rig.motion.destination(cam, Rig.size));
+    try expectCamera(cam, rig.motion.heading());
+    try std.testing.expectEqual(Point{ .x = 450, .y = 350 }, rig.motion.centre());
+    // With nothing running a frame ends at once and moves nothing.
+    try std.testing.expect(rig.motion.advance(Rig.frame));
+    try expectCamera(cam, try rig.cam());
+}
+
+test "a hand on the map counts as moving with no animation running" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.view.dragging.set(true);
+    try std.testing.expect(rig.motion.moving());
+    try std.testing.expectEqual(null, rig.motion.destination(try rig.cam(), Rig.size));
+    try rig.view.dragging.set(false);
+    try std.testing.expect(!rig.motion.moving());
+}
+
+test "a zoom keeps the ground under its anchor and ends on its target" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const from = try rig.cam();
+    const anchor: Point = .{ .x = 200, .y = 150 };
+    const spot = from.toSpot(Rig.size, anchor);
+
+    rig.motion.zoomBy(2, anchor);
+    try std.testing.expect(rig.motion.moving());
+    try std.testing.expectEqual(from.zoom * 2, rig.motion.anim.?.zoom.zoom);
+    // Pictures are ordered for where it will end, not for where it is.
+    const ahead = rig.motion.destination(from, Rig.size).?;
+    try expectCamera(try rig.view.limit(from.zoomedAbout(Rig.size, anchor, from.zoom * 2)), ahead);
+    // A zoom has no camera to head for: the wheel and the keys start from where the map is.
+    try expectCamera(from, rig.motion.heading());
+
+    var last = from.zoom;
+    var frames: usize = 0;
+    while (!rig.motion.advance(Rig.frame)) : (frames += 1) {
+        const now = try rig.cam();
+        try std.testing.expect(now.zoom > last and now.zoom < from.zoom * 2);
+        try expectUnder(spot, anchor, now);
+        last = now.zoom;
+        try std.testing.expect(frames < 200);
+    }
+    try std.testing.expect(frames > 5);
+    try std.testing.expect(!rig.motion.moving());
+    try std.testing.expectEqual(from.zoom * 2, (try rig.cam()).zoom);
+    try expectUnder(spot, anchor, try rig.cam());
+    try expectCamera(ahead, try rig.cam());
+}
+
+test "zooming again while zooming goes on from the target, and stops at the map's limits" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const from = try rig.cam();
+    const centre = rig.motion.centre();
+    const closest = rig.world().zoomOf(geo.World.max_level);
+    const farthest = rig.world().zoomOf(geo.World.min_level);
+
+    rig.motion.zoomBy(2, centre);
+    rig.motion.zoomBy(2, centre);
+    try std.testing.expectEqual(from.zoom * 4, rig.motion.anim.?.zoom.zoom);
+    // The camera has not moved yet: the second step counted from the first one's target.
+    try expectCamera(from, try rig.cam());
+
+    rig.motion.zoomBy(1e9, centre);
+    try std.testing.expectEqual(closest, rig.motion.anim.?.zoom.zoom);
+    _ = try rig.run();
+    try std.testing.expectEqual(closest, (try rig.cam()).zoom);
+
+    rig.motion.zoomBy(1e-9, centre);
+    try std.testing.expectEqual(farthest, rig.motion.anim.?.zoom.zoom);
+    _ = try rig.run();
+    try std.testing.expectEqual(farthest, (try rig.cam()).zoom);
+    try std.testing.expect(!rig.motion.moving());
+}
+
+test "a zoom the map's limits stop short of its target still comes to rest" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const closest = rig.world().zoomOf(geo.World.max_level);
+    rig.motion.anim = .{ .zoom = .{ .anchor = rig.motion.centre(), .zoom = closest * 10 } };
+    const frames = try rig.run();
+    try std.testing.expect(frames < 200);
+    try std.testing.expectEqual(closest, (try rig.cam()).zoom);
+    try std.testing.expect(!rig.motion.moving());
+}
+
+test "a flight rises, lands exactly on its destination and then rests" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const from = try rig.cam();
+    const wanted: Camera = .{ .x = from.x + 5000, .y = from.y + 3000, .zoom = 0.5 };
+
+    rig.motion.flyTo(wanted);
+    try std.testing.expect(rig.motion.moving());
+    const to = rig.motion.destination(from, Rig.size).?;
+    try expectCamera(wanted, to);
+    try expectCamera(to, rig.motion.heading());
+    const seconds = rig.motion.anim.?.fly.flight.seconds();
+
+    var lowest = from.zoom;
+    var progress: f32 = 0;
+    var frames: usize = 1;
+    while (!rig.motion.advance(Rig.frame)) : (frames += 1) {
+        const now = rig.motion.anim.?.fly.t;
+        try std.testing.expect(now > progress and now < 1);
+        progress = now;
+        lowest = @min(lowest, (try rig.cam()).zoom);
+        // Where it is going does not change on the way.
+        try expectCamera(to, rig.motion.destination(try rig.cam(), Rig.size).?);
+        try std.testing.expect(frames < 400);
+    }
+    // It takes the time the flight plan says, to the frame.
+    try std.testing.expectApproxEqAbs(seconds / Rig.frame, @as(f32, @floatFromInt(frames)), 1.5);
+    // It rose above both ends on the way.
+    try std.testing.expect(lowest < 0.5);
+    try expectCamera(to, try rig.cam());
+    try std.testing.expect(!rig.motion.moving());
+    try std.testing.expectEqual(null, rig.motion.destination(try rig.cam(), Rig.size));
+    try expectCamera(to, rig.motion.heading());
+}
+
+test "a flight goes the short way round the planet and only to where the map may be" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const from = try rig.cam();
+    const span = rig.world().width();
+
+    // Almost a whole turn east is a short hop west.
+    rig.motion.flyTo(.{ .x = from.x + span - 1000, .y = from.y, .zoom = from.zoom });
+    try std.testing.expectApproxEqAbs(from.x - 1000, rig.motion.destination(from, Rig.size).?.x, 1e-3);
+
+    // Closer than the map goes: the flight is planned to the closest it may be.
+    rig.motion.flyTo(.{ .x = from.x, .y = from.y, .zoom = 1e6 });
+    try std.testing.expectEqual(rig.world().zoomOf(geo.World.max_level), rig.motion.destination(from, Rig.size).?.zoom);
+    _ = try rig.run();
+    try std.testing.expectEqual(rig.world().zoomOf(geo.World.max_level), (try rig.cam()).zoom);
+}
+
+test "halting a flight leaves the map where it was, at rest" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const from = try rig.cam();
+    rig.motion.flyTo(.{ .x = from.x + 5000, .y = from.y, .zoom = from.zoom });
+    for (0..5) |_| try std.testing.expect(!rig.motion.advance(Rig.frame));
+    const mid = try rig.cam();
+    try std.testing.expect(mid.x != from.x);
+    rig.motion.was_moving = true;
+
+    rig.motion.halt();
+    try std.testing.expect(!rig.motion.moving());
+    try std.testing.expect(!rig.motion.was_moving);
+    try std.testing.expectEqual(null, rig.motion.destination(mid, Rig.size));
+    try expectCamera(mid, rig.motion.heading());
+    // The frame callback finds nothing to do and moves nothing.
+    try std.testing.expect(rig.motion.advance(Rig.frame));
+    try expectCamera(mid, try rig.cam());
+
+    // A new movement starts from where the halt left the map.
+    rig.motion.zoomBy(2, rig.motion.centre());
+    try std.testing.expect(rig.motion.moving());
+    try std.testing.expectEqual(mid.zoom * 2, rig.motion.anim.?.zoom.zoom);
+}
+
+test "a movement that ends by itself is rest, not a gap between frames" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.motion.zoomBy(1.1, rig.motion.centre());
+    rig.motion.was_moving = true;
+    _ = try rig.run();
+    try std.testing.expect(!rig.motion.was_moving);
+    try std.testing.expectEqual(null, rig.motion.anim);
+}
+
+test "steering the map from outside stops the flight and puts it there" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const from = try rig.cam();
+    rig.motion.flyTo(.{ .x = from.x + 5000, .y = from.y, .zoom = from.zoom });
+    for (0..5) |_| try std.testing.expect(!rig.motion.advance(Rig.frame));
+
+    const there: Camera = .{ .x = from.x - 250, .y = from.y + 80, .zoom = 2 };
+    try rig.view.steer(there);
+    try rig.host.settle();
+    try std.testing.expect(!rig.motion.moving());
+    try expectCamera(there, try rig.cam());
+    try std.testing.expect(rig.motion.advance(Rig.frame));
+    try expectCamera(there, try rig.cam());
+}
+
+test "the wheel takes a zoom along and stops anything else" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const from = try rig.cam();
+
+    rig.motion.haltUnlessZooming();
+    try std.testing.expectEqual(null, rig.motion.anim);
+
+    rig.motion.zoomBy(2, rig.motion.centre());
+    rig.motion.haltUnlessZooming();
+    try std.testing.expect(rig.motion.anim.? == .zoom);
+
+    rig.motion.flyTo(.{ .x = from.x + 5000, .y = from.y, .zoom = from.zoom });
+    rig.motion.haltUnlessZooming();
+    try std.testing.expectEqual(null, rig.motion.anim);
+
+    rig.motion.fling(.{ .x = 900, .y = 0 });
+    rig.motion.haltUnlessZooming();
+    try std.testing.expectEqual(null, rig.motion.anim);
+}
+
+test "a flick coasts on, slowing every frame, about its speed over the drag" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const from = try rig.cam();
+    rig.motion.fling(.{ .x = 1500, .y = 0 });
+    try std.testing.expect(rig.motion.moving());
+    // It goes nowhere in particular, so no pictures are ordered ahead, and the keys start from here.
+    try std.testing.expectEqual(null, rig.motion.destination(from, Rig.size));
+    try expectCamera(from, rig.motion.heading());
+
+    var speed: f32 = 1500;
+    var at = from.x;
+    var frames: usize = 1;
+    while (!rig.motion.advance(Rig.frame)) : (frames += 1) {
+        const v = rig.motion.anim.?.fling;
+        try std.testing.expectEqual(0, v.y);
+        // Each frame keeps the same share of its speed.
+        try std.testing.expectApproxEqRel(speed * @exp(-Rig.frame * Motion.fling_drag), v.x, 1e-5);
+        speed = v.x;
+        // The map goes with the flick: the camera the other way, and less each frame.
+        const now = (try rig.cam()).x;
+        try std.testing.expect(now < at);
+        at = now;
+        try std.testing.expect(frames < 400);
+    }
+    try std.testing.expect(!rig.motion.moving());
+    const end = try rig.cam();
+    try std.testing.expectEqual(from.y, end.y);
+    try std.testing.expectEqual(from.zoom, end.zoom);
+    // 1500 px/s over a drag of 3.5 is about 430 px, a little more in whole frames.
+    const carried = (from.x - end.x) * from.zoom;
+    try std.testing.expect(carried > 415 and carried < 450);
+    // It stops when it is slower than 12 px/s: ln(1500 / 12) / 3.5 seconds.
+    try std.testing.expectApproxEqAbs(@log(1500.0 / 12.0) / Motion.fling_drag / Rig.frame, @as(f32, @floatFromInt(frames)), 1.5);
+}
+
+test "a flick against the edge of the world stops there" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const from = try rig.cam();
+    try rig.view.moveTo(.{ .x = from.x, .y = -1e12, .zoom = from.zoom });
+    const top = try rig.cam();
+    try std.testing.expect(top.y < from.y);
+    // The hand threw the map down, which is the camera going north, where there is no more map.
+    rig.motion.fling(.{ .x = 0, .y = 1000 });
+    try std.testing.expectEqual(1, try rig.run());
+    try expectCamera(top, try rig.cam());
+    try std.testing.expect(!rig.motion.moving());
+}
+
+test "with animations off a zoom cuts at once and a flick does not coast" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.app.prefs.system_calm.set(true);
+    try std.testing.expect(rig.motion.calm());
+    const from = try rig.cam();
+    const anchor: Point = .{ .x = 700, .y = 500 };
+    const spot = from.toSpot(Rig.size, anchor);
+
+    rig.motion.zoomBy(2, anchor);
+    try std.testing.expect(!rig.motion.moving());
+    try std.testing.expectEqual(from.zoom * 2, (try rig.cam()).zoom);
+    try expectUnder(spot, anchor, try rig.cam());
+
+    rig.motion.fling(.{ .x = 1500, .y = 0 });
+    try std.testing.expect(!rig.motion.moving());
+
+    // A zoom that was running when animations went off gives way to the cut.
+    rig.motion.anim = .{ .zoom = .{ .anchor = anchor, .zoom = 4 } };
+    rig.motion.zoomBy(0.5, anchor);
+    try std.testing.expectEqual(null, rig.motion.anim);
+    try std.testing.expectEqual(@as(f32, 2), (try rig.cam()).zoom);
+}
+
+test "zooming at once keeps the ground under the anchor and respects the limits" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const from = try rig.cam();
+    const anchor: Point = .{ .x = 120, .y = 600 };
+    const spot = from.toSpot(Rig.size, anchor);
+    rig.motion.zoomNow(3, anchor);
+    try std.testing.expectEqual(@as(f32, 3), (try rig.cam()).zoom);
+    try expectUnder(spot, anchor, try rig.cam());
+    try std.testing.expect(!rig.motion.moving());
+    rig.motion.zoomNow(1e6, anchor);
+    try std.testing.expectEqual(rig.world().zoomOf(geo.World.max_level), (try rig.cam()).zoom);
+    try expectUnder(spot, anchor, try rig.cam());
+}
+
+test "a cut that has waited long enough goes, pictures or no pictures" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const from = try rig.cam();
+    const to = try rig.view.limit(.{ .x = from.x + 4000, .y = from.y - 900, .zoom = 0.8 });
+    rig.motion.anim = .{ .wait = .{ .to = to, .left = Rig.frame / 2 } };
+    try std.testing.expect(rig.motion.moving());
+    try expectCamera(to, rig.motion.destination(from, Rig.size).?);
+    try expectCamera(to, rig.motion.heading());
+    // The map stays put until the cut.
+    try expectCamera(from, try rig.cam());
+    try std.testing.expect(rig.motion.advance(Rig.frame));
+    try expectCamera(to, try rig.cam());
+    try std.testing.expect(!rig.motion.moving());
+}
+
+test "a place asked for flies the map in front there, and only that map" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const from = try rig.cam();
+    const world = rig.world();
+
+    // Another map is in front: this one stays.
+    try rig.app.activate(1);
+    try rig.app.camera.jumpTo(35.68, 139.69, 12);
+    try rig.host.settle();
+    try std.testing.expect(!rig.motion.moving());
+
+    try rig.app.activate(0);
+    try rig.app.camera.jumpTo(48.85, 2.35, 11);
+    try rig.host.settle();
+    try std.testing.expect(rig.motion.moving());
+    const to = rig.motion.destination(from, Rig.size).?;
+    const paris = world.fromLatLon(.{ .lat = 48.85, .lon = 2.35 });
+    try std.testing.expectApproxEqAbs(world.nearest(from.x, paris.x), to.x, 1e-3);
+    try std.testing.expectApproxEqAbs(paris.y, to.y, 1e-3);
+    try std.testing.expectEqual(world.zoomOf(11), to.zoom);
+    _ = try rig.run();
+    try expectCamera(try rig.view.limit(to), try rig.cam());
+
+    // A street: centred, and brought close enough to read.
+    try rig.app.camera.lookAt(.{ .x = 40, .y = -25 });
+    try rig.host.settle();
+    const street = rig.motion.destination(try rig.cam(), Rig.size).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 40), street.x, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f64, -25), street.y, 1e-3);
+    try std.testing.expectEqual(@as(f32, 1.9), street.zoom);
+}
