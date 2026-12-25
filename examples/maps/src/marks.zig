@@ -401,7 +401,13 @@ pub const Marks = struct {
         const inspected = trips.inspected.getUntracked() catch null;
         for (seq.at[0..seq.len], seq.id[0..seq.len], 0..) |maybe, id, i| {
             const here = maybe orelse continue;
-            const at = self.onScreen(view, .{ .lat = here.lat, .lon = here.lon });
+            var at = self.onScreen(view, .{ .lat = here.lat, .lon = here.lon });
+            // A second visit to the same spot stands beside the first, so both numbers show.
+            for (seq.at[0..i]) |before| {
+                if (before) |earlier| if (@abs(earlier.lat - here.lat) < 1e-6 and @abs(earlier.lon - here.lon) < 1e-6) {
+                    at.x += 20;
+                };
+            }
             if (at.x < -20 or at.y < -20 or at.x > view.size.w + 20 or at.y > view.size.h + 20) continue;
             const chosen = inspected != null and inspected.? == id;
             disc(snapshot, at, 11, if (chosen) &line_blue else &stop_fill, 2, &white, true);

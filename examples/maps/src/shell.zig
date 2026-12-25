@@ -85,7 +85,17 @@ pub const Shell = struct {
         self.prefs_dialog = .init(app, self.window);
 
         const body = self.body;
-        c.gtk_window_set_child(window, body);
+        // The window may be made narrow in one step (a tile, a snap): narrower than
+        // the sidebar, map and directions ask for together. This lets it go there;
+        // the new width then hides the sidebar, and what is left fits.
+        const frame = c.gtk_scrolled_window_new();
+        c.gtk_scrolled_window_set_policy(@ptrCast(frame), c.GTK_POLICY_EXTERNAL, c.GTK_POLICY_NEVER);
+        c.gtk_scrolled_window_set_kinetic_scrolling(@ptrCast(frame), 0);
+        c.gtk_scrolled_window_set_min_content_width(@ptrCast(frame), 360);
+        c.gtk_scrolled_window_set_propagate_natural_width(@ptrCast(frame), 1);
+        c.gtk_scrolled_window_set_propagate_natural_height(@ptrCast(frame), 1);
+        c.gtk_scrolled_window_set_child(@ptrCast(frame), body);
+        c.gtk_window_set_child(window, frame);
         try self.sidebar.build(self);
         errdefer self.sidebar.deinit(gpa);
         ui.append(body, self.sidebar.root);

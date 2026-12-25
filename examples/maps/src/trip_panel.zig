@@ -404,6 +404,7 @@ const DocView = struct {
     trouble: *c.GtkWidget,
     trouble_text: *c.GtkWidget,
     retry: *c.GtkWidget,
+    reverse: *c.GtkWidget,
     list: *c.GtkWidget,
     scroller: *c.GtkWidget,
     empty: *c.GtkWidget,
@@ -443,7 +444,7 @@ const DocView = struct {
     /// True while an effect is writing a widget, so its change handler stays quiet.
     syncing: bool = false,
     signals: ui.Connections = .{},
-    row_signals: ui.ConnectionsOf(trip.max_stops * 5) = .{},
+    row_signals: ui.ConnectionsOf(trip.max_stops * 8) = .{},
 
     /// Turns listed at most. A downtown trip of 24 visits stays well under this;
     /// a drive across a country can pass it, and the list then says how many it left out.
@@ -494,6 +495,7 @@ const DocView = struct {
             .trouble = ui.box(c.GTK_ORIENTATION_VERTICAL, 6),
             .trouble_text = ui.label("", null),
             .retry = ui.widget(c.gtk_button_new_with_label("Try Again")),
+            .reverse = ui.widget(c.gtk_button_new_with_label("\u{21C5} Reverse")),
             .spinner = ui.widget(c.gtk_spinner_new()),
             .show_all = ui.widget(c.gtk_button_new_with_label("Show All")),
             .routes = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0),
@@ -612,6 +614,11 @@ const DocView = struct {
         ui.addClass(self.list, "trip-list");
         const body = ui.box(c.GTK_ORIENTATION_VERTICAL, 0);
         ui.append(body, self.list);
+        ui.addClass(self.reverse, "trip-reverse");
+        c.gtk_widget_set_halign(self.reverse, c.GTK_ALIGN_START);
+        c.gtk_widget_set_tooltip_text(self.reverse, "Make the trip the other way round: the last visit first");
+        self.signals.connect(self.reverse, "clicked", onReverse, self);
+        ui.append(body, self.reverse);
         ui.addClass(self.steps_head, "steps-head");
         ui.append(body, self.steps_head);
         ui.addClass(self.steps, "steps");
@@ -794,6 +801,7 @@ const DocView = struct {
                 n, distanceIn(&dist, total.metres, units), duration(&time, total.seconds), how, total.missing, if (total.missing == 1) "leg" else "legs",
             });
         }
+        c.gtk_widget_set_visible(self.reverse, @intFromBool(n >= 2));
         c.gtk_widget_set_visible(self.summary, @intFromBool(n != 0));
         c.gtk_widget_set_visible(self.show_all, @intFromBool(n != 0));
         c.gtk_widget_set_visible(self.scroller, @intFromBool(n != 0));
@@ -994,6 +1002,10 @@ const DocView = struct {
         }));
     }
 
+    fn onReverse(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        ui.report(of(data).trips.reverse());
+    }
+
     fn onRetry(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
         ui.report(of(data).trips.retry());
     }
@@ -1076,6 +1088,17 @@ const DocView = struct {
             const click = c.gtk_gesture_click_new();
             self.row_signals.connect(click, "released", onRowClick, row);
             c.gtk_widget_add_controller(line, @ptrCast(click));
+            // A row is dragged onto another to take its place. Nothing moves, and
+            // no directions are asked for, until it is let go there.
+            const drag = c.gtk_drag_source_new();
+            c.gtk_drag_source_set_actions(drag, c.GDK_ACTION_MOVE);
+            self.row_signals.connect(drag, "prepare", onRowDrag, row);
+            self.row_signals.connect(drag, "drag-begin", onRowDragBegin, row);
+            c.gtk_widget_add_controller(line, @ptrCast(drag));
+            const drop = c.gtk_drop_target_new(type_uint, c.GDK_ACTION_MOVE);
+            self.row_signals.connect(drop, "drop", onRowDrop, row);
+            c.gtk_widget_add_controller(row.root, @ptrCast(drop));
+            c.gtk_widget_set_tooltip_text(number, "Drag to change the order");
             ui.append(self.list, row.root);
             _ = try g.RenderEffect.new(rows_owner, row, Row.showText);
             _ = try g.RenderEffect.new(rows_owner, row, Row.showLeg);
@@ -1256,6 +1279,36 @@ const DocView = struct {
 
     fn onLater(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
         of(data).shift(trip.Arrival.step);
+    }
+
+    /// GLib's number for "an unsigned int": what a dragged row carries is its visit's id.
+    const type_uint: c.GType = 7 << 2;
+
+    fn onRowDrag(_: ?*c.GtkDragSource, _: f64, _: f64, data: ?*anyopaque) callconv(.c) ?*c.GdkContentProvider {
+        var value: c.GValue = std.mem.zeroes(c.GValue);
+        _ = c.g_value_init(&value, type_uint);
+        defer c.g_value_unset(&value);
+        c.g_value_set_uint(&value, rowOf(data).id);
+        return c.gdk_content_provider_new_for_value(&value);
+    }
+
+    /// What follows the pointer is the row itself.
+    fn onRowDragBegin(source: ?*c.GtkDragSource, _: ?*c.GdkDrag, data: ?*anyopaque) callconv(.c) void {
+        const picture = c.gtk_widget_paintable_new(rowOf(data).root) orelse return;
+        defer c.g_object_unref(picture);
+        c.gtk_drag_source_set_icon(source, picture, 24, 16);
+    }
+
+    /// Let go on this row: the dragged visit takes this row's place, in one step.
+    fn onRowDrop(_: ?*c.GtkDropTarget, value: ?*const c.GValue, _: f64, _: f64, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const row = rowOf(data);
+        const id: VisitId = c.g_value_get_uint(value orelse return 0);
+        if (id == row.id) return 0;
+        const seq = row.view.trips.sequence.getUntracked() catch return 0;
+        const to = seq.indexOf(row.id) orelse return 0;
+        // The rows are rebuilt by this; nothing of this row is touched after.
+        ui.report(row.view.trips.moveTo(id, to));
+        return 1;
     }
 
     fn rowOf(data: ?*anyopaque) *Row {
