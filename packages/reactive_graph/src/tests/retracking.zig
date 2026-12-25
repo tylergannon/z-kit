@@ -129,7 +129,7 @@ test "wide nested memos deduplicate shared sources and replace reordered equal b
     try t.expectEqual(768, try outer.get());
     try t.expectEqual(2, w.inner_runs);
     try t.expectEqual(2, w.outer_runs);
-    try t.expectEqual(770, outer.ref.get().?.get().sources.edges.items.len);
+    try t.expectEqual(770, outer.ref.get().?.get().sources.count());
     try w.inputs[0].set(3);
     try t.expectEqual(768, try outer.get());
     try t.expectEqual(3, w.inner_runs);

@@ -2,6 +2,7 @@
 const std = @import("std");
 const g = @import("../root.zig");
 const t = std.testing;
+const expectIdle = @import("../testing/subscribers.zig").expectIdle;
 const Counter = @import("../testing/counter.zig").Counter;
 const Text = @import("../testing/payload.zig").Text;
 const Q = @import("../testing/payload.zig").Q;
@@ -310,8 +311,8 @@ test "a failed branch change releases partial subscriptions and retries on the o
     try v.use_new.set(true);
     try t.expectError(error.OutOfMemory, rt.executor.runUntilIdle());
     try t.expectEqual(1, v.value);
-    try t.expectEqual(0, v.first.ref.get().?.get().source_marks);
-    try t.expectEqual(0, v.old.ref.get().?.get().source_marks);
+    try expectIdle(v.first.ref.get().?.*, 0);
+    try expectIdle(v.old.ref.get().?.*, 1);
     try v.first.set(4);
     try t.expect(!rt.executor.hasWork());
     v.fail = false;
@@ -368,8 +369,8 @@ test "deep nesting and a reentrant immediate effect preserve each observer's rea
     try shared.set(2);
     try t.expectEqual(72, try head.?.get());
     try t.expectEqual(4, layers[0].runs);
-    try t.expectEqual(37, shared.ref.get().?.get().subscribers.edges.items.len);
-    try t.expectEqual(0, shared.ref.get().?.get().source_marks);
+    try expectIdle(shared.ref.get().?.*, 37);
+    try expectIdle(common[0].ref.get().?.*, 37);
 }
 
 fn ownedSignals(a: std.mem.Allocator) !void {

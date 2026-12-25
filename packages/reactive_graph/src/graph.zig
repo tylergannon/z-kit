@@ -1,5 +1,5 @@
-//! Push potential changes, pull versions in read order. Both directions are
-//! weak. The subscriber keeps a second source list for transactional retracking.
+//! Node owns the source transaction from tracking through refresh, commit or rollback.
+//! Both directions are weak. The second source list stages reads until commit.
 const std = @import("std");
 const Runtime = @import("runtime.zig").Runtime;
 const Owner = @import("owner.zig").Owner;
@@ -8,6 +8,7 @@ const Weak = @import("arc.zig").Weak;
 const Task = @import("executor.zig").Task;
 const Sender = @import("channel.zig").Sender;
 
+pub const SubscriberSet = @import("subscribers.zig").SubscriberSet;
 pub const Observer = Arc(Node);
 const Edge = struct { source: Weak(Node), version: u64 };
 
@@ -27,20 +28,24 @@ const Marks = struct {
 };
 
 pub const SourceSet = struct {
-    edges: std.ArrayList(Edge) = .empty,
+    reads: std.ArrayList(Edge) = .empty,
+
+    pub fn count(self: SourceSet) usize {
+        return self.reads.items.len;
+    }
 
     // For short lists a scan costs less than two extra walks over weak edges.
     const mark_threshold = 8;
 
     fn contains(self: SourceSet, source: Observer, bit: u64) bool {
-        if (bit != 0 and self.edges.items.len >= mark_threshold) return source.get().source_marks & bit != 0;
-        for (self.edges.items) |e| if (e.source.block == source.block) return true;
+        if (bit != 0 and self.count() >= mark_threshold) return source.get().source_marks & bit != 0;
+        for (self.reads.items) |e| if (e.source.block == source.block) return true;
         return false;
     }
 
     fn mark(self: SourceSet, bits: u64, comptime set: bool) void {
-        if (bits == 0 or self.edges.items.len < mark_threshold) return;
-        for (self.edges.items) |e| {
+        if (bits == 0 or self.count() < mark_threshold) return;
+        for (self.reads.items) |e| {
             const source = e.source.upgrade() orelse continue;
             defer source.deinit();
             if (set) source.get().source_marks |= bits else source.get().source_marks &= ~bits;
@@ -48,7 +53,7 @@ pub const SourceSet = struct {
     }
 
     fn clearExcept(self: *SourceSet, keep: SourceSet, sub: *Node, discard_bit: u64, keep_bit: u64) void {
-        for (self.edges.items) |e| {
+        for (self.reads.items) |e| {
             if (e.source.upgrade()) |source| {
                 defer source.deinit();
                 if (!keep.contains(source, keep_bit)) source.get().subscribers.remove(sub);
@@ -56,20 +61,7 @@ pub const SourceSet = struct {
             }
             e.source.deinit();
         }
-        self.edges.clearRetainingCapacity();
-    }
-};
-
-pub const SubscriberSet = struct {
-    edges: std.ArrayList(Weak(Node)) = .empty,
-
-    fn remove(self: *SubscriberSet, sub: *Node) void {
-        for (self.edges.items, 0..) |w, i| {
-            if (&w.block.value == sub) {
-                self.edges.orderedRemove(i).deinit();
-                return;
-            }
-        }
+        self.reads.clearRetainingCapacity();
     }
 };
 
@@ -139,10 +131,9 @@ pub const Node = struct {
         const a = n.rt.allocator;
         n.sources.clearExcept(.{}, n, 0, 0);
         n.next.clearExcept(.{}, n, 0, 0);
-        n.sources.edges.deinit(a);
-        n.next.edges.deinit(a);
-        for (n.subscribers.edges.items) |w| w.deinit();
-        n.subscribers.edges.deinit(a);
+        n.sources.reads.deinit(a);
+        n.next.reads.deinit(a);
+        n.subscribers.deinit(a);
         if (n.drop_value) |drop| drop(n.value);
         n.destroy(n);
         n.rt.stats.nodes -= 1;
@@ -158,13 +149,14 @@ pub const Node = struct {
         const marks = Marks.current(n.rt);
         if (sub.next.contains(source, marks.next)) return;
         const a = n.rt.allocator;
-        try sub.next.edges.ensureUnusedCapacity(a, 1);
+        // Reserve both directions before publishing either weak reference.
+        try sub.next.reads.ensureUnusedCapacity(a, 1);
         if (!sub.sources.contains(source, marks.old)) {
-            try n.subscribers.edges.ensureUnusedCapacity(a, 1);
-            n.subscribers.edges.appendAssumeCapacity(observer.downgrade());
+            try n.subscribers.reserve(a);
+            n.subscribers.append(observer);
         }
-        sub.next.edges.appendAssumeCapacity(.{ .source = source.downgrade(), .version = n.version });
-        const len = sub.next.edges.items.len;
+        sub.next.reads.appendAssumeCapacity(.{ .source = source.downgrade(), .version = n.version });
+        const len = sub.next.count();
         if (len == SourceSet.mark_threshold) {
             sub.next.mark(marks.next, true);
         } else if (len > SourceSet.mark_threshold) {
@@ -186,20 +178,14 @@ pub const Node = struct {
         // or while paused. Deduplicate within one push, never across writes.
         if (n.last_push == push_id) return;
         n.last_push = push_id;
-        var i: usize = 0;
-        while (i < n.subscribers.edges.items.len) {
-            const w = n.subscribers.edges.items[i];
-            const handle = w.upgrade() orelse {
-                n.subscribers.edges.orderedRemove(i).deinit();
-                continue;
-            };
+        var subscribers = n.subscribers.cursor();
+        while (subscribers.next()) |handle| {
             defer handle.deinit();
-            i += 1;
             const sub = handle.get();
             if (sub.stopped) continue;
             if (sub.running) {
                 var read = false;
-                for (sub.next.edges.items) |e| {
+                for (sub.next.reads.items) |e| {
                     if (&e.source.block.value == n) read = true;
                 }
                 if (!read) continue;
@@ -227,7 +213,7 @@ pub const Node = struct {
         if (n.state == .check) {
             n.checking = true;
             defer n.checking = false;
-            for (n.sources.edges.items) |e| {
+            for (n.sources.reads.items) |e| {
                 const source = e.source.upgrade() orelse continue;
                 defer source.deinit();
                 try refresh(source);

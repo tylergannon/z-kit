@@ -2,6 +2,7 @@
 const std = @import("std");
 const g = @import("../root.zig");
 const t = std.testing;
+const expectIdle = @import("../testing/subscribers.zig").expectIdle;
 const Counter = @import("../testing/counter.zig").Counter;
 
 test "explicit strong/weak lifetime, shared signal halves and triggers" {
@@ -60,10 +61,43 @@ test "every failed second mount preserves original subscriber and frees all part
         } else |err| try t.expectEqual(error.OutOfMemory, err);
         try rt.executor.runUntilIdle();
         try t.expectEqualDeep(before, rt.stats);
+        try expectIdle(signal.ref.get().?.*, 1);
         try signal.set(7);
         try rt.executor.runUntilIdle();
         try t.expectEqual(7, existing.value);
         try t.expectEqual(0, other.runs);
     }
     try t.expect(offset > 0);
+}
+
+test "subscriber cursor retains live handles in order across removal and expired edges" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    var set: g.SubscriberSet = .{};
+    defer set.deinit(t.allocator);
+    const first = try g.ArcTrigger.new(&rt);
+    defer first.deinit();
+    const last = try g.ArcTrigger.new(&rt);
+    defer last.deinit();
+    {
+        const expired = try g.ArcTrigger.new(&rt);
+        defer expired.deinit();
+        const removed = try g.ArcTrigger.new(&rt);
+        defer removed.deinit();
+        for ([_]g.ArcTrigger{ first, expired, removed, last }) |trigger| {
+            try set.reserve(t.allocator);
+            set.append(trigger.ref);
+        }
+        set.remove(removed.ref.get());
+        try t.expectEqual(3, set.count());
+    }
+    try t.expectEqual(2, rt.stats.nodes);
+    var cursor = set.cursor();
+    for ([_]g.ArcTrigger{ first, last }) |trigger| {
+        const handle = cursor.next() orelse return error.MissingSubscriber;
+        defer handle.deinit();
+        try t.expect(handle.get() == trigger.ref.get());
+    }
+    try t.expect(cursor.next() == null);
+    try t.expectEqual(2, set.count());
 }
