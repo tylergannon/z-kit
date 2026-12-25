@@ -85,6 +85,9 @@ const Pull = struct {
     opened: u64 = 0,
     /// Completed passes. Those after the first settle only inputs that moved.
     passes: usize = 0,
+    /// Checks of freshly committed reads, independent of passes over old
+    /// inputs that a change of branch can drop entirely.
+    retries: usize = 0,
     /// The node waiting on this one. Null where the pull began. Every other
     /// frame's node is held by a strong reference, released on ascent. The
     /// caller holds the node where the pull began.
@@ -112,7 +115,9 @@ pub const Node = struct {
     /// The runtime's push when a pull last brought this node up to date.
     settled_push: u64 = 0,
     source_marks: u64 = 0,
-    state: enum { dirty, check, clean } = .dirty,
+    // A running memo enters recheck when a nested computation invalidates
+    // an input it has already read. Its own writes only request a later pull.
+    state: enum { dirty, check, clean, recheck, recheck_first_run } = .dirty,
     running: bool = false,
     checking: bool = false,
     stopped: bool = false,
@@ -238,6 +243,20 @@ pub const Node = struct {
     ///   Reading the deep input first keeps such a chain iterative.
     pub fn refresh(handle: Observer) anyerror!void {
         if (!try handle.get().needsPull()) return;
+        // A nested pull can write through a read its caller already staged.
+        // Only memos record last_push here. Effects get a queued wake instead.
+        const rt = handle.get().rt;
+        const started = rt.push_id;
+        const first_run = handle.get().version == 0;
+        const retry_limit = rt.stats.nodes;
+        defer if (rt.observer) |observer| {
+            const reader = observer.get();
+            if (reader.last_push > started and reader.state != .recheck_first_run) {
+                // A caught failure can keep the same writer uninitialized
+                // on every attempt. Only a committed first value is progress.
+                reader.state = if (first_run and handle.get().version != 0) .recheck_first_run else .recheck;
+            }
+        };
         handle.get().openPull(null);
         var current = handle;
         errdefer abandonPull(current);
@@ -259,7 +278,31 @@ pub const Node = struct {
                 continue;
             }
             n.checking = false;
-            if (n.state == .check) n.state = .clean else try recompute(current);
+            if (n.state == .check) {
+                n.state = .clean;
+            } else {
+                try recompute(current);
+                if (n.state == .recheck or n.state == .recheck_first_run) {
+                    // The caller may still be checking, or running without
+                    // having tracked this return yet. Settle the committed
+                    // reads here, before either caller can cache the result.
+                    // A branch can keep selecting a different first-time
+                    // writer for the same signal. Allow one retry per live
+                    // node at pull entry, even if the branch creates more.
+                    // For repeat writers use the tighter pushed-input bound.
+                    // With changing reads even a finite sequence can exceed
+                    // these limits. Leave the memo due for its next pull.
+                    const limit = if (n.state == .recheck_first_run) retry_limit else @min(retry_limit, n.surveyInputs().pushed);
+                    n.state = .check;
+                    if (n.pull.retries < limit) {
+                        n.pull.retries += 1;
+                        n.pull.passes = 1;
+                        n.pull.index = 0;
+                        n.checking = true;
+                        continue;
+                    }
+                }
+            }
             n.settled_push = n.rt.push_id;
             const parent = n.pull.parent;
             n.pull = .{};
@@ -309,6 +352,8 @@ pub const Node = struct {
                 const inputs = n.surveyInputs();
                 if (!inputs.moved) return null;
                 if (n.pull.passes > inputs.pushed) {
+                    // Run once to break feedback without reopening the cycle.
+                    n.pull.retries = std.math.maxInt(usize);
                     n.state = .dirty;
                     return null;
                 }
