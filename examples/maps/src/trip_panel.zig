@@ -431,8 +431,10 @@ const DocView = struct {
     route_buttons: [2]*c.GtkWidget = undefined,
     steps_head: *c.GtkWidget,
     steps: *c.GtkWidget,
-    step_at: [max_steps]TurnAt = undefined,
+    step_at: [max_steps]Trips.Turn = undefined,
     step_signals: ui.ConnectionsOf(max_steps) = .{},
+    /// The turn lit in the list.
+    lit: ?Trips.Turn = null,
 
     rows: [trip.max_stops]Row = undefined,
     rows_len: usize = 0,
@@ -446,9 +448,6 @@ const DocView = struct {
     /// Turns listed at most. A downtown trip of 24 visits stays well under this;
     /// a drive across a country can pass it, and the list then says how many it left out.
     const max_steps = 400;
-
-    /// Where a turn is: on the bundled map, or anywhere on the planet.
-    const TurnAt = union(enum) { local: geo.Point, spot: geo.World.Spot };
 
     const mode_tags = [3]trip.Mode.Tag{ .walking, .cycling, .driving };
     const mode_labels = [3][*:0]const u8{ "Walk", "Cycle", "Drive" };
@@ -759,10 +758,11 @@ const DocView = struct {
             .driving => "by car",
         };
         const routed = n >= 2 and legs.failure == .none and !legs.none and !legs.stale;
-        ui.setText(self.source, switch (legs.source) {
+        var said: [200]u8 = undefined;
+        ui.setText(self.source, std.mem.print(&said, "{s}{s}", .{ switch (legs.source) {
             .this_computer => "Worked out on this computer \u{00B7} no connection used",
             .service => "From the routing service \u{00B7} times are without traffic",
-        });
+        }, if (legs.choice_gone) "\nThe route you chose before is not offered now. This is the one suggested." else "" }) catch "");
         c.gtk_widget_set_visible(self.source, @intFromBool(routed));
         const failed = n >= 2 and legs.failure != .none;
         c.gtk_widget_set_visible(self.trouble, @intFromBool(failed));
@@ -846,13 +846,13 @@ const DocView = struct {
             if (i == 1 and !legs.has_alternate) break;
             var time: [32]u8 = undefined;
             var dist: [32]u8 = undefined;
-            var than: [48]u8 = undefined;
+            var than: [96]u8 = undefined;
             var text: [160]u8 = undefined;
             const label = try std.mem.printSentinel(&text, "Route {c} \u{00B7} {s}\n{s}{s}", .{
                 @as(u8, if (i == 0) 'A' else 'B'),
                 duration(&time, way.seconds),
                 distanceIn(&dist, way.metres, units),
-                if (i == 0) "" else compared(&than, way.seconds, ways[0].seconds),
+                if (i == 0) "" else compared(&than, way, ways[0], units),
             }, 0);
             c.gtk_button_set_label(@ptrCast(button), label.ptr);
             if (c.gtk_button_get_child(@ptrCast(button))) |child| c.gtk_label_set_justify(@ptrCast(child), c.GTK_JUSTIFY_CENTER);
@@ -883,6 +883,8 @@ const DocView = struct {
     fn showSteps(self: *DocView) anyerror!void {
         const legs = try self.trips.legs.get();
         const units = try self.panel.app.prefs.units.get();
+        // Read here so the list is redrawn, at the same place, when a turn is chosen.
+        self.lit = try self.trips.turn.get();
         const greyed = legs.stale and !legs.none and legs.seq.len >= 2;
         c.gtk_widget_set_sensitive(self.steps, @intFromBool(!greyed));
         c.gtk_widget_set_sensitive(self.steps_head, @intFromBool(!greyed));
@@ -932,9 +934,10 @@ const DocView = struct {
     }
 
     /// One turn: its picture, what to do in plain words, and how far it then goes.
-    fn addStep(self: *DocView, i: usize, icon: far.Icon, words: []const u8, metres: ?f32, units: prefs.Units, at: TurnAt) void {
+    fn addStep(self: *DocView, i: usize, icon: far.Icon, words: []const u8, metres: ?f32, units: prefs.Units, at: Trips.Turn) void {
         const button = ui.widget(c.gtk_button_new());
         ui.addClass(button, "step-row");
+        if (self.lit) |lit| if (std.meta.eql(lit, at)) ui.addClass(button, "lit");
         if (icon == .arrive) ui.addClass(button, "arrive");
         const line = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
         const glyph = ui.label(switch (icon) {
@@ -947,6 +950,7 @@ const DocView = struct {
             .sharp_right => "\u{2198}",
             .u_turn => "\u{21B6}",
             .roundabout => "\u{21BB}",
+            .ferry => "\u{26F4}",
             .arrive => "\u{25C9}",
         }, "step-glyph");
         c.gtk_widget_set_valign(glyph, c.GTK_ALIGN_START);
@@ -982,18 +986,12 @@ const DocView = struct {
     fn onStep(button: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         const index = @intFromPtr(c.g_object_get_data(@ptrCast(button), "zk-step")) - 1;
-        const app = self.panel.app;
-        switch (self.step_at[index]) {
-            .local => |at| {
-                ui.report(self.trips.showTurn(null));
-                ui.report(app.lookAt(at));
-            },
-            .spot => |at| {
-                // The ring marks the corner exactly; the map comes to it.
-                ui.report(self.trips.showTurn(at));
-                ui.report(app.lookAt(.{ .x = @floatCast(at.x), .y = @floatCast(at.y) }));
-            },
-        }
+        // The turn is lit in the list and ringed on the map; the map comes to it.
+        ui.report(self.trips.showTurn(self.step_at[index]));
+        ui.report(self.panel.app.lookAt(switch (self.step_at[index]) {
+            .local => |at| at,
+            .spot => |at| .{ .x = @floatCast(at.x), .y = @floatCast(at.y) },
+        }));
     }
 
     fn onRetry(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
@@ -1347,13 +1345,19 @@ pub fn distanceIn(buf: []u8, metres: f32, units: prefs.Units) []const u8 {
     };
 }
 
-/// How the second way compares with the first: " · 2 min slower".
-pub fn compared(buf: []u8, seconds: f32, first: f32) []const u8 {
-    const mine: i64 = @max(1, @as(i64, @intFromFloat(@ceil(seconds / 60))));
-    const theirs: i64 = @max(1, @as(i64, @intFromFloat(@ceil(first / 60))));
-    if (mine == theirs) return " \u{00B7} same time";
+/// How the second way compares with the first, in time and in length, each
+/// its own way round: "\n+1 min · 50 m shorter".
+pub fn compared(buf: []u8, way: trip.Legs.Total, first: trip.Legs.Total, units: prefs.Units) []const u8 {
+    const mine: i64 = @max(1, @as(i64, @intFromFloat(@ceil(way.seconds / 60))));
+    const theirs: i64 = @max(1, @as(i64, @intFromFloat(@ceil(first.seconds / 60))));
     var time: [32]u8 = undefined;
-    return std.mem.print(buf, " \u{00B7} {s} {s}", .{ duration(&time, @floatFromInt(@abs(mine - theirs) * 60)), if (mine > theirs) "slower" else "faster" }) catch "";
+    var dist: [32]u8 = undefined;
+    var when: [48]u8 = undefined;
+    const minutes: []const u8 = if (mine == theirs) "same time" else std.mem.print(&when, "{s}{s}", .{ if (mine > theirs) "+" else "\u{2212}", duration(&time, @floatFromInt(@abs(mine - theirs) * 60)) }) catch "";
+    const apart = @abs(way.metres - first.metres);
+    // Under ten metres is the same length to anyone travelling it.
+    if (apart < 10) return std.mem.print(buf, "\n{s} \u{00B7} same length", .{minutes}) catch "";
+    return std.mem.print(buf, "\n{s} \u{00B7} {s} {s}", .{ minutes, distanceIn(&dist, apart, units), if (way.metres > first.metres) "longer" else "shorter" }) catch "";
 }
 
 /// Why there are no directions, and what can be done about it.
@@ -1372,9 +1376,11 @@ pub fn troubleText(buf: []u8, failure: far.Failure, how: []const u8) []const u8 
 
 test "the second way says how it compares, and miles are miles" {
     var buf: [48]u8 = undefined;
-    try std.testing.expectEqualStrings(" \u{00B7} 1 min slower", compared(&buf, 698, 634));
-    try std.testing.expectEqualStrings(" \u{00B7} 2 min faster", compared(&buf, 500, 634));
-    try std.testing.expectEqualStrings(" \u{00B7} same time", compared(&buf, 630, 634));
+    // The recorded Paris pair: the second way is slower and shorter, and says both.
+    var than: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("\n+1 min \u{00B7} 50 m shorter", compared(&than, .{ .metres = 4254.9, .seconds = 698.2 }, .{ .metres = 4306.4, .seconds = 634.2 }, .km));
+    try std.testing.expectEqualStrings("\n\u{2212}2 min \u{00B7} 0.6 mi longer", compared(&than, .{ .metres = 5306.4, .seconds = 500 }, .{ .metres = 4306.4, .seconds = 634.2 }, .mi));
+    try std.testing.expectEqualStrings("\nsame time \u{00B7} same length", compared(&than, .{ .metres = 4300, .seconds = 630 }, .{ .metres = 4306.4, .seconds = 634.2 }, .km));
     try std.testing.expectEqualStrings("4.3 km", distanceIn(&buf, 4306.4, .km));
     try std.testing.expectEqualStrings("2.7 mi", distanceIn(&buf, 4306.4, .mi));
     try std.testing.expectEqualStrings("465 km", distanceIn(&buf, 465_200, .km));

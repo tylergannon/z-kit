@@ -178,6 +178,8 @@ pub const Legs = struct {
     has_alternate: bool = false,
     /// These are the alternate's numbers, not the first route's.
     alternate: bool = false,
+    /// The way chosen earlier is not among the ways offered now. The one shown is the first, and is not that choice.
+    choice_gone: bool = false,
     source: Source = .this_computer,
     /// Why the routing service gave no directions for these visits.
     failure: far.Failure = .none,
@@ -233,8 +235,9 @@ pub const Trips = struct {
     inspected: g.RwSignal(?VisitId),
     notice: g.RwSignal(Notice),
 
-    /// Show the alternate route when the plan has one.
-    use_alternate: g.RwSignal(bool),
+    /// The way chosen, by its own number (`Choice.id`), or 0 for whichever the
+    /// plan puts first. A number, not a row: the same road stays chosen if it is listed elsewhere.
+    chosen: g.RwSignal(u64),
 
     sequence: g.Memo(Sequence),
     options: g.Memo(routing.Options),
@@ -260,10 +263,13 @@ pub const Trips = struct {
     again: g.RwSignal(u32),
     /// Set when the visits change here: the route that answers is brought into view once.
     frame_next: bool = false,
-    /// The turn last chosen in the list, to ring on the map.
-    turn: g.RwSignal(?geo.World.Spot),
+    /// The turn last chosen in the list: lit there, and ringed on the map.
+    turn: g.RwSignal(?Turn),
 
     pub const Names = [max_stops]Label;
+
+    /// Where a turn is: on the bundled map, or anywhere on the planet.
+    pub const Turn = union(enum) { local: geo.Point, spot: geo.World.Spot };
 
     pub const Asked = struct {
         /// Null when the question could not be sent at all.
@@ -292,7 +298,7 @@ pub const Trips = struct {
             .worker = setup.worker,
             .box = setup.box,
             .route_delay_ms = setup.route_delay_ms,
-            .use_alternate = try .new(owner, false),
+            .chosen = try .new(owner, 0),
             .plan = undefined,
             .current = try .new(owner, null),
             .show = try .new(owner, false),
@@ -315,6 +321,16 @@ pub const Trips = struct {
         trips.plan = try .new(owner, setup.worker, trips, request, route.load);
         trips.legs = try .new(owner, trips, computeLegs);
         _ = try g.watch(owner, trips, wanted, ask, true);
+        _ = try g.watch(owner, trips, shownRoute, forgetTurn, false);
+    }
+
+    fn shownRoute(trips: *Trips) anyerror!u32 {
+        return (try trips.legs.get()).generation;
+    }
+
+    /// Other directions are on show: a turn of the ones before is no turn of these.
+    fn forgetTurn(trips: *Trips, _: u32, _: ?u32) anyerror!void {
+        if (try trips.turn.getUntracked() != null) try trips.turn.set(null);
     }
 
     /// Call once the client exists. A trip already open is asked about then.
@@ -410,7 +426,6 @@ pub const Trips = struct {
     }
 
     fn ask(trips: *Trips, want: Wanted, _: ?Wanted) anyerror!void {
-        if (try trips.turn.getUntracked() != null) try trips.turn.set(null);
         const whole = for (want.seq.at[0..want.seq.len]) |at| {
             if (at == null) break false;
         } else true;
@@ -425,6 +440,7 @@ pub const Trips = struct {
             return;
         }
         trips.requests +%= 1;
+        const before = trips.ticket;
         trips.ticket = trips.service.dispatchLatest(.{
             .backend = backend.?,
             .world = trips.map.world,
@@ -436,11 +452,13 @@ pub const Trips = struct {
             error.Disposed => return err,
             else => null,
         };
+        // A question that could not be sent retires nobody: the one before is called back by hand.
+        if (trips.ticket == null) if (before) |old| try old.abort();
         try trips.asked.set(.{ .ticket = if (trips.ticket) |ticket| ticket.id else null, .seq = want.seq, .mode = want.mode });
     }
 
     /// The numbers for a trip the routing service answers for.
-    fn serviceLegs(trips: *Trips, seq: Sequence, alternate: bool) anyerror!Legs {
+    fn serviceLegs(trips: *Trips, seq: Sequence, chosen: u64) anyerror!Legs {
         const mode = (try trips.options.get()).mode;
         const offline = if (trips.offline) |signal| try signal.get() else false;
         const asked = try trips.asked.get();
@@ -479,9 +497,10 @@ pub const Trips = struct {
                 return out;
             },
             .ok => |*plan| {
-                const use = alternate and plan.alternate != null;
+                const use = if (plan.alternate) |other| other.id == chosen else false;
                 return .{
                     .generation = plan.serial *% 2 +% @intFromBool(use),
+                    .choice_gone = chosen != 0 and !use and plan.primary.id != chosen,
                     .seq = plan.seq,
                     .mode = plan.mode,
                     .leg = plan.choice(use).legs,
@@ -497,9 +516,9 @@ pub const Trips = struct {
     }
 
     fn computeLegs(trips: *Trips) anyerror!Legs {
-        const alternate = try trips.use_alternate.get();
+        const chosen = try trips.chosen.get();
         const seq = try trips.sequence.get();
-        if (seq.far) return trips.serviceLegs(seq, alternate);
+        if (seq.far) return trips.serviceLegs(seq, chosen);
         const loading = try trips.plan.loading();
         const options = try trips.options.get();
         var guard = try trips.plan.read();
@@ -509,11 +528,12 @@ pub const Trips = struct {
             .ok => |*found| found,
             .err => return .{ .stale = loading },
         };
-        const use = alternate and plan.alternate != null;
+        const use = if (plan.alternate) |other| other.id == chosen else false;
         // Stale also when the request for these very visits has not been sent yet.
         const current = std.meta.eql(plan.seq, seq) and std.meta.eql(plan.options, options);
         return .{
             .generation = plan.serial *% 2 +% @intFromBool(use),
+            .choice_gone = chosen != 0 and !use and plan.primary.id != chosen and plan.seq.len >= 2,
             .seq = plan.seq,
             .mode = plan.options.mode,
             .leg = plan.choice(use).legs,
@@ -650,7 +670,7 @@ pub const Trips = struct {
     }
 
     /// Rings a turn on the map, or none.
-    pub fn showTurn(trips: *Trips, at: ?geo.World.Spot) !void {
+    pub fn showTurn(trips: *Trips, at: ?Turn) !void {
         try trips.turn.set(at);
     }
 
@@ -689,8 +709,30 @@ pub const Trips = struct {
         if (try trips.inspected.getUntracked() != id) try trips.inspected.set(id);
     }
 
+    /// Chooses the first way or the second of the directions on show. What is
+    /// kept is which road that is, so it stays chosen when it is offered again.
     pub fn chooseAlternate(trips: *Trips, alternate: bool) !void {
-        if (try trips.use_alternate.getUntracked() != alternate) try trips.use_alternate.set(alternate);
+        const legs = try trips.legs.getUntracked();
+        var id: u64 = 0;
+        switch (legs.source) {
+            .this_computer => {
+                var guard = try trips.plan.read();
+                defer guard.deinit();
+                if (guard.value.*) |*outcome| switch (outcome.*) {
+                    .ok => |*plan| id = plan.choice(alternate).id,
+                    .err => {},
+                };
+            },
+            .service => {
+                var guard = try (try trips.service.value()).readUntracked();
+                defer guard.deinit();
+                if (guard.value.*) |*outcome| switch (outcome.*) {
+                    .ok => |*plan| id = plan.choice(alternate).id,
+                    .err => {},
+                };
+            },
+        }
+        if (try trips.chosen.getUntracked() != id) try trips.chosen.set(id);
     }
 
     pub fn setShown(trips: *Trips, on: bool) !void {
@@ -878,6 +920,10 @@ const Service = struct {
     var held: std.atomic.Value(u32) = .init(0);
     /// What a call fails with: 0 nothing, else an index into `failures`.
     var failing: [8]std.atomic.Value(u8) = @splat(.init(0));
+    /// Every answer is the same length, so the same road is the same road from call to call.
+    var fixed: std.atomic.Value(bool) = .init(false);
+    /// The service lists its two ways the other way round.
+    var swapped: std.atomic.Value(bool) = .init(false);
     const failures = [_]anyerror{ error.NoRoute, error.Timeout, error.RateLimited, error.ResponseTooLarge, error.Offline };
 
     fn reset() void {
@@ -885,6 +931,8 @@ const Service = struct {
         canceled.store(0, .seq_cst);
         release.store(false, .seq_cst);
         held.store(0, .seq_cst);
+        swapped.store(false, .seq_cst);
+        fixed.store(false, .seq_cst);
         for (&failing) |*slot| slot.store(0, .seq_cst);
     }
 
@@ -912,7 +960,7 @@ const Service = struct {
         const first = req.seq.at[0].?;
         const last = req.seq.at[req.seq.len - 1].?;
         const geometry = [_]far.LatLon{ .{ .lat = first.lat, .lon = first.lon }, .{ .lat = last.lat, .lon = last.lon } };
-        const metres: f64 = @floatFromInt(1000 * (n + 1));
+        const metres: f64 = if (fixed.load(.seq_cst)) 7000 else @floatFromInt(1000 * (n + 1));
         var names: [max_stops][80]u8 = undefined;
         var steps: [max_stops]far.ServiceStep = undefined;
         var service_legs: [max_stops - 1]far.ServiceLeg = undefined;
@@ -925,6 +973,7 @@ const Service = struct {
                 .instruction = try std.fmt.bufPrint(&names[i], "Arrive at {s}", .{req.names[i + 1].slice()}),
                 .distance_m = 0,
                 .duration_s = 0,
+                .maneuver = .{ .kind = .arrive },
             };
             service_legs[i] = .{ .distance_m = metres / @as(f64, @floatFromInt(req.seq.len - 1)), .duration_s = 60, .steps = steps[i..][0..1] };
         }
@@ -935,8 +984,12 @@ const Service = struct {
         var two = one;
         two.duration_s += 120;
         two.legs = slower_legs[0 .. req.seq.len - 1];
-        const routes = [_]far.ServiceRoute{ one, two };
-        return far.planOf(control.gpa, req, if (req.mode == .driving) &routes else routes[0..1]);
+        // A way round, listed second, or first when the test says the service changed its mind.
+        const bend = [_]far.LatLon{ geometry[0], .{ .lat = first.lat + 0.01, .lon = last.lon }, geometry[1] };
+        two.geometry = &bend;
+        two.distance_m += 500;
+        const routes = if (swapped.load(.seq_cst)) [_]far.ServiceRoute{ two, one } else [_]far.ServiceRoute{ one, two };
+        return far.planOf(control.gpa, req, if (req.mode == .driving) &routes else routes[0..1], &.{});
     }
 
     const backend: far.Backend = .{ .route = answer };
@@ -1131,6 +1184,95 @@ test "no way between two visits is said plainly, keeps the visits, and does not 
     legs = try rig.legs();
     try t.expectEqual(far.Failure.none, legs.failure);
     try t.expectEqual(5000, legs.total().metres);
+}
+
+test "the way chosen is that road wherever the service lists it, and when it is not offered that is said" {
+    var rig: Rig = undefined;
+    try rig.startFar();
+    defer rig.stop();
+    const trips = &rig.trips;
+    Service.fixed.store(true, .seq_cst);
+    try trips.setMode(.driving);
+    _ = try trips.addSpot(eiffel, "Eiffel Tower", .end);
+    _ = try trips.addSpot(louvre, "Louvre Museum", .end);
+    var legs = try rig.legs();
+    try t.expect(legs.has_alternate and !legs.alternate and !legs.choice_gone);
+    try t.expectEqual(60, legs.total().seconds);
+    try trips.chooseAlternate(true);
+    legs = try trips.legs.get();
+    try t.expect(legs.alternate);
+    try t.expectEqual(180, legs.total().seconds);
+    const road = try trips.chosen.get();
+    try t.expect(road != 0);
+    // Asked again, the service lists the same two ways the other way round. The road chosen is still the one shown.
+    Service.swapped.store(true, .seq_cst);
+    try trips.retry();
+    legs = try rig.legs();
+    try t.expectEqual(2, Service.calls.load(.seq_cst));
+    try t.expect(!legs.alternate and !legs.choice_gone);
+    try t.expectEqual(180, legs.total().seconds);
+    try t.expectEqual(road, try trips.chosen.get());
+    // On foot there is one way and it is another road: shown, and not passed off as the choice.
+    Service.swapped.store(false, .seq_cst);
+    try trips.setMode(.walking);
+    legs = try rig.legs();
+    try t.expect(!legs.alternate and legs.choice_gone);
+    try t.expectEqual(60, legs.total().seconds);
+    // Back in the car the choice is offered again, and is taken up again.
+    try trips.setMode(.driving);
+    legs = try rig.legs();
+    try t.expect(legs.alternate and !legs.choice_gone);
+    try t.expectEqual(180, legs.total().seconds);
+    // Choosing the first way is a choice too.
+    try trips.chooseAlternate(false);
+    legs = try trips.legs.get();
+    try t.expect(!legs.alternate and !legs.choice_gone);
+    try t.expectEqual(60, legs.total().seconds);
+}
+
+test "an answer still on its way for Paris never touches a Portland trip started since" {
+    var rig: Rig = undefined;
+    try rig.startFar();
+    defer rig.stop();
+    const trips = &rig.trips;
+    Service.held.store(0b1, .seq_cst);
+    Service.fail(1, error.Timeout);
+    const far_from = try trips.addSpot(eiffel, "Eiffel Tower", .end);
+    const far_to = try trips.addSpot(louvre, "Louvre Museum", .end);
+    try rig.reached(1);
+    // The trip becomes a walk in Portland, offline, while Paris is still being asked.
+    try trips.removeStop(far_from);
+    try trips.removeStop(far_to);
+    _ = try trips.addPlace(rig.named("Powell's City of Books"), .end);
+    _ = try trips.addPlace(rig.named("Shake Shack"), .end);
+    try rig.offline.set(true);
+    // Called back on the next turn of the loop, before any answer: nothing of it is expected any more.
+    try rig.host.turn();
+    try t.expectEqual(null, try trips.asked.get());
+    try t.expectEqual(null, trips.ticket);
+    var legs = try rig.legs();
+    try t.expectEqual(1, Service.canceled.load(.seq_cst));
+    try t.expectEqual(Source.this_computer, legs.source);
+    try t.expectEqual(far.Failure.none, legs.failure);
+    try t.expect(!legs.stale and !legs.none);
+    const walk = legs.total().metres;
+    Service.release.store(true, .seq_cst);
+    try rig.host.settle();
+    legs = try trips.legs.get();
+    try t.expectEqual(Source.this_computer, legs.source);
+    try t.expectEqual(walk, legs.total().metres);
+    // The same two points again, online: asked afresh, and the answer shown is this asking's own.
+    try rig.offline.set(false);
+    try trips.open(.{});
+    _ = try trips.addSpot(eiffel, "Eiffel Tower", .end);
+    _ = try trips.addSpot(louvre, "Louvre Museum", .end);
+    legs = try rig.legs();
+    try t.expectEqual(2, Service.calls.load(.seq_cst));
+    try t.expectEqual(far.Failure.slow, legs.failure);
+    try trips.retry();
+    legs = try rig.legs();
+    try t.expectEqual(far.Failure.none, legs.failure);
+    try t.expectEqual(3000, legs.total().metres);
 }
 
 test "with no routing service a trip beyond the map says so, and one on the map is untouched" {

@@ -79,6 +79,7 @@ pub const Icon = enum {
     roundabout,
     merge,
     ramp,
+    ferry,
     arrive,
 
     pub fn of(maneuver: routing.Maneuver) Icon {
@@ -87,35 +88,35 @@ pub const Icon = enum {
         };
     }
 
-    /// The service hands each turn over as a finished sentence and nothing else,
-    /// so the picture is read off the sentence's opening words. A sentence that
-    /// opens some other way gets the plain "carry on" arrow, never a wrong turn.
-    pub fn read(instruction: []const u8) Icon {
-        const openings = [_]struct { []const u8, Icon }{
-            .{ "Head ", .head },
-            .{ "Arrive", .arrive },
-            .{ "At the roundabout", .roundabout },
-            .{ "Enter the roundabout", .roundabout },
-            .{ "Exit the roundabout", .roundabout },
-            .{ "Merge", .merge },
-            .{ "Make a U-turn", .u_turn },
-            .{ "Take the ramp on the left", .slight_left },
-            .{ "Take the exit on the left", .slight_left },
-            .{ "Take the ramp on the right", .slight_right },
-            .{ "Take the exit on the right", .slight_right },
-            .{ "Take the ramp", .ramp },
-            .{ "Take the exit", .ramp },
-            .{ "Keep left", .slight_left },
-            .{ "Keep right", .slight_right },
-            .{ "Bear left", .slight_left },
-            .{ "Bear right", .slight_right },
-            .{ "Turn sharply left", .sharp_left },
-            .{ "Turn sharply right", .sharp_right },
-            .{ "Turn left", .left },
-            .{ "Turn right", .right },
+    /// The picture for a turn as the service describes it. One it does not
+    /// describe gets the plain "carry on" arrow, never a wrong turn.
+    pub fn from(turn: ws.osrm.Maneuver, travel_mode: []const u8) Icon {
+        if (std.mem.eql(u8, travel_mode, "ferry") and turn.kind != .arrive) return .ferry;
+        const side: ?bool = if (turn.modifier) |m| switch (m) {
+            .sharp_left, .left, .slight_left => true,
+            .sharp_right, .right, .slight_right => false,
+            .straight, .uturn => null,
+        } else null;
+        const leaning: Icon = if (side) |left| (if (left) .slight_left else .slight_right) else .straight;
+        return switch (turn.kind) {
+            .depart => .head,
+            .arrive => .arrive,
+            .roundabout, .rotary, .roundabout_turn, .exit_roundabout, .exit_rotary => .roundabout,
+            .merge => .merge,
+            .on_ramp, .off_ramp => if (side == null) .ramp else leaning,
+            // A fork, or a road that changes its name on a bend, is kept to one side of, not turned into.
+            .fork, .new_name => leaning,
+            .turn, .end_of_road, .@"continue", .notification, .unknown => if (turn.modifier) |m| switch (m) {
+                .uturn => .u_turn,
+                .sharp_left => .sharp_left,
+                .left => .left,
+                .slight_left => .slight_left,
+                .straight => .straight,
+                .slight_right => .slight_right,
+                .right => .right,
+                .sharp_right => .sharp_right,
+            } else .straight,
         };
-        for (openings) |opening| if (std.mem.startsWith(u8, instruction, opening[0])) return opening[1];
-        return .straight;
     }
 };
 
@@ -152,6 +153,8 @@ pub const Choice = struct {
     steps: []Step = &.{},
     metres: f32 = 0,
     seconds: f32 = 0,
+    /// The same road has the same number, whichever place the service lists it in. Never 0.
+    id: u64 = 1,
     /// The box round the line.
     x0: f64 = 0,
     y0: f64 = 0,
@@ -172,6 +175,11 @@ pub const Plan = struct {
     mode: routing.Mode,
     primary: Choice = .{},
     alternate: ?Choice = null,
+    /// Where the road is nearest each visit, when the service said, and how far
+    /// off that is. The visit stays where it was put; this is not road.
+    gaps: [trip.max_stops]?Gap = @splat(null),
+
+    pub const Gap = struct { road: Spot, metres: f32 };
 
     pub fn deinit(plan: *Plan) void {
         plan.primary.deinit(plan.gpa);
@@ -209,14 +217,20 @@ fn byService(control: g.Control, req: *const Request) anyerror!Plan {
         .driving => .driving,
     }, stops[0..n], control.flag);
     defer results.deinit();
-    return planOf(control.gpa, req, results.routes);
+    return planOf(control.gpa, req, results.routes, results.waypoints);
 }
 
 /// The plan for what the service sent: its first route, and its second when it sent one.
-pub fn planOf(gpa: std.mem.Allocator, req: *const Request, routes: []const ws.osrm.Route) !Plan {
+pub fn planOf(gpa: std.mem.Allocator, req: *const Request, routes: []const ws.osrm.Route, waypoints: []const ws.osrm.Waypoint) !Plan {
     if (routes.len == 0) return error.NoRoute;
     var out: Plan = .{ .gpa = gpa, .serial = req.serial, .seq = req.seq, .mode = req.mode };
     errdefer out.deinit();
+    // The service may leave these out, whole or one by one.
+    if (waypoints.len == req.seq.len) for (waypoints, out.gaps[0..waypoints.len]) |snap, *gap| {
+        const road = snap.position orelse continue;
+        if (!(snap.distance_m >= 0)) continue;
+        gap.* = .{ .road = req.world.fromLatLon(.{ .lat = road.lat, .lon = road.lon }), .metres = @floatCast(snap.distance_m) };
+    };
     out.primary = try choiceOf(gpa, req.world, &routes[0]);
     if (routes.len > 1) out.alternate = try choiceOf(gpa, req.world, &routes[1]);
     return out;
@@ -241,6 +255,15 @@ fn choiceOf(gpa: std.mem.Allocator, world: geo.World, found: *const ws.osrm.Rout
             out.y1 = @max(out.y1, spot.y);
         }
     }
+    // The road's own number: its length and where it runs, at points spread along it.
+    var hash = std.hash.Wyhash.init(0);
+    const samples = @min(out.line.len, 24);
+    for (0..samples) |n| {
+        const at = found.geometry[n * (found.geometry.len - 1) / @max(1, samples - 1)];
+        hash.update(std.mem.asBytes(&[2]i32{ @intFromFloat(@round(at.lat * 1e4)), @intFromFloat(@round(at.lon * 1e4)) }));
+    }
+    hash.update(std.mem.asBytes(&@as(i64, @intFromFloat(@round(found.distance_m / 10)))));
+    out.id = hash.final() | 1;
     var count: usize = 0;
     for (found.legs) |leg| count += leg.steps.len;
     out.steps = try gpa.alloc(Step, count);
@@ -252,7 +275,7 @@ fn choiceOf(gpa: std.mem.Allocator, world: geo.World, found: *const ws.osrm.Rout
             next += 1;
             slot.* = .{
                 .leg = @intCast(@min(i, out.legs.len - 1)),
-                .icon = .read(step.instruction),
+                .icon = .from(step.maneuver, step.travel_mode),
                 .at = world.fromLatLon(.{ .lat = step.position.lat, .lon = step.position.lon }),
                 .metres = @floatCast(step.distance_m),
             };
@@ -286,7 +309,7 @@ const t = std.testing;
 
 /// A reply as the service sends it, cut down to two turns. The road has a name in another script.
 const small_reply =
-    \\{"code":"Ok","waypoints":[{"distance":3.0},{"distance":4.0}],"routes":[
+    \\{"code":"Ok","waypoints":[{"distance":3.0,"location":[-120.2,38.50003]},{"distance":4.0,"location":[-120.95,40.70004]}],"routes":[
     \\{"distance":1200.5,"duration":300.0,"geometry":"_p~iF~ps|U_ulLnnqC","legs":[{"distance":1200.5,"duration":300.0,"steps":[
     \\{"name":"渋谷通り","mode":"driving","distance":800.0,"duration":200.0,"maneuver":{"type":"depart","bearing_after":0,"location":[-120.2,38.5]}},
     \\{"name":"Rue de Rivoli","mode":"driving","distance":400.5,"duration":100.0,"maneuver":{"type":"turn","modifier":"sharp left","bearing_after":90,"location":[-120.95,40.7]}},
@@ -303,7 +326,7 @@ test "a reply becomes a line, legs and turns in plain words with a picture each"
     seq.at[1] = .{ .lat = 40.7, .lon = -120.95 };
     const world: geo.World = .init(45.52, -122.67);
     const req: Request = .{ .backend = .{}, .world = world, .serial = 7, .seq = seq, .mode = .driving, .names = @splat(trip.text(trip.Label, "")) };
-    var plan = try planOf(t.allocator, &req, results.routes);
+    var plan = try planOf(t.allocator, &req, results.routes, results.waypoints);
     defer plan.deinit();
     try t.expectEqual(null, plan.alternate);
     const way = plan.choice(true);
@@ -322,21 +345,32 @@ test "a reply becomes a line, legs and turns in plain words with a picture each"
     const back = world.latLon(way.steps[1].at);
     try t.expectApproxEqAbs(40.7, back.lat, 1e-6);
     try t.expectApproxEqAbs(-120.95, back.lon, 1e-6);
+    // The service put each visit on a road 3 and 4 metres off; that is kept, and the visits stay put.
+    try t.expectApproxEqAbs(3, plan.gaps[0].?.metres, 0.01);
+    try t.expectApproxEqAbs(4, plan.gaps[1].?.metres, 0.01);
+    try t.expectEqual(null, plan.gaps[2]);
+    try t.expectEqual(seq.at[1], plan.seq.at[1]);
+    try t.expect(way.id != 0);
     // The box holds the line.
     try t.expect(way.x0 <= way.line[1].x and way.line[0].x <= way.x1);
 }
 
-test "every opening the service writes has its picture, and an unknown one never turns" {
-    try t.expectEqual(.roundabout, Icon.read("At the roundabout, take exit 2 onto Place de l'Étoile"));
-    try t.expectEqual(.slight_right, Icon.read("Keep right onto A 6"));
-    try t.expectEqual(.slight_left, Icon.read("Take the exit on the left"));
-    try t.expectEqual(.ramp, Icon.read("Take the ramp onto A 13"));
-    try t.expectEqual(.merge, Icon.read("Merge onto Boulevard Périphérique"));
-    try t.expectEqual(.u_turn, Icon.read("Make a U-turn"));
-    try t.expectEqual(.slight_left, Icon.read("Bear left onto Quai Branly"));
-    try t.expectEqual(.right, Icon.read("Turn right"));
-    try t.expectEqual(.straight, Icon.read("Continue on Avenue de New York"));
-    try t.expectEqual(.straight, Icon.read("Leftwards something new"));
+test "every kind of turn the service describes has its picture, and an unknown one never turns" {
+    const from = Icon.from;
+    try t.expectEqual(.roundabout, from(.{ .kind = .roundabout, .modifier = .right, .exit = 2 }, "driving"));
+    try t.expectEqual(.roundabout, from(.{ .kind = .exit_rotary }, "driving"));
+    try t.expectEqual(.slight_right, from(.{ .kind = .fork, .modifier = .slight_right }, "driving"));
+    try t.expectEqual(.slight_left, from(.{ .kind = .off_ramp, .modifier = .left }, "driving"));
+    try t.expectEqual(.ramp, from(.{ .kind = .on_ramp }, "driving"));
+    try t.expectEqual(.merge, from(.{ .kind = .merge, .modifier = .slight_left }, "driving"));
+    try t.expectEqual(.u_turn, from(.{ .kind = .turn, .modifier = .uturn }, "driving"));
+    try t.expectEqual(.slight_left, from(.{ .kind = .new_name, .modifier = .left }, "driving"));
+    try t.expectEqual(.right, from(.{ .kind = .end_of_road, .modifier = .right }, "walking"));
+    try t.expectEqual(.sharp_left, from(.{ .kind = .turn, .modifier = .sharp_left }, "cycling"));
+    try t.expectEqual(.straight, from(.{ .kind = .@"continue" }, "driving"));
+    try t.expectEqual(.straight, from(.{}, "driving"));
+    try t.expectEqual(.ferry, from(.{ .kind = .turn, .modifier = .left }, "ferry"));
+    try t.expectEqual(.arrive, from(.{ .kind = .arrive }, "ferry"));
     try t.expectEqual(.left, Icon.of(.left));
 }
 

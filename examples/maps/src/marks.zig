@@ -379,7 +379,13 @@ pub const Marks = struct {
                     self.way(snapshot, view, chosen, true, strength, dark);
                     // The line runs on roads; a visit can stand off them. A dotted
                     // piece joins each end to its visit, so the line is never left hanging.
-                    if (chosen.line.len != 0 and found.seq.len >= 2) {
+                    var told = false;
+                    for (found.gaps[0..found.seq.len], found.seq.at[0..found.seq.len]) |gap, visit| if (gap) |known| {
+                        told = true;
+                        self.lastStretch(snapshot, view, known.road, visit, strength);
+                    };
+                    // The service did not say where it joined the road: the ends of the line are where.
+                    if (!told and chosen.line.len != 0 and found.seq.len >= 2) {
                         self.lastStretch(snapshot, view, chosen.line[0], found.seq.at[0], strength);
                         self.lastStretch(snapshot, view, chosen.line[chosen.line.len - 1], found.seq.at[found.seq.len - 1], strength);
                     }
@@ -387,13 +393,11 @@ pub const Marks = struct {
                 .err => {},
             };
         }
-        if (trips.turn.getUntracked() catch null) |turn| {
-            const world = self.app.map.world;
-            const at = view.cam.spotToScreen(view.size, .{ .x = world.nearest(view.cam.x, turn.x), .y = turn.y });
-            const halo: Rgba = .{ .red = 0.04, .green = 0.48, .blue = 1.0, .alpha = 0.25 };
-            disc(snapshot, at, 15, &halo, 2, &line_blue, false);
-            disc(snapshot, at, 5, &white, 2.5, &line_blue, true);
-        }
+        if (trips.turn.getUntracked() catch null) |turn| switch (turn) {
+            // A turn on the bundled map is lit in the list; the map there is drawn by other hands.
+            .local => {},
+            .spot => |corner| self.turnRing(snapshot, view, corner),
+        };
         const inspected = trips.inspected.getUntracked() catch null;
         for (seq.at[0..seq.len], seq.id[0..seq.len], 0..) |maybe, id, i| {
             const here = maybe orelse continue;
@@ -408,6 +412,15 @@ pub const Marks = struct {
             c.gtk_snapshot_append_layout(snapshot, number.layout, &white);
             c.gtk_snapshot_restore(snapshot);
         }
+    }
+
+    /// The turn chosen in the list.
+    fn turnRing(self: *Marks, snapshot: *c.GtkSnapshot, view: View, corner: geo.World.Spot) void {
+        const world = self.app.map.world;
+        const at = view.cam.spotToScreen(view.size, .{ .x = world.nearest(view.cam.x, corner.x), .y = corner.y });
+        const halo: Rgba = .{ .red = 0.04, .green = 0.48, .blue = 1.0, .alpha = 0.25 };
+        disc(snapshot, at, 15, &halo, 2, &line_blue, false);
+        disc(snapshot, at, 5, &white, 2.5, &line_blue, true);
     }
 
     /// From where the road ends to where the visit stands, dotted: this part is not a road.

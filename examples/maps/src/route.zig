@@ -86,6 +86,8 @@ pub const Choice = struct {
     legs: [trip.max_stops - 1]Leg = @splat(.{}),
     steps: []Step = &.{},
     track: []routing.TrackPoint = &.{},
+    /// The same way has the same number each time it is worked out. Never 0.
+    id: u64 = 1,
 
     fn deinit(choice: *Choice, gpa: std.mem.Allocator) void {
         gpa.free(choice.line);
@@ -193,6 +195,14 @@ const Builder = struct {
         var out: Choice = .{ .legs = b.legs };
         errdefer out.deinit(b.gpa);
         out.line = try b.line.toOwnedSlice(b.gpa);
+        var hash = std.hash.Wyhash.init(0);
+        const samples = @min(out.line.len, 24);
+        for (0..samples) |n| {
+            const at = out.line[n * (out.line.len - 1) / @max(1, samples - 1)];
+            hash.update(std.mem.asBytes(&[2]i32{ @intFromFloat(@round(at.x)), @intFromFloat(@round(at.y)) }));
+        }
+        hash.update(std.mem.asBytes(&@as(u64, out.line.len)));
+        out.id = hash.final() | 1;
         out.steps = try b.steps.toOwnedSlice(b.gpa);
         out.track = try b.track.toOwnedSlice(b.gpa);
         return out;
