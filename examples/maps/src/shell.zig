@@ -58,6 +58,8 @@ pub const Shell = struct {
     pin_card: tools_ui.PinCard = undefined,
     measure_bar: tools_ui.MeasureBar = undefined,
     toast: tools_ui.Toast = undefined,
+    /// A pending handing of the keyboard to the search box.
+    focus_later: c.guint = 0,
 
     pub fn create(gpa: std.mem.Allocator, app: *App, camera: geo.Camera) !*Shell {
         const self = try gpa.create(Shell);
@@ -149,6 +151,8 @@ pub const Shell = struct {
             self.main.printStats("main map");
             if (self.compare) |compare| compare.printStats("comparison map");
         }
+        if (self.focus_later != 0) _ = c.g_source_remove(self.focus_later);
+        self.focus_later = 0;
         self.prefs_dialog.close();
         if (self.surface_layout != 0) if (c.gtk_native_get_surface(@ptrCast(self.window))) |surface| {
             c.g_signal_handler_disconnect(surface, self.surface_layout);
@@ -437,7 +441,17 @@ pub const Shell = struct {
     }
 
     fn focusSearch(self: *Shell, serial: u32, _: ?u32) anyerror!void {
-        if (serial != 0) _ = c.gtk_widget_grab_focus(self.sidebar.search);
+        if (serial == 0) return;
+        // Not this instant: the menu is still closing, and when it has closed
+        // the keyboard is handed back to the map it was opened on.
+        if (self.focus_later == 0) self.focus_later = c.g_idle_add_full(c.G_PRIORITY_LOW, focusSearchNow, self, null);
+    }
+
+    fn focusSearchNow(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self: *Shell = @ptrCast(@alignCast(data.?));
+        self.focus_later = 0;
+        _ = c.gtk_widget_grab_focus(self.sidebar.search);
+        return 0;
     }
 
     /// A closed map view frees tens of megabytes of pictures. The C allocator

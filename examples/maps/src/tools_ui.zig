@@ -49,6 +49,7 @@ fn hereText(label: *c.GtkWidget, here: tools.Here) void {
 /// so the address arriving moves nothing.
 pub const Menu = struct {
     pub const width = 250;
+    const here_height = 20;
 
     app: *App,
     index: u8,
@@ -87,7 +88,20 @@ pub const Menu = struct {
         c.gtk_widget_set_halign(self.here, c.GTK_ALIGN_FILL);
         c.gtk_widget_set_hexpand(self.here, 1);
         ui.append(root, self.coords);
-        ui.append(root, self.here);
+        // The address sits in a box of one height. A line in another script is
+        // taller, and a menu that changes size when its address arrives is
+        // taken down by the window system: the menu would vanish under the hand.
+        const here_box = ui.widget(c.gtk_scrolled_window_new());
+        c.gtk_scrolled_window_set_policy(@ptrCast(here_box), c.GTK_POLICY_EXTERNAL, c.GTK_POLICY_EXTERNAL);
+        c.gtk_scrolled_window_set_min_content_height(@ptrCast(here_box), here_height);
+        c.gtk_scrolled_window_set_max_content_height(@ptrCast(here_box), here_height);
+        c.gtk_scrolled_window_set_propagate_natural_height(@ptrCast(here_box), 0);
+        c.gtk_scrolled_window_set_propagate_natural_width(@ptrCast(here_box), 0);
+        c.gtk_widget_set_can_focus(here_box, 0);
+        c.gtk_widget_set_valign(self.here, c.GTK_ALIGN_CENTER);
+        c.gtk_scrolled_window_set_child(@ptrCast(here_box), self.here);
+        ui.addClass(here_box, "point-here-box");
+        ui.append(root, here_box);
         ui.append(root, ui.widget(c.gtk_separator_new(c.GTK_ORIENTATION_HORIZONTAL)));
         ui.append(root, self.list);
         c.gtk_popover_set_child(@ptrCast(popover), root);
