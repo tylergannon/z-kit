@@ -59,6 +59,6 @@ fn lifecycle(gpa: std.mem.Allocator) !void {
     var host: u8 = 0;
     try app.init(gpa, std.testing.io, &host, struct {
         fn wake(_: *anyopaque) void {}
-    }.wake, .{ .max_cells = 1, .max_cell_bytes = 8, .max_history_bytes = 0, .max_import_bytes = 8 });
+    }.wake, .{ .max_cells = 1, .max_cell_bytes = 8, .max_content_bytes = 8, .max_history_bytes = 0, .max_import_bytes = 8 });
     try std.testing.expectEqual(g.Stats{}, app.deinit());
 }

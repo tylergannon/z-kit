@@ -1,10 +1,10 @@
 //! Owns formula results and cycle verdicts from an edit until the next one.
 //!
 //! The Grid is the only copy of the inputs. The engine adds graph nodes around it:
-//! - A tile is a trigger for 64 rows of one column. Everything that reads a
-//!   cell tracks its tile first, whether the cell holds a value, a formula or
-//!   nothing. An edit therefore reruns the direct readers of its tile, and
-//!   equal results stop there. Blank ranges cost one node per tile.
+//! - Ordinary reads track a tile trigger for 64 rows of one column, even
+//!   for blank cells. Sparse reductions track the column (or entire sheet
+//!   for wide selections) so they can skip gaps without missing insertions.
+//!   An edit reruns direct readers and equal results stop there.
 //! - A formula is a memo, made when something first reads the cell. Replacing
 //!   the input closes the memo. Its readers rerun because their tile changed.
 //! - A group is a memo for cells caught in a cycle, described at `Analysis`.
@@ -23,8 +23,10 @@ const g = @import("reactive_graph");
 const t = @import("../types.zig");
 const ast = @import("../formula/ast.zig");
 const parser = @import("../formula/parser.zig");
+const Reducer = @import("../formula/reduce.zig").Reducer;
 const eval = @import("../formula/eval.zig");
-const Grid = @import("../model/grid.zig").Grid;
+const model = @import("../model/grid.zig");
+const Grid = model.Grid;
 const Jobs = @import("jobs.zig").Jobs;
 
 const Allocator = std.mem.Allocator;
@@ -71,6 +73,22 @@ pub const Engine = struct {
         };
     }
 
+    /// Count every nonblank result. As in the status bar, only numbers
+    /// contribute to sum and average. Errors flag the selection without
+    /// hiding the other values. Tracks insertions even in an empty range.
+    pub fn rangeSummary(self: *const Engine, range: t.Range) !RangeSummary {
+        var summary: Summary = .{ .engine = self, .reducer = try .init(.SUM, .simd) };
+        try self.state.trackRange(range);
+        try self.state.grid.forEachInRange(range, &summary, Summary.add);
+        const total = summary.reducer.finish();
+        if (total == .err) summary.result.has_error = true else {
+            summary.result.sum = total.number;
+            if (summary.result.numeric_count != 0)
+                summary.result.average = total.number / @as(f64, @floatFromInt(summary.result.numeric_count));
+        }
+        return summary.result;
+    }
+
     /// Why the formula in this cell could not be read, or null. Such a cell
     /// shows #VALUE!. Tracks like `value`.
     pub fn syntaxError(self: *const Engine, at: t.Address) !?anyerror {
@@ -91,10 +109,44 @@ pub const Engine = struct {
         try self.state.rt.batch(Edit{ .state = self.state, .changes = changes }, Edit.publish);
     }
 
-    /// Without this, a reference that names a sheet is #REF!. Names are looked
-    /// up once, when a formula is first read, so it then survives a rename.
+    /// Optional legacy alias provider for names outside the Grid's namespace.
+    /// Workbook names always use the IDs recorded by Grid.apply.
     pub fn useSheets(self: *Engine, names: SheetNames) void {
         self.state.names = names;
+    }
+};
+
+pub const RangeSummary = struct {
+    sum: f64 = 0,
+    average: ?f64 = null,
+    count: u64 = 0,
+    numeric_count: u64 = 0,
+    has_error: bool = false,
+};
+
+const Summary = struct {
+    engine: *const Engine,
+    reducer: Reducer,
+    result: RangeSummary = .{},
+
+    fn add(self: *Summary, at: t.Address, cell: t.Cell) !void {
+        const value = switch (cell.content) {
+            .literal => |literal| literal,
+            .formula => try self.engine.value(at),
+        };
+        if (value != .blank) self.result.count += 1;
+        switch (value) {
+            .number => |number| {
+                if (!std.math.isFinite(number)) {
+                    self.result.has_error = true;
+                    return;
+                }
+                self.result.numeric_count += 1;
+                self.reducer.add(value);
+            },
+            .err => self.result.has_error = true,
+            else => {},
+        }
     }
 };
 
@@ -106,12 +158,15 @@ const Edit = struct {
         var touched: ?*Tile = null;
         for (self.changes) |change| {
             const place = Place.of(change.address);
-            const tile = self.state.tiles.get(place.tile) orelse continue;
-            tile.remove(place.slot, self.state.gpa);
-            if (tile.touched) continue;
-            tile.touched = true;
-            tile.next = touched;
-            touched = tile;
+            const at = change.address;
+            for ([_]u64{ place.tile, rangeKey(at.sheet, at.cell.col), rangeKey(at.sheet, null) }) |key| {
+                const tile = self.state.tiles.get(key) orelse continue;
+                if (key == place.tile) tile.remove(place.slot, self.state.gpa);
+                if (tile.touched) continue;
+                tile.touched = true;
+                tile.next = touched;
+                touched = tile;
+            }
         }
         var failure: anyerror!void = {};
         while (touched) |tile| {
@@ -138,6 +193,14 @@ const Place = struct {
         };
     }
 };
+
+// Row block 0xffff is outside the address space. One trigger covers
+// insertions in skipped blocks, even when a column or sheet is empty.
+fn rangeKey(sheet: t.SheetId, col: ?u16) u64 {
+    return @as(u64, @backingInt(sheet)) << 32 | @as(u64, col orelse 0xffff) << 16 | 0xffff;
+}
+
+const TrackedTile = struct { key: u64, tile: *Tile };
 
 const Tile = struct {
     trigger: g.ArcTrigger,
@@ -202,17 +265,29 @@ const State = struct {
         gpa.destroy(self);
     }
 
-    /// `last` is the tile the same run tracked most recently, to spare a
-    /// range the repeated subscription.
-    fn lookup(self: *State, at: t.Address, last: ?*?u64) !Entry {
+    fn trackRange(self: *State, range: t.Range) !void {
+        if (!self.rt.isTracking()) return;
+        const key = rangeKey(range.sheet, if (range.first.col == range.last.col) range.first.col else null);
+        const tile = self.tiles.get(key) orelse try self.addTile(key);
+        try tile.trigger.track();
+    }
+
+    /// Only cache after track succeeds. The staged subscription prevents
+    /// sweep from freeing this tile even during a nested formula pull.
+    fn lookup(self: *State, at: t.Address, last: ?*?TrackedTile) !Entry {
         _ = try t.CellCoord.init(at.cell.row, at.cell.col);
         const place = Place.of(at);
-        var found = self.tiles.get(place.tile);
-        if (self.rt.isTracking() and (last == null or last.?.* != place.tile)) {
-            if (found == null) found = try self.addTile(place.tile);
-            try found.?.trigger.track();
-            if (last) |key| key.* = place.tile;
-        }
+        const found = blk: {
+            if (last) |cache| if (cache.*) |hit| {
+                if (hit.key == place.tile) break :blk hit.tile;
+            };
+            const existing = self.tiles.get(place.tile);
+            if (!self.rt.isTracking()) break :blk existing;
+            const tracked = existing orelse try self.addTile(place.tile);
+            try tracked.trigger.track();
+            if (last) |cache| cache.* = .{ .key = place.tile, .tile = tracked };
+            break :blk tracked;
+        };
         if (found) |tile| if (tile.at(place.slot)) |formula| return .{ .formula = formula };
         const source = switch ((try self.grid.read(at)).content) {
             .literal => |literal| return .{ .value = literal },
@@ -308,7 +383,10 @@ const Formula = struct {
         errdefer self.syntax.deinit();
         if (parser.parse(self.syntax.allocator(), source)) |expr| {
             // The parser allocated these nodes in our arena just now.
-            bindSheets(state, @constCast(expr));
+            if (std.mem.indexOfScalar(u8, source, '!') != null) {
+                var bindings: Binder = .{ .ids = state.grid.sheetBindings(at), .aliases = state.names };
+                try model.visitNames(@constCast(expr), &bindings, Binder.bind);
+            }
             self.expr = expr;
         } else |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -432,6 +510,9 @@ const Formula = struct {
     fn evaluate(self: *Formula, arena: Allocator, data: *anyopaque, read: *const fn (*anyopaque, t.Address) anyerror!t.Value) anyerror!t.Value {
         const failed: t.Value = .{ .err = .{ .code = .value, .origin = self.at } };
         const expr = self.expr orelse return failed;
+        if (expr.* == .call) {
+            if (try ColumnFold.run(self, expr, data, read)) |value| return value;
+        }
         return eval.evaluate(.{ .arena = arena, .current = self.at, .data = data, .read = read }, expr) catch |err| switch (err) {
             error.Unsupported, error.FormulaTooDeep => failed,
             else => err,
@@ -454,12 +535,52 @@ const Formula = struct {
     }
 };
 
+/// A direct one-column reduction has the same read order with absent blanks
+/// omitted. One column trigger covers literal edits and gap insertions.
+/// Formula inputs still go through the ordinary reader or cycle walk.
+/// Other functions need the original shape and stay with eval.evaluate.
+const ColumnFold = struct {
+    reducer: Reducer,
+    data: *anyopaque,
+    read: *const fn (*anyopaque, t.Address) anyerror!t.Value,
+
+    fn run(formula: *Formula, expr: *const ast.Expr, data: *anyopaque, read: @FieldType(ColumnFold, "read")) anyerror!?t.Value {
+        const call = expr.call;
+        if (call.args.len != 1 or call.args[0].* != .range) return null;
+        const refs = call.args[0].range;
+        if (refs.first.cell.col != refs.last.cell.col) return null;
+        const sheet = switch (refs.first.sheet) {
+            .local => formula.at.sheet,
+            .bound => |id| id,
+            else => return null,
+        };
+        if (formula.state.grid.sheetName(sheet) == null) return null;
+        const range = t.Range.init(sheet, refs.first.cell, refs.last.cell);
+        var fold: ColumnFold = .{ .reducer = Reducer.init(call.function, .simd) catch return null, .data = data, .read = read };
+        try formula.state.trackRange(range);
+        try formula.state.grid.forEachInRange(range, &fold, add);
+        var result = fold.reducer.finish();
+        if (result == .err and result.err.origin == null) result.err.origin = formula.at;
+        return result;
+    }
+
+    fn add(self: *ColumnFold, at: t.Address, cell: t.Cell) anyerror!void {
+        var value = switch (cell.content) {
+            .literal => |literal| literal,
+            .formula => try self.read(self.data, at),
+        };
+        if (value == .number and !std.math.isFinite(value.number)) value = .{ .err = .{ .code = .num } };
+        if (value == .err and value.err.origin == null) value.err.origin = at;
+        self.reducer.add(value);
+    }
+};
+
 /// Resolves the references of one ordinary run through the graph.
 const Reader = struct {
     formula: *Formula,
     arena: Allocator,
     verdicts: u64,
-    tile: ?u64 = null,
+    tile: ?TrackedTile = null,
     formulas_read: usize = 0,
     analyzed: ?Analysis.Finding = null,
 
@@ -514,11 +635,12 @@ const Analysis = struct {
     /// Formulas being evaluated. Each one waits for the next.
     path: std.ArrayList(*Formula) = .empty,
     /// Discovered formulas whose component is not complete.
-    open: std.ArrayList(*Formula) = .empty,
+    open: std.ArrayList(*Visit) = .empty,
     members: std.ArrayList(*Formula) = .empty,
     order: u32 = 0,
 
     const Visit = struct {
+        formula: *Formula,
         /// A pull of this formula has failed. Do not try again.
         unsettled: bool = false,
         index: u32 = 0, // 0 until discovered
@@ -580,7 +702,7 @@ const Analysis = struct {
         if (!slot.found_existing) {
             errdefer _ = self.visits.remove(formula);
             slot.value_ptr.* = try self.arena.create(Visit);
-            slot.value_ptr.*.* = .{};
+            slot.value_ptr.*.* = .{ .formula = formula };
         }
         return slot.value_ptr.*;
     }
@@ -588,7 +710,7 @@ const Analysis = struct {
     fn discover(self: *Analysis, formula: *Formula) !*Visit {
         const found = try self.visit(formula);
         try self.path.ensureUnusedCapacity(self.arena, 1);
-        try self.open.append(self.arena, formula);
+        try self.open.append(self.arena, found);
         self.path.appendAssumeCapacity(formula);
         self.order += 1;
         found.index = self.order;
@@ -604,7 +726,7 @@ const Analysis = struct {
         found.value = try formula.evaluate(self.arena, &walk, Walk.read);
         std.debug.assert(self.path.pop().? == formula);
         if (found.low != found.index) return;
-        const first = std.mem.lastIndexOfScalar(*Formula, self.open.items, formula).?;
+        const first = std.mem.lastIndexOfScalar(*Visit, self.open.items, found).?;
         const component = self.open.items[first..];
         self.open.items.len = first;
         const cyclic = found.reads_itself or component.len > 1;
@@ -612,17 +734,17 @@ const Analysis = struct {
         // here. Those in the same cycle still have the verdict it rests on,
         // and must keep it: a newer one could lapse while the member stays.
         var reads_member = false;
-        for (component) |member| {
-            const of_member = self.visits.get(member).?;
-            of_member.is_open = false;
-            if (of_member.reads_member) reads_member = true;
+        for (component) |entry| {
+            entry.is_open = false;
+            if (entry.reads_member) reads_member = true;
         }
-        for (component) |member| {
+        for (component) |entry| {
+            const member = entry.formula;
             const known = reads_member and member.inCycle() catch |err| switch (err) {
                 error.Unsettled => false,
                 else => return err,
             };
-            if (cyclic or known) self.visits.get(member).?.value = cycleAt(member.at);
+            if (cyclic or known) entry.value = cycleAt(member.at);
             if (cyclic and !known) try self.members.append(self.arena, member);
         }
     }
@@ -632,7 +754,7 @@ const Analysis = struct {
         analysis: *Analysis,
         formula: *Formula,
         visit: *Visit,
-        tile: ?u64 = null,
+        tile: ?TrackedTile = null,
 
         fn read(data: *anyopaque, at: t.Address) anyerror!t.Value {
             const self: *Walk = @ptrCast(@alignCast(data));
@@ -690,7 +812,7 @@ const Analysis = struct {
 };
 
 /// A reference outside the workbook is an error value, not a failed run.
-fn reference(state: *State, at: t.Address, last: *?u64) anyerror!Entry {
+fn reference(state: *State, at: t.Address, last: *?TrackedTile) anyerror!Entry {
     return state.lookup(at, last) catch |err| switch (@as(anyerror, err)) {
         error.UnknownSheet, error.OutOfBounds => .{ .value = .{ .err = .{ .code = .ref } } },
         else => err,
@@ -701,29 +823,17 @@ fn cycleAt(at: t.Address) t.Value {
     return .{ .err = .{ .code = .cycle, .origin = at } };
 }
 
-/// The parser limits nesting, so this recursion is shallow.
-fn bindSheets(state: *const State, expr: *ast.Expr) void {
-    switch (expr.*) {
-        .reference => |*ref| bindSheet(state, ref),
-        .range => |*range| {
-            bindSheet(state, &range.first);
-            bindSheet(state, &range.last);
-        },
-        .unary => |unary| bindSheets(state, @constCast(unary.operand)),
-        .binary => |binary| {
-            bindSheets(state, @constCast(binary.left));
-            bindSheets(state, @constCast(binary.right));
-        },
-        .call => |call| for (call.args) |arg| bindSheets(state, @constCast(arg)),
-        .literal, .unknown_name, .unsupported => {},
-    }
-}
+const Binder = struct {
+    ids: []const t.SheetId,
+    aliases: ?SheetNames,
 
-fn bindSheet(state: *const State, ref: *ast.Ref) void {
-    if (ref.sheet != .named) return;
-    const id = if (state.names) |names| names.find(names.context, ref.sheet.named) else null;
-    ref.sheet = if (id) |sheet| .{ .bound = sheet } else .deleted;
-}
+    fn bind(self: *Binder, sheet: *ast.Sheet) !void {
+        const id = self.ids[0];
+        self.ids = self.ids[1..];
+        const target = if (@backingInt(id) != 0) id else if (self.aliases) |names| names.find(names.context, sheet.named) else null;
+        sheet.* = if (target) |resolved| .{ .bound = resolved } else .deleted;
+    }
+};
 
 fn sameValue(a: t.Value, b: t.Value) bool {
     if (a == .text) return b == .text and std.mem.eql(u8, a.text, b.text);

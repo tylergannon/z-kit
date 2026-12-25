@@ -11,6 +11,7 @@ pub const WorkbookLimits = struct {
     // Policy inputs for whole-action preflight, independent of the address space.
     max_cells: usize,
     max_cell_bytes: usize,
+    max_content_bytes: usize, // Total live text and formula bytes across all sheets.
     max_history_bytes: usize,
     max_import_bytes: usize,
 };

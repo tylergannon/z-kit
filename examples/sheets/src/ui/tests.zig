@@ -691,7 +691,7 @@ const Workbook = struct {
         self.worker = .{ .rt = &self.rt, .gpa = std.testing.allocator, .io = std.testing.io, .limit = 1, .host = &self.rt, .wake = struct {
             fn wake(_: *anyopaque) void {}
         }.wake };
-        self.grid = try Grid.init(self.owner, .{ .max_cells = 100_000, .max_cell_bytes = 8 << 20, .max_history_bytes = 64 << 20, .max_import_bytes = 1 << 16 });
+        self.grid = try Grid.init(self.owner, .{ .max_cells = 100_000, .max_cell_bytes = 8 << 20, .max_content_bytes = 8 << 20, .max_history_bytes = 64 << 20, .max_import_bytes = 1 << 16 });
         self.history = try History.init(std.testing.allocator, 64 << 20);
         self.engine = try Engine.init(self.owner, &self.worker, &self.grid);
     }

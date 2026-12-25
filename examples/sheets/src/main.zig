@@ -2,6 +2,7 @@
 const std = @import("std");
 const c = @import("c");
 const Bridge = @import("gtk_support").Bridge;
+const builtin = @import("builtin");
 const App = @import("app.zig").App;
 
 fn closeRequest(_: ?*c.GtkWindow, data: ?*anyopaque) callconv(.c) c.gboolean {
@@ -11,8 +12,9 @@ fn closeRequest(_: ?*c.GtkWindow, data: ?*anyopaque) callconv(.c) c.gboolean {
 
 pub fn main() !void {
     var debug: std.heap.DebugAllocator(.{}) = .init;
-    defer if (debug.deinit() == .leak) std.process.exit(1);
-    const gpa = debug.allocator();
+    const check_leaks = builtin.mode == .debug or builtin.mode == .safe;
+    defer if (check_leaks and debug.deinit() == .leak) std.process.exit(1);
+    const gpa = if (check_leaks) debug.allocator() else std.heap.smp_allocator;
 
     c.g_set_prgname("z-kit-sheets");
     if (c.gtk_init_check() == 0) return error.NoDisplay;
@@ -24,7 +26,8 @@ pub fn main() !void {
     try app.init(gpa, pool.io(), &bridge, Bridge.wakeFromPool, .{
         .max_cells = 2_000_000,
         .max_cell_bytes = 1 << 20,
-        .max_history_bytes = 128 << 20,
+        .max_content_bytes = 256 << 20,
+        .max_history_bytes = 256 << 20,
         .max_import_bytes = 256 << 20,
     });
     defer {
