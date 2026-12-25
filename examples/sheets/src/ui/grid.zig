@@ -33,8 +33,9 @@ const log = std.log.scoped(.sheets);
 /// requests are refused whole, with a notice, before anything is read.
 const bulk_cells = 1_000_000;
 /// Up to this many selected cells, formatting gives every cell the format,
-/// empty ones included. Past it only cells that hold something are formatted:
-/// one whole column of formatted blanks would be half of what a workbook holds.
+/// empty ones included. Past it, and for any whole row or column, only cells
+/// that hold something are formatted: one whole column of formatted blanks
+/// would be half of what a workbook holds.
 const format_every = 100_000;
 /// What `scratch` keeps between actions. A huge paste gives the rest back.
 const scratch_keep = 64 * 1024;
@@ -481,6 +482,8 @@ pub const GridView = struct {
     typing_in_bar: bool = false,
     /// A double-click already answered this press, so the drag it also starts is ignored.
     press_answered: bool = false,
+    /// An edit committed at the start of the action in progress left a notice. See `settle`.
+    edit_said: bool = false,
     /// How many undo steps history had dropped when the view last said so.
     dropped_seen: usize = 0,
     /// The last engine failure written to the log, so one stuck cell is not logged on every frame.
@@ -572,9 +575,16 @@ pub const GridView = struct {
     }
 
     fn quiet(self: *GridView) void {
+        self.edit_said = false;
         if (self.notice.len == 0) return;
         self.notice.len = 0;
         self.touch(self.status);
+    }
+
+    /// As `quiet`, for an action that began by finishing an open edit: what
+    /// that edit had to say is about the cell just left, and stays up.
+    fn settle(self: *GridView) void {
+        if (!self.edit_said) self.quiet();
     }
 
     /// The last word on a step that is in the workbook: that something failed
@@ -589,7 +599,7 @@ pub const GridView = struct {
         } else if (dropped > self.dropped_seen) {
             const gone = dropped - self.dropped_seen;
             self.say(false, "Undo history is full: the oldest {d} step{s} dropped to make room and can no longer be undone.", .{ gone, if (gone == 1) " was" else "s were" });
-        } else self.quiet();
+        } else self.settle();
     }
 
     /// The arena for the user action now starting. Every borrow is paired with `giveBack`.
@@ -1305,6 +1315,7 @@ pub const GridView = struct {
     /// Enter without moving: true when no edit is left open. A refused commit
     /// keeps the edit and its text.
     pub fn commitEdit(self: *GridView) bool {
+        self.edit_said = false;
         if (self.editor.editing == null) return true;
         const at = self.editor.editing.?;
         const range = t.Range.init(at.sheet, at.cell, at.cell);
@@ -1326,6 +1337,7 @@ pub const GridView = struct {
                 self.say(true, "This formula could not be read: {s}. The cell shows #VALUE! until it is corrected.", .{ed.syntaxMessage(err)});
             } else if (done.kept) |kept| self.say(false, "{s}", .{kept.message()});
         }
+        self.edit_said = self.notice.len != 0;
         return true;
     }
 
@@ -1416,15 +1428,17 @@ pub const GridView = struct {
     /// Makes one change to every selected cell as one undo step.
     ///
     /// Clearing touches only cells that hold something, so it takes a whole
-    /// column or the whole sheet. So does formatting once the selection is
-    /// too large to give every empty cell a format of its own: then the
-    /// filled cells are formatted, and the notice says that is what happened.
+    /// column or the whole sheet. So does formatting when the selection is a
+    /// whole row or column, or too large to give every empty cell a format of
+    /// its own: then the filled cells are formatted, and the notice says so.
     fn editCells(self: *GridView, action: []const u8, edit: Edit) void {
         const range = self.viewport.selection.range(self.viewport.sheet);
         const arena = self.borrow();
         defer self.giveBack();
         var gather: Gather = .{ .arena = arena, .edit = edit };
-        const every = edit != .clear and range.count() <= format_every;
+        // A whole row or column is mostly empty by its nature, however few cells it counts.
+        const whole = (range.first.row == 0 and range.last.row == vp.row_count - 1) or (range.first.col == 0 and range.last.col == vp.col_count - 1);
+        const every = edit != .clear and !whole and range.count() <= format_every;
         if (every) {
             var cells = Cells.over(range);
             while (cells.next()) |at| {
@@ -1437,10 +1451,10 @@ pub const GridView = struct {
         if (!self.apply(action, gather.changes.items, self.viewport.selection)) return;
         if (every or edit == .clear or self.notice.len != 0) return;
         if (gather.changes.items.len == 0) {
-            self.say(false, "No filled cells to format. In a selection this large, empty cells keep their format.", .{});
+            self.say(false, "No filled cells to format. In a whole row, a whole column or a very large selection, empty cells keep their format.", .{});
         } else {
             var digits: [display_max]u8 = undefined;
-            self.say(false, "Formatted the {s} filled cells. In a selection this large, empty cells keep their format.", .{grouped(&digits, @floatFromInt(gather.changes.items.len))});
+            self.say(false, "Formatted the {s} filled cells. In a whole row, a whole column or a very large selection, empty cells keep their format.", .{grouped(&digits, @floatFromInt(gather.changes.items.len))});
         }
     }
 
@@ -1706,6 +1720,7 @@ pub const GridView = struct {
                 const entry = walker.find(r % rows, col % cols);
                 const at = self.address(.{ .row = @intCast(target.first.row + r), .col = @intCast(target.first.col + col) });
                 const before = try self.grid.read(at);
+                if (clip.cut) try self.bindingsHold(arena, at, before);
                 var cell: t.Cell = if (entry) |i| clip.cells[i] else .{};
                 if (values_only) {
                     cell = .{ .content = .{ .literal = if (entry) |i| clip.values[i] else .blank }, .format = before.format };
@@ -1730,8 +1745,10 @@ pub const GridView = struct {
         // The move is one step: the source empties only if the paste lands.
         var source = Cells.over(clip.range);
         while (source.next()) |at| {
+            const from: t.Address = .{ .sheet = clip.range.sheet, .cell = at };
+            try self.bindingsHold(arena, from, try self.grid.read(from));
             if (clip.range.sheet == dest.sheet and inside(dest, at)) continue;
-            const before = try self.grid.read(.{ .sheet = clip.range.sheet, .cell = at });
+            const before = try self.grid.read(from);
             if (!ed.cellEql(before, .{})) try changes.append(arena, .{ .address = .{ .sheet = clip.range.sheet, .cell = at }, .before = before, .after = .{} });
         }
         // Every other formula that referred to a moved cell follows it. Those
@@ -1745,6 +1762,7 @@ pub const GridView = struct {
                 const written = before.content.formula;
                 const rewritten = try ed.retargetFormula(arena, written, at.sheet, self.grid.sheetBindings(at), self.grid, by);
                 if (rewritten.ptr == written.ptr) continue;
+                try self.bindingsHold(arena, at, before);
                 try changes.append(arena, .{ .address = at, .before = before, .after = .{ .content = .{ .formula = rewritten }, .format = before.format } });
             }
         }
@@ -1758,6 +1776,15 @@ pub const GridView = struct {
             // Refused: the cut is still pending and its source untouched.
             self.clip = taken;
         }
+    }
+
+    /// A cut stores formulas again: the moved ones in a new place, the ones
+    /// that referred to them with new text, and on undo all of them once
+    /// more. The grid binds a formula's sheet names afresh each time, so the
+    /// move is refused whole when that would bind any of them differently.
+    fn bindingsHold(self: *GridView, arena: std.mem.Allocator, at: t.Address, cell: t.Cell) !void {
+        if (cell.content != .formula) return;
+        if (!try ed.bindingsHold(arena, cell.content.formula, self.grid.sheetBindings(at), self.grid)) return error.StaleSheetName;
     }
 
     /// Pastes text from elsewhere with its top-left cell at `target`. Every
@@ -2163,7 +2190,7 @@ pub const GridView = struct {
         self.viewport.select(.span(target.from, target.to));
         self.viewport.ensureVisible(target.to);
         self.viewport.ensureVisible(target.from);
-        self.quiet();
+        self.settle();
         self.moved();
         // The hint has done its work. It comes back when the pointer next arrives.
         c.gtk_widget_set_tooltip_text(w.name, null);
@@ -2374,7 +2401,7 @@ pub const GridView = struct {
             },
             .fill_handle => {},
         }
-        self.quiet();
+        self.settle();
         self.touch(self.selected);
         return true;
     }

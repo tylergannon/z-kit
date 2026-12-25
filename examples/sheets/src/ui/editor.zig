@@ -78,6 +78,7 @@ pub fn refusal(buf: []u8, action: []const u8, err: anyerror) []const u8 {
         error.TooLarge => "the selection is too large",
         error.CutChanged => "the cut cells have changed since they were cut",
         error.NothingCopied => "nothing has been copied here",
+        error.StaleSheetName => "a formula it would move or rewrite names a sheet by a name that now means something else",
         else => @errorName(err),
     };
     return std.fmt.bufPrint(buf, "{s} was not applied: {s}. Nothing was changed.", .{ action, reason }) catch buf[0..0];
@@ -518,8 +519,9 @@ pub const Move = struct {
 ///
 /// `home` is the sheet the formula sits on, which is where a reference with
 /// no sheet name points. `bound` holds the sheets its named references were
-/// bound to when it was stored, in the order they are written; a name with no
-/// binding is looked up in `grid`. The caller keeps the destination on the
+/// bound to when it was stored, in the order they are written. Only a formula
+/// stored with no bindings at all, because it could not be read, has its
+/// names looked up in `grid`. The caller keeps the destination on the
 /// sheet, so a moved reference cannot fall off it.
 pub fn retargetFormula(arena: std.mem.Allocator, source: []const u8, home: t.SheetId, bound: []const t.SheetId, grid: *const Grid, move: Move) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -532,13 +534,12 @@ pub fn retargetFormula(arena: std.mem.Allocator, source: []const u8, home: t.She
         const opener = ahead.tokens[0];
         const named = (opener.kind == .word or opener.kind == .quoted_sheet) and ahead.tokens[1].kind == .bang;
         if (named) {
-            const spelling = source[opener.start..opener.end];
-            sheet = if (names < bound.len and @backingInt(bound[names]) != 0)
-                bound[names]
-            else if (opener.kind == .word)
-                grid.sheetByName(spelling)
+            // A name that was bound keeps its sheet, and one that found no
+            // sheet stays unbound even if a sheet has taken the name since.
+            sheet = if (names < bound.len)
+                (if (@backingInt(bound[names]) != 0) bound[names] else null)
             else
-                grid.sheetByName(try unquoteSheet(arena, spelling));
+                try sheetNamed(arena, grid, opener, source);
             names += 1;
             at = 2;
         }
@@ -592,10 +593,33 @@ const Ahead = struct {
     }
 };
 
-/// The name inside 'quoted sheet', with each doubled quote read as one.
-fn unquoteSheet(arena: std.mem.Allocator, spelling: []const u8) ![]const u8 {
+/// The sheet a name token means today. Only a name holding a doubled quote needs the arena.
+fn sheetNamed(arena: std.mem.Allocator, grid: *const Grid, token: Token, source: []const u8) !?t.SheetId {
+    const spelling = source[token.start..token.end];
+    if (token.kind == .word) return grid.sheetByName(spelling);
     const inner = spelling[1 .. spelling.len - 1];
-    return std.mem.replaceOwned(u8, arena, inner, "''", "'");
+    if (std.mem.indexOf(u8, inner, "''") == null) return grid.sheetByName(inner);
+    return grid.sheetByName(try std.mem.replaceOwned(u8, arena, inner, "''", "'"));
+}
+
+/// Whether storing this formula again, here or anywhere, would bind each
+/// sheet name in it to the sheet it is bound to now. The grid binds names
+/// afresh whenever a formula's text or place changes, so a formula typed
+/// before its sheet was renamed cannot be moved or rewritten without
+/// changing what it reads.
+pub fn bindingsHold(arena: std.mem.Allocator, source: []const u8, bound: []const t.SheetId, grid: *const Grid) !bool {
+    if (bound.len == 0) return true;
+    var names: usize = 0;
+    var ahead: Ahead = .init(source);
+    while (ahead.tokens[0].kind != .end) : (ahead.drop(1)) {
+        const opener = ahead.tokens[0];
+        if ((opener.kind != .word and opener.kind != .quoted_sheet) or ahead.tokens[1].kind != .bang) continue;
+        if (names == bound.len) return false;
+        const now: t.SheetId = try sheetNamed(arena, grid, opener, source) orelse @fromBackingInt(0);
+        if (now != bound[names]) return false;
+        names += 1;
+    }
+    return names == bound.len;
 }
 
 fn writeRef(arena: std.mem.Allocator, out: *std.ArrayList(u8), ref: Ref) !void {
@@ -630,13 +654,15 @@ fn parseRef(word: []const u8) ?Ref {
     rest = rest[letters..];
     const lock_row = rest.len > 0 and rest[0] == '$';
     if (lock_row) rest = rest[1..];
-    if (rest.len == 0 or rest.len > 7) return null;
+    if (rest.len == 0) return null;
+    // Any number of leading zeros, as the formula parser reads them: A007 is A7.
     var row: u32 = 0;
     for (rest) |ch| {
         if (!std.ascii.isDigit(ch)) return null;
         row = row * 10 + (ch - '0');
+        if (row > t.WorkbookLimits.rows) return null;
     }
-    if (row == 0 or row > t.WorkbookLimits.rows or col > t.WorkbookLimits.columns) return null;
+    if (row == 0 or col > t.WorkbookLimits.columns) return null;
     return .{ .row = row - 1, .col = col - 1, .lock_row = lock_row, .lock_col = lock_col };
 }
 

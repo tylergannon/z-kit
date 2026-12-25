@@ -1188,6 +1188,55 @@ test "a move on one sheet leaves references to other sheets alone and is followe
     try expectEqual(12, (try sheet.book.engine.value(.{ .sheet = other, .cell = cell(1, 1) })).number);
 }
 
+test "a move is refused whole when it would rebind a sheet name that now means something else" {
+    var sheet: Sheet = undefined;
+    try sheet.init();
+    defer sheet.deinit();
+    const data = try sheet.book.grid.addSheetNamed("Data");
+    try sheet.book.putOn(data, cell(0, 0), "100");
+    try sheet.book.put(cell(0, 0), "5");
+    try sheet.book.put(cell(0, 2), "=A1+Data!A1");
+    try sheet.book.put(cell(5, 5), "=Later!A1+1");
+    try expectEqual(105, try sheet.book.numberAt(cell(0, 2)));
+
+    // While every name still means the sheet it was bound to, the move goes through.
+    try sheet.move(cell(0, 0), cell(0, 0), cell(8, 1));
+    try expectEqualStrings("=B9+Data!A1", try sheet.book.textAt(cell(0, 2)));
+    _ = (try sheet.book.doc().undo()).?;
+    try expectEqual(105, try sheet.book.numberAt(cell(0, 2)));
+
+    // The sheet is renamed and another takes its old name. C1 still reads the first one.
+    try sheet.book.grid.renameSheet(data, "Archive");
+    const impostor = try sheet.book.grid.addSheetNamed("Data");
+    try sheet.book.putOn(impostor, cell(0, 0), "-1");
+    try expectEqual(105, try sheet.book.numberAt(cell(0, 2)));
+
+    // Rewriting C1 would store it again and bind "Data" to the newcomer. Refused, with nothing changed.
+    sheet.select(cell(0, 0), cell(0, 0));
+    try sheet.gv.snapshotSelection(true);
+    sheet.select(cell(8, 1), cell(8, 1));
+    try std.testing.expectError(error.StaleSheetName, sheet.gv.pasteOwn(false));
+    try expectEqualStrings("=A1+Data!A1", try sheet.book.textAt(cell(0, 2)));
+    try expectEqualStrings("", try sheet.book.textAt(cell(8, 1)));
+    try expectEqual(105, try sheet.book.numberAt(cell(0, 2)));
+    try expect(sheet.gv.hasPendingCut());
+    // So is moving the formula itself, and pasting a cut over it.
+    try std.testing.expectError(error.StaleSheetName, sheet.move(cell(0, 2), cell(0, 2), cell(3, 3)));
+    try std.testing.expectError(error.StaleSheetName, sheet.move(cell(9, 9), cell(9, 9), cell(0, 2)));
+    try expectEqual(105, try sheet.book.numberAt(cell(0, 2)));
+    var buf: [240]u8 = undefined;
+    try expect(std.mem.indexOf(u8, ed.refusal(&buf, "Paste", error.StaleSheetName), "names a sheet by a name that now means something else") != null);
+
+    // A name that found no sheet when it was typed must not start to resolve because the formula moved.
+    _ = try sheet.book.grid.addSheetNamed("Later");
+    try std.testing.expectError(error.StaleSheetName, sheet.move(cell(5, 5), cell(5, 5), cell(6, 6)));
+    try expectEqualStrings("=Later!A1+1", try sheet.book.textAt(cell(5, 5)));
+    // A move that touches none of those formulas is unaffected.
+    try sheet.book.put(cell(20, 0), "x");
+    try sheet.move(cell(20, 0), cell(20, 0), cell(21, 0));
+    try expectEqualStrings("x", try sheet.book.textAt(cell(21, 0)));
+}
+
 test "a formula is retargeted by reference, never by a function or sheet name that looks like one" {
     var book: Workbook = undefined;
     try book.init();
@@ -1218,6 +1267,11 @@ test "a formula is retargeted by reference, never by a function or sheet name th
     // A name bound when the formula was stored wins over what the name means now.
     try expectEqualStrings("=Gone!C11", try ed.retargetFormula(arena, "=Gone!A1", ab1, &.{.first}, &book.grid, move));
     try expectEqualStrings("=Gone!A1", try ed.retargetFormula(arena, "=Gone!A1", ab1, &.{}, &book.grid, move));
+    // A name that found no sheet when the formula was stored stays unbound, whatever is called that now.
+    try expectEqualStrings("=Sheet1!A1+A1", try ed.retargetFormula(arena, "=Sheet1!A1+A1", ab1, &.{@fromBackingInt(0)}, &book.grid, move));
+    // Leading zeros name the same cell, as the formula parser reads them.
+    try expectEqualStrings("=C11*2+D12", try ed.retargetFormula(arena, "=A00000001*2+B0000000000002", .first, &.{}, &book.grid, move));
+    try expectEqualStrings("=A00000004", try ed.retargetFormula(arena, "=A00000004", .first, &.{}, &book.grid, move));
     // Untouched text comes back as the same slice, so a caller can tell nothing changed.
     const same = "=C3+1";
     try expect((try ed.retargetFormula(arena, same, .first, &.{}, &book.grid, move)).ptr == same.ptr);
@@ -1370,6 +1424,26 @@ test "delete and formatting on a whole column touch only the cells that hold som
     sheet.gv.clearContents();
     try expectEqualStrings("", try sheet.book.textAt(cell(3, 2)));
     try expectEqualStrings("", try sheet.book.textAt(cell(0, 1)));
+
+    // A whole row, by its header or typed as A6:XFD6, is formatted the same sparse way:
+    // no empty cell is given a format of its own.
+    try sheet.book.put(cell(5, 0), "row");
+    const held = sheet.book.grid.cellCount();
+    sheet.gv.viewport.select(.rows(5, 5));
+    sheet.gv.setStyle(.underline, true);
+    sheet.select(cell(5, 0), cell(5, 16_383));
+    sheet.gv.setStyle(.bold, true);
+    try expectEqual(held, sheet.book.grid.cellCount());
+    const row = (try sheet.book.grid.read(sheet.book.at(cell(5, 0)))).format.style;
+    try expect(row.underline and row.bold);
+    try expect(std.mem.indexOf(u8, sheet.notice(), "Formatted the 1 filled cells") != null);
+    // So is a column typed as F1:F1000000 rather than picked by its header.
+    try sheet.book.put(cell(0, 5), "col");
+    sheet.select(cell(0, 5), cell(999_999, 5));
+    sheet.gv.setStyle(.italic, true);
+    try expectEqual(held + 1, sheet.book.grid.cellCount());
+    try expect((try sheet.book.grid.read(sheet.book.at(cell(0, 5)))).format.style.italic);
+    try expect(!(try sheet.book.grid.read(sheet.book.at(cell(5, 0)))).format.style.italic);
 
     // A selection small enough to format cell by cell still formats its empty cells.
     sheet.select(cell(10, 0), cell(11, 1));
@@ -1995,5 +2069,18 @@ test "the toolbar, name box and context menu each say and do what they show" {
     m.gv.choose(.clear);
     try expect((try m.book.grid.read(m.book.at(cell(0, 1)))).content.literal == .blank);
     try expect(!m.gv.hasPendingCut());
+
+    // An edit finished by a right-click keeps what it had to say about the cell just left,
+    // and the next action with nothing to say clears it.
+    m.gv.viewport.select(.single(cell(9, 0)));
+    m.gv.editInPlace();
+    m.typeText("=SUM(1,");
+    const elsewhere = m.middle(cell(3, 3));
+    try expect(m.gv.aim(elsewhere.x, elsewhere.y));
+    try expectEqual(ed.Mode.navigating, m.gv.editor.mode());
+    try expectEqual(cell(3, 3), m.gv.viewport.selection.active);
+    try expect(std.mem.startsWith(u8, m.gv.notice.buf[0..m.gv.notice.len], "This formula could not be read: a value, cell or function is missing."));
+    m.gv.choose(.clear);
+    try expectEqual(0, m.gv.notice.len);
     try m.close();
 }
