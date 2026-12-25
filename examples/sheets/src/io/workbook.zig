@@ -78,13 +78,24 @@ pub fn load(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, owner: g.Ow
 }
 
 /// Replaces the contents of `path` in one step. On any error the old file is
-/// untouched and the temporary file beside it is removed. After a power loss
-/// the path holds either the whole old file or the whole new one. A symlink
-/// stays a link, and an existing file keeps its permissions.
+/// untouched and removal of the temporary file beside it is attempted.
+///
+/// The new contents reach the disk before the rename, but the directory is not
+/// synced. A power loss soon after success can therefore undo the rename,
+/// leaving the old file, or no file if there was none.
+///
+/// A link to a file stays a link. One that cannot be followed is refused with
+/// `UnresolvedLink`. An existing file keeps its permissions.
 pub fn saveFileAtomic(io: Io, dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
     var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const target = if (dir.realPathFile(io, path, &buffer)) |len| buffer[0..len] else |err| switch (err) {
-        error.FileNotFound, error.OperationUnsupported => path,
+        error.FileNotFound, error.OperationUnsupported => unresolved: {
+            // Renaming over a link would replace the link itself.
+            if (dir.statFile(io, path, .{ .follow_symlinks = false })) |stat| {
+                if (stat.kind == .sym_link) return error.UnresolvedLink;
+            } else |e| if (e != error.FileNotFound) return e;
+            break :unresolved path;
+        },
         else => |e| return e,
     };
     const existing: ?Io.File.Stat = dir.statFile(io, target, .{}) catch |err| switch (err) {

@@ -970,6 +970,10 @@ test "saving through a link keeps the link and the file's permissions" {
     const real = try tmp.dir.statFile(io, "real/book.zksheet", .{});
     try std.testing.expectEqual(0o600, real.permissions.toMode() & 0o777);
     try std.testing.expectEqual(3, real.size);
+
+    try tmp.dir.symLink(io, "real/gone.zksheet", "dangling.zksheet", .{});
+    try std.testing.expectError(error.UnresolvedLink, workbook.saveFileAtomic(io, tmp.dir, "dangling.zksheet", "new"));
+    try std.testing.expectEqual(.sym_link, (try tmp.dir.statFile(io, "dangling.zksheet", .{ .follow_symlinks = false })).kind);
 }
 
 test "saving does not replace a read-only file" {
