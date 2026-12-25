@@ -274,6 +274,8 @@ pub const PrefsDialog = struct {
         const on = c.gtk_switch_get_active(toggle) != 0;
         // The store first, here and now; the preference then tells everything else.
         if (self.app.net) |net| ui.report(net.setOffline(on));
+        // Place search and details too: called back in this handler, not a moment later.
+        if (on) ui.report(self.app.world.stopAsking());
         ui.report(Prefs.choose(self.app.prefs.offline_only, on));
     }
 

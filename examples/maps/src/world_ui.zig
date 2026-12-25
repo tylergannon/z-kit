@@ -128,7 +128,7 @@ pub const Panel = struct {
         ui.addClass(self.tools, "world-tools");
         c.gtk_button_set_label(@ptrCast(self.here), "Search This Area");
         c.gtk_widget_set_tooltip_text(self.here, "Search again for the part of the world the map shows now");
-        ui.connect(self.here, "clicked", onAsk, self);
+        ui.connect(self.here, "clicked", onAskHere, self);
         ui.append(self.tools, self.here);
         c.gtk_button_set_label(@ptrCast(self.all), "Show All on Map");
         c.gtk_widget_set_tooltip_text(self.all, "Fit every result into the map, clear of the panels");
@@ -210,7 +210,10 @@ pub const Panel = struct {
         switch (status) {
             .idle, .coordinates, .ok => {},
             .waiting => ui.setText(self.status_text, "Searching the world\u{2026}"),
-            .empty => ui.setTextFmt(self.status_text, "No place in the world found for \u{201C}{s}\u{201D}. Check the spelling, or add a city or country.", .{text.text()}),
+            .empty => if (if (try w.asked.get()) |asked| asked.here else false)
+                ui.setTextFmt(self.status_text, "Nothing called \u{201C}{s}\u{201D} was found in this part of the map. Move or zoom out and search again.", .{text.text()})
+            else
+                ui.setTextFmt(self.status_text, "No place in the world found for \u{201C}{s}\u{201D}. Check the spelling, or add a city or country.", .{text.text()}),
             .offline => ui.setText(self.status_text, "Searching the world needs a connection, and Offline Only is on. Portland places and coordinates still work."),
             .limited => {
                 ui.setText(self.status_text, "The search service asked for a pause. Try again in half a minute.");
@@ -354,6 +357,10 @@ pub const Panel = struct {
         c.gtk_editable_set_position(@ptrCast(self.entry), -1);
         ui.report(w.typed(text.text()));
         ui.report(w.ask());
+    }
+
+    fn onAskHere(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        ui.report(of(data).app.world.askHere());
     }
 
     fn onAsk(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {

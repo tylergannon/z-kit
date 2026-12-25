@@ -141,6 +141,7 @@ pub const Shell = struct {
         _ = c.g_signal_handlers_disconnect_matched(settings, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
         self.details.deinit();
         self.world_card.deinit();
+        self.sidebar.stop();
         if (self.trip) |panel| {
             c.gtk_box_remove(@ptrCast(self.body), panel.root);
             panel.destroy();
@@ -428,6 +429,8 @@ const Sidebar = struct {
     const width = 312;
     app: *App,
     shell: *Shell,
+    /// Reports whether the search box has the keyboard. Cut off in `stop`.
+    focus: ?*c.GtkEventController = null,
     /// Places around the world that the search text names, and the recent searches.
     world: world_ui.Panel = undefined,
     root: *c.GtkWidget,
@@ -523,6 +526,7 @@ const Sidebar = struct {
         ui.connect(keys, "key-pressed", onSearchKey, self);
         c.gtk_widget_add_controller(self.search, keys);
         const focus = c.gtk_event_controller_focus_new();
+        self.focus = focus;
         ui.connect(focus, "enter", onSearchFocus, self);
         ui.connect(focus, "leave", onSearchBlur, self);
         c.gtk_widget_add_controller(self.search, focus);
@@ -715,6 +719,13 @@ const Sidebar = struct {
         gpa.free(self.alphabetical);
     }
 
+    /// The window is about to go: its last "focus left" must not write a signal
+    /// that has been disposed by then. Call before the app is closed.
+    fn stop(self: *Sidebar) void {
+        if (self.focus) |focus| _ = c.g_signal_handlers_disconnect_matched(focus, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
+        self.focus = null;
+    }
+
     fn watch(self: *Sidebar) !void {
         const owner = self.app.owner;
         _ = try g.RenderEffect.new(owner, self, showList);
@@ -900,7 +911,9 @@ const Sidebar = struct {
     /// list, so it is done here and now, with no worker and no network.
     fn showJumps(self: *Sidebar) anyerror!void {
         const query = try self.app.query.get();
-        const hits = jump.find(query.text(), &self.jump_buf, &self.jump_hits);
+        var hits = jump.find(query.text(), &self.jump_buf, &self.jump_hits);
+        // Once the world has answered, its rows name the same cities: one Paris, not two.
+        if (try self.app.world.status.get() == .ok and jump.coordinates(std.mem.trim(u8, query.text(), " \t")) == null) hits = hits[0..0];
         self.jump_count = hits.len;
         for (&self.jump_rows, 0..) |row, i| {
             c.gtk_widget_set_visible(row.button, @intFromBool(i < hits.len));

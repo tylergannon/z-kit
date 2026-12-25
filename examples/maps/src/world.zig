@@ -144,6 +144,10 @@ pub const Asked = struct {
     /// The middle of the map when it was sent, and how much ground the map showed.
     at: ws.LatLon,
     level: f32,
+    /// The dispatch that carries it. Null when it could not be started.
+    ticket: ?u64 = null,
+    /// Asked for the part of the world on show only ("Search This Area").
+    here: bool = false,
 };
 
 pub const Status = enum {
@@ -189,6 +193,8 @@ pub const SearchInput = struct {
     text: Text,
     serial: u32,
     bias: ?ws.LatLon,
+    /// Only places inside this are wanted.
+    within: ?ws.Bounds = null,
 };
 
 pub const DetailsInput = struct {
@@ -260,6 +266,8 @@ pub const World = struct {
     focused: g.RwSignal(bool),
     /// The pause after typing is running: the question goes out when it ends.
     pausing: g.RwSignal(bool),
+    /// The dispatch fetching the open card's details, if one is.
+    details_asked: g.RwSignal(?u64),
     note: g.RwSignal(Note),
     book: s.Store(Book),
 
@@ -296,6 +304,7 @@ pub const World = struct {
             .card = try .new(owner, null),
             .focused = try .new(owner, false),
             .pausing = try .new(owner, false),
+            .details_asked = try .new(owner, null),
             .note = try .new(owner, .none),
             .book = try s.Store(Book).new(owner, .{}),
             .search = try .new(owner, worker, find),
@@ -358,6 +367,15 @@ pub const World = struct {
     /// Sends the text now in the box, for the map as it stands: Enter, Retry,
     /// "Search this area", or the end of the typing pause.
     pub fn ask(world: *World) !void {
+        return world.send(false);
+    }
+
+    /// The same, for the part of the world the map shows now and nowhere else.
+    pub fn askHere(world: *World) !void {
+        return world.send(true);
+    }
+
+    fn send(world: *World, here_only: bool) !void {
         world.rest();
         const text = try world.text.getUntracked();
         if (!try world.searchable(text)) return;
@@ -366,17 +384,26 @@ pub const World = struct {
         try world.callBack();
         if (try world.cursor.getUntracked() != null) try world.cursor.set(null);
         world.serial +%= 1;
-        try world.asked.set(.{ .text = text, .serial = world.serial, .at = here.at, .level = here.level });
-        world.search_ticket = world.search.dispatch(.{
+        // The newest question retires the ones before it and calls their workers back.
+        world.search_ticket = world.search.dispatchLatest(.{
             .backend = backend,
             .text = text,
             .serial = world.serial,
             .bias = here.at,
+            .within = if (here_only) here.bounds else null,
         }) catch |err| switch (err) {
             error.Disposed => return err,
-            // Could not start: the status says so, since nothing is pending for this question.
+            // Could not start: the status says so, since no dispatch carries this question.
             else => null,
         };
+        try world.asked.set(.{
+            .text = text,
+            .serial = world.serial,
+            .at = here.at,
+            .level = here.level,
+            .ticket = if (world.search_ticket) |ticket| ticket.id else null,
+            .here = here_only and here.bounds != null,
+        });
     }
 
     /// Calls back the question in the air, if any: its worker stops and the
@@ -387,7 +414,7 @@ pub const World = struct {
         try ticket.abort();
     }
 
-    const View = struct { at: ws.LatLon, level: f32 };
+    const View = struct { at: ws.LatLon, level: f32, bounds: ?ws.Bounds = null };
 
     /// The middle of the map the user last touched.
     fn view(world: *World) View {
@@ -397,7 +424,14 @@ pub const World = struct {
         const pane = (app.panes[active].getUntracked() catch return fallback) orelse return fallback;
         const cam = pane.camera.getUntracked() catch return fallback;
         const at = app.map.world.latLon(.{ .x = cam.x, .y = cam.y });
-        return .{ .at = .{ .lat = std.math.clamp(at.lat, -85, 85), .lon = at.lon }, .level = @floatCast(app.map.world.level(cam.zoom)) };
+        // What the map shows, unless that is more than once round the planet.
+        const size = pane.size.getUntracked() catch return fallback;
+        const half_w = size.w / 2 / cam.zoom;
+        const half_h = size.h / 2 / cam.zoom;
+        const nw = app.map.world.latLon(.{ .x = cam.x - half_w, .y = cam.y - half_h });
+        const se = app.map.world.latLon(.{ .x = cam.x + half_w, .y = cam.y + half_h });
+        const shown: ?ws.Bounds = if (size.w < 1 or 2 * half_w >= app.map.world.width()) null else .{ .south = se.lat, .west = nw.lon, .north = nw.lat, .east = se.lon };
+        return .{ .at = .{ .lat = std.math.clamp(at.lat, -85, 85), .lon = at.lon }, .level = @floatCast(app.map.world.level(cam.zoom)), .bounds = shown };
     }
 
     fn computeStatus(world: *World) anyerror!Status {
@@ -409,12 +443,16 @@ pub const World = struct {
         if (world.backend == null) return .failed;
         const asked = try world.asked.get() orelse return if (try world.pausing.get()) .waiting else .unsent;
         if (!asked.text.eql(&text)) return .waiting;
+        const ticket = asked.ticket orelse return .failed;
         if (try world.search.pending()) return .waiting;
+        // The outcome kept is this question's own, success or failure. One left
+        // by an earlier question says nothing about this one.
+        if (try world.search.publishedId() != ticket) return .unsent;
         var guard = try (try world.search.value()).read();
         defer guard.deinit();
-        const outcome = guard.value.* orelse return .failed;
+        const outcome = guard.value.* orelse return .unsent;
         return switch (outcome) {
-            .ok => |found| if (found.serial != asked.serial) .failed else if (found.len == 0) .empty else .ok,
+            .ok => |found| if (found.serial != asked.serial) .unsent else if (found.len == 0) .empty else .ok,
             .err => |err| switch (err) {
                 error.Offline => .offline,
                 error.RateLimited => .limited,
@@ -462,10 +500,12 @@ pub const World = struct {
         const card = try world.card.get();
         const open_id: ?u64 = if (card) |open_card| open_card.place.id() else null;
         const rows = try world.rows.get();
+        var saved_ids: [max_saved]u64 = undefined;
         {
             var guard = try world.book.field(.saved).read();
             defer guard.deinit();
             for (guard.value.slice(), 0..) |entry, i| {
+                saved_ids[i] = entry.id;
                 if (entry.id == open_id) continue;
                 const at = map.fromLatLon(.{ .lat = entry.place.lat, .lon = entry.place.lon });
                 pins.items[pins.len] = .{ .x = at.x, .y = at.y, .kind = .saved, .index = @intCast(i) };
@@ -475,9 +515,12 @@ pub const World = struct {
         // A saved place among the results keeps its saved look.
         const saved_count = pins.len;
         for (rows.list(), 0..) |row, i| {
-            if (row.id() == open_id) continue;
+            const id = row.id();
+            if (id == open_id) continue;
+            // Told apart by which place it is, not by where it stands: two
+            // places on one spot are two marks, one place is one.
             const kept = for (pins.items[0..saved_count]) |pin| {
-                if (sameSpot(map, pin, row)) break true;
+                if (saved_ids[pin.index] == id) break true;
             } else false;
             if (kept) continue;
             const at = map.fromLatLon(.{ .lat = row.lat, .lon = row.lon });
@@ -490,11 +533,6 @@ pub const World = struct {
             pins.len += 1;
         }
         return pins;
-    }
-
-    fn sameSpot(map: @import("geo.zig").World, pin: Pin, place: Place) bool {
-        const at = map.fromLatLon(.{ .lat = place.lat, .lon = place.lon });
-        return at.x == pin.x and at.y == pin.y;
     }
 
     /// Opens the place a pin stands for.
@@ -598,6 +636,7 @@ pub const World = struct {
     }
 
     fn dropDetails(world: *World) !void {
+        if (try world.details_asked.getUntracked() != null) try world.details_asked.set(null);
         const ticket = world.details_ticket orelse return;
         world.details_ticket = null;
         try ticket.abort();
@@ -610,10 +649,11 @@ pub const World = struct {
         if (try world.app.prefs.offline_only.getUntracked()) return;
         // A saved place already has what was fetched for it: the service is not asked twice.
         if (world.savedFacts(card.place.id())) |facts| if (facts.any()) return;
-        world.details_ticket = world.details.dispatch(.{ .backend = backend, .osm = osm }) catch |err| switch (err) {
+        world.details_ticket = world.details.dispatchLatest(.{ .backend = backend, .osm = osm }) catch |err| switch (err) {
             error.Disposed => return err,
             else => null,
         };
+        try world.details_asked.set(if (world.details_ticket) |ticket| ticket.id else null);
     }
 
     fn savedFacts(world: *World, id: u64) ?Facts {
@@ -629,7 +669,12 @@ pub const World = struct {
         for (saved.slice()) |entry| if (entry.id == id and entry.facts.any()) return .{ .ready = entry.facts };
         const osm = card.place.osm orelse return .none;
         if (world.backend == null or try world.app.prefs.offline_only.get()) return .none;
+        // No dispatch carries this visit (it could not start, or the card was
+        // opened offline): say so, with Retry. An outcome an earlier visit left
+        // behind, success or failure, is not this visit's.
+        const ticket = try world.details_asked.get() orelse return .unavailable;
         if (try world.details.pending()) return .loading;
+        if (try world.details.publishedId() != ticket) return .unavailable;
         var guard = try (try world.details.value()).read();
         defer guard.deinit();
         const outcome = guard.value.* orelse return .unavailable;
@@ -728,6 +773,8 @@ pub const World = struct {
         var book = try world.book.getUntracked();
         if (index >= book.recents.len) return;
         _ = try book.recents.orderedRemove(index);
+        // The highlight does not stay behind on a row that has gone.
+        if (try world.cursor.getUntracked() != null) try world.cursor.set(null);
         try world.book.patch(book);
     }
 
@@ -735,6 +782,7 @@ pub const World = struct {
         var book = try world.book.getUntracked();
         if (book.recents.len == 0) return;
         book.recents = .{};
+        if (try world.cursor.getUntracked() != null) try world.cursor.set(null);
         try world.book.patch(book);
     }
 
@@ -748,15 +796,20 @@ pub const World = struct {
     /// new is sent (`searchable`, `fetchDetails`). The client is told on a
     /// worker, because its switch waits for transfers to stop.
     fn offlineChanged(world: *World, offline: bool, _: ?bool) anyerror!void {
-        if (offline) {
-            world.rest();
-            try world.callBack();
-            try world.dropDetails();
-            // What was asked is no longer being asked. Back online, the text
-            // waits for Enter or Retry; it is not sent again by itself.
-            if (try world.asked.getUntracked() != null) try world.asked.set(null);
-        }
+        if (offline) try world.stopAsking();
         try world.tellClient();
+    }
+
+    /// Calls back everything asked of the services, here and now. The Offline
+    /// Only switch calls this in its own handler, before anything else runs;
+    /// the watch above repeats it for the switch being set any other way.
+    pub fn stopAsking(world: *World) !void {
+        world.rest();
+        try world.callBack();
+        try world.dropDetails();
+        // What was asked is no longer being asked. Back online, the text
+        // waits for Enter or Retry; it is not sent again by itself.
+        if (try world.asked.getUntracked() != null) try world.asked.set(null);
     }
 
     const Told = struct { world: *World, offline: bool };
@@ -802,7 +855,18 @@ fn wait(control: g.Control, ms: u32) !void {
 /// On a worker.
 fn find(control: g.Control, in: *const SearchInput) anyerror!Found {
     try wait(control, in.backend.delay_ms);
-    return in.backend.find(control, in);
+    var found = try in.backend.find(control, in);
+    const box = in.within orelse return found;
+    // Asked for this part of the world only: what lies outside is not an answer.
+    var kept: u8 = 0;
+    for (found.list()) |place| {
+        const east_west = if (box.east >= box.west) place.lon >= box.west and place.lon <= box.east else place.lon >= box.west or place.lon <= box.east;
+        if (!east_west or place.lat < box.south or place.lat > box.north) continue;
+        found.items[kept] = place;
+        kept += 1;
+    }
+    found.len = kept;
+    return found;
 }
 
 /// On a worker.
@@ -822,7 +886,9 @@ fn findByService(control: g.Control, in: *const SearchInput) anyerror!Found {
         if (place.name.len == 0) continue;
         // The same thing twice (a station and its entrances) is one row.
         const twin = for (found.list()) |other| {
-            if (std.ascii.eqlIgnoreCase(other.name.text(), place.name.text()) and metres(other.lat, other.lon, place.lat, place.lon) < 1500) break true;
+            if (!std.ascii.eqlIgnoreCase(other.name.text(), place.name.text())) continue;
+            // Or a city and the region of the same name around it.
+            if (metres(other.lat, other.lon, place.lat, place.lon) < 1500 or (other.where.eql(&place.where) and metres(other.lat, other.lon, place.lat, place.lon) < 30_000)) break true;
         } else false;
         if (twin) continue;
         found.items[found.len] = place;
@@ -1564,5 +1630,128 @@ test "moving the map leaves the rows alone and offers to search there" {
     try t.expectEqualStrings("cafe #1", try rig.firstRow());
     try t.expect(!try world.moved.get());
 
+    try rig.stop();
+}
+
+test "an outcome belongs to the question that got it: an earlier failure is not the next question's" {
+    var rig: Rig = undefined;
+    try rig.start();
+    const world = &rig.app.world;
+
+    // "rome" times out. "paris" is asked, held, and called back by going offline.
+    Fake.failing.store(0b1, .seq_cst);
+    Fake.held.store(0b10, .seq_cst);
+    try rig.enter("rome");
+    try rig.host.settle();
+    try t.expectEqual(.slow, try world.status.get());
+    try rig.enter("paris");
+    try rig.reached(2);
+    // Called back with the question still standing (as a closing worker would):
+    // Rome's timeout is still the last thing kept, and it is not Paris's.
+    try world.search_ticket.?.abort();
+    try rig.host.settle();
+    try t.expectEqual(.unsent, try world.status.get());
+    try rig.app.prefs.offline_only.set(true);
+    try rig.host.settle();
+    try rig.app.prefs.offline_only.set(false);
+    try rig.host.settle();
+    // Paris never timed out; only Rome did.
+    try t.expectEqual(.unsent, try world.status.get());
+
+    // The same for a card: details seen on one visit are not shown as this visit's
+    // when this visit never got to ask.
+    Fake.reset();
+    try world.open(cafe(1));
+    try rig.host.settle();
+    try t.expectEqual(.ready, std.meta.activeTag(try world.facts.get()));
+    try world.close();
+    // The same place again; this visit's question is called back while standing.
+    Fake.held.store(0b10, .seq_cst);
+    try world.open(cafe(1));
+    try rig.reached(2);
+    try world.details_ticket.?.abort();
+    try rig.host.settle();
+    try t.expectEqual(.unavailable, std.meta.activeTag(try world.facts.get()));
+    Fake.reset();
+    try world.close();
+    try rig.app.prefs.offline_only.set(true);
+    try rig.host.settle();
+    try world.open(cafe(1));
+    try rig.app.prefs.offline_only.set(false);
+    try rig.host.settle();
+    try t.expectEqual(.unavailable, std.meta.activeTag(try world.facts.get()));
+    try t.expectEqual(0, Fake.calls.load(.seq_cst));
+    try world.retryDetails();
+    try rig.host.settle();
+    try t.expectEqualStrings("place 1 call 0", (try world.facts.get()).ready.phone.text());
+    try rig.stop();
+}
+
+test "marks on the map are one per place, told apart by which place it is" {
+    var rig: Rig = undefined;
+    try rig.start();
+    const world = &rig.app.world;
+
+    // The result "cafe" is node 104 in Tokyo. Save a different place on the same spot.
+    var other: Place = .{ .lat = 35.68, .lon = 139.76, .osm = .{ .type = .way, .id = 104 } };
+    other.name.set("Upstairs");
+    try world.open(other);
+    try t.expect(try world.toggleSaved());
+    try world.close();
+    try rig.enter("cafe");
+    try rig.host.settle();
+    try t.expectEqual(2, (try world.pins.get()).len);
+
+    // Now save the result itself, at a spot a little off: still one mark for it.
+    var same = (try world.rows.get()).items[0];
+    same.lat += 0.0001;
+    try world.open(same);
+    try t.expect(try world.toggleSaved());
+    try world.close();
+    try rig.host.settle();
+    const pins = try world.pins.get();
+    try t.expectEqual(2, pins.len);
+    for (pins.list()) |pin| try t.expectEqual(.saved, pin.kind);
+    try rig.stop();
+}
+
+test "removing the highlighted recent search takes the highlight with it" {
+    var rig: Rig = undefined;
+    try rig.start();
+    const world = &rig.app.world;
+    try world.remember(.from("tokyo"));
+    try world.remember(.from("paris"));
+    try world.focused.set(true);
+    try world.step(1);
+    try world.step(1);
+    try t.expectEqual(1, try world.cursor.get());
+    try world.forget(1);
+    try t.expectEqual(null, try world.cursor.get());
+    try world.step(1);
+    try world.forgetAll();
+    try t.expectEqual(null, try world.cursor.get());
+    try rig.stop();
+}
+
+test "Search This Area answers with places in the area and nothing else" {
+    var rig: Rig = undefined;
+    try rig.start();
+    const world = &rig.app.world;
+    // The stand-in's one answer is in Tokyo; the map shows Portland.
+    try rig.enter("cafe");
+    try rig.host.settle();
+    try t.expectEqual(.ok, try world.status.get());
+    try world.askHere();
+    try rig.host.settle();
+    try t.expectEqual(.empty, try world.status.get());
+    try t.expect((try world.asked.get()).?.here);
+    try t.expectEqual(2, Fake.calls.load(.seq_cst));
+
+    // With Tokyo on show it is in the area.
+    const at = rig.map.world.fromLatLon(.{ .lat = 35.68, .lon = 139.76 });
+    try rig.main.moveTo(.{ .x = at.x, .y = at.y, .zoom = rig.map.world.zoomOf(12) });
+    try world.askHere();
+    try rig.host.settle();
+    try t.expectEqual(.ok, try world.status.get());
     try rig.stop();
 }
