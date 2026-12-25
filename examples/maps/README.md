@@ -196,6 +196,34 @@ guide's diamond. Guides, their notes, Home and Work are kept in the session file
 guide says that the map behind a place may be blank while its places and notes
 are all there. Session files of every earlier version open as they are.
 
+**Organizing a guide.** The symbol beside a guide's name is a button: it offers
+six symbols and six colours that read in light and in dark, and the map draws a
+guide's places as that symbol on that colour. A place moves up or down with the
+arrows on its row, with Alt+Up and Alt+Down while the keyboard is on it, or by
+dragging it by its name onto another place (a line shows where it will land;
+below the last place it stands last). Taking a place out, or deleting a guide,
+can be taken back with **Undo** at the foot of the list or Ctrl+Z: it returns to
+where it stood with its notes, once, and Home and Work are left as they are now.
+The next change to any guide, or closing the app, forgets it.
+
+**Show All** brings every place of a guide into view, the short way round the
+planet. **Start Trip** makes a trip of the guide's places in the guide's order,
+copied once: the guide is not changed, the trip does not follow it afterwards,
+and trips made before are untouched. If the open trip has visits, or the guide
+has more places than a trip holds (24), nothing happens until you answer: the
+question says what would be put away and how many places would be left out, and
+Cancel leaves everything as it was. A note longer than a visit's note holds is
+cut to fit in the trip; the guide keeps the whole.
+
+**Export…** writes one guide, and only that guide, to a `.zkguide` file: its
+name, symbol, colour, and each place in order with what was known of it and the
+guide's note on it. **Import…** reads one back. Both work with no connection. A
+file is taken whole or not at all: one that is cut short, damaged, from a newer
+version, not a guide, or too big for the room there is says which and changes
+nothing. When the file shares a name or places with what you already keep, it
+asks first: the new guide is added beside the old one, points at the places you
+have and makes no copies; Cancel changes nothing.
+
 While the session file is not being written, something saved before is still
 *Saved*; something saved since reads *Not on disk* and *Kept in this window
 only*, or *Not saved yet* after a write that did not arrive.

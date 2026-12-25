@@ -12,6 +12,7 @@ const state = @import("state.zig");
 const ui = @import("ui.zig");
 const guides = @import("guides.zig");
 const world = @import("world.zig");
+const guide_file = @import("guide_file.zig");
 const App = state.App;
 
 /// Words printed into a buffer for a C call; nothing when they do not fit.
@@ -485,9 +486,35 @@ pub const Panel = struct {
     /// Delete was pressed once and waits to be pressed again.
     confirming: bool = false,
     filling: bool = false,
+    // What was just taken away, and the way back.
+    undo_bar: *c.GtkWidget,
+    undo_text: *c.GtkWidget,
+    // What an export or import came to.
+    said: *c.GtkWidget,
+    // A question that waits for a yes or a no: Start Trip, or a guide from a file.
+    ask: *c.GtkWidget,
+    ask_text: *c.GtkWidget,
+    ask_yes: *c.GtkWidget,
+    // The guide's symbol and colour, and the small sets to choose from.
+    look: *c.GtkWidget,
+    symbol_buttons: [guides.symbols.len]*c.GtkWidget = undefined,
+    colour_buttons: [guides.colours.len]*c.GtkWidget = undefined,
+    start_trip: *c.GtkWidget,
+    show_all: *c.GtkWidget,
+    /// Where a dragged place is let go to stand last.
+    tail: *c.GtkWidget,
+    /// The entry that was moved by keyboard, so the keyboard stays on it when the rows are made again.
+    refocus: ?u32 = null,
+    /// A file chooser is open.
+    choosing: ?*c.GCancellable = null,
+    /// The guide an open Export chooser is for.
+    exporting: u32 = 0,
 
     const GuideRow = struct { panel: *Panel, id: u32, mark: *c.GtkWidget, name: *c.GtkWidget, count: *c.GtkWidget };
-    const EntryRow = struct { panel: *Panel, guide: u32, id: u32, ref: guides.Ref, name: *c.GtkWidget, about: *c.GtkWidget, note: *c.GtkWidget };
+    const EntryRow = struct { panel: *Panel, guide: u32, id: u32, ref: guides.Ref, root: *c.GtkWidget, go: *c.GtkWidget, name: *c.GtkWidget, about: *c.GtkWidget, note: *c.GtkWidget };
+
+    /// GLib's number for "an unsigned int": what a dragged row carries is its entry's number.
+    const type_uint: c.GType = 7 << 2;
 
     pub fn build(self: *Panel, app: *App) void {
         self.* = .{
@@ -508,20 +535,65 @@ pub const Panel = struct {
             .scroller = ui.widget(c.gtk_scrolled_window_new()),
             .hollow = wrapped("guides-empty"),
             .delete = plain("world-tool"),
+            .undo_bar = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8),
+            .undo_text = wrapped(null),
+            .said = wrapped("guides-notice"),
+            .ask = ui.box(c.GTK_ORIENTATION_VERTICAL, 6),
+            .ask_text = wrapped(null),
+            .ask_yes = plain("world-tool"),
+            .look = ui.widget(c.gtk_menu_button_new()),
+            .start_trip = plain("world-tool"),
+            .show_all = plain("world-tool"),
+            .tail = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
         };
         ui.addClass(self.root, "guides");
         c.gtk_widget_set_vexpand(self.root, 1);
         c.gtk_widget_set_hexpand(self.root, 0);
+
+        // Above the list and above a guide alike: what was just taken away, what a file came to, a question.
+        ui.addClass(self.undo_bar, "guides-undo");
+        ui.append(self.undo_bar, self.undo_text);
+        const undo = plain("world-tool");
+        c.gtk_button_set_label(@ptrCast(undo), "Undo");
+        c.gtk_widget_set_valign(undo, c.GTK_ALIGN_CENTER);
+        c.gtk_widget_set_tooltip_text(undo, "Put it back where it was, with its notes (Ctrl+Z)");
+        ui.connect(undo, "clicked", onUndo, self);
+        ui.append(self.undo_bar, undo);
+        c.gtk_widget_set_visible(self.undo_bar, 0);
+        c.gtk_widget_set_visible(self.said, 0);
+        ui.addClass(self.ask, "guides-ask");
+        ui.append(self.ask, self.ask_text);
+        const answers = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
+        ui.connect(self.ask_yes, "clicked", onYes, self);
+        ui.append(answers, self.ask_yes);
+        const no = plain("world-tool");
+        c.gtk_button_set_label(@ptrCast(no), "Cancel");
+        c.gtk_widget_set_tooltip_text(no, "Change nothing");
+        ui.connect(no, "clicked", onNo, self);
+        ui.append(answers, no);
+        ui.append(self.ask, answers);
+        c.gtk_widget_set_visible(self.ask, 0);
+        ui.append(self.root, self.ask);
+        // What a file came to is said up here, by the button that was pressed for it.
+        ui.append(self.root, self.said);
 
         ui.a11yName(self.rows, "Guides");
         ui.append(self.index, self.rows);
         ui.setText(self.empty, "No guides yet. A guide is a list of places you choose, in your order, each with your own note. Make one here, or from any place or pin with \u{201C}Add to Guide, Home or Work\u{201D}.");
         ui.append(self.index, self.empty);
         c.gtk_button_set_label(@ptrCast(self.fresh), "New Guide");
-        c.gtk_widget_set_halign(self.fresh, c.GTK_ALIGN_START);
         ui.connect(self.fresh, "clicked", onFresh, self);
-        ui.append(self.index, self.fresh);
+        const makers = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
+        ui.addClass(makers, "guides-tools");
+        ui.append(makers, self.fresh);
+        const import = plain("world-tool");
+        c.gtk_button_set_label(@ptrCast(import), "Import\u{2026}");
+        c.gtk_widget_set_tooltip_text(import, "Bring in a guide from a file. Works with no connection.");
+        ui.connect(import, "clicked", onImport, self);
+        ui.append(makers, import);
+        ui.append(self.index, makers);
         ui.append(self.index, self.notice);
+        c.gtk_widget_set_vexpand(self.index, 1);
         ui.append(self.root, self.index);
 
         const head = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
@@ -533,8 +605,45 @@ pub const Panel = struct {
         ui.append(self.page, head);
         const title = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 7);
         ui.addClass(title, "guide-title");
-        c.gtk_widget_set_valign(self.mark, c.GTK_ALIGN_CENTER);
-        ui.append(title, self.mark);
+        // The symbol is a button: it opens the small sets of symbols and colours.
+        c.gtk_menu_button_set_child(@ptrCast(self.look), self.mark);
+        ui.addClass(self.look, "guide-look");
+        c.gtk_widget_set_valign(self.look, c.GTK_ALIGN_CENTER);
+        c.gtk_widget_set_tooltip_text(self.look, "Choose this guide\u{2019}s symbol and colour");
+        ui.a11yName(self.look, "Symbol and colour");
+        const popover = ui.widget(c.gtk_popover_new());
+        const sets = ui.box(c.GTK_ORIENTATION_VERTICAL, 6);
+        ui.addClass(sets, "guide-sets");
+        const names = [_][:0]const u8{ "Diamond", "Triangle", "Heart", "Star", "Square", "Club" };
+        const hues = [_][:0]const u8{ "Teal", "Purple", "Orange", "Green", "Pink", "Grey" };
+        const symbols_row = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 2);
+        const colours_row = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 2);
+        for (&self.symbol_buttons, 0..) |*button, i| {
+            button.* = plain("guide-pick");
+            c.gtk_button_set_label(@ptrCast(button.*), guides.symbols[i]);
+            c.gtk_widget_set_tooltip_text(button.*, names[i]);
+            ui.a11yName(button.*, names[i]);
+            setId(button.*, @intCast(i));
+            ui.connect(button.*, "clicked", onSymbol, self);
+            ui.append(symbols_row, button.*);
+        }
+        for (&self.colour_buttons, 0..) |*button, i| {
+            button.* = plain("guide-pick");
+            const dot = ui.label("", null);
+            var markup: [96]u8 = undefined;
+            c.gtk_label_set_markup(@ptrCast(dot), zs(&markup, "<span foreground=\"{s}\">\u{25CF}</span>", .{guides.colours[i]}));
+            c.gtk_button_set_child(@ptrCast(button.*), dot);
+            c.gtk_widget_set_tooltip_text(button.*, hues[i]);
+            ui.a11yName(button.*, hues[i]);
+            setId(button.*, @intCast(i));
+            ui.connect(button.*, "clicked", onColour, self);
+            ui.append(colours_row, button.*);
+        }
+        ui.append(sets, symbols_row);
+        ui.append(sets, colours_row);
+        c.gtk_popover_set_child(@ptrCast(popover), sets);
+        c.gtk_menu_button_set_popover(@ptrCast(self.look), popover);
+        ui.append(title, self.look);
         c.gtk_entry_set_max_length(@ptrCast(self.name), 60);
         c.gtk_editable_set_width_chars(@ptrCast(self.name), 6);
         c.gtk_widget_set_hexpand(self.name, 1);
@@ -547,10 +656,35 @@ pub const Panel = struct {
         ui.append(title, self.name);
         ui.append(self.page, title);
         ui.append(self.page, self.count);
+        const doing = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
+        ui.addClass(doing, "guides-tools");
+        c.gtk_button_set_label(@ptrCast(self.show_all), "Show All");
+        c.gtk_widget_set_tooltip_text(self.show_all, "Bring every place of this guide into view");
+        ui.connect(self.show_all, "clicked", onShowAll, self);
+        ui.append(doing, self.show_all);
+        c.gtk_button_set_label(@ptrCast(self.start_trip), "Start Trip");
+        c.gtk_widget_set_tooltip_text(self.start_trip, "Make a trip of these places, in this order. The guide stays as it is.");
+        ui.connect(self.start_trip, "clicked", onStartTrip, self);
+        ui.append(doing, self.start_trip);
+        const send = plain("world-tool");
+        c.gtk_button_set_label(@ptrCast(send), "Export\u{2026}");
+        c.gtk_widget_set_tooltip_text(send, "Write this guide, and only this guide, to a file. Works with no connection.");
+        ui.connect(send, "clicked", onExport, self);
+        ui.append(doing, send);
+        ui.append(self.page, doing);
         ui.append(self.page, self.offline);
         ui.a11yName(self.entries, "Places in this guide");
         c.gtk_scrolled_window_set_policy(@ptrCast(self.scroller), c.GTK_POLICY_NEVER, c.GTK_POLICY_AUTOMATIC);
-        c.gtk_scrolled_window_set_child(@ptrCast(self.scroller), self.entries);
+        const listed = ui.box(c.GTK_ORIENTATION_VERTICAL, 0);
+        ui.append(listed, self.entries);
+        // Below the last place: let go here and the dragged one stands last.
+        ui.addClass(self.tail, "guide-tail");
+        c.gtk_widget_set_size_request(self.tail, -1, 18);
+        const last = c.gtk_drop_target_new(type_uint, c.GDK_ACTION_MOVE);
+        ui.connect(last, "drop", onTailDrop, self);
+        c.gtk_widget_add_controller(self.tail, @ptrCast(last));
+        ui.append(listed, self.tail);
+        c.gtk_scrolled_window_set_child(@ptrCast(self.scroller), listed);
         c.gtk_widget_set_vexpand(self.scroller, 1);
         ui.append(self.page, self.scroller);
         ui.setText(self.hollow, "Nothing in this guide yet. Open a place or a pin and choose \u{201C}Add to Guide, Home or Work\u{201D}.");
@@ -562,6 +696,8 @@ pub const Panel = struct {
         ui.append(self.page, self.delete);
         c.gtk_widget_set_vexpand(self.page, 1);
         ui.append(self.root, self.page);
+        // Under everything, so that taking a place out moves no row from under the pointer.
+        ui.append(self.root, self.undo_bar);
     }
 
     pub fn watch(self: *Panel) !void {
@@ -571,10 +707,18 @@ pub const Panel = struct {
         _ = try g.RenderEffect.new(owner, self, showPage);
         _ = try g.RenderEffect.new(owner, self, showHead);
         _ = try g.RenderEffect.new(owner, self, showNotice);
+        _ = try g.RenderEffect.new(owner, self, showUndo);
+        _ = try g.RenderEffect.new(owner, self, showSaid);
+        _ = try g.RenderEffect.new(owner, self, showAsk);
     }
 
     /// Before the app's signals are disposed.
     pub fn deinit(self: *Panel) void {
+        if (self.choosing) |cancel| {
+            c.g_cancellable_cancel(cancel);
+            c.g_object_unref(cancel);
+        }
+        self.choosing = null;
         if (self.rows_owner) |owner| owner.deinit();
         if (self.entries_owner) |owner| owner.deinit();
         self.rows_owner = null;
@@ -607,6 +751,55 @@ pub const Panel = struct {
         const notice = try self.app.guides.notice.get();
         c.gtk_widget_set_visible(self.notice, @intFromBool(notice != .none));
         ui.setText(self.notice, noticeText(notice));
+    }
+
+    fn showUndo(self: *Panel) anyerror!void {
+        const what = try self.app.guides.undoWhat();
+        c.gtk_widget_set_visible(self.undo_bar, @intFromBool(what != null));
+        ui.setText(self.undo_text, if (what) |kind| switch (kind) {
+            .entry => "Taken out of the guide.",
+            .guide => "Guide deleted.",
+        } else "");
+    }
+
+    fn showSaid(self: *Panel) anyerror!void {
+        const said = try self.app.guides.said.get();
+        var buf: [200]u8 = undefined;
+        ui.setText(self.said, said.words(&buf));
+        c.gtk_widget_set_visible(self.said, @intFromBool(said != .none));
+    }
+
+    /// One question at a time, in plain words, with what Yes would do on the button.
+    fn showAsk(self: *Panel) anyerror!void {
+        const all = &self.app.guides;
+        var words: [420]u8 = undefined;
+        var incoming = try all.incoming.read();
+        defer incoming.deinit();
+        if (incoming.value.*) |*waiting| {
+            var n: usize = 0;
+            const places = waiting.staged.len;
+            if (waiting.name_taken) n += put(words[n..], "You already have a guide named \u{201C}{s}\u{201D}. Importing adds a second guide beside it and changes neither. ", .{waiting.staged.name.text()});
+            if (waiting.known != 0) n += put(words[n..], "{d} of the {d} {s} in the file {s} already kept here: the new guide will point at the {s} you have, with its own notes, and make no copies.", .{
+                waiting.known,                             places,
+                if (places == 1) "place" else "places",    if (waiting.known == 1) "is" else "are",
+                if (waiting.known == 1) "one" else "ones",
+            });
+            ui.setText(self.ask_text, words[0..n]);
+            c.gtk_button_set_label(@ptrCast(self.ask_yes), "Import as a New Guide");
+            c.gtk_widget_set_visible(self.ask, 1);
+            return;
+        }
+        if (try all.trip_ask.get()) |ask| {
+            var n: usize = 0;
+            if (ask.replaces != 0) n += put(words[n..], "The open trip has {d} {s}. Starting a trip from this guide puts that trip away; save it first if you want it kept. ", .{ ask.replaces, if (ask.replaces == 1) "visit" else "visits" });
+            if (ask.places > ask.fits) n += put(words[n..], "A trip holds {d} visits and this guide has {d} places: the first {d} would go in, and the last {d} stay in the guide only.", .{ ask.fits, ask.places, ask.fits, ask.places - ask.fits });
+            ui.setText(self.ask_text, words[0..n]);
+            var label: [48]u8 = undefined;
+            c.gtk_button_set_label(@ptrCast(self.ask_yes), if (ask.places > ask.fits) zs(&label, "Start with the First {d}", .{ask.fits}) else if (ask.replaces != 0) "Replace the Trip" else "Start Trip");
+            c.gtk_widget_set_visible(self.ask, 1);
+            return;
+        }
+        c.gtk_widget_set_visible(self.ask, 0);
     }
 
     // ---- the list of guides ----
@@ -692,6 +885,12 @@ pub const Panel = struct {
         guide.colour = try one.field(.colour).tryGet() orelse return;
         var markup: [96]u8 = undefined;
         c.gtk_label_set_markup(@ptrCast(self.mark), badge(&markup, &guide).ptr);
+        for (self.symbol_buttons, 0..) |button, i| {
+            if (i == guide.symbol) c.gtk_widget_add_css_class(button, "chosen") else c.gtk_widget_remove_css_class(button, "chosen");
+        }
+        for (self.colour_buttons, 0..) |button, i| {
+            if (i == guide.colour) c.gtk_widget_add_css_class(button, "chosen") else c.gtk_widget_remove_css_class(button, "chosen");
+        }
         const offline = try self.app.prefs.offline_only.get();
         c.gtk_widget_set_visible(self.offline, @intFromBool(offline));
         ui.setText(self.offline, "Offline Only is on. The map behind a place may be blank where it was never shown before; every place and note of the guide is here all the same.");
@@ -732,15 +931,19 @@ pub const Panel = struct {
         ui.setTextFmt(self.count, "{d} {s}", .{ n, if (n == 1) "place" else "places" });
         c.gtk_widget_set_visible(self.hollow, @intFromBool(n == 0));
         c.gtk_widget_set_visible(self.scroller, @intFromBool(n != 0));
+        c.gtk_widget_set_sensitive(self.show_all, @intFromBool(n != 0));
+        c.gtk_widget_set_sensitive(self.start_trip, @intFromBool(n != 0));
+        const keep_on = self.refocus;
+        self.refocus = null;
         if (n == 0) return;
         const owner = try self.app.owner.child();
         self.entries_owner = owner;
-        for (all[0..n], self.entry_rows[0..n]) |entry, *row| {
-            row.* = .{ .panel = self, .guide = id, .id = entry.id, .ref = entry.ref, .name = short("row-name"), .about = short("dim"), .note = ui.widget(c.gtk_entry_new()) };
+        for (all[0..n], self.entry_rows[0..n], 0..) |entry, *row, i| {
             const box = ui.box(c.GTK_ORIENTATION_VERTICAL, 3);
-            ui.addClass(box, "guide-entry");
-            const top = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 4);
             const go = plain("guide-go");
+            row.* = .{ .panel = self, .guide = id, .id = entry.id, .ref = entry.ref, .root = box, .go = go, .name = short("row-name"), .about = short("dim"), .note = ui.widget(c.gtk_entry_new()) };
+            ui.addClass(box, "guide-entry");
+            const top = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 2);
             const text = ui.box(c.GTK_ORIENTATION_VERTICAL, 1);
             c.gtk_label_set_xalign(@ptrCast(row.name), 0);
             c.gtk_label_set_xalign(@ptrCast(row.about), 0);
@@ -748,10 +951,37 @@ pub const Panel = struct {
             ui.append(text, row.about);
             c.gtk_button_set_child(@ptrCast(go), text);
             c.gtk_widget_set_hexpand(go, 1);
-            c.gtk_widget_set_tooltip_text(go, "Show it on the map");
+            c.gtk_widget_set_tooltip_text(go, "Show it on the map. Alt+Up and Alt+Down move it in the guide.");
             setId(go, entry.id);
             ui.connect(go, "clicked", onGo, self);
+            const keys = c.gtk_event_controller_key_new();
+            ui.connect(keys, "key-pressed", onRowKey, row);
+            c.gtk_widget_add_controller(go, keys);
             ui.append(top, go);
+            const movers = [_]struct { [:0]const u8, [:0]const u8, bool, bool }{
+                .{ "\u{2191}", "Move up", false, i != 0 },
+                .{ "\u{2193}", "Move down", true, i + 1 != n },
+            };
+            for (movers) |mover| {
+                const button = plain("guide-out");
+                c.gtk_button_set_label(@ptrCast(button), mover[0]);
+                c.gtk_widget_set_valign(button, c.GTK_ALIGN_CENTER);
+                c.gtk_widget_set_tooltip_text(button, mover[1]);
+                ui.a11yName(button, mover[1]);
+                c.gtk_widget_set_sensitive(button, @intFromBool(mover[3]));
+                setId(button, entry.id);
+                ui.connect(button, "clicked", if (mover[2]) &onDown else &onUp, self);
+                ui.append(top, button);
+            }
+            // Dragged by its name onto another place, it takes that place; the line above a row shows where.
+            const drag = c.gtk_drag_source_new();
+            c.gtk_drag_source_set_actions(drag, c.GDK_ACTION_MOVE);
+            ui.connect(drag, "prepare", onDrag, row);
+            ui.connect(drag, "drag-begin", onDragBegin, row);
+            c.gtk_widget_add_controller(go, @ptrCast(drag));
+            const drop = c.gtk_drop_target_new(type_uint, c.GDK_ACTION_MOVE);
+            ui.connect(drop, "drop", onDrop, row);
+            c.gtk_widget_add_controller(box, @ptrCast(drop));
             const out = plain("guide-out");
             c.gtk_button_set_label(@ptrCast(out), "\u{00D7}");
             c.gtk_widget_set_valign(out, c.GTK_ALIGN_CENTER);
@@ -772,6 +1002,7 @@ pub const Panel = struct {
             ui.append(self.entries, box);
             _ = try g.RenderEffect.new(owner, row, showEntry);
             _ = try g.RenderEffect.new(owner, row, showNote);
+            if (keep_on == entry.id) _ = c.gtk_widget_grab_focus(go);
         }
     }
 
@@ -873,6 +1104,209 @@ pub const Panel = struct {
         self.disarm();
         const guide = self.paged orelse return;
         ui.report(self.app.guides.setNote(guide, idOf(entry), std.mem.span(c.gtk_editable_get_text(entry))));
+    }
+
+    fn rowOf(data: ?*anyopaque) *EntryRow {
+        return @ptrCast(@alignCast(data.?));
+    }
+
+    fn nudge(self: *Panel, entry: u32, down: bool) void {
+        self.disarm();
+        const guide = self.paged orelse return;
+        self.refocus = entry;
+        ui.report(self.app.guides.nudge(guide, entry, down));
+    }
+
+    fn onUp(button: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        of(data).nudge(idOf(button), false);
+    }
+
+    fn onDown(button: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        of(data).nudge(idOf(button), true);
+    }
+
+    /// Alt+Up and Alt+Down move the place the keyboard is on, and the keyboard goes with it.
+    fn onRowKey(_: ?*c.GtkEventControllerKey, keyval: c.guint, _: c.guint, mods: c.GdkModifierType, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const row = rowOf(data);
+        if (mods & c.GDK_ALT_MASK == 0) return 0;
+        if (keyval != c.GDK_KEY_Up and keyval != c.GDK_KEY_Down) return 0;
+        row.panel.nudge(row.id, keyval == c.GDK_KEY_Down);
+        return 1;
+    }
+
+    fn onDrag(_: ?*c.GtkDragSource, _: f64, _: f64, data: ?*anyopaque) callconv(.c) ?*c.GdkContentProvider {
+        var value: c.GValue = std.mem.zeroes(c.GValue);
+        _ = c.g_value_init(&value, type_uint);
+        defer c.g_value_unset(&value);
+        c.g_value_set_uint(&value, rowOf(data).id);
+        return c.gdk_content_provider_new_for_value(&value);
+    }
+
+    /// What follows the pointer is the row itself.
+    fn onDragBegin(source: ?*c.GtkDragSource, _: ?*c.GdkDrag, data: ?*anyopaque) callconv(.c) void {
+        const picture = c.gtk_widget_paintable_new(rowOf(data).root) orelse return;
+        defer c.g_object_unref(picture);
+        c.gtk_drag_source_set_icon(source, picture, 24, 16);
+    }
+
+    /// Where an entry stands now among its guide's entries.
+    fn placeOf(self: *Panel, guide: u32, entry: u32) ?usize {
+        var guard = self.list().atKey(guide).field(.entries).readUntracked() catch return null;
+        defer guard.deinit();
+        for (guard.value.slice(), 0..) |one, i| if (one.id == entry) return i;
+        return null;
+    }
+
+    /// Let go on a row: the dragged place goes just above it, where the line showed.
+    fn onDrop(_: ?*c.GtkDropTarget, value: ?*const c.GValue, _: f64, _: f64, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const row = rowOf(data);
+        const self = row.panel;
+        const id: u32 = c.g_value_get_uint(value orelse return 0);
+        if (id == row.id) return 0;
+        const from = self.placeOf(row.guide, id) orelse return 0;
+        const before = self.placeOf(row.guide, row.id) orelse return 0;
+        self.disarm();
+        // The rows are made again by this; nothing of this row is touched after.
+        ui.report(self.app.guides.move(row.guide, id, if (from < before) before - 1 else before));
+        return 1;
+    }
+
+    fn onTailDrop(_: ?*c.GtkDropTarget, value: ?*const c.GValue, _: f64, _: f64, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = of(data);
+        const guide = self.paged orelse return 0;
+        const id: u32 = c.g_value_get_uint(value orelse return 0);
+        if (self.placeOf(guide, id) == null) return 0;
+        self.disarm();
+        ui.report(self.app.guides.move(guide, id, guides.max_entries));
+        return 1;
+    }
+
+    fn onUndo(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        ui.report(discard(of(data).app.guides.undo()));
+    }
+
+    fn onSymbol(button: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        const id = self.paged orelse return;
+        const colour = self.list().atKey(id).field(.colour).getUntracked() catch return;
+        ui.report(self.app.guides.setLook(id, @intCast(idOf(button)), colour));
+    }
+
+    fn onColour(button: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        const id = self.paged orelse return;
+        const symbol = self.list().atKey(id).field(.symbol).getUntracked() catch return;
+        ui.report(self.app.guides.setLook(id, symbol, @intCast(idOf(button))));
+    }
+
+    fn onShowAll(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        ui.report(self.app.guides.frame(self.paged orelse return));
+    }
+
+    fn onStartTrip(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        self.disarm();
+        ui.report(self.app.guides.startTrip(self.paged orelse return));
+    }
+
+    /// Yes to whichever question is on show.
+    fn onYes(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const all = &of(data).app.guides;
+        var incoming = all.incoming.readUntracked() catch return;
+        const from_file = incoming.value.* != null;
+        incoming.deinit();
+        ui.report(if (from_file) all.confirmImport() else all.confirmTrip());
+    }
+
+    fn onNo(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const all = &of(data).app.guides;
+        ui.report(all.cancelImport());
+        ui.report(all.cancelTrip());
+    }
+
+    fn chooser(self: *Panel, title: [*:0]const u8) ?*c.GtkFileDialog {
+        if (self.choosing != null) return null;
+        const dialog = c.gtk_file_dialog_new();
+        c.gtk_file_dialog_set_title(dialog, title);
+        c.gtk_file_dialog_set_modal(dialog, 1);
+        const filters = c.g_list_store_new(c.gtk_file_filter_get_type());
+        defer c.g_object_unref(filters);
+        const kinds = [_]struct { [*:0]const u8, [*:0]const u8 }{ .{ "Guides (.zkguide)", "*.zkguide" }, .{ "All files", "*" } };
+        for (kinds) |kind| {
+            const filter = c.gtk_file_filter_new();
+            defer c.g_object_unref(filter);
+            c.gtk_file_filter_set_name(filter, kind[0]);
+            c.gtk_file_filter_add_pattern(filter, kind[1]);
+            c.g_list_store_append(filters, filter);
+        }
+        c.gtk_file_dialog_set_filters(dialog, @ptrCast(filters));
+        self.choosing = c.g_cancellable_new();
+        return dialog;
+    }
+
+    fn onExport(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        self.disarm();
+        const id = self.paged orelse return;
+        const dialog = self.chooser("Export This Guide") orelse return;
+        defer c.g_object_unref(dialog);
+        // The guide's own name for the file, without what a file name cannot hold.
+        const name = (self.list().atKey(id).field(.name).getUntracked() catch return);
+        var file: [140]u8 = undefined;
+        var n: usize = 0;
+        for (name.text()) |ch| {
+            if (n == 100) break;
+            file[n] = if (ch == '/' or ch < 0x20) '-' else ch;
+            n += 1;
+        }
+        // Never half a character at the cut.
+        while (n != 0 and n < name.len and (name.text()[n] & 0xC0) == 0x80) n -= 1;
+        @memcpy(file[n..][0..guide_file.extension.len], guide_file.extension);
+        file[n + guide_file.extension.len] = 0;
+        c.gtk_file_dialog_set_initial_name(dialog, @ptrCast(&file));
+        self.exporting = id;
+        c.gtk_file_dialog_save(dialog, @ptrCast(@alignCast(c.gtk_widget_get_root(self.root))), self.choosing, onExportChosen, self);
+    }
+
+    /// The file a chooser came back with, or null when it was closed without one.
+    /// Null too when the panel is gone, and then `data` is not touched.
+    fn chosen(file: ?*c.GFile, err: [*c]c.GError, data: ?*anyopaque) ?*Panel {
+        if (file == null) {
+            defer c.g_error_free(err);
+            if (c.g_error_matches(err, c.g_io_error_quark(), c.G_IO_ERROR_CANCELLED) != 0) return null;
+        }
+        const self = of(data);
+        if (self.choosing) |cancel| c.g_object_unref(cancel);
+        self.choosing = null;
+        return if (file == null) null else self;
+    }
+
+    fn onExportChosen(source: [*c]c.GObject, result: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+        var err: [*c]c.GError = null;
+        const file = c.gtk_file_dialog_save_finish(@ptrCast(source), result, &err);
+        const self = chosen(file, err, data) orelse return;
+        defer c.g_object_unref(file);
+        const path = c.g_file_get_path(file) orelse return ui.report(self.app.guides.said.set(.not_written));
+        defer c.g_free(path);
+        ui.report(self.app.guides.exportTo(self.exporting, path));
+    }
+
+    fn onImport(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        const dialog = self.chooser("Import a Guide") orelse return;
+        defer c.g_object_unref(dialog);
+        c.gtk_file_dialog_open(dialog, @ptrCast(@alignCast(c.gtk_widget_get_root(self.root))), self.choosing, onImportChosen, self);
+    }
+
+    fn onImportChosen(source: [*c]c.GObject, result: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+        var err: [*c]c.GError = null;
+        const file = c.gtk_file_dialog_open_finish(@ptrCast(source), result, &err);
+        const self = chosen(file, err, data) orelse return;
+        defer c.g_object_unref(file);
+        const path = c.g_file_get_path(file) orelse return ui.report(self.app.guides.said.set(.{ .problem = .unreadable }));
+        defer c.g_free(path);
+        ui.report(self.app.guides.importFrom(path));
     }
 
     fn onDelete(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {

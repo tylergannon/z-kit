@@ -558,6 +558,16 @@ pub const Guides = struct {
         return guard.value.uses(ref);
     }
 
+    /// The symbol and colour of the first guide a thing is in. Tracked.
+    pub fn lookOf(self: *Guides, ref: Ref) !?struct { symbol: u8, colour: u8 } {
+        var guard = try self.store.read();
+        defer guard.deinit();
+        for (guard.value.list.slice()) |*guide| {
+            if (guide.has(ref) != null) return .{ .symbol = guide.symbol, .colour = guide.colour };
+        }
+        return null;
+    }
+
     /// The mark a kept place of the world wears on the map, if it wears one.
     pub fn markOf(self: *Guides, entry: *const world_mod.Saved) !?world_mod.Pin.Kind {
         const uses = try self.usesOf(.{ .kind = .save, .id = entry.id });
@@ -1287,6 +1297,43 @@ test "an entry taken out comes back where it stood with its note, once, and a ne
     lib = try guides.store.getUntracked();
     try t.expectEqual(starred, lib.find(guide).?.entries.slice()[0].ref.id);
     try t.expectEqual(first.id, lib.find(guide).?.entries.slice()[0].id);
+
+    // Each other change to a guide forgets it too: a place added, a note written, a look chosen, an order changed.
+    const edits = [_]*const fn (*Guides, u32) anyerror!void{
+        struct {
+            fn run(all: *Guides, id: u32) !void {
+                _ = try all.add(id, .{ .place = spotAt(10, 10, "Added", 42) });
+            }
+        }.run,
+        struct {
+            fn run(all: *Guides, id: u32) !void {
+                var mine = try all.store.getUntracked();
+                try all.setNote(id, mine.find(id).?.entries.slice()[0].id, "another note");
+            }
+        }.run,
+        struct {
+            fn run(all: *Guides, id: u32) !void {
+                try all.setLook(id, 5, 5);
+            }
+        }.run,
+        struct {
+            fn run(all: *Guides, id: u32) !void {
+                var mine = try all.store.getUntracked();
+                try all.nudge(id, mine.find(id).?.entries.slice()[0].id, true);
+            }
+        }.run,
+    };
+    for (edits) |edit| {
+        var now = try guides.store.getUntracked();
+        const entries = now.find(guide).?.entries.slice();
+        try guides.remove(guide, entries[entries.len - 1].id);
+        try t.expect(try guides.undoWhat() != null);
+        try edit(guides, guide);
+        try t.expectEqual(null, try guides.undoWhat());
+        // Something to take out next time round.
+        _ = try guides.add(guide, .{ .place = spotAt(20, @floatFromInt(entries.len), "Spare", 4000 + entries.len) });
+        _ = try guides.add(guide, .{ .place = spotAt(21, @floatFromInt(entries.len), "Spare too", 5000 + entries.len) });
+    }
 }
 
 test "a deleted guide comes back whole in its place: name, look, order, notes and the places let go with it" {
