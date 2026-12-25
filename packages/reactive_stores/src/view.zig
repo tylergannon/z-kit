@@ -370,6 +370,17 @@ fn View(comptime T: type, comptime is_shared: bool, comptime key_field: anytype,
             return guard.value.*;
         }
 
+        /// Test whether the projection resolves without copying its value or
+        /// subscribing. A present optional field can itself contain null.
+        pub fn isPresentUntracked(self: Self) !bool {
+            var guard = self.readUntracked() catch |err| switch (err) {
+                error.Absent => return false,
+                else => return err,
+            };
+            defer guard.deinit();
+            return true;
+        }
+
         fn refresh(c: *sf.Core, path: *sf.Path, value: *T) anyerror!void {
             try path.keys.refresh(c.rt.allocator, vec.items(value), key);
         }

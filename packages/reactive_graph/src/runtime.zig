@@ -22,6 +22,7 @@ pub const Runtime = struct {
     pending_error: ?anyerror = null,
     current_owner: ?owner.Owner = null,
     observer: ?graph.Observer = null,
+    tracking_depth: usize = 0,
     transition: ?@import("async_derived.zig").Barrier = null,
     stats: Stats = .{},
     push_id: u64 = 0,
