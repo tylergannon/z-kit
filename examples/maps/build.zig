@@ -53,5 +53,7 @@ pub fn build(b: *std.Build) void {
         exe_mod.addAnonymousImport(file, .{ .root_source_file = world_tiles_dep.path(b.fmt("testdata/{s}", .{file})) });
     }
     const tests = b.addTest(.{ .root_module = exe_mod });
-    b.step("test", "Run the Maps unit tests (no display needed)").dependOn(&b.addRunArtifact(tests).step);
+    const gate = b.step("test", "Run the Maps unit tests (no display needed)");
+    gate.dependOn(&exe.step);
+    gate.dependOn(&b.addRunArtifact(tests).step);
 }

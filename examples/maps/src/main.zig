@@ -215,6 +215,7 @@ test {
     _ = @import("netctl.zig");
     _ = @import("jump.zig");
     _ = @import("landmarks.zig");
+    _ = @import("marks.zig");
     _ = @import("lookgate.zig");
     _ = @import("header.zig");
     _ = @import("carto.zig");

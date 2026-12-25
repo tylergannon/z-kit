@@ -969,7 +969,7 @@ const Rig = struct {
         defer t.allocator.free(coords);
         for (coords[0 .. coords.len - leave_out]) |coord| {
             var name: [48]u8 = undefined;
-            try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{d}-{d}-{d}.pbf", .{ coord.z, coord.x, coord.y }), .data = @embedFile("tokyo.pbf") });
+            try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{d}-{d}-{d}.pbf", .{ coord.z, coord.x, coord.y }), .data = @embedFile("planet.pbf") });
         }
         return coords.len;
     }

@@ -211,5 +211,6 @@ pub fn build(b: *std.Build) void {
 
     const maps_unit = b.addTest(.{ .root_module = maps_mod });
     maps_unit.step.dependOn(&require_gtk.step);
+    maps_tests.dependOn(&maps_exe.step);
     maps_tests.dependOn(&b.addRunArtifact(maps_unit).step);
 }
