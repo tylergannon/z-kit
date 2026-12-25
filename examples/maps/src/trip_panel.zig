@@ -557,10 +557,10 @@ const DocView = struct {
         c.gtk_widget_set_valign(self.spinner, c.GTK_ALIGN_CENTER);
         c.gtk_widget_set_tooltip_text(self.spinner, "Working out directions");
         ui.append(summary_line, self.spinner);
-        ui.addClass(self.show_all, "flat");
         ui.addClass(self.show_all, "show-all");
         c.gtk_widget_set_valign(self.show_all, c.GTK_ALIGN_CENTER);
         c.gtk_widget_set_tooltip_text(self.show_all, "Fit the whole trip on the map");
+        c.gtk_widget_set_margin_end(self.show_all, 12);
         self.signals.connect(self.show_all, "clicked", onShowAll, self);
         ui.append(summary_line, self.show_all);
         ui.append(root, summary_line);
@@ -761,18 +761,21 @@ const DocView = struct {
     /// "Route A · 6 min" and "Route B · 8 min", when there is a second way.
     fn showRoutes(self: *DocView) anyerror!void {
         const legs = try self.trips.legs.get();
-        // While new directions are worked out the old choice stays where it was, greyed,
-        // so the panel does not jump.
-        const shown = legs.has_alternate and !legs.none and legs.seq.len >= 2;
+        // The bar keeps its place so the rows below never jump: greyed while new
+        // directions are worked out, and with its second half off when there is one way only.
+        const shown = !legs.none and legs.seq.len >= 2;
         c.gtk_widget_set_visible(self.routes, @intFromBool(shown));
         c.gtk_widget_set_sensitive(self.routes, @intFromBool(!legs.stale));
-        if (!shown) return;
+        if (!shown or legs.stale) return;
         var guard = try self.trips.plan.read();
         defer guard.deinit();
         const plan = planOf(guard.value) orelse return;
         self.syncing = true;
         defer self.syncing = false;
+        c.gtk_widget_set_sensitive(self.route_buttons[1], @intFromBool(legs.has_alternate));
+        if (!legs.has_alternate) c.gtk_button_set_label(@ptrCast(self.route_buttons[1]), "No other route");
         for (self.route_buttons, 0..) |button, i| {
+            if (i == 1 and !legs.has_alternate) break;
             const total = trip.Legs.totalOf(&plan.choice(i == 1).legs, plan.seq.len);
             var time: [32]u8 = undefined;
             var text: [64]u8 = undefined;
