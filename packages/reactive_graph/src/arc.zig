@@ -1,6 +1,7 @@
 //! UI-thread reference counts. A live strong group holds one implicit weak.
 //! Assignment borrows a handle. clone/downgrade/upgrade transfer a new reference.
-//! Graph nodes live in a runtime's `Pool`. Every other block is allocated alone.
+//! A runtime creates its graph nodes in its `Pool`. Every other block is
+//! allocated alone.
 const std = @import("std");
 const Node = @import("graph.zig").Node;
 
@@ -20,7 +21,7 @@ pub fn Arc(comptime T: type) type {
             fn releaseWeak(b: *Block) void {
                 b.weak -= 1;
                 if (b.weak != 0) return;
-                if (pooled) Slab.release(b) else b.home.destroy(b);
+                if (pooled) releaseNode(b) else b.home.destroy(b);
             }
         };
         block: *Block,
@@ -30,8 +31,16 @@ pub fn Arc(comptime T: type) type {
         }
 
         pub fn newWithDrop(allocator: std.mem.Allocator, value: T, drop: ?*const fn (*T) void) !Self {
-            const b = try allocator.create(Block);
-            b.* = .{ .home = allocator, .value = value, .drop = drop };
+            const b = if (pooled) blk: {
+                const lone = try allocator.create(LoneNode);
+                lone.allocator = allocator;
+                break :blk &lone.block;
+            } else try allocator.create(Block);
+            b.* = .{
+                .home = if (pooled) .{ .slab = null } else allocator,
+                .value = value,
+                .drop = drop,
+            };
             return .{ .block = b };
         }
 
@@ -94,10 +103,24 @@ pub fn Weak(comptime T: type) type {
 const NodeBlock = Arc(Node).Block;
 
 /// An occupied slot names its slab. A free one links to the next free slot.
+/// A live block without a slab is a `LoneNode`.
 const SlotHome = extern union {
-    slab: *Slab,
+    slab: ?*Slab,
     next_free: ?*NodeBlock,
 };
+
+/// A node made from an allocator instead of a pool. Its allocator sits beside
+/// the block so that pooled slots do not carry one.
+const LoneNode = struct {
+    allocator: std.mem.Allocator,
+    block: NodeBlock,
+};
+
+fn releaseNode(b: *NodeBlock) void {
+    if (b.home.slab) |slab| return slab.release(b);
+    const lone: *LoneNode = @fieldParentPtr("block", b);
+    lone.allocator.destroy(lone);
+}
 
 const SlabHeader = struct {
     /// Null once the runtime is gone and only weak handles keep the slab.
@@ -134,8 +157,7 @@ const Slab = struct {
         return &slab.slots[h.fresh];
     }
 
-    fn release(b: *NodeBlock) void {
-        const slab = b.home.slab;
+    fn release(slab: *Slab, b: *NodeBlock) void {
         const h = &slab.header;
         b.* = undefined;
         // With zero counts a stale handle cannot upgrade, and releasing it

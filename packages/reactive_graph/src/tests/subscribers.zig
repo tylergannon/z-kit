@@ -409,6 +409,48 @@ test "exported weak handles outlive the runtime and free detached slabs" {
     try t.expectEqual(counting.allocated_bytes, counting.freed_bytes);
 }
 
+test "observers made from an allocator stay outside the pool and free themselves" {
+    const Probe = struct {
+        fn destroy(_: *Node) void {}
+        fn drop(n: *Node) void {
+            const drops: *usize = @ptrCast(@alignCast(n.payload));
+            drops.* += 1;
+        }
+    };
+    var counting = t.FailingAllocator.init(t.allocator, .{});
+    const a = counting.allocator();
+    var drops: usize = 0;
+    var weak: [2]g.Weak(Node) = undefined;
+    {
+        var rt = g.Runtime.init(t.allocator);
+        defer rt.deinit();
+        const value: Node = .{ .rt = &rt, .payload = &drops, .destroy = Probe.destroy };
+        const plain = try g.Observer.new(a, value);
+        const dropped = try g.Observer.newWithDrop(a, value, Probe.drop);
+        try t.expectEqualDeep(Pool.Usage{}, rt.nodes.usage());
+        try t.expectEqual(2, counting.allocations);
+        for (&weak, [_]g.Observer{ plain, dropped }) |*handle, observer| {
+            handle.* = observer.downgrade();
+            const again = handle.upgrade().?;
+            observer.deinit();
+            try t.expectEqual(0, drops);
+            again.deinit();
+        }
+        try t.expectEqual(1, drops);
+    }
+    // As with pooled nodes, the last weak handle may outlive the runtime.
+    for (weak, 0..) |handle, freed| {
+        try t.expect(handle.upgrade() == null);
+        try t.expectEqual(freed, counting.deallocations);
+        handle.deinit();
+    }
+    try t.expectEqual(1, drops);
+    try t.expectEqual(counting.allocated_bytes, counting.freed_bytes);
+
+    counting.fail_index = counting.alloc_index;
+    try t.expectError(error.OutOfMemory, g.Observer.new(a, undefined));
+}
+
 test "a failed node allocation leaves the pool and the allocator balanced" {
     // With no slab at all, then with every slot of the only slab taken.
     for ([_]usize{ 0, Pool.slab_capacity }) |established| {
