@@ -46,7 +46,9 @@ fn openStore(gpa: std.mem.Allocator, io: std.Io, dir: *?[*:0]u8, closed: *areas.
     const path: [*:0]u8 = if (override != null) c.g_strdup(override) else c.g_build_filename(c.g_get_user_cache_dir(), "z-kit-maps", "tiles", @as(?*anyopaque, null));
     dir.* = path;
     closed.* = .open;
-    return wt.store.Store.init(gpa, io, .{ .cache_dir = std.mem.span(path) }) catch |err| {
+    // For tests: a stand-in tile server on this computer. The store refuses any address that is not loopback.
+    const tiles_url: ?[]const u8 = if (c.g_getenv("ZKIT_MAPS_TILES_URL")) |url| std.mem.span(url) else null;
+    return wt.store.Store.init(gpa, io, .{ .cache_dir = std.mem.span(path), .tilejson_url = tiles_url }) catch |err| {
         // Another Maps on the same folder: said in the app, where offline areas would be.
         closed.* = if (err == error.CacheInUse) .in_use else .broken;
         std.log.warn("the map cache at {s} could not be opened ({t}); showing the bundled map only", .{ path, err });
@@ -123,6 +125,10 @@ pub fn main() !void {
     defer if (store) |*open| open.deinit();
     // What the offline areas' jobs share. It outlives the worker, like the store.
     var area_base: areas.Base = undefined;
+    var area_base_set = false;
+    // After the worker below has joined every job: an area the user said to delete
+    // or cancel just before closing is discarded now, not left for the next start.
+    defer if (area_base_set) area_base.finish(gpa);
     // Place search and details. Opened once the session says whether the app is
     // offline; closed after the worker has joined every job that could be using it.
     var services: ?ws.Client = null;
@@ -157,6 +163,7 @@ pub fn main() !void {
         try net.start(&app, open);
         app.net = &net;
         area_base = .{ .store = open, .dir = if (cache_dir) |path| std.mem.span(path) else "", .delay_ms = envNumber("ZKIT_MAPS_AREA_DELAY_MS") };
+        area_base_set = true;
         try app.areas.attach(&area_base);
     }
     // The saved trip, if there is one, is what you were planning last time.

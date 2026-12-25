@@ -249,18 +249,16 @@ pub const PrefsDialog = struct {
             .none, .broken => "No cache folder is open, so no area can be kept.",
         });
         if (!has_store) return ui.setText(self.usage, if (areas.closed == .in_use) "Another Maps window is using the map folder; this one keeps no map on disk." else "No cache folder is open; the map is not kept on disk.");
-        const mb = megabytes(used);
-        if (armed) return ui.setTextFmt(self.usage, "Remove the {d:.1} MB of map you have only looked at? Your offline areas ({s}) are not touched.", .{ mb, areas_mod.sizeText(&b, kept.areas) });
+        // One way of counting everywhere a size is said: the same as the Offline Areas list.
+        var u: [32]u8 = undefined;
+        const mb = areas_mod.sizeText(&u, used);
+        if (armed) return ui.setTextFmt(self.usage, "Remove the {s} of map you have only looked at? Your offline areas ({s}) are not touched.", .{ mb, areas_mod.sizeText(&b, kept.areas) });
         if (try self.app.cache_problem.get()) {
             // Say the limit that really applies, not the one that was asked for.
-            if (limit.refused_mb != null and limit.in_force_mb != 0) return ui.setTextFmt(self.usage, "A limit of {d} MB could not be set; {d} MB still applies. Using {d:.1} MB.", .{ limit.refused_mb.?, limit.in_force_mb, mb });
-            return ui.setTextFmt(self.usage, "The cache could not be changed; the limit is not in force. Using {d:.1} MB.", .{mb});
+            if (limit.refused_mb != null and limit.in_force_mb != 0) return ui.setTextFmt(self.usage, "A limit of {d} MB could not be set; {d} MB still applies. Using {s}.", .{ limit.refused_mb.?, limit.in_force_mb, mb });
+            return ui.setTextFmt(self.usage, "The cache could not be changed; the limit is not in force. Using {s}.", .{mb});
         }
-        ui.setTextFmt(self.usage, "Using {d:.1} MB of {d} MB for map you have looked at. Offline areas are kept apart and are not cleared from here.", .{ mb, cap });
-    }
-
-    fn megabytes(bytes: u64) f64 {
-        return @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0);
+        ui.setTextFmt(self.usage, "Using {s} of {d} MB for map you have looked at. Offline areas are kept apart and are not cleared from here.", .{ mb, cap });
     }
 
     /// Wears the look on show. The main window says when, so that this window

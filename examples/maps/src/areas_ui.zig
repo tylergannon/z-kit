@@ -182,11 +182,13 @@ pub const Panel = struct {
         var a: [32]u8 = undefined;
         var b: [32]u8 = undefined;
         var f: [32]u8 = undefined;
+        // Rows that overlap add up to more than the total: said, so it is not taken for a mistake.
+        const shared: []const u8 = if (list.len > 1) " (tiles that areas share are counted once)" else "";
         if (!open_) {
             ui.setText(self.totals, "");
         } else if (totals.free) |free| {
-            ui.setTextFmt(self.totals, "Offline areas: {s}\nBrowsed map: {s} (cleared separately)\nFree on this disk: {s}", .{ areas_mod.sizeText(&a, totals.areas), areas_mod.sizeText(&b, browsed), areas_mod.sizeText(&f, free) });
-        } else ui.setTextFmt(self.totals, "Offline areas: {s}\nBrowsed map: {s} (cleared separately)", .{ areas_mod.sizeText(&a, totals.areas), areas_mod.sizeText(&b, browsed) });
+            ui.setTextFmt(self.totals, "Offline areas: {s}{s}\nBrowsed map: {s} (cleared separately)\nFree on this disk: {s}", .{ areas_mod.sizeText(&a, totals.areas), shared, areas_mod.sizeText(&b, browsed), areas_mod.sizeText(&f, free) });
+        } else ui.setTextFmt(self.totals, "Offline areas: {s}{s}\nBrowsed map: {s} (cleared separately)", .{ areas_mod.sizeText(&a, totals.areas), shared, areas_mod.sizeText(&b, browsed) });
     }
 
     fn rebuild(self: *Panel, list: []const areas_mod.Info) !void {
@@ -295,6 +297,9 @@ pub const Panel = struct {
             .downloading => ui.setTextFmt(row.status, "{s} \u{00B7} {s} of {s} tiles.{s}", .{ if (info.updating) "Updating" else "Downloading", done, total, kept }),
             .paused => if (model.faultOf(info.id)) |fault| {
                 ui.setTextFmt(row.status, "Paused at {s} of {s} tiles. {s}{s}", .{ done, total, fault.words(), kept });
+            } else if (self.app.prefs.offline_only.get() catch false) {
+                // Nothing stopped it this time round, but one thing would: said before Resume is tried.
+                ui.setTextFmt(row.status, "Paused at {s} of {s} tiles. {s}{s}", .{ done, total, areas_mod.Fault.offline.words(), kept });
             } else ui.setTextFmt(row.status, "Paused at {s} of {s} tiles. Nothing is lost; Resume carries on from here.{s}", .{ done, total, kept }),
             .failed => {
                 const why: [:0]const u8 = if (model.faultOf(info.id)) |fault| fault.words() else "A tile could not be fetched. What was saved is kept.";
@@ -324,7 +329,10 @@ pub const Panel = struct {
             c.gtk_button_set_label(@ptrCast(row.cancel), "Cancel");
             c.gtk_widget_set_tooltip_text(row.cancel, "Stop, throw away what was downloaded of this area, and take it off the list");
         }
-        ui.setTextFmt(row.confirm_text, "Delete \u{201C}{s}\u{201D}? Its {s} of map comes off this computer and the map here will need a connection again. Tiles that another area also covers stay with that area.", .{ info.name(), areas_mod.sizeText(&s, p.bytes) });
+        // With one area, all of it goes. With others, only what they do not also cover: no size is promised.
+        if (model.infos.len < 2) {
+            ui.setTextFmt(row.confirm_text, "Delete \u{201C}{s}\u{201D}? Its {s} of map comes off this computer and the map here will need a connection again.", .{ info.name(), areas_mod.sizeText(&s, p.bytes) });
+        } else ui.setTextFmt(row.confirm_text, "Delete \u{201C}{s}\u{201D}? Only the tiles no other offline area covers come off this computer; the rest stay with those areas. Where the map goes, it will need a connection again.", .{info.name()});
     }
 
     /// The day an area was last downloaded whole, in this computer's own time.
@@ -464,9 +472,9 @@ pub const FrameCard = struct {
         Panel.wrap(self.problem, 40);
         ui.append(root, self.problem);
         ui.append(root, ui.label("What works there offline", "frame-section"));
-        ui.append(root, lines("\u{2713}  The map, and your saved places and guides", null));
-        ui.append(root, lines("\u{2248}  Search by the names on the downloaded map: a street is found at about the right spot; house numbers and some businesses are not", null));
-        ui.append(root, lines("\u{2717}  Directions outside Portland still need a connection", null));
+        ui.append(root, point("\u{2713}", "The map, and your saved places and guides"));
+        ui.append(root, point("\u{2248}", "Search by the names on the downloaded map: a street is found at about the right spot; house numbers and some businesses are not"));
+        ui.append(root, point("\u{2717}", "Directions outside Portland still need a connection"));
         const choice = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
         c.gtk_widget_set_halign(choice, c.GTK_ALIGN_END);
         const cancel = ui.widget(c.gtk_button_new_with_label("Cancel"));
@@ -480,6 +488,17 @@ pub const FrameCard = struct {
         ui.connect(keys, "key-pressed", onKey, self);
         c.gtk_widget_add_controller(root, keys);
         _ = try g.RenderEffect.new(owner, self, show);
+    }
+
+    /// One line of a list: its sign, and its words wrapping under themselves, not under the sign.
+    fn point(sign: [*:0]const u8, text: [*:0]const u8) *c.GtkWidget {
+        const row = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 7);
+        const mark = ui.label(sign, null);
+        c.gtk_widget_set_valign(mark, c.GTK_ALIGN_START);
+        c.gtk_widget_set_size_request(mark, 12, -1);
+        ui.append(row, mark);
+        ui.append(row, lines(text, null));
+        return row;
     }
 
     fn lines(text: [*:0]const u8, class: ?[*:0]const u8) *c.GtkWidget {
@@ -503,6 +522,8 @@ pub const FrameCard = struct {
         const wide = if (pane) |main| (try main.size.get()).w >= areas_mod.narrow_below else true;
         c.gtk_widget_set_halign(self.root, if (wide) c.GTK_ALIGN_END else c.GTK_ALIGN_FILL);
         c.gtk_widget_set_valign(self.root, if (wide) c.GTK_ALIGN_CENTER else c.GTK_ALIGN_END);
+        // At the foot of a narrow map it stands clear of the scale and the map's credits.
+        if (wide) c.gtk_widget_remove_css_class(self.root, "low") else ui.addClass(self.root, "low");
 
         const totals = try self.model.totals.get();
         const saving = try self.model.saving.get();
@@ -525,7 +546,8 @@ pub const FrameCard = struct {
                 c.gtk_label_set_text(@ptrCast(self.problem), said.words().ptr);
                 ok = true;
             } else {
-                ui.setText(self.problem, "");
+                // Not a refusal, but what Download will and will not do right now.
+                ui.setText(self.problem, if (try self.app.prefs.offline_only.get()) "Offline Only is on: the area is saved now, and its map is fetched once you switch that off and press Resume." else "");
                 ok = true;
             }
         }

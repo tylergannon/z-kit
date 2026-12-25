@@ -459,7 +459,9 @@ pub const MapPane = struct {
         const areas = &self.app.areas;
         const world = self.app.map.world;
         const line: c.GdkRGBA = if (dark) .{ .red = 0.45, .green = 0.72, .blue = 1.0, .alpha = 0.95 } else .{ .red = 0.05, .green = 0.42, .blue = 0.85, .alpha = 0.95 };
+        // The name on its plate: white on the deep blue of the light look, near black on the pale blue of the dark one.
         const white: c.GdkRGBA = .{ .red = 1, .green = 1, .blue = 1, .alpha = 1 };
+        const ink: c.GdkRGBA = if (dark) .{ .red = 0.04, .green = 0.09, .blue = 0.17, .alpha = 1 } else white;
         for (areas.infos, 0..) |*info, i| {
             const r = areas_mod.onScreen(world, view.cam, view.size, info.spec.bounds);
             if (r.x1 < 0 or r.y1 < 0 or r.x0 > view.size.w or r.y0 > view.size.h) continue;
@@ -493,7 +495,7 @@ pub const MapPane = struct {
             fillRect(snapshot, &line, x, y, plate_w, plate_h);
             c.gtk_snapshot_save(snapshot);
             c.gtk_snapshot_translate(snapshot, &.{ .x = x + 6, .y = y + 3 });
-            c.gtk_snapshot_append_layout(snapshot, layout, &white);
+            c.gtk_snapshot_append_layout(snapshot, layout, &ink);
             c.gtk_snapshot_restore(snapshot);
         }
         if (self.state.index != 0) return;
@@ -535,16 +537,23 @@ pub const MapPane = struct {
     fn showNotice(self: *MapPane) anyerror!void {
         const trouble = try self.world.trouble.get();
         // With areas of the user's own, the outlines on the map say where the saved map is; the notice points at them.
-        const kept = trouble == .offline and (try self.app.areas.list()).len != 0;
+        const areas = &self.app.areas;
+        const list = try areas.list();
+        const kept = trouble == .offline and list.len != 0;
+        // An outline round an area that is not whole promises less than one round a whole area.
+        var part = false;
+        for (list) |*info| part = part or !(info.progress.complete() and !info.updating) or info.updated_at == 0;
+        // While a new area is framed the frame is the outline in sight, and it is saved nowhere: nothing is said of outlines.
+        const framing = self.state.index == 0 and try areas.framing.get();
         const text: ?[*:0]const u8 = switch (trouble) {
             .none => null,
-            .offline => if (kept) "Offline \u{2014} the map is only saved inside the outlined areas" else "This area isn\u{2019}t saved for offline use",
+            .offline => if (kept and framing) null else if (kept and part) "Offline \u{2014} the map is saved inside the outlined areas, and only in part where one isn\u{2019}t whole yet" else if (kept) "Offline \u{2014} the map is only saved inside the outlined areas" else "This area isn\u{2019}t saved for offline use",
             .offline_own => "Offline \u{2014} showing the Portland map that came with the app",
             .no_server => "Can\u{2019}t reach the map server \u{2014} showing what is saved",
         };
         c.gtk_widget_set_visible(self.notice, @intFromBool(text != null));
         if (text) |words| c.gtk_label_set_text(@ptrCast(self.notice_text), words);
-        c.gtk_widget_set_visible(self.notice_retry, @intFromBool(trouble == .no_server or trouble == .offline));
+        c.gtk_widget_set_visible(self.notice_retry, @intFromBool(text != null and (trouble == .no_server or trouble == .offline)));
         c.gtk_button_set_label(@ptrCast(self.notice_retry), if (kept) "Offline Areas" else if (trouble == .offline) "Go to Portland" else "Try Again");
     }
 

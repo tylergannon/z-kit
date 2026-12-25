@@ -36,6 +36,24 @@ pub const Base = struct {
     lock: std.Io.Mutex = .init,
     /// Counts the lists taken, in the order they were taken.
     stamp: u64 = 0,
+    /// Areas the user said to delete or cancel, from the asking until the store
+    /// has done it. Kept here and not with the app's state, so an order given
+    /// just before the window closed is still carried out. The window's thread only.
+    discards: std.AutoArrayHashMapUnmanaged(u64, Discard) = .empty,
+
+    pub const Discard = enum { cancel, delete };
+
+    /// After the worker has joined every job and before the store closes: what
+    /// was asked to go and has not gone yet goes now. `gpa` is the app's own.
+    pub fn finish(base: *Base, gpa: std.mem.Allocator) void {
+        for (base.discards.keys(), base.discards.values()) |id, what| switch (what) {
+            // Gone already, or whole already, is no fault at this point.
+            .cancel => base.store.cancelRegion(id) catch {},
+            .delete => base.store.deleteRegion(id) catch {},
+        };
+        base.discards.deinit(gpa);
+        base.discards = .empty;
+    }
 
     /// Bytes free on the cache folder's disk, if that can be told.
     fn freeBytes(base: *const Base) ?u64 {
@@ -209,6 +227,9 @@ pub const Areas = struct {
     infos: []Info = &.{},
     applied: u64 = 0,
     chains: std.AutoArrayHashMapUnmanaged(u64, Chain) = .empty,
+    /// Areas the user paused and has not set going since. A save or an update
+    /// that comes back late does not start one of these behind the user's back.
+    held: std.AutoArrayHashMapUnmanaged(u64, void) = .empty,
     tickets: u32 = 0,
     /// Lists asked for and not yet back.
     listing: u32 = 0,
@@ -251,6 +272,7 @@ pub const Areas = struct {
     pub fn deinit(areas: *Areas) void {
         areas.gpa.free(areas.infos);
         areas.chains.deinit(areas.gpa);
+        areas.held.deinit(areas.gpa);
         areas.infos = &.{};
     }
 
@@ -274,12 +296,14 @@ pub const Areas = struct {
     }
 
     pub fn phase(areas: *const Areas, info: *const Info) Phase {
+        const whole = info.progress.complete() and !info.updating;
         if (areas.chains.getPtr(info.id)) |chain| {
             if (chain.token != null and !chain.stopping) return .downloading;
             if (chain.then == .resume_ or chain.then == .update) return .downloading;
-            if (chain.fault) |fault| return if (fault == .offline) .paused else .failed;
+            // A fault from before the store made the area whole is history.
+            if (!whole) if (chain.fault) |fault| return if (fault == .offline) .paused else .failed;
         }
-        if (info.progress.complete() and !info.updating) return .ready;
+        if (whole) return .ready;
         return if (info.state == .failed) .failed else .paused;
     }
 
@@ -347,6 +371,7 @@ pub const Areas = struct {
 
     /// Stops after the tile in hand. Everything fetched so far is kept.
     pub fn pause(areas: *Areas, id: u64) !void {
+        try areas.held.put(areas.gpa, id, {});
         const chain = areas.chains.getPtr(id) orelse return;
         chain.then = .nothing;
         if (chain.token) |token| {
@@ -389,8 +414,15 @@ pub const Areas = struct {
     // ---- the chains ----
 
     fn ask(areas: *Areas, id: u64, then: Then) !void {
-        if (areas.base == null) return;
+        const base = areas.base orelse return;
         try areas.said.set(.none);
+        switch (then) {
+            .nothing => {},
+            .resume_, .update => _ = areas.held.swapRemove(id),
+            // Remembered until the store has done it, however the app's own state fares meanwhile.
+            .cancel => try base.discards.put(areas.gpa, id, .cancel),
+            .delete => try base.discards.put(areas.gpa, id, .delete),
+        }
         if (areas.chains.getPtr(id)) |chain| {
             if (chain.token) |token| {
                 // A tile is on its way: stop it, and do this when it has come back.
@@ -523,25 +555,37 @@ pub const Areas = struct {
                 return areas.bump();
             };
             defer r.deinit();
+            // The store has answered: the order to discard is no longer owed.
+            switch (l.op) {
+                .cancel, .delete => |id| _ = areas.base.?.discards.swapRemove(id),
+                else => {},
+            }
             try areas.take(&r);
             switch (l.op) {
                 .list => {},
                 .save => if (r.saved) |id| {
                     try areas.framing.set(false);
-                    if (areas.find(id)) |info| try areas.run(id, info.progress.generation);
+                    try areas.begin(id);
                 } else try areas.said.set(if (r.refused.? == error.RegionTooLarge or r.refused.? == error.TooManyTiles) .save_too_big else .save_failed),
                 .rename => if (r.refused != null) try areas.said.set(.rename_failed),
                 // Gone already is what was asked for.
                 .delete => if (r.refused) |err| if (err != error.RegionNotFound) try areas.said.set(.delete_failed),
                 .cancel => if (r.refused) |err| if (err != error.RegionNotFound and err != error.RegionComplete) try areas.said.set(.cancel_failed),
                 .update => |id| if (r.refused == null) {
-                    if (areas.find(id)) |info| try areas.run(id, info.progress.generation);
+                    try areas.begin(id);
                 } else try areas.said.set(.update_failed),
                 .step => |s| if (r.refused) |err| try areas.stopped(s.id, l.ticket, err) else try areas.fetched(s.id, l.ticket, r.progress.?),
             }
             try areas.bump();
         }
     };
+
+    /// A save or an update has come back: its download starts, unless the user
+    /// has meanwhile seen the area in a newer list and paused it or set it going.
+    fn begin(areas: *Areas, id: u64) !void {
+        if (areas.held.contains(id) or areas.chains.contains(id)) return;
+        if (areas.find(id)) |info| try areas.run(id, info.progress.generation);
+    }
 
     /// Keeps the newer of this list and the one held.
     fn take(areas: *Areas, r: *Result) !void {
@@ -552,9 +596,16 @@ pub const Areas = struct {
         var i: usize = 0;
         while (i < areas.chains.count()) {
             const id = areas.chains.keys()[i];
-            if (areas.find(id) == null and areas.chains.values()[i].token == null) {
+            const chain = &areas.chains.values()[i];
+            // Nor has one that only remembers a fault, once the store says the area is whole.
+            const whole = if (areas.find(id)) |info| info.progress.complete() and !info.updating else true;
+            if (whole and chain.token == null) {
                 areas.chains.swapRemoveAt(i);
             } else i += 1;
+        }
+        i = 0;
+        while (i < areas.held.count()) {
+            if (areas.find(areas.held.keys()[i]) == null) areas.held.swapRemoveAt(i) else i += 1;
         }
         const totals: Totals = .{ .areas = r.areas_bytes, .free = r.free };
         if (!std.meta.eql(totals, try areas.totals.getUntracked())) try areas.totals.set(totals);
@@ -635,7 +686,7 @@ pub fn frameOn(size: geo.Size) geo.Rect {
     if (size.w >= narrow_below) {
         rect.x1 = size.w - card_width - 24 - margin;
     } else {
-        rect.y1 = size.h - @min(size.h * 0.55, 400) - margin;
+        rect.y1 = size.h - @min(size.h * 0.6, 470) - margin;
     }
     // A window too small for both still gets a frame of some size.
     rect.x1 = @max(rect.x1, rect.x0 + 40);
@@ -853,6 +904,7 @@ const Rig = struct {
     app: state.App = undefined,
     main: state.Pane = undefined,
     opened: bool = false,
+    closed: bool = false,
 
     const view: geo.Size = .{ .w = 1200, .h = 800 };
 
@@ -875,12 +927,21 @@ const Rig = struct {
         try rig.host.settle();
     }
 
-    fn stop(rig: *Rig) !void {
+    /// As the app closes: its state, then every job joined, then what the store is still owed.
+    fn close(rig: *Rig) !void {
+        rig.closed = true;
         if (rig.opened) {
             rig.main.deinit();
             rig.app.deinit();
             try t.expectEqual(0, rig.host.rt.stats.owners);
         }
+        // Every job joined, as in `main`, while the store can still be spoken to.
+        rig.host.worker.deinit();
+        if (rig.opened) rig.base.finish(t.allocator);
+    }
+
+    fn stop(rig: *Rig) !void {
+        if (!rig.closed) try rig.close();
         rig.host.deinit();
         if (rig.opened) rig.store.deinit();
         rig.box.deinit();
@@ -1275,4 +1336,82 @@ test "offline, a name is found on the downloaded maps, said as such; with no are
     try rig.host.settle();
     try t.expect(rig.named("Not here yet") != null);
     try t.expectEqual(.offline, try world.status.get());
+}
+
+test "what the user said last stands: a save that lands late does not undo a pause, and a fault is forgotten once the area is whole" {
+    var rig: Rig = undefined;
+    try rig.start();
+    defer rig.stop() catch @panic("the rig did not close");
+    const bounds = rig.frame(35.68, 139.77, 14);
+    _ = try rig.seed(bounds, 0);
+    try rig.open();
+    const areas = &rig.app.areas;
+
+    // The save is done in the store, but its answer is held back on the way to the window.
+    const op: Op = .{ .save = .{ .name = .from("Late"), .spec = .{ .bounds = bounds, .min_zoom = min_zoom, .max_zoom = max_zoom } } };
+    var flag: std.atomic.Value(bool) = .init(false);
+    try areas.saving.set(true);
+    const late = try Areas.work(.{ .flag = &flag, .io = rig.host.threaded.io(), .gpa = t.allocator }, &.{ .base = &rig.base, .op = op });
+    const id = late.saved.?;
+    // A newer list shows the row meanwhile. The user sets it going, then pauses it.
+    try areas.refresh();
+    try rig.host.settle();
+    rig.base.delay_ms = 25;
+    try areas.download(id);
+    try areas.pause(id);
+    try rig.host.settle();
+    try t.expectEqual(.paused, areas.phase(areas.find(id).?));
+    const paused_at = areas.find(id).?.progress.done_tiles;
+    rig.base.delay_ms = 0;
+    // Now the held answer arrives. The pause stands.
+    try Areas.Landing.land(.{ .areas = areas, .op = op, .ticket = 0 }, late);
+    try rig.host.settle();
+    try t.expectEqual(.paused, areas.phase(areas.find(id).?));
+    try t.expectEqual(paused_at, areas.find(id).?.progress.done_tiles);
+    try t.expectEqual(0, areas.chains.count());
+    // Resume is the user's word too, and is obeyed.
+    try areas.download(id);
+    try rig.until("Late", .ready);
+    try rig.host.settle();
+
+    // A save that lands with nobody having touched the area starts its download, as before.
+    try rig.saveAt(35.68, 139.77, 14, "Prompt");
+    try rig.until("Prompt", .ready);
+    try rig.host.settle();
+
+    // A fault remembered from before the store made the area whole (mended by
+    // browsing, say) does not keep a whole area looking stopped, nor outlive the next list.
+    areas.tickets +%= 1;
+    try areas.chains.put(areas.gpa, id, .{ .ticket = areas.tickets, .generation = areas.find(id).?.progress.generation, .fault = .offline });
+    try t.expectEqual(.ready, areas.phase(areas.find(id).?));
+    try areas.refresh();
+    try rig.host.settle();
+    try t.expectEqual(0, areas.chains.count());
+}
+
+test "an area deleted or cancelled just as the app closes is gone at the next start, not back as a paused download" {
+    for ([_]Base.Discard{ .delete, .cancel }) |what| {
+        var rig: Rig = undefined;
+        try rig.start();
+        defer rig.stop() catch @panic("the rig did not close");
+        _ = try rig.seed(rig.frame(35.68, 139.77, 14), 0);
+        try rig.open();
+        const areas = &rig.app.areas;
+        rig.base.delay_ms = 30;
+        try rig.saveAt(35.68, 139.77, 14, "Going");
+        try rig.until("Going", .downloading);
+        const id = rig.named("Going").?.id;
+        // A tile is on its way when the user says so, and the window closes in the same breath.
+        try t.expect(areas.chains.getPtr(id).?.token != null);
+        switch (what) {
+            .delete => try areas.remove(id),
+            .cancel => try areas.cancel(id),
+        }
+        try t.expectEqual(what, rig.base.discards.get(id).?);
+        try rig.close();
+        const left = try rig.store.listRegions(t.allocator);
+        defer t.allocator.free(left);
+        try t.expectEqual(0, left.len);
+        try t.expectEqual(0, try rig.store.protectedUsageBytes());
+    }
 }

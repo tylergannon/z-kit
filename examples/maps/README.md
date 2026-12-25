@@ -399,6 +399,7 @@ These make background work slow enough to watch. All are milliseconds.
 | `ZKIT_MAPS_AREA_DELAY_MS` | Wait before each tile of an offline area's download, so its progress can be watched |
 | `ZKIT_MAPS_ROUTE_DELAY_MS` | Directions wait this long |
 | `ZKIT_MAPS_TILE_DELAY_MS` | Each map tile waits this long, which shows the stretched stand-in |
+| `ZKIT_MAPS_TILES_URL=<url>` | World tiles (and offline area downloads) are asked of a stand-in on this computer instead of OpenFreeMap: its TileJSON address, `http://127.0.0.1:<port>/…` only. Any other address is refused and the app shows the bundled map |
 | `ZKIT_MAPS_PHOTON_URL=<url>` | Place search is asked here instead of photon.komoot.io. Plain `http://127.0.0.1:…` works, so tests and loops talk to a stand-in on this computer |
 | `ZKIT_MAPS_OVERPASS_URL=<url>` | The same for place details, instead of overpass-api.de |
 | `ZKIT_MAPS_OSRM_DRIVING_URL=<url>`, `ZKIT_MAPS_OSRM_WALKING_URL=<url>`, `ZKIT_MAPS_OSRM_CYCLING_URL=<url>` | Directions by car, on foot and by bike are asked here instead of the public routing servers. The visits follow as `/<lon>,<lat>;<lon>,<lat>` |
