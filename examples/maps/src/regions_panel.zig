@@ -41,7 +41,8 @@ pub const RegionsPanel = struct {
             .caption = ui.label("Regions", null),
             .just_ready = try .new(owner, null),
         };
-        try owner.onCleanup(self, stopTimer);
+        // Until the caller packs the button it belongs to nobody: on failure, let it go.
+        errdefer c.g_object_unref(c.g_object_ref_sink(self.button));
         const face = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
         ui.append(face, self.spinner);
         ui.append(face, self.caption);
@@ -102,6 +103,10 @@ pub const RegionsPanel = struct {
         _ = try g.RenderEffect.new(owner, self, showClear);
         _ = try g.RenderEffect.new(owner, self, showButton);
         _ = try g.watch(owner, self, stages, noteReady, false);
+        // Last, after everything that can fail: the cleanup points at `self`, so it may
+        // only be registered once the caller is sure to keep `self` until the owner closes.
+        // No timer can exist before this returns; the watch first runs on a later turn.
+        try owner.onCleanup(self, stopTimer);
     }
 
     fn stages(self: *RegionsPanel) anyerror![regions.count]Stage {
