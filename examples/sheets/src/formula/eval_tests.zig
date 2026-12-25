@@ -369,6 +369,9 @@ test "SUMIF and COUNTIF criteria" {
     }
     try s.expect(num(128), .SUMIF, .{ s.area(7, 0, 8, 0), str(">5"), s.cell(7, 1) });
     try s.expect(num(128), .SUMIF, .{ s.area(0, 1, 8, 1), num(128) });
+    // An error differs from any criterion and equals none.
+    try s.expect(num(1), .COUNTIF, .{ s.cell(5, 0), str("<>0") });
+    try s.expect(num(0), .COUNTIF, .{ s.cell(5, 0), str("=0") });
     try s.expect(bad(.value), .COUNTIF, .{ num(5), num(5) });
     try s.expect(from(.na, .{ .row = 5, .col = 0 }), .COUNTIF, .{ keys, s.cell(5, 0) });
     try s.expect(bad(.ref), .SUMIF, .{ keys, num(5), s.cell(999_999, 0) });
@@ -437,6 +440,7 @@ test "VLOOKUP exact and approximate, with N/A and REF" {
     try s.expect(bad(.na), .VLOOKUP, .{ num(0), table, num(2) });
     try s.expect(bad(.ref), .VLOOKUP, .{ num(5), table, num(3), no });
     try s.expect(bad(.value), .VLOOKUP, .{ num(5), table, num(0), no });
+    try s.expect(bad(.value), .VLOOKUP, .{ num(5), table, num(-1), no });
     try s.expect(from(.div_zero, .{ .row = 2, .col = 1 }), .VLOOKUP, .{ num(9), table, num(2), no });
 }
 
@@ -460,6 +464,8 @@ test "text functions count code points and survive malformed bytes" {
     try s.expect(str("STRAßE ÉŸŽ ΣΆ ЯЁ Ơ"), .UPPER, .{str("straße éÿž σά яё ơ")});
     try s.expect(str("éÿž σά яё ơ i"), .LOWER, .{str("ÉŸŽ ΣΆ ЯЁ Ơ İ")});
     try s.expect(num(3), .LEN, .{str("\xffa\xe2")});
+    try s.expect(str("\xe9"), .UPPER, .{str("\xe9")});
+    try s.expectBin(no, .eq, str("\xe9"), str("é"));
     try s.expect(str("\xffA\xe2"), .UPPER, .{str("\xffa\xe2")});
     try s.expect(str("a1.5TRUE!"), .CONCAT, .{ s.area(0, 0, 0, 3), str("!") });
     try s.expect(from(.na, .{ .row = 7, .col = 7 }), .CONCAT, .{ str("a"), from(.na, .{ .row = 7, .col = 7 }), bad(.ref) });
@@ -539,7 +545,11 @@ test "every function refuses a wrong argument count and passes an error on" {
     const one = s.lit(num(1));
     const many: [5]*const ast.Expr = @splat(one);
     for (std.enums.values(ast.Function)) |function| {
-        try s.expectExpr(bad(.value), s.fun(function, &.{}));
+        try s.expectExpr(switch (function) {
+            .SUM, .MIN, .MAX, .COUNT, .COUNTA => num(0),
+            .AVERAGE => bad(.div_zero),
+            else => bad(.value),
+        }, s.fun(function, &.{}));
         const unlimited = switch (function) {
             .SUM, .AVERAGE, .MIN, .MAX, .COUNT, .COUNTA, .AND, .OR, .CONCAT => true,
             else => false,
@@ -578,6 +588,23 @@ test "ranges and sheets that do not resolve to one value" {
         try s.expect(case[2], .SUM, .{range});
     }
     try testing.expectError(error.Unsupported, s.eval(s.node(.{ .reference = .{ .sheet = .{ .named = "Q1" }, .cell = at } })));
+}
+
+test "a coordinate outside the sheet is REF and is never read" {
+    var s = Sheet.init(&.{});
+    defer s.deinit();
+    const max_row = std.math.maxInt(u32);
+    const max_col = std.math.maxInt(u16);
+    for ([_]*const ast.Expr{
+        s.cell(1_000_000, 0),           s.cell(0, 16_384),
+        s.area(0, 0, max_row, max_col), s.area(max_row, 0, 0, 0),
+        s.area(max_row, 0, max_row, 0),
+    }) |outside| {
+        try s.expect(bad(.ref), .SUM, .{outside});
+        try s.expectExpr(bad(.ref), outside);
+        try testing.expectEqual(0, s.reads.items.len);
+    }
+    try s.expectExpr(.blank, s.cell(999_999, 16_383));
 }
 
 test "a long chain evaluates and runaway nesting is refused" {

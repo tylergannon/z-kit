@@ -85,6 +85,10 @@ fn operand(ctx: Context, expr: *const ast.Expr, depth: u32) anyerror!Operand {
 /// The second corner of Sheet2!A1:B2 may be spelled without its sheet.
 fn rangeOperand(ctx: Context, first: ast.Ref, last: ast.Ref) error{Unsupported}!Operand {
     if (first.sheet == .deleted or last.sheet == .deleted) return .{ .value = failure(.ref) };
+    // Coordinates in an expression are not checked before they get here.
+    for ([_]ast.Ref{ first, last }) |ref| {
+        _ = t.CellCoord.init(ref.cell.row, ref.cell.col) catch return .{ .value = failure(.ref) };
+    }
     const sheet = try sheetId(ctx, first.sheet);
     if (last.sheet != .local and try sheetId(ctx, last.sheet) != sheet) return .{ .value = failure(.value) };
     return .{ .range = .init(sheet, first.cell, last.cell) };
@@ -197,7 +201,9 @@ fn number(x: f64) Fault!t.Value {
 fn argumentCounts(function: ast.Function) struct { usize, usize } {
     const any = std.math.maxInt(usize);
     return switch (function) {
-        .SUM, .AVERAGE, .MIN, .MAX, .COUNT, .COUNTA, .AND, .OR, .CONCAT => .{ 1, any },
+        // No arguments aggregate nothing, just like an empty range.
+        .SUM, .AVERAGE, .MIN, .MAX, .COUNT, .COUNTA => .{ 0, any },
+        .AND, .OR, .CONCAT => .{ 1, any },
         .ABS, .NOT, .LEN, .TRIM, .UPPER, .LOWER, .YEAR, .MONTH, .DAY => .{ 1, 1 },
         .ROUND, .LEFT, .RIGHT => .{ 1, 2 },
         .COUNTIF, .IFERROR => .{ 2, 2 },
@@ -355,7 +361,8 @@ fn index(ctx: Context, args: []const *const ast.Expr, depth: u32) anyerror!Opera
 }
 
 /// The sum range is anchored at its first cell and takes the shape of the
-/// tested range. Errors in tested cells only fail to match.
+/// tested range. An error in a tested cell is not returned: it equals no
+/// criterion, so like a blank it matches only "<>" conditions.
 fn aggregateIf(ctx: Context, function: ast.Function, args: []const *const ast.Expr, depth: u32) anyerror!t.Value {
     const target = try operand(ctx, args[0], depth);
     const wanted = try scalar(ctx, args[1], depth);
@@ -391,7 +398,7 @@ fn aggregateIf(ctx: Context, function: ast.Function, args: []const *const ast.Ex
 
 /// A criterion is a value, or text with an optional comparison in front.
 /// Equality also accepts text spelled the same, so "00123" finds that ID as
-/// well as the number 123. "=" alone finds blank cells, "<>" everything else.
+/// well as the number 123. "=" alone finds blank cells, "<>" everything else, errors included.
 const Criterion = struct {
     op: ast.Binary = .eq,
     key: t.Value,
