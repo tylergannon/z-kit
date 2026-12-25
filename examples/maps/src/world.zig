@@ -153,6 +153,9 @@ pub const Status = enum {
     coordinates,
     /// Typed, and the answer is not here yet.
     waiting,
+    /// Typed, but never sent: it was typed offline and the connection is back.
+    /// Nothing typed offline is sent without the user saying so.
+    unsent,
     ok,
     /// Answered: nothing by that name.
     empty,
@@ -177,6 +180,8 @@ pub const Card = struct {
     place: Place,
     /// Counts cards opened, so the same place opened twice is two visits.
     visit: u32,
+    /// The map it was opened from. When that map closes, the card goes with it.
+    pane: u8 = 0,
 };
 
 pub const SearchInput = struct {
@@ -253,6 +258,8 @@ pub const World = struct {
     card: g.RwSignal(?Card),
     /// The search box has the keyboard.
     focused: g.RwSignal(bool),
+    /// The pause after typing is running: the question goes out when it ends.
+    pausing: g.RwSignal(bool),
     note: g.RwSignal(Note),
     book: s.Store(Book),
 
@@ -288,6 +295,7 @@ pub const World = struct {
             .cursor = try .new(owner, null),
             .card = try .new(owner, null),
             .focused = try .new(owner, false),
+            .pausing = try .new(owner, false),
             .note = try .new(owner, .none),
             .book = try s.Store(Book).new(owner, .{}),
             .search = try .new(owner, worker, find),
@@ -302,6 +310,7 @@ pub const World = struct {
         world.card_saved = try .new(owner, world, computeCardSaved);
         _ = try g.watch(owner, world, offlineWanted, offlineChanged, true);
         _ = try g.watch(owner, world, arrivedDetails, keepDetails, false);
+        _ = try g.watch(owner, world, cardOrphaned, closeOrphan, false);
     }
 
     pub fn deinit(world: *World) void {
@@ -322,6 +331,7 @@ pub const World = struct {
         if (try world.asked.getUntracked() != null) try world.asked.set(null);
         if (!try world.searchable(text)) return;
         world.timer = c.g_timeout_add(typing_pause_ms, onPause, world);
+        try world.pausing.set(true);
     }
 
     /// Whether this text is a question for the search service at all.
@@ -333,12 +343,14 @@ pub const World = struct {
     fn rest(world: *World) void {
         if (world.timer != 0) _ = c.g_source_remove(world.timer);
         world.timer = 0;
+        if (world.pausing.getUntracked() catch false) world.pausing.set(false) catch |err| std.log.warn("world search pause: {t}", .{err});
     }
 
     /// Removed in `rest`, so the world is alive.
     fn onPause(data: ?*anyopaque) callconv(.c) c.gboolean {
         const world: *World = @ptrCast(@alignCast(data.?));
         world.timer = 0;
+        world.rest();
         world.ask() catch |err| std.log.warn("world search could not start: {t}", .{err});
         return 0;
     }
@@ -395,7 +407,7 @@ pub const World = struct {
         if (text.len < 2) return .idle;
         if (try world.app.prefs.offline_only.get()) return .offline;
         if (world.backend == null) return .failed;
-        const asked = try world.asked.get() orelse return .waiting;
+        const asked = try world.asked.get() orelse return if (try world.pausing.get()) .waiting else .unsent;
         if (!asked.text.eql(&text)) return .waiting;
         if (try world.search.pending()) return .waiting;
         var guard = try (try world.search.value()).read();
@@ -522,8 +534,19 @@ pub const World = struct {
         world.visits +%= 1;
         try world.app.select(null);
         if (try world.note.getUntracked() != .none) try world.note.set(.none);
-        try world.card.set(.{ .place = place, .visit = world.visits });
+        try world.card.set(.{ .place = place, .visit = world.visits, .pane = try world.app.active_pane.getUntracked() });
         try world.fetchDetails();
+    }
+
+    /// The open card's map is gone.
+    fn cardOrphaned(world: *World) anyerror!bool {
+        const card = try world.card.get() orelse return false;
+        return try world.app.panes[card.pane].get() == null;
+    }
+
+    /// A card does not outlive the map it was opened from, nor does its request.
+    fn closeOrphan(world: *World, orphaned: bool, _: ?bool) anyerror!void {
+        if (orphaned) try world.close();
     }
 
     pub fn close(world: *World) !void {
@@ -729,6 +752,9 @@ pub const World = struct {
             world.rest();
             try world.callBack();
             try world.dropDetails();
+            // What was asked is no longer being asked. Back online, the text
+            // waits for Enter or Retry; it is not sent again by itself.
+            if (try world.asked.getUntracked() != null) try world.asked.set(null);
         }
         try world.tellClient();
     }
@@ -1164,6 +1190,8 @@ const Rig = struct {
     box: route.Box = .{},
     host: testing.Host = undefined,
     app: state.App = undefined,
+    /// The main map. A card belongs to the map it was opened from.
+    main: state.Pane = undefined,
 
     /// `rig` must stay at this address.
     fn start(rig: *Rig) !void {
@@ -1172,10 +1200,13 @@ const Rig = struct {
         rig.host.init();
         try rig.app.init(&rig.host.rt, &rig.map, &rig.host.worker, &rig.box, .{});
         rig.app.world.backend = Fake.backend;
+        try rig.main.init(&rig.app, 0, state.App.home);
+        try rig.main.resize(.{ .w = 1200, .h = 800 });
     }
 
     fn stop(rig: *Rig) !void {
         Fake.release.store(true, .seq_cst);
+        rig.main.deinit();
         rig.app.deinit();
         try t.expectEqual(0, rig.host.rt.stats.owners);
         rig.host.deinit();
@@ -1411,6 +1442,62 @@ test "going offline calls back what was asked" {
     try t.expectEqual(2, Fake.canceled.load(.seq_cst));
     try t.expectEqual(.offline, try world.status.get());
     try t.expect(!try world.search.pending() and !try world.details.pending());
+
+    // Back online with the text untouched: nothing is sent by itself and the
+    // list does not claim to be searching. Retry sends it.
+    Fake.reset();
+    try rig.app.prefs.offline_only.set(false);
+    try rig.host.settle();
+    try t.expectEqual(.unsent, try world.status.get());
+    try t.expectEqual(0, Fake.calls.load(.seq_cst));
+    try world.ask();
+    try rig.host.settle();
+    try t.expectEqual(.ok, try world.status.get());
+
+    // Typed offline, then online: the same.
+    try rig.app.prefs.offline_only.set(true);
+    try world.typed("paris");
+    try rig.host.settle();
+    try t.expectEqual(.offline, try world.status.get());
+    try rig.app.prefs.offline_only.set(false);
+    try rig.host.settle();
+    try t.expectEqual(.unsent, try world.status.get());
+    try t.expectEqual(1, Fake.calls.load(.seq_cst));
+    try rig.stop();
+}
+
+test "a card closes with the map it was opened from, and its request is called back" {
+    var rig: Rig = undefined;
+    try rig.start();
+    const world = &rig.app.world;
+    var compare: state.Pane = undefined;
+    try compare.init(&rig.app, 1, state.App.home);
+
+    // Opened from the comparison map, details still on their way, and that map closes.
+    try rig.app.activate(1);
+    Fake.held.store(0b1, .seq_cst);
+    try world.open(cafe(1));
+    try rig.reached(1);
+    compare.deinit();
+    try rig.host.settle();
+    try t.expectEqual(null, try world.card.get());
+    try t.expectEqual(1, Fake.canceled.load(.seq_cst));
+    try t.expect(!try world.details.pending());
+    Fake.release.store(true, .seq_cst);
+    try rig.host.settle();
+    try t.expectEqual(null, try world.card.get());
+
+    // Opened from the main map, then the other map is touched and closed: the card stays.
+    Fake.reset();
+    try compare.init(&rig.app, 1, state.App.home);
+    try rig.app.activate(0);
+    try world.open(cafe(2));
+    try rig.app.activate(1);
+    compare.deinit();
+    try rig.host.settle();
+    try t.expectEqual(2, (try world.card.get()).?.place.osm.?.id);
+    try t.expectEqualStrings("place 2 call 0", (try world.facts.get()).ready.phone.text());
+
     try rig.stop();
 }
 
@@ -1453,10 +1540,7 @@ test "moving the map leaves the rows alone and offers to search there" {
     var rig: Rig = undefined;
     try rig.start();
     const world = &rig.app.world;
-    var pane: state.Pane = undefined;
-    try pane.init(&rig.app, 0, state.App.home);
-    try pane.resize(.{ .w = 1200, .h = 800 });
-    try rig.app.panes[0].set(&pane);
+    const pane = &rig.main;
 
     try rig.enter("cafe");
     try rig.host.settle();
@@ -1480,7 +1564,5 @@ test "moving the map leaves the rows alone and offers to search there" {
     try t.expectEqualStrings("cafe #1", try rig.firstRow());
     try t.expect(!try world.moved.get());
 
-    try rig.app.panes[0].set(null);
-    pane.deinit();
     try rig.stop();
 }

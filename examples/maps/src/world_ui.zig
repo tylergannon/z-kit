@@ -220,6 +220,10 @@ pub const Panel = struct {
                 ui.setText(self.status_text, "The world search took too long to answer.");
                 can_retry = true;
             },
+            .unsent => {
+                ui.setTextFmt(self.status_text, "The world has not been searched for \u{201C}{s}\u{201D} yet. Press Enter or Retry.", .{text.text()});
+                can_retry = true;
+            },
             .failed => {
                 ui.setText(self.status_text, "The world search could not be reached.");
                 can_retry = true;

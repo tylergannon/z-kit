@@ -832,7 +832,7 @@ const Sidebar = struct {
         // With places of the world listed above, an empty Portland list needs no page of its own.
         // The same when the world panel is already saying how the search went.
         const world_listed = elsewhere != 0 or switch (world_status) {
-            .ok, .waiting, .empty, .limited, .slow, .failed => true,
+            .ok, .waiting, .unsent, .empty, .limited, .slow, .failed => true,
             .idle, .coordinates, .offline => false,
         };
         c.gtk_widget_set_visible(self.empty, @intFromBool(n == 0 and !world_listed));
