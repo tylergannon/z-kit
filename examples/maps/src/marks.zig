@@ -78,9 +78,20 @@ pub const Marks = struct {
         home: ?u32 = null,
         work: ?u32 = null,
 
+        /// The pins that are in a guide, each with the look of the first guide it is in.
+        guided: [tools_mod.max_pins]Guided = undefined,
+        guided_len: usize = 0,
+
+        const Guided = struct { pin: u32, symbol: u8, colour: u8 };
+
         fn spot(now: *const Plan, pin: u32) ?guides_mod.Spot {
             if (now.home == pin) return .home;
             if (now.work == pin) return .work;
+            return null;
+        }
+
+        fn look(now: *const Plan, pin: u32) ?Guided {
+            for (now.guided[0..now.guided_len]) |one| if (one.pin == pin) return one;
             return null;
         }
     };
@@ -266,16 +277,23 @@ pub const Marks = struct {
             .{ .x = centre.x - w / 2, .y = centre.y + r + 4 },
             .{ .x = centre.x - w / 2, .y = centre.y - r - 4 - h },
         };
-        for (places) |at| {
+        // A name is read whole or not at all: first a side where all of it is in
+        // view. Only a mark that is itself off the edge may have its name cut by
+        // that edge, so a name does not blink out as its mark slides away.
+        const mark_in_view = centre.x >= 0 and centre.y >= 0 and centre.x <= view.size.w and centre.y <= view.size.h;
+        for ([_]bool{ true, false }) |whole| for (places) |at| {
             const box: geo.Rect = .{ .x0 = at.x, .y0 = at.y, .x1 = at.x + w, .y1 = at.y + h };
             if (box.x1 < 0 or box.y1 < 0 or box.x0 > view.size.w or box.y0 > view.size.h) continue;
+            const inside = box.x0 >= 0 and box.y0 >= 0 and box.x1 <= view.size.w and box.y1 <= view.size.h;
+            if (whole and !inside) continue;
+            if (!whole and mark_in_view) continue;
             if (!taken.free(box)) continue;
             taken.take(box);
             _ = c.g_object_ref(set.layout);
             self.plates[self.plates_len] = .{ .set = set, .box = box };
             self.plates_len += 1;
             return;
-        }
+        };
     }
 
     /// Gives every mark and name of this frame its room, before anything is
@@ -314,6 +332,12 @@ pub const Marks = struct {
             };
             if (lib.value.work) |ref| if (ref.kind == .pin) {
                 self.planned.work = ref.id;
+            };
+            for (lib.value.list.slice()) |*guide| for (guide.entries.slice()) |*entry| {
+                if (entry.ref.kind != .pin or self.planned.look(entry.ref.id) != null) continue;
+                if (self.planned.guided_len == self.planned.guided.len) break;
+                self.planned.guided[self.planned.guided_len] = .{ .pin = entry.ref.id, .symbol = guide.symbol, .colour = guide.colour };
+                self.planned.guided_len += 1;
             };
         } else |_| {}
         for (pins) |*pin| {
@@ -373,22 +397,32 @@ pub const Marks = struct {
             bar(snapshot, foot.x - 2.5, head.y, 5, stem, &white);
             bar(snapshot, foot.x - 1.25, head.y, 2.5, stem, &berry);
             disc(snapshot, foot, 2.5, &berry, 0, &white, false);
-            if (self.planned.spot(pin.id)) |spot| {
-                // Home and Work: the pin's stem under a blue square with a house or a case,
-                // the same mark they wear on a place of the world.
+            const spot = self.planned.spot(pin.id);
+            const look = if (spot == null) self.planned.look(pin.id) else null;
+            if (spot != null or look != null) {
+                // Home and Work, and a pin in a guide: the pin's stem under a square
+                // with the house, the case or the guide's symbol on its colour,
+                // the same mark a place of the world wears.
                 const side = r + 2;
                 const box: c.graphene_rect_t = .{ .origin = .{ .x = head.x - side, .y = head.y - side }, .size = .{ .width = 2 * side, .height = 2 * side } };
                 var square: c.GskRoundedRect = undefined;
                 _ = c.gsk_rounded_rect_init_from_rect(&square, &box, 4);
                 c.gtk_snapshot_append_outset_shadow(snapshot, &square, &shade, 0, 1, 0.5, 3);
                 c.gtk_snapshot_push_rounded_clip(snapshot, &square);
-                c.gtk_snapshot_append_color(snapshot, &spot_blue, &box);
+                c.gtk_snapshot_append_color(snapshot, if (look) |worn| &guides_ui.tints[worn.colour % guides_ui.tints.len] else &spot_blue, &box);
                 c.gtk_snapshot_pop(snapshot);
                 c.gtk_snapshot_append_border(snapshot, &square, &[4]f32{ 2, 2, 2, 2 }, &[4]Rgba{ white, white, white, white });
-                if (c.gtk_snapshot_append_cairo(snapshot, &box)) |cr| {
-                    defer c.cairo_destroy(cr);
-                    c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
-                    guides_ui.drawSpot(cr, spot, head.x, head.y, 0.72);
+                if (spot) |which| {
+                    if (c.gtk_snapshot_append_cairo(snapshot, &box)) |cr| {
+                        defer c.cairo_destroy(cr);
+                        c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
+                        guides_ui.drawSpot(cr, which, head.x, head.y, 0.72);
+                    }
+                } else if (self.shaped(guides_mod.symbols[look.?.symbol % guides_mod.symbols.len], true)) |sign| {
+                    c.gtk_snapshot_save(snapshot);
+                    c.gtk_snapshot_translate(snapshot, &c.graphene_point_t{ .x = head.x - sign.w / 2, .y = head.y - sign.h / 2 });
+                    c.gtk_snapshot_append_layout(snapshot, sign.layout, &white);
+                    c.gtk_snapshot_restore(snapshot);
                 }
             } else if (pin.saved) {
                 disc(snapshot, head, r, &berry, 2, &white, true);
@@ -453,7 +487,7 @@ pub const Marks = struct {
     pub fn paintStops(self: *Marks, snapshot: *c.GtkSnapshot, view: View) void {
         const trips = &self.app.trips;
         const seq = trips.sequence.getUntracked() catch return;
-        if (!seq.far) return;
+        if (!seq.far) return self.nearStops(snapshot, view, &seq);
         if (trips.turn.getUntracked() catch null) |turn| switch (turn.at) {
             // A turn on the bundled map is lit in the list; the map there is drawn by other hands.
             .local => {},
@@ -472,13 +506,44 @@ pub const Marks = struct {
             if (at.x < -20 or at.y < -20 or at.x > view.size.w + 20 or at.y > view.size.h + 20) continue;
             const chosen = inspected != null and inspected.? == id;
             const role = if (seq.len >= 2 and i == 0) &stop_start else if (seq.len >= 2 and i + 1 == seq.len) &stop_end else &stop_fill;
-            disc(snapshot, at, 11, if (chosen) &line_blue else role, 2, &white, true);
-            var buf: [4]u8 = undefined;
-            const number = self.shaped(std.fmt.bufPrint(&buf, "{d}", .{i + 1}) catch continue, true) orelse continue;
-            c.gtk_snapshot_save(snapshot);
-            c.gtk_snapshot_translate(snapshot, &c.graphene_point_t{ .x = at.x - number.w / 2, .y = at.y - number.h / 2 });
-            c.gtk_snapshot_append_layout(snapshot, number.layout, &white);
-            c.gtk_snapshot_restore(snapshot);
+            self.numbered(snapshot, at, i + 1, if (chosen) &line_blue else role);
+        }
+    }
+
+    fn numbered(self: *Marks, snapshot: *c.GtkSnapshot, at: Point, n: usize, fill: *const Rgba) void {
+        disc(snapshot, at, 11, fill, 2, &white, true);
+        var buf: [4]u8 = undefined;
+        const number = self.shaped(std.fmt.bufPrint(&buf, "{d}", .{n}) catch return, true) orelse return;
+        c.gtk_snapshot_save(snapshot);
+        c.gtk_snapshot_translate(snapshot, &c.graphene_point_t{ .x = at.x - number.w / 2, .y = at.y - number.h / 2 });
+        c.gtk_snapshot_append_layout(snapshot, number.layout, &white);
+        c.gtk_snapshot_restore(snapshot);
+    }
+
+    /// The numbers of a trip inside the bundled map, over every other mark:
+    /// a visit that is also Home, a star, a guide's place or a pin still
+    /// shows its number. They stand where the map under them draws them:
+    /// beside a place, which has a badge of its own, and on a bare point.
+    fn nearStops(self: *Marks, snapshot: *c.GtkSnapshot, view: View, seq: *const trip.Sequence) void {
+        const map = self.app.map;
+        const inspected = self.app.trips.inspected.getUntracked() catch null;
+        for (seq.place[0..seq.len], seq.at[0..seq.len], seq.id[0..seq.len], 0..) |maybe, spot, id, i| {
+            var at: Point = undefined;
+            if (maybe) |place| {
+                var earlier: f32 = 0;
+                for (seq.place[0..i]) |before| {
+                    if (before == place) earlier += 1;
+                }
+                const on = view.cam.toScreen(view.size, map.places[place].at);
+                at = .{ .x = on.x + 11 + earlier * 19, .y = on.y - 12 };
+            } else {
+                const here = spot orelse continue;
+                at = self.onScreen(view, .{ .lat = here.lat, .lon = here.lon });
+            }
+            if (at.x < -20 or at.y < -20 or at.x > view.size.w + 20 or at.y > view.size.h + 20) continue;
+            const chosen = inspected != null and inspected.? == id;
+            const role = if (seq.len >= 2 and i == 0) &stop_start else if (seq.len >= 2 and i + 1 == seq.len) &stop_end else &stop_fill;
+            self.numbered(snapshot, at, i + 1, if (chosen) &line_blue else role);
         }
     }
 

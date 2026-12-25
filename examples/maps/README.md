@@ -201,7 +201,10 @@ change it. Names and notes are kept up to a fixed size counted in bytes (a guide
 note 200, so about 66 Japanese characters or 200 Latin letters). Typing or pasting
 that would not fit whole is turned away, with the box outlined in red; nothing
 already there is ever cut to make room. A dropped pin that is Home or Work wears
-the house or the case on the map and is named Home or Work there.
+the house or the case on the map and is named Home or Work there. A place or a pin
+in a guide wears that guide's symbol on its colour, in Portland as anywhere. A
+trip's numbers are drawn over every other mark, so a visit that is also Home, a
+star or a pin still shows its number.
 
 **Organizing a guide.** The symbol beside a guide's name is a button: it offers
 six symbols and six colours that read in light and in dark, and the map draws a
@@ -224,7 +227,7 @@ cut to fit in the trip; the guide keeps the whole.
 
 **Export…** writes one guide, and only that guide, to a `.zkguide` file: its
 name, symbol, colour, and each place in order with what was known of it and the
-guide's note on it. **Import…** reads one back. Both work with no connection. A
+guide's note on it; a pin's own note is not written, since the guide shows it nowhere. **Import…** reads one back. Both work with no connection. A
 file is taken whole or not at all: one that is cut short, damaged, from a newer
 version, not a guide, or too big for the room there is says which and changes
 nothing. When the file shares a name or places with what you already keep, it
