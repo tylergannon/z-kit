@@ -13,6 +13,8 @@ const Trail = @import("trail.zig").Trail;
 const regions = @import("regions.zig");
 const testing = @import("testing.zig");
 const pins = @import("pins.zig");
+const prefs_mod = @import("prefs.zig");
+pub const Prefs = prefs_mod.Prefs;
 const Map = mapdata.Map;
 const hours = @import("hours.zig");
 const PlaceSet = mapdata.PlaceSet;
@@ -126,9 +128,9 @@ pub const Pane = struct {
         return layout.hit(pointer);
     }
 
-    /// The nearest camera this pane may show: inside the mapped area at its current size.
+    /// The nearest camera this pane may show: anywhere on the planet, zoom levels 2 to 19.
     pub fn limit(pane: *Pane, camera: Camera) !Camera {
-        return camera.clamped(pane.app.map.bounds, try pane.size.getUntracked());
+        return pane.app.map.world.limit(camera, try pane.size.getUntracked());
     }
 
     pub fn moveTo(pane: *Pane, camera: Camera) !void {
@@ -148,6 +150,8 @@ pub const App = struct {
     owner: g.Owner,
     worker: *g.Worker,
     config: Config,
+    /// What the user chose in Preferences.
+    prefs: Prefs,
 
     /// Finds places and streets on a worker thread. `query` is the input; a watch
     /// dispatches it, and `matching`, `streets` and `searching` read what came back.
@@ -231,6 +235,7 @@ pub const App = struct {
             .owner = owner,
             .worker = worker,
             .config = config,
+            .prefs = undefined,
             .search = try .new(owner, worker, search.find),
             .query = try .new(owner, .{}),
             .categories = try .new(owner, .empty),
@@ -241,8 +246,8 @@ pub const App = struct {
             .row_hover = try .new(owner, null),
             .saved = try .new(owner, .empty),
             .list_mode = try .new(owner, .in_view),
-            .show_readout = try .new(owner, true),
-            .show_overview = try .new(owner, true),
+            .show_readout = try .new(owner, false),
+            .show_overview = try .new(owner, false),
             .show_compare = try .new(owner, false),
             .active_pane = try .new(owner, 0),
             .panes = .{ try .new(owner, null), try .new(owner, null) },
@@ -263,6 +268,7 @@ pub const App = struct {
             .in_view = undefined,
             .listed = undefined,
         };
+        try app.prefs.init(owner);
         app.focused = try .new(owner, app, computeFocused);
         app.hovered = try .new(owner, app, computeHovered);
         app.matching = try .new(owner, app, computeMatching);

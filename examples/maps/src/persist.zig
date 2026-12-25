@@ -50,7 +50,8 @@ pub const Session = struct {
                 .x = @floatCast(c.g_key_file_get_double(file, group, "x", null)),
                 .y = @floatCast(c.g_key_file_get_double(file, group, "y", null)),
                 .zoom = @floatCast(c.g_key_file_get_double(file, group, "zoom", null)),
-            }).clamped(self.app.map.bounds, .{});
+            });
+            if (std.math.isFinite(camera.x + camera.y + camera.zoom)) camera = self.app.map.world.limit(camera, .{});
             if (!std.math.isFinite(camera.x + camera.y + camera.zoom)) camera = state.App.home;
         }
         if (c.g_key_file_has_key(file, group, "readout", null) != 0)

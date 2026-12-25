@@ -1138,24 +1138,13 @@ pub fn drawOverviewBox(cr: *c.cairo_t, map: *const Map, size: geo.Size, viewport
     c.cairo_stroke(cr);
 }
 
-pub const ScaleBar = struct { metres: f32, pixels: f32 };
-
-/// A round distance whose bar is about 90 pixels long at this zoom.
-pub fn scaleBar(zoom: f32) ScaleBar {
-    const want = 90 / zoom;
-    const magnitude = std.math.pow(f32, 10, @floor(@log10(want)));
-    const lead = want / magnitude;
-    const nice: f32 = if (lead >= 5) 5 else if (lead >= 2) 2 else 1;
-    return .{ .metres = nice * magnitude, .pixels = nice * magnitude * zoom };
-}
-
-pub fn drawScaleBar(cr: *c.cairo_t, bar: ScaleBar, height: f32) void {
+pub fn drawScaleBar(cr: *c.cairo_t, pixels: f32, height: f32) void {
     const y = height - 3;
     for ([_]bool{ true, false }) |halo| {
         c.cairo_move_to(cr, 1.5, y - 5);
         c.cairo_line_to(cr, 1.5, y);
-        c.cairo_line_to(cr, 1.5 + bar.pixels, y);
-        c.cairo_line_to(cr, 1.5 + bar.pixels, y - 5);
+        c.cairo_line_to(cr, 1.5 + pixels, y);
+        c.cairo_line_to(cr, 1.5 + pixels, y - 5);
         if (halo) c.cairo_set_source_rgba(cr, 1, 1, 1, 0.9) else c.cairo_set_source_rgba(cr, 0.25, 0.25, 0.27, 1);
         c.cairo_set_line_width(cr, if (halo) 4 else 1.5);
         c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_SQUARE);

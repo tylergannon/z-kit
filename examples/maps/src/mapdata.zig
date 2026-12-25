@@ -126,6 +126,8 @@ pub const Map = struct {
     arena: std.heap.ArenaAllocator,
     lat0: f64,
     lon0: f64,
+    /// The planet in this map's units; Portland's centre is its origin.
+    world: geo.World,
     bounds: Rect,
     lines: []Line,
     areas: []Area,
@@ -246,7 +248,7 @@ pub const Map = struct {
                 .toilets = bits & 512 != 0,
             };
         }
-        return .{ .arena = arena, .lat0 = lat0, .lon0 = lon0, .bounds = bounds, .lines = lines, .areas = areas, .places = places };
+        return .{ .arena = arena, .lat0 = lat0, .lon0 = lon0, .world = .init(lat0, lon0), .bounds = bounds, .lines = lines, .areas = areas, .places = places };
     }
 
     pub fn deinit(map: *Map) void {
