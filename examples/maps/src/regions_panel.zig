@@ -32,14 +32,16 @@ pub const RegionsPanel = struct {
 
     /// `self` must stay at this address. Effects live in `owner`.
     pub fn build(self: *RegionsPanel, owner: g.Owner, model: *regions.Regions) !void {
+        // First, while there is nothing yet to undo if it fails.
+        const just_ready = try g.RwSignal(?u8).new(owner, null);
         self.* = .{
             .model = model,
             .button = ui.widget(c.gtk_menu_button_new()),
             .rows = undefined,
-            .clear = ui.widget(c.gtk_button_new_with_label("Clear Finished")),
+            .clear = undefined,
             .spinner = ui.widget(c.gtk_spinner_new()),
             .caption = ui.label("Regions", null),
-            .just_ready = try .new(owner, null),
+            .just_ready = just_ready,
         };
         // Until the caller packs the button it belongs to nobody: on failure, let it go.
         errdefer c.g_object_unref(c.g_object_ref_sink(self.button));
@@ -95,6 +97,9 @@ pub const RegionsPanel = struct {
         c.gtk_label_set_xalign(@ptrCast(note), 0);
         c.gtk_widget_set_hexpand(note, 1);
         ui.append(foot, note);
+        // Made here, after the rows' effects, and put in the tree at once: nothing that
+        // can fail comes between a widget's creation and its getting a parent.
+        self.clear = ui.widget(c.gtk_button_new_with_label("Clear Finished"));
         c.gtk_widget_set_valign(self.clear, c.GTK_ALIGN_CENTER);
         c.gtk_widget_set_tooltip_text(self.clear, "Remove every region that is ready or failed");
         ui.connect(self.clear, "clicked", onClear, self);
@@ -145,7 +150,8 @@ pub const RegionsPanel = struct {
 
     fn showButton(self: *RegionsPanel) anyerror!void {
         const busy = try self.model.busy.get();
-        const ready = try self.just_ready.get();
+        // Named only while that pack is still there: cleared or started again, it is no longer "ready".
+        const ready: ?u8 = if (try self.just_ready.get()) |index| (if (try self.model.status[index].get() == .ready) index else null) else null;
         c.gtk_widget_set_visible(self.spinner, @intFromBool(busy != 0));
         c.gtk_spinner_set_spinning(@ptrCast(self.spinner), @intFromBool(busy != 0));
         if (ready) |index| {

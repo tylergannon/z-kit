@@ -341,8 +341,10 @@ pub const MapPane = struct {
         if (try self.app.active_pane.getUntracked() != self.state.index) return;
         const size = try self.state.size.getUntracked();
         const card_open = try self.app.selected.getUntracked() != null;
-        const covered: f32 = if (card_open and size.w > self.covered_left + 360) self.covered_left else 0;
-        const room_w = @max(120, size.w - covered - 160);
+        // Beside the card whenever a usable strip is left there, even a narrow one:
+        // a smaller trip in the clear beats a bigger one with a stop under the card.
+        const covered: f32 = if (card_open and size.w > self.covered_left + 200) self.covered_left else 0;
+        const room_w = @max(100, size.w - covered - 140);
         const room_h = @max(120, size.h - 200);
         const rect = area.rect;
         const zoom = std.math.clamp(@min(room_w / @max(1, rect.width()), room_h / @max(1, rect.height())), Camera.min_zoom, 3.2);
