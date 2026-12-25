@@ -470,6 +470,8 @@ pub const App = struct {
         var set: PlaceSet = .empty;
         const active = try app.active_pane.get();
         const pane = try app.panes[active].get() orelse try app.panes[0].get() orelse return set;
+        // Zoomed out past where pins show, nothing is "on the map" to list.
+        if (!Pane.pinsVisible(app.map.world, try pane.camera.get())) return set;
         const rect = try pane.viewport.get();
         const matching = try app.matching.get();
         for (app.map.places, 0..) |place, i| {

@@ -6,6 +6,7 @@
 //! Names are not drawn here. They are placed over the finished map by the view,
 //! so they never stretch with a tile or get cut at a tile's edge.
 const std = @import("std");
+const landmarks = @import("landmarks.zig");
 const c = @import("c");
 const wt = @import("world_tiles");
 const prefs = @import("prefs.zig");
@@ -777,7 +778,11 @@ pub const LabelKind = enum(u8) {
     peak,
     airport,
     station,
+    /// One of the world's best-known sights, from `landmarks.zig`.
+    landmark,
     poi,
+    /// A main road's number in a small plate.
+    shield,
     highway,
     road,
     street,
@@ -789,8 +794,8 @@ pub const LabelKind = enum(u8) {
             .city => 1,
             .state, .ocean => 2,
             .town => 3,
-            .station, .airport => 4,
-            .highway => 5,
+            .station, .airport, .landmark => 4,
+            .shield, .highway => 5,
             .suburb, .village => 6,
             .road => 7,
             .water, .park, .peak => 8,
@@ -1085,6 +1090,30 @@ pub fn labels(gpa: std.mem.Allocator, tile: *const mvt.Tile, source: wt.mercator
             .text = try a.dupe(u8, names.text),
             .local = if (station) try a.dupe(u8, names.local) else "",
         });
+    };
+    // The sights everyone knows, from the city view on.
+    if (z >= 13) for (&landmarks.all) |*sight| {
+        const at = sight.unit();
+        const u = at[0] * n - spot.sx;
+        const v = at[1] * n - spot.sy;
+        if (u < spot.fx or v < spot.fy or u >= spot.fx + spot.frac or v >= spot.fy + spot.frac) continue;
+        try list.append(a, .{ .kind = .landmark, .group = .culture, .rank = 0, .x = at[0], .y = at[1], .text = sight.name });
+    };
+    // Motorway and trunk road numbers, from the regional view until street names take over.
+    if (z >= 8 and z < 15) if (tile.layer("transportation_name")) |layer| {
+        for (layer.features) |feature| {
+            if (feature.kind != .linestring or roadKind(feature.str("class")) != .highway) continue;
+            var ref = feature.str("ref");
+            if (std.mem.findScalar(u8, ref, ';')) |end| ref = ref[0..end];
+            if (ref.len == 0 or ref.len > 6) continue;
+            for (feature.paths) |path| {
+                if (path.len < 2) continue;
+                // A third of the way along, so it does not sit on the road's name in the middle.
+                const first = path[(path.len - 1) / 3];
+                const at = spot.inside(first, layer.extent) orelse continue;
+                try list.append(a, .{ .kind = .shield, .rank = 0, .x = at[0], .y = at[1], .text = try a.dupe(u8, ref) });
+            }
+        }
     };
     if (z >= 10) if (tile.layer("transportation_name")) |layer| {
         const e: f64 = @floatFromInt(layer.extent);

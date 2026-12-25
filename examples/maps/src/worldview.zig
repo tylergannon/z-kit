@@ -91,7 +91,7 @@ pub const Hub = struct {
 
     /// The planet at zoom 0 never comes from the network: it is in the app, so
     /// the first frame has real ground under it and offline never shows a bare sea.
-    fn wholePlanet(hub: *Hub, io: std.Io, gpa: std.mem.Allocator) !wt.mvt.Tile {
+    pub fn wholePlanet(hub: *Hub, io: std.Io, gpa: std.mem.Allocator) !wt.mvt.Tile {
         hub.mutex.lockUncancelable(io);
         defer hub.mutex.unlock(io);
         if (hub.planet == null) {
@@ -289,8 +289,9 @@ fn cut(control: g.Control, hub: *Hub, key: Key, tile: *const wt.mvt.Tile, coord:
     return .{ .pixels = pixels, .side = @intCast(side), .names = names };
 }
 
-/// The coarsest step at which the bundled map stands in: about a 3 km picture.
-const bundled_rank = 13;
+/// The coarsest step at which the bundled map stands in: about a 27 km
+/// picture, in which downtown Portland is still a patch worth showing.
+const bundled_rank = 10;
 /// Up to this step (about a continent across the window) the planet's tile still
 /// draws the ground truly; closer in its coastlines are too crude, and a soft
 /// stretched picture says "no detail here" more honestly than sharp wrong lines.
@@ -680,6 +681,29 @@ pub const Layer = struct {
             }
         }
         if (missing != 0) layer.soft_frames += 1;
+        // After a zoom out the pictures from before are several steps finer than
+        // this window's. Over the coarse stand-ins they keep the ground that was
+        // just on show sharp, shrunk, until the window's own pictures arrive.
+        if (missing != 0) if (snapshot) |s| {
+            const n = @as(i64, 1) << @intCast(rank);
+            var deeper: u8 = 2;
+            while (deeper <= 4 and rank + deeper <= max_rank) : (deeper += 1) {
+                for (&layer.slots) |*slot| if (slot.*) |*tile| {
+                    if (tile.key.rank != rank + deeper or tile.key.look != show or tile.instead == .bundled) continue;
+                    const over: Key = .{ .rank = rank, .x = tile.key.x >> @intCast(deeper), .y = tile.key.y >> @intCast(deeper), .look = show, .device = device };
+                    if (over.y < range.y0 or over.y > range.y1) continue;
+                    // The copy of that column inside the window, if there is one.
+                    const col = @as(i64, over.x) + n * @divFloor(range.x1 - @as(i64, over.x), n);
+                    if (col < range.x0 or layer.find(over) != null) continue;
+                    const fine_n = @as(i64, 1) << @intCast(deeper);
+                    const cx = col * fine_n + (@as(i64, tile.key.x) & (fine_n - 1));
+                    const cy: i64 = tile.key.y;
+                    const x0 = sight.lineX(tile.key.rank, cx);
+                    const y0 = sight.lineY(tile.key.rank, cy);
+                    put(s, tile.texture, x0, y0, sight.lineX(tile.key.rank, cx + 1) - x0, sight.lineY(tile.key.rank, cy + 1) - y0);
+                };
+            }
+        };
 
         // What to have the workers draw, most wanted first: this window (or where the
         // animation ends), then a few far coarser pictures of the same ground so
@@ -773,8 +797,9 @@ pub const Layer = struct {
 
     /// What the refusals of the pictures on show add up to.
     const Tally = struct {
-        gap: bool = false,
-        own: bool = false,
+        /// Squares refused offline with nothing of the app's own to show, and with the bundled map.
+        gap: u32 = 0,
+        own: u32 = 0,
         no_server: bool = false,
         bundled: bool = false,
         next_try: ?i64 = null,
@@ -783,7 +808,7 @@ pub const Layer = struct {
             if (bundled) tally.bundled = true;
             const old = refused orelse return;
             if (old.offline) {
-                if (bundled) tally.own = true else tally.gap = true;
+                if (bundled) tally.own += 1 else tally.gap += 1;
             } else if (!old.lasting) {
                 if (old.tries >= 2) tally.no_server = true;
                 if (tally.next_try == null or old.again < tally.next_try.?) tally.next_try = old.again;
@@ -792,9 +817,11 @@ pub const Layer = struct {
 
         fn trouble(tally: Tally) Trouble {
             if (tally.no_server) return .no_server;
-            // With the bundled map on show, that is what there is to say, even if its edge is in view.
-            if (tally.own) return .offline_own;
-            return if (tally.gap) .offline else .none;
+            // With the bundled map filling a good part of the window, that is what there
+            // is to say, even if its edge is in view. As a patch in a window of unsaved
+            // ground, the unsaved ground is the news, and the way back is offered.
+            if (tally.own != 0 and tally.own * 3 >= tally.gap) return .offline_own;
+            return if (tally.gap + tally.own != 0) .offline else .none;
         }
     };
 
@@ -1245,7 +1272,7 @@ const Names = struct {
     };
     const SpriteKey = struct { id: u64, look: u8, sharp: u16 };
     const Sprite = struct { texture: *c.GdkTexture, w: f32, h: f32, dy: f32, bytes: usize, used: u32 };
-    const Face = enum { country, city, city_small, town, small, water, park, station, poi, highway, road };
+    const Face = enum { country, city, city_small, town, small, water, park, station, poi, highway, road, shield };
 
     fn init(gpa: std.mem.Allocator) Names {
         return .{ .gpa = gpa };
@@ -1501,6 +1528,7 @@ const Names = struct {
             .poi => .{ family ++ " Medium", 10.5 },
             .highway => .{ family ++ " Semi-Bold", 11 },
             .road => .{ family ++ " Medium", 10.5 },
+            .shield => .{ family ++ " Bold", 9.5 },
         };
         const made: *c.PangoFontDescription = c.pango_font_description_from_string(spec[0]).?;
         c.pango_font_description_set_absolute_size(made, spec[1] * c.PANGO_SCALE);
@@ -1553,7 +1581,9 @@ const Names = struct {
             .ocean, .water => .{ .water, pal.text_water },
             .park, .peak => .{ .park, pal.text_park },
             .airport, .station => .{ .station, pal.text_transit },
+            .landmark => .{ .station, poiText(pal, label.group) },
             .poi => .{ .poi, poiText(pal, label.group) },
+            .shield => .{ .shield, pal.text_road },
             .highway => .{ .highway, pal.text_road },
             .road, .street => .{ .road, pal.text_road },
         };
@@ -1586,7 +1616,8 @@ const Names = struct {
         var ink: c.PangoRectangle = undefined;
         var logical: c.PangoRectangle = undefined;
         c.pango_layout_get_pixel_extents(layout, &ink, &logical);
-        const dotted = label.kind == .poi or label.kind == .station or label.kind == .airport or label.kind == .peak;
+        const dotted = label.kind == .poi or label.kind == .station or label.kind == .airport or label.kind == .peak or label.kind == .landmark;
+        if (label.kind == .shield) return names.plate(key, layout, pal, look, sharp, logical, only_size);
         const dot: f64 = if (!dotted) 0 else if (label.kind == .poi) 4 else 4.5;
         const pad = 3.0;
         const text_w: f64 = @floatFromInt(logical.width);
@@ -1640,6 +1671,58 @@ const Names = struct {
             .bytes = size,
             .used = names.round,
         };
+        names.sprites.put(names.gpa, key, made) catch {
+            c.g_object_unref(texture);
+            return null;
+        };
+        names.sprite_bytes += size;
+        names.made += 1;
+        return made;
+    }
+
+    /// A road number: dark figures on a pale rounded plate with a thin rim (pale on dark at night).
+    fn plate(names: *Names, key: SpriteKey, layout: *c.PangoLayout, pal: *const carto.Palette, look: Look, sharp: f64, logical: c.PangoRectangle, only_size: bool) ?Sprite {
+        const text_w: f64 = @floatFromInt(logical.width);
+        const text_h: f64 = @floatFromInt(logical.height);
+        const side = 4.5;
+        const w = @ceil((@max(text_w, text_h - 2) + 2 * side + 2) * sharp);
+        const h = @ceil((text_h + 4) * sharp);
+        if (w < 1 or h < 1 or w > 512 or h > 256) return null;
+        if (only_size) return .{ .texture = undefined, .w = @floatCast(w), .h = @floatCast(h), .dy = 0, .bytes = 0, .used = 0 };
+        const surface = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, @intFromFloat(w), @intFromFloat(h)) orelse return null;
+        defer c.cairo_surface_destroy(surface);
+        if (c.cairo_surface_status(surface) != c.CAIRO_STATUS_SUCCESS) return null;
+        {
+            const cr = c.cairo_create(surface) orelse return null;
+            defer c.cairo_destroy(cr);
+            c.cairo_scale(cr, sharp, sharp);
+            c.pango_cairo_update_layout(cr, layout);
+            const bw = w / sharp - 2;
+            const bh = h / sharp - 2;
+            const r = 3.5;
+            c.cairo_new_sub_path(cr);
+            c.cairo_arc(cr, 1 + bw - r, 1 + r, r, -std.math.pi / 2.0, 0);
+            c.cairo_arc(cr, 1 + bw - r, 1 + bh - r, r, 0, std.math.pi / 2.0);
+            c.cairo_arc(cr, 1 + r, 1 + bh - r, r, std.math.pi / 2.0, std.math.pi);
+            c.cairo_arc(cr, 1 + r, 1 + r, r, std.math.pi, 1.5 * std.math.pi);
+            c.cairo_close_path(cr);
+            const face: carto.Rgb = if (look.dark) .{ .r = 0.24, .g = 0.25, .b = 0.29 } else .{ .r = 1, .g = 1, .b = 1 };
+            c.cairo_set_source_rgba(cr, face.r, face.g, face.b, 0.96);
+            c.cairo_fill_preserve(cr);
+            c.cairo_set_source_rgba(cr, pal.text_road.r, pal.text_road.g, pal.text_road.b, 0.55);
+            c.cairo_set_line_width(cr, 1);
+            c.cairo_stroke(cr);
+            c.cairo_move_to(cr, (w / sharp - text_w) / 2 - @as(f64, @floatFromInt(logical.x)), (h / sharp - text_h) / 2 - @as(f64, @floatFromInt(logical.y)));
+            c.cairo_set_source_rgba(cr, pal.text_road.r, pal.text_road.g, pal.text_road.b, 1);
+            c.pango_cairo_show_layout(cr, layout);
+        }
+        c.cairo_surface_flush(surface);
+        const stride: usize = @intCast(c.cairo_image_surface_get_stride(surface));
+        const size = stride * @as(usize, @intFromFloat(h));
+        const bytes = c.g_bytes_new(c.cairo_image_surface_get_data(surface), size) orelse return null;
+        defer c.g_bytes_unref(bytes);
+        const texture = c.gdk_memory_texture_new(@intFromFloat(w), @intFromFloat(h), c.GDK_MEMORY_B8G8R8A8_PREMULTIPLIED, bytes, stride) orelse return null;
+        const made: Sprite = .{ .texture = @ptrCast(texture), .w = @floatCast(w), .h = @floatCast(h), .dy = 0, .bytes = size, .used = names.round };
         names.sprites.put(names.gpa, key, made) catch {
             c.g_object_unref(texture);
             return null;
