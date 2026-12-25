@@ -63,10 +63,15 @@ kept in place while the map moves. One view holds at most 64 MiB of ground and 1
 
 New ground asks first for one or two pictures of all of it three steps coarser, so a
 window fills with a soft real map after one fetch and then sharpens. A change of map
-style or of light and dark is shown all at once: the old look stays until every picture
-of the new one is in, or one of them turns out not to be had (at most three seconds).
-Offline, the new look of the map that ships with the app is drawn at once from the app
-itself; the wait before the network is asked again is untouched by it.
+style or of light and dark is shown all at once. The look chosen and the look on show
+are two values (`src/lookgate.zig`): the choice is saved and sets the workers going at
+once, and the window, the Overview, every map and the names change together in one
+frame, once each map on screen has the new look whole, or one of its pictures turns out
+not to be had (at most three seconds). A window too big to hold two looks within its
+64 MiB changes to a whole cover of the new look two steps coarser, then sharpens. A
+frame never borrows a picture from another look, and nothing in the window fades
+between the two. Offline, the new look of the map that ships with the app is drawn at
+once from the app itself; the wait before the network is asked again is untouched by it.
 
 Two things ship inside the app so there is ground with no network at all. The whole
 planet as one vector tile (`data/planet.pbf`, 49 KB) draws the coarsest picture of the

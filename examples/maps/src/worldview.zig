@@ -511,8 +511,8 @@ pub const Layer = struct {
     /// The look and sharpness of the last frame.
     look: u8 = 0,
     device: u16 = edge,
-    /// A change of look still waiting for its pictures. See `lookToShow`.
-    swap: ?Swap = null,
+    /// The window's pictures as last painted: what a change of look has to fill. See `ready`.
+    window: ?Sight.Range = null,
     /// Whether the last frame showed ground drawn from the bundled map.
     bundled_shown: bool = false,
 
@@ -544,9 +544,6 @@ pub const Layer = struct {
     /// `serial` names this one submission: the same picture can be ordered,
     /// called back and ordered again before the first order's callback arrives.
     const Flight = struct { key: Key, token: g.CancelToken, serial: u64 };
-    const Swap = struct { to: u8, since: i64 };
-    /// Longest a change of look waits for its pictures before changing anyway.
-    const swap_wait = 3000 * std.time.us_per_ms;
     /// `err` is why; `dry` that drawing it from what ships with the app failed too.
     const Miss = struct { again: i64, tries: u8, offline: bool, lasting: bool, err: anyerror, dry: bool = false };
 
@@ -586,6 +583,18 @@ pub const Layer = struct {
     }
 
     /// The picture of this ground in any look or sharpness, the current one for preference.
+    /// A picture of this ground in this look, at any sharpness. A stand-in is
+    /// never taken from another look: one frame holds one look.
+    fn findLook(layer: *Layer, key: Key) ?*Tile {
+        var other: ?*Tile = null;
+        for (&layer.slots) |*slot| if (slot.*) |*tile| {
+            if (!tile.key.ground(key) or tile.key.look != key.look) continue;
+            if (tile.key.device == key.device) return tile;
+            other = tile;
+        };
+        return other;
+    }
+
     fn findGround(layer: *Layer, key: Key) ?*Tile {
         var other: ?*Tile = null;
         for (&layer.slots) |*slot| if (slot.*) |*tile| {
@@ -633,6 +642,15 @@ pub const Layer = struct {
     /// The snapshot must already be in whole device pixels: scaled by one over
     /// the display's sharpness, with the view's corner on a pixel.
     pub fn paint(layer: *Layer, snapshot: ?*c.GtkSnapshot, cam: Camera, size: geo.Size, sharp: f64, look: Look, ahead: ?Camera) void {
+        layer.paintAs(snapshot, cam, size, sharp, look, look, ahead);
+    }
+
+    /// As `paint`, with the look on show and the look chosen told apart. They
+    /// differ for a moment after the user picks another: this frame is drawn in
+    /// `shown`, whole, while the workers are asked for what `chosen` needs to
+    /// take over all at once. Whoever owns the look on show asks `ready` when
+    /// pictures arrive, and changes `shown` for every map and the window together.
+    pub fn paintAs(layer: *Layer, snapshot: ?*c.GtkSnapshot, cam: Camera, size: geo.Size, sharp: f64, shown: Look, chosen: Look, ahead: ?Camera) void {
         if (size.w < 1 or size.h < 1) return;
         layer.frame +%= 1;
         layer.frames += 1;
@@ -666,15 +684,13 @@ pub const Layer = struct {
             if (range.count() * tileBytes(device) > room) device = edge;
         }
         const now = c.g_get_monotonic_time();
-        // The look the workers are asked for, and the look this frame shows. They
-        // differ for a moment after the user picks another: a window complete in
-        // the old look stays in it until the new one is complete too, then
-        // changes all at once, rather than square by square.
-        const code = lookCode(look);
-        const show = layer.lookToShow(code, range, device, now);
+        // The look the workers are asked for, and the look this frame shows.
+        const code = lookCode(chosen);
+        const show = lookCode(shown);
         if (show != layer.look or device != layer.device) layer.generation += 1;
         layer.look = show;
         layer.device = device;
+        layer.window = range;
 
         // The ground colour first: the open sea, which is most of what is ever missing.
         const pal = carto.Palette.of(lookOf(show));
@@ -739,7 +755,10 @@ pub const Layer = struct {
         // that zooming out shows a soft map at once rather than a flat colour,
         // then the ring just outside the window, ready for the next slide.
         var wanted: [5]?Sight.Range = @splat(null);
-        if (ahead) |to| {
+        if (code != show) {
+            // Another look is on its way in: only what it needs to take over.
+            wanted[0] = layer.takeover(range, device);
+        } else if (ahead) |to| {
             const there: Sight = .of(layer.world, to, size, sharp);
             var r = there.rank();
             var to_range = there.range(r);
@@ -772,7 +791,7 @@ pub const Layer = struct {
         }
         layer.cancelUnwanted(&wanted, device, code);
         // The planet in four pictures, once, for good.
-        layer.order(.{ .rank = base_rank, .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 }, device, code, now, true);
+        layer.order(whole_planet, device, code, now, true);
         for (wanted, 0..) |maybe, i| if (maybe) |want| layer.order(want, device, code, now, i < 4);
         layer.trim(budget);
         layer.bundled_shown = tally.bundled;
@@ -809,23 +828,34 @@ pub const Layer = struct {
         return false;
     }
 
-    /// The look to draw this frame in, given the one asked for. See `paint`.
-    fn lookToShow(layer: *Layer, code: u8, range: Sight.Range, device: u16, now: i64) u8 {
-        const old = layer.look;
-        if (code == old) {
-            layer.swap = null;
-            return code;
-        }
-        if (layer.swap == null or layer.swap.?.to != code) layer.swap = .{ .to = code, .since = now };
-        // The old look stays while it fills the window, both fit in memory at once,
-        // and the new one is still on its way: not all here, none of it known to be
-        // out of reach, and not overdue. A lull between orders is not an arrival.
-        const waiting = device == layer.device and now - layer.swap.?.since < swap_wait and
-            range.count() * tileBytes(device) * 2 <= budget and layer.has(range, old, device) and
-            !layer.has(range, code, device) and !layer.outOfReach(range, code, device, now);
-        if (waiting) return old;
-        layer.swap = null;
-        return code;
+    /// What of another look must be here before the window changes to it. The
+    /// window's own pictures, when it is whole now and both looks fit in memory
+    /// side by side: then the change is from sharp to sharp. Otherwise a cover
+    /// two steps coarser, a sixteenth of the pictures: the change is to a soft
+    /// whole map in the new look, which then sharpens. Null where the planet's
+    /// four pictures are cover enough.
+    fn takeover(layer: *Layer, range: Sight.Range, device: u16) ?Sight.Range {
+        if (range.count() * tileBytes(device) * 2 <= budget and layer.has(range, layer.look, device)) return range;
+        if (range.rank <= base_rank + 2) return null;
+        return .{ .rank = range.rank - 2, .x0 = @divFloor(range.x0, 4), .y0 = @divFloor(range.y0, 4), .x1 = @divFloor(range.x1, 4), .y1 = @divFloor(range.y1, 4) };
+    }
+
+    const whole_planet: Sight.Range = .{ .rank = base_rank, .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 };
+
+    /// Whether the window as last painted can change to `look` in one frame with
+    /// no hole and nothing of the old look left in it, or has nothing more to
+    /// wait for: a picture it needs cannot be had from anywhere for now. A lull
+    /// between orders is neither. Not on the frame's path: asked when pictures arrive.
+    pub fn ready(layer: *Layer, look: Look, now: i64) bool {
+        const code = lookCode(look);
+        if (code == layer.look) return true;
+        const range = layer.window orelse return true;
+        const hub = layer.hub orelse return true;
+        if (hub.worker == null) return true;
+        // The planet is in the app, so its pictures in the new look always come.
+        if (!layer.has(whole_planet, code, layer.device)) return false;
+        const need = layer.takeover(range, layer.device) orelse return true;
+        return layer.has(need, code, layer.device) or layer.outOfReach(need, code, layer.device, now);
     }
 
     /// What the refusals of the pictures on show add up to.
@@ -898,8 +928,8 @@ pub const Layer = struct {
     fn standIn(layer: *Layer, snapshot: *c.GtkSnapshot, sight: Sight, key: Key, x: i64, y: i64, box: [4]f64, same: bool) void {
         const clip = rect(box[0], box[1], box[2] - box[0], box[3] - box[1]);
         if (clip.size.width <= 0 or clip.size.height <= 0) return;
-        // The same ground in another look or sharpness is the best stand-in of all.
-        if (same) if (layer.findGround(key)) |other| {
+        // The same ground at another sharpness is the best stand-in of all.
+        if (same) if (layer.findLook(key)) |other| {
             other.used = layer.frame;
             return put(snapshot, other.texture, box[0], box[1], box[2] - box[0], box[3] - box[1]);
         };
@@ -908,7 +938,7 @@ pub const Layer = struct {
         while (up.parent()) |parent| {
             up = parent;
             steps += 1;
-            const tile = layer.findGround(up) orelse continue;
+            const tile = layer.findLook(up) orelse continue;
             tile.used = layer.frame;
             // The coarser picture's own square, by the same rounded lines, cut to this one's.
             const ax = x >> steps;
@@ -926,7 +956,7 @@ pub const Layer = struct {
             const dx: i64 = @intCast(i & 1);
             const dy: i64 = @intCast(i >> 1);
             const child: Key = .{ .rank = key.rank + 1, .x = key.x * 2 + @as(u32, @intCast(dx)), .y = key.y * 2 + @as(u32, @intCast(dy)), .look = key.look, .device = key.device };
-            const tile = layer.findGround(child) orelse continue;
+            const tile = layer.findLook(child) orelse continue;
             tile.used = layer.frame;
             const cx = x * 2 + dx;
             const cy = y * 2 + dy;
@@ -2096,9 +2126,7 @@ test "offline over Portland the bundled map fills in, says so, and gives way to 
 }
 
 /// Puts a blank picture in place for every square of the window, as if the workers had drawn them.
-fn fillWindow(layer: *Layer, cam: Camera, size: geo.Size, look: Look) !void {
-    const sight: Sight = .of(layer.world, cam, size, 1);
-    const range = sight.range(sight.rank());
+fn fillRange(layer: *Layer, range: Sight.Range, look: Look) !void {
     var y = range.y0;
     while (y <= range.y1) : (y += 1) {
         var x = range.x0;
@@ -2112,7 +2140,21 @@ fn fillWindow(layer: *Layer, cam: Camera, size: geo.Size, look: Look) !void {
     }
 }
 
-test "a new look is shown all at once: the old one stays until every picture of the new one is in" {
+fn fillWindow(layer: *Layer, cam: Camera, size: geo.Size, look: Look) !void {
+    const sight: Sight = .of(layer.world, cam, size, 1);
+    try fillRange(layer, sight.range(sight.rank()), look);
+    try fillRange(layer, Layer.whole_planet, look);
+}
+
+fn callBackAll(layer: *Layer) void {
+    for (&layer.flying) |*slot| if (slot.*) |flight| {
+        flight.token.cancel();
+        slot.* = null;
+        layer.flying_count -= 1;
+    };
+}
+
+test "a window is ready for a new look only when every picture of it is in, and is never drawn in two" {
     var hub: Hub = .{};
     defer hub.deinit();
     var host: Host = undefined;
@@ -2131,51 +2173,98 @@ test "a new look is shown all at once: the old one stays until every picture of 
     layer.paint(null, cam, size, 1, day, null);
     try t.expect(layer.whole(cam, size, 1));
     try t.expectEqual(day, layer.shownLook());
+    try t.expect(layer.ready(day, c.g_get_monotonic_time()));
 
     // Night is chosen. Its pictures are ordered, and the window stays whole, in day, meanwhile.
-    layer.paint(null, cam, size, 1, night, null);
+    layer.paintAs(null, cam, size, 1, day, night, null);
     try t.expect(layer.flying_count > 0);
+    for (layer.flying) |slot| if (slot) |flight| try t.expectEqual(lookCode(night), flight.key.look);
     try t.expectEqual(day, layer.shownLook());
     try t.expect(layer.whole(cam, size, 1));
-    // Some of night arrives: still day, still whole. Never a mix.
+    try t.expect(!layer.ready(night, c.g_get_monotonic_time()));
+    // Some of night arrives: not ready. A frame drawn now is still day, still whole.
     const sight: Sight = .of(portland, cam, size, 1);
     const range = sight.range(sight.rank());
-    const one: Key = .{ .rank = range.rank, .x = range.column(range.x0), .y = @intCast(range.y0), .look = lookCode(night), .device = edge };
-    var drawn: Drawn = .{ .pixels = @ptrCast(c.g_malloc0(edge * edge * 4).?), .side = edge, .names = .{ .arena = .init(t.allocator) } };
-    try layer.keep(one, &drawn);
-    layer.paint(null, cam, size, 1, night, null);
+    try fillRange(&layer, Layer.whole_planet, night);
+    try fillRange(&layer, .{ .rank = range.rank, .x0 = range.x0, .y0 = range.y0, .x1 = range.x0, .y1 = range.y0 }, night);
+    layer.paintAs(null, cam, size, 1, day, night, null);
     try t.expectEqual(day, layer.shownLook());
-    // A lull with part of night here and no order in the air is not night arriving:
-    // the look holds. Only being overdue ends the wait.
-    for (&layer.flying) |*slot| if (slot.*) |flight| {
-        flight.token.cancel();
-        slot.* = null;
-        layer.flying_count -= 1;
-    };
+    try t.expect(layer.whole(cam, size, 1));
+    try t.expect(!layer.ready(night, c.g_get_monotonic_time()));
+    // A lull with part of night here and no order in the air is not night arriving.
+    callBackAll(&layer);
     try t.expectEqual(0, layer.flying_count);
-    const lull = c.g_get_monotonic_time();
-    try t.expectEqual(lookCode(day), layer.lookToShow(lookCode(night), range, edge, lull));
-    try t.expectEqual(lookCode(day), layer.lookToShow(lookCode(night), range, edge, lull + Layer.swap_wait / 2));
-    try t.expectEqual(lookCode(night), layer.lookToShow(lookCode(night), range, edge, lull + Layer.swap_wait + 1));
-    // (That last call only asked; the layer is still in day.)
-    try t.expectEqual(day, layer.shownLook());
-    // All of night is in: the next frame is night, and whole.
+    try t.expect(!layer.ready(night, c.g_get_monotonic_time()));
+    // All of night is in: ready, and the frame drawn in it is whole.
     try fillWindow(&layer, cam, size, night);
+    try t.expect(layer.ready(night, c.g_get_monotonic_time()));
     layer.paint(null, cam, size, 1, night, null);
     try t.expectEqual(night, layer.shownLook());
     try t.expect(layer.whole(cam, size, 1));
 
     // Back to day while nothing of it can be had (its pictures were let go and
-    // there is nowhere to fetch from): the view does not wait for what will not come.
+    // there is nowhere to fetch from): the window does not wait for what will not come.
     for (&layer.slots) |*slot| if (slot.*) |*tile| {
         if (tile.key.look == lookCode(day) and tile.key.rank != base_rank) layer.release(slot);
     };
     try host.settle();
     for (0..6) |_| {
-        layer.paint(null, cam, size, 1, day, null);
+        layer.paintAs(null, cam, size, 1, night, day, null);
         try host.settle();
     }
-    try t.expectEqual(day, layer.shownLook());
+    try t.expect(layer.ready(day, c.g_get_monotonic_time()));
+    owner.deinit();
+    layer.deinit();
+    try host.settle();
+    try t.expectEqual(0, host.rt.stats.owners);
+}
+
+test "a window too big to hold two looks changes to a coarse whole cover of the new one" {
+    var hub: Hub = .{};
+    defer hub.deinit();
+    var host: Host = undefined;
+    host.init();
+    defer host.deinit();
+    hub.open(&host.worker, null, .en, 80);
+    const size: geo.Size = .{ .w = 3840, .h = 2160 };
+    const cam: Camera = .{ .x = 0, .y = 0, .zoom = portland.zoomOf(14) };
+    const day: Look = .{};
+    const night: Look = .{ .dark = true };
+    const owner = try g.Owner.new(&host.rt);
+    var layer: Layer = undefined;
+    try layer.init(t.allocator, owner, &hub, portland);
+    layer.paint(null, cam, size, 1, day, null);
+    const range = layer.window.?;
+    try t.expectEqual(edge, layer.device);
+    try t.expect(range.count() * Layer.tileBytes(edge) * 2 > Layer.budget);
+    try fillRange(&layer, range, day);
+    try fillRange(&layer, Layer.whole_planet, day);
+    callBackAll(&layer);
+    layer.paint(null, cam, size, 1, day, null);
+    callBackAll(&layer);
+    try t.expect(layer.has(range, lookCode(day), edge));
+
+    // Night is chosen: only the planet and the cover are asked for, and day stays put.
+    layer.paintAs(null, cam, size, 1, day, night, null);
+    try t.expect(layer.flying_count > 0);
+    for (layer.flying) |slot| if (slot) |flight| {
+        try t.expectEqual(lookCode(night), flight.key.look);
+        try t.expect(flight.key.rank == base_rank or flight.key.rank == range.rank - 2);
+    };
+    try t.expect(layer.has(range, lookCode(day), edge));
+    try t.expect(!layer.ready(night, c.g_get_monotonic_time()));
+    const cover = layer.takeover(range, edge).?;
+    try t.expectEqual(range.rank - 2, cover.rank);
+    try t.expect(cover.count() * 8 <= range.count());
+    try fillRange(&layer, Layer.whole_planet, night);
+    try t.expect(!layer.ready(night, c.g_get_monotonic_time()));
+    try fillRange(&layer, cover, night);
+    try t.expect(layer.ready(night, c.g_get_monotonic_time()));
+    // Within the budget throughout.
+    layer.paintAs(null, cam, size, 1, day, night, null);
+    try t.expect(layer.held <= Layer.budget);
+    try t.expect(layer.has(range, lookCode(day), edge));
+    callBackAll(&layer);
     owner.deinit();
     layer.deinit();
     try host.settle();
@@ -2197,36 +2286,37 @@ test "offline over Portland a change of look redraws the bundled map, whole, wit
     const owner = try g.Owner.new(&host.rt);
     var layer: Layer = undefined;
     try layer.init(t.allocator, owner, &hub, map.world);
-    var look: Look = .{ .dark = true };
+    var shown: Look = .{ .dark = true };
     for (0..40) |_| {
-        layer.paint(null, here, size, 1, look, null);
+        layer.paint(null, here, size, 1, shown, null);
         try host.settle();
     }
     try t.expect(layer.whole(here, size, 1));
     try t.expectEqual(Trouble.offline_own, try layer.trouble.get());
-    const sight: Sight = .of(map.world, here, size, 1);
-    const range = sight.range(sight.rank());
+    const range = layer.window.?;
     const corner: Key = .{ .rank = range.rank, .x = range.column(range.x0), .y = @intCast(range.y0), .look = 0, .device = edge };
     // The refusals stand untouched through both changes: the network's wait is its own affair.
     const again = layer.misses.get(Layer.groundOf(corner)).?.again;
     // To day and back to night. Every frame on the way is whole, in one look, and says the same thing.
     for (0..2) |_| {
-        look.dark = !look.dark;
+        var chosen = shown;
+        chosen.dark = !shown.dark;
         for (0..40) |_| {
-            layer.paint(null, here, size, 1, look, null);
+            layer.paintAs(null, here, size, 1, shown, chosen, null);
             try t.expect(layer.whole(here, size, 1));
             try t.expect(layer.bundled_shown);
             try t.expectEqual(Trouble.offline_own, try layer.trouble.get());
             try host.settle();
+            if (layer.ready(chosen, c.g_get_monotonic_time()) and layer.has(range, lookCode(chosen), edge)) shown = chosen;
         }
-        try t.expectEqual(look, layer.shownLook());
-        try t.expect(layer.has(range, lookCode(look), edge));
+        try t.expectEqual(chosen, shown);
+        try t.expectEqual(chosen, layer.shownLook());
         try t.expectEqual(again, layer.misses.get(Layer.groundOf(corner)).?.again);
     }
     // And then rest.
     const asked = layer.ordered;
     for (0..20) |_| {
-        layer.paint(null, here, size, 1, look, null);
+        layer.paint(null, here, size, 1, shown, null);
         try host.settle();
     }
     try t.expectEqual(asked, layer.ordered);

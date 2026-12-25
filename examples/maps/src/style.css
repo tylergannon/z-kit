@@ -1,4 +1,11 @@
 /* A fixed icon palette: without it GTK recomputes one from settings and keeps the colours. */
+
+/* A change of look lands whole, in one frame, with the map: nothing in the
+   window fades from the old colours to the new while the map is already there. */
+* {
+  transition: none;
+}
+
 /* Every colour that differs between light and dark is one of these. */
 window { --ink: black; --paper: white; --ground: #f6f5f2; --side: #f7f6f3; --text: #1d1d1f; --good: #1f8a3b; --bad: #c0392b;
   background: var(--ground); color: var(--text); -gtk-icon-palette: success #2ec27e, warning #e5a50a, error #e01b24; }

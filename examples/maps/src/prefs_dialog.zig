@@ -115,7 +115,7 @@ pub const PrefsDialog = struct {
         errdefer self.window = null;
         _ = try g.RenderEffect.new(owner, self, showChoices);
         _ = try g.RenderEffect.new(owner, self, showUsage);
-        _ = try g.RenderEffect.new(owner, self, showDark);
+        self.dress((self.app.look_shown.getUntracked() catch prefs.Look{}).dark);
         _ = try g.watch(owner, self, touched, onTouched, false);
         if (self.app.net) |net| ui.report(net.measure());
         c.gtk_window_present(@ptrCast(window));
@@ -221,9 +221,11 @@ pub const PrefsDialog = struct {
         ui.setTextFmt(self.usage, "Using {d:.1} MB of {d} MB. Saved offline regions are kept apart.", .{ mb, cap });
     }
 
-    fn showDark(self: *PrefsDialog) anyerror!void {
+    /// Wears the look on show. The main window says when, so that this window
+    /// never repaints in a new look before the map has. Safe when closed.
+    pub fn dress(self: *PrefsDialog, dark: bool) void {
         const window = self.window orelse return;
-        if (try self.app.prefs.dark.get()) c.gtk_widget_add_css_class(window, "dark") else c.gtk_widget_remove_css_class(window, "dark");
+        if (dark) c.gtk_widget_add_css_class(window, "dark") else c.gtk_widget_remove_css_class(window, "dark");
     }
 
     // ---- handlers ----
