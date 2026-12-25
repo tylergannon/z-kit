@@ -2,24 +2,34 @@
 //! Paths preserve winding and buffered coordinates outside the tile extent.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Arena = std.heap.ArenaAllocator;
 const Bytes = []const u8;
 pub const max_bytes = 8 * 1024 * 1024;
 
 pub const Tile = struct {
     layers: []const Layer,
-    arena: Arena,
-    raw: Bytes,
+    gpa: Allocator,
+    refs: *std.atomic.Value(usize),
+
+    /// Each retained read-only handle must be deinitialized independently.
+    pub fn retain(self: Tile) Tile {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
 
     pub fn deinit(self: *Tile) void {
-        self.arena.child_allocator.free(self.raw);
-        self.arena.deinit();
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            for (self.layers) |l| self.gpa.free(l.storage);
+            self.gpa.free(self.layers);
+            self.gpa.destroy(self.refs);
+        }
         self.* = undefined;
     }
 
-    /// Payload plus arena capacity, for byte-budgeted decoded caches.
+    /// Allocated payload bytes for decoded cache accounting.
     pub fn byteSize(self: *const Tile) usize {
-        return self.raw.len + self.arena.queryCapacity();
+        var size = self.layers.len * @sizeOf(Layer) + @sizeOf(usize);
+        for (self.layers) |l| size += l.storage.len;
+        return size;
     }
 
     pub fn layer(self: *const Tile, key: Bytes) ?Layer {
@@ -32,6 +42,7 @@ pub const Layer = struct {
     name: Bytes,
     extent: u32,
     features: []const Feature,
+    storage: []align(8) const u8,
 };
 
 pub const Point = struct { x: i32, y: i32 };
@@ -43,8 +54,8 @@ pub const Value = union(enum) {
     float: f64,
     boolean: bool,
 };
-const Dictionary = struct { keys: []Bytes, values: []Value };
-const Tag = struct { key: u32, value: u32 };
+const Dictionary = struct { keys: []const Bytes, values: []const Value };
+const Tag = packed struct(u32) { key: u13, value: u19 };
 
 pub const Feature = struct {
     id: u64,
@@ -175,23 +186,46 @@ fn parseValue(data: Bytes) !Value {
     return value orelse error.InvalidValue;
 }
 
-// Reuse scratch space across all features. Allocate only the exact decoded
-// lengths in the result arena, never a size derived from an unchecked count.
+// Keep offsets while scratch arrays may move. Once their sizes are known
+// each layer gets one allocation, with no retained protobuf or spare capacity.
+const Record = struct {
+    id: u64,
+    kind: Kind,
+    path_end: usize,
+    tag_end: usize,
+};
 const Scratch = struct {
     gpa: Allocator,
     points: std.ArrayList(Point) = .empty,
     ends: std.ArrayList(usize) = .empty,
     tags: std.ArrayList(Tag) = .empty,
+    records: std.ArrayList(Record) = .empty,
+    keys: std.ArrayList(Bytes) = .empty,
+    values: std.ArrayList(Value) = .empty,
+    // Source dictionary index -> dense retained value index.
+    indices: std.ArrayList(?u32) = .empty,
 
     fn deinit(s: *Scratch) void {
         s.points.deinit(s.gpa);
         s.ends.deinit(s.gpa);
         s.tags.deinit(s.gpa);
+        s.records.deinit(s.gpa);
+        s.keys.deinit(s.gpa);
+        s.values.deinit(s.gpa);
+        s.indices.deinit(s.gpa);
     }
 
-    fn geometry(s: *Scratch, a: Allocator, kind: Kind, data: Bytes) ![]const []const Point {
+    fn reset(s: *Scratch) void {
         s.points.clearRetainingCapacity();
         s.ends.clearRetainingCapacity();
+        s.tags.clearRetainingCapacity();
+        s.records.clearRetainingCapacity();
+        s.keys.clearRetainingCapacity();
+        s.values.clearRetainingCapacity();
+        s.indices.clearRetainingCapacity();
+    }
+
+    fn geometry(s: *Scratch, kind: Kind, data: Bytes) !void {
         var p = Proto{ .data = data };
         var cursor = Point{ .x = 0, .y = 0 };
         if (data.len == 0) return error.InvalidGeometry;
@@ -208,14 +242,6 @@ const Scratch = struct {
             }
             try s.ends.append(s.gpa, s.points.items.len);
         }
-        const points = try a.dupe(Point, s.points.items);
-        const paths = try a.alloc([]const Point, s.ends.items.len);
-        var start: usize = 0;
-        for (s.ends.items, paths) |end, *path| {
-            path.* = points[start..end];
-            start = end;
-        }
-        return paths;
     }
 
     fn readPoints(s: *Scratch, p: *Proto, cursor: *Point, n: u32) !void {
@@ -228,12 +254,12 @@ const Scratch = struct {
         }
     }
 
-    fn feature(s: *Scratch, a: Allocator, dict: *const Dictionary, data: Bytes) !Feature {
+    fn feature(s: *Scratch, data: Bytes) !void {
         var p = Proto{ .data = data };
         var id: u64 = 0;
         var kind: ?Kind = null;
         var geom: Bytes = "";
-        s.tags.clearRetainingCapacity();
+        const tag_start = s.tags.items.len;
         while (try p.field()) |key| switch (key) {
             8 => id = try p.uint(),
             18 => {
@@ -241,8 +267,13 @@ const Scratch = struct {
                 while (t.data.len != 0) {
                     const k = try t.uint32();
                     const v = try t.uint32();
-                    if (k >= dict.keys.len or v >= dict.values.len or s.tags.items.len >= 4096) return error.InvalidTag;
-                    try s.tags.append(s.gpa, .{ .key = k, .value = v });
+                    if (k >= s.keys.items.len or v >= s.indices.items.len or s.tags.items.len - tag_start >= 4096) return error.InvalidTag;
+                    if (s.keys.items[k].len == 0) continue;
+                    if (s.indices.items[v] == null) {
+                        s.indices.items[v] = @intCast(s.values.items.len);
+                        _ = try s.values.addOne(s.gpa);
+                    }
+                    try s.tags.append(s.gpa, .{ .key = @intCast(k), .value = @intCast(s.indices.items[v].?) });
                 }
             },
             24 => kind = switch (try p.uint()) {
@@ -255,82 +286,118 @@ const Scratch = struct {
             else => try p.skip(key),
         };
         const k = kind orelse return error.InvalidGeometry;
-        return .{
-            .id = id,
-            .kind = k,
-            .paths = try s.geometry(a, k, geom),
-            .tags = try a.dupe(Tag, s.tags.items),
-            .dictionary = dict,
-        };
+        try s.geometry(k, geom);
+        try s.records.append(s.gpa, .{ .id = id, .kind = k, .path_end = s.ends.items.len, .tag_end = s.tags.items.len });
+    }
+
+    fn finish(s: *Scratch, layer_name: Bytes, extent: u32, budget: usize) !Layer {
+        var size = @sizeOf(Dictionary) + layer_name.len;
+        size += s.records.items.len * @sizeOf(Feature) + s.ends.items.len * @sizeOf([]const Point);
+        size += s.keys.items.len * @sizeOf(Bytes) + s.values.items.len * @sizeOf(Value);
+        size += s.points.items.len * @sizeOf(Point) + s.tags.items.len * @sizeOf(Tag);
+        for (s.keys.items) |key| size += key.len;
+        for (s.values.items) |value| {
+            if (value == .string) size += value.string.len;
+        }
+        if (size > budget) return error.TileTooLarge;
+        const storage = try s.gpa.alignedAlloc(u8, .@"8", size);
+        errdefer s.gpa.free(storage);
+        var buffer = std.heap.FixedBufferAllocator.init(storage);
+        const a = buffer.allocator();
+        // Allocate in descending alignment so no inter-array padding is needed.
+        const dict = try a.create(Dictionary);
+        const features = try a.alloc(Feature, s.records.items.len);
+        const paths = try a.alloc([]const Point, s.ends.items.len);
+        const keys = try a.alloc(Bytes, s.keys.items.len);
+        const values = try a.dupe(Value, s.values.items);
+        dict.* = .{ .keys = keys, .values = values };
+        const points = try a.dupe(Point, s.points.items);
+        const tags = try a.dupe(Tag, s.tags.items);
+        for (keys, s.keys.items) |*key, src| key.* = try a.dupe(u8, src);
+        for (values) |*value| {
+            if (value.* == .string) value.string = try a.dupe(u8, value.string);
+        }
+        var start: usize = 0;
+        for (s.ends.items, paths) |end, *path| {
+            path.* = points[start..end];
+            start = end;
+        }
+        var first_path: usize = 0;
+        var first_tag: usize = 0;
+        for (features, s.records.items) |*f, r| {
+            f.* = .{
+                .id = r.id,
+                .kind = r.kind,
+                .paths = paths[first_path..r.path_end],
+                .tags = tags[first_tag..r.tag_end],
+                .dictionary = dict,
+            };
+            first_path = r.path_end;
+            first_tag = r.tag_end;
+        }
+        return .{ .name = try a.dupe(u8, layer_name), .extent = extent, .features = features, .storage = storage };
     }
 };
 
-fn parseLayer(arena: *Arena, scratch: *Scratch, data: Bytes) !Layer {
-    const a = arena.allocator();
+fn keepKey(key: Bytes, language: ?Bytes) bool {
+    const lang = language orelse return true;
+    if (!std.mem.startsWith(u8, key, "name:")) return true;
+    return std.mem.eql(u8, key, "name:latin") or std.mem.eql(u8, key, "name:en") or std.mem.eql(u8, key[5..], lang);
+}
+
+fn parseLayer(s: *Scratch, data: Bytes, language: ?Bytes, budget: usize) !Layer {
+    s.reset();
     var p = Proto{ .data = data };
     var layer_name: Bytes = "";
     var extent: u32 = 4096;
     var version: u32 = 1;
-    var keys: usize = 0;
     var values: usize = 0;
     var features: usize = 0;
-    while (try p.field()) |key| {
-        switch (key) {
-            10 => {
-                layer_name = try p.string();
-                continue;
-            },
-            18 => features += 1,
-            26 => keys += 1,
-            34 => values += 1,
-            40 => {
-                extent = try p.uint32();
-                continue;
-            },
-            120 => {
-                version = try p.uint32();
-                continue;
-            },
-            else => {},
-        }
-        try p.skip(key);
-    }
-    if (extent == 0 or layer_name.len == 0 or version < 1 or version > 2) return error.InvalidLayer;
-    if (features > 100_000 or keys > 65_536 or values > 500_000) return error.TileTooLarge;
-    const dict = try a.create(Dictionary);
-    dict.* = .{ .keys = try a.alloc(Bytes, keys), .values = try a.alloc(Value, values) };
-    const result = try a.alloc(Feature, features);
-    // Keys and values can appear after all features.
-    p.data = data;
-    var ki: usize = 0;
-    var vi: usize = 0;
     while (try p.field()) |key| switch (key) {
+        10 => layer_name = try p.string(),
+        18 => {
+            _ = try p.bytes();
+            features += 1;
+        },
         26 => {
-            dict.keys[ki] = try p.string();
-            ki += 1;
+            if (s.keys.items.len >= 8192) return error.TileTooLarge;
+            const k = try p.string();
+            try s.keys.append(s.gpa, if (keepKey(k, language)) k else "");
         },
         34 => {
-            dict.values[vi] = try parseValue(try p.bytes());
+            _ = try p.bytes();
+            values += 1;
+        },
+        40 => extent = try p.uint32(),
+        120 => version = try p.uint32(),
+        else => try p.skip(key),
+    };
+    if (extent == 0 or layer_name.len == 0 or version < 1 or version > 2) return error.InvalidLayer;
+    if (features > 100_000 or values > 500_000) return error.TileTooLarge;
+    try s.records.ensureTotalCapacity(s.gpa, features);
+    try s.indices.resize(s.gpa, values);
+    @memset(s.indices.items, null);
+    p.data = data;
+    while (try p.field()) |key| switch (key) {
+        18 => try s.feature(try p.bytes()),
+        else => try p.skip(key),
+    };
+    // The source table may contain hundreds of translations per place.
+    // Materialize a value once, only if a retained key refers to it.
+    p.data = data;
+    var vi: usize = 0;
+    while (try p.field()) |key| switch (key) {
+        34 => {
+            const bytes = try p.bytes();
+            if (s.indices.items[vi]) |index| s.values.items[index] = try parseValue(bytes);
             vi += 1;
         },
         else => try p.skip(key),
     };
-    p.data = data;
-    var fi: usize = 0;
-    while (try p.field()) |key| switch (key) {
-        18 => {
-            if (fi % 1024 == 0 and arena.queryCapacity() > 64 * 1024 * 1024) return error.TileTooLarge;
-            result[fi] = try scratch.feature(a, dict, try p.bytes());
-            fi += 1;
-        },
-        else => try p.skip(key),
-    };
-    return .{ .name = layer_name, .extent = extent, .features = result };
+    return s.finish(layer_name, extent, budget);
 }
 
 fn unpack(gpa: Allocator, data: Bytes) !Bytes {
-    if (data.len > max_bytes) return error.TileTooLarge;
-    if (!std.mem.startsWith(u8, data, "\x1f\x8b")) return gpa.dupe(u8, data);
     var input = std.Io.Reader.fixed(data);
     var d = std.compress.flate.Decompress.init(&input, .gzip, &.{});
     const raw = try d.reader.allocRemaining(gpa, .limited(max_bytes));
@@ -342,24 +409,40 @@ fn unpack(gpa: Allocator, data: Bytes) !Bytes {
 
 /// The caller can discard the source bytes immediately on return.
 pub fn decode(gpa: Allocator, data: Bytes) !Tile {
-    const raw = try unpack(gpa, data);
-    errdefer gpa.free(raw);
-    var arena = Arena.init(gpa);
-    errdefer arena.deinit();
+    return decodeForMap(gpa, data, null);
+}
+
+/// With a language code such as "fr", keep that translation plus local,
+/// English and Latin names. Null preserves every language.
+pub fn decodeForMap(gpa: Allocator, data: Bytes, language: ?Bytes) !Tile {
+    if (data.len > max_bytes) return error.TileTooLarge;
+    const gzip = std.mem.startsWith(u8, data, "\x1f\x8b");
+    const raw = if (gzip) try unpack(gpa, data) else data;
+    defer if (gzip) gpa.free(raw);
     var scratch = Scratch{ .gpa = gpa };
     defer scratch.deinit();
     var layers: std.ArrayList(Layer) = .empty;
+    errdefer {
+        for (layers.items) |l| gpa.free(l.storage);
+        layers.deinit(gpa);
+    }
+    var budget: usize = 64 * 1024 * 1024;
     var p = Proto{ .data = raw };
     while (try p.field()) |key| switch (key) {
         26 => {
-            if (layers.items.len >= 256 or arena.queryCapacity() > 64 * 1024 * 1024) return error.TileTooLarge;
-            const l = try parseLayer(&arena, &scratch, try p.bytes());
-            try layers.append(arena.allocator(), l);
+            if (layers.items.len >= 256) return error.TileTooLarge;
+            try layers.ensureUnusedCapacity(gpa, 1);
+            const l = try parseLayer(&scratch, try p.bytes(), language, budget);
+            layers.appendAssumeCapacity(l);
+            budget -= l.storage.len;
         },
         else => try p.skip(key),
     };
     if (layers.items.len == 0 and raw.len != 0) return error.InvalidTile;
-    return .{ .layers = layers.items, .arena = arena, .raw = raw };
+    const refs = try gpa.create(std.atomic.Value(usize));
+    errdefer gpa.destroy(refs);
+    refs.* = .init(1);
+    return .{ .layers = try layers.toOwnedSlice(gpa), .gpa = gpa, .refs = refs };
 }
 
 const testing = std.testing;
@@ -369,9 +452,26 @@ test "OpenFreeMap gzip and raw captures" {
         defer tile.deinit();
         try testing.expect(tile.layer("water") != null);
         try testing.expect(tile.layer("place") != null);
-        var raw = try decode(testing.allocator, tile.raw);
+        const bytes = try unpack(testing.allocator, @embedFile(city ++ ".pbf"));
+        defer testing.allocator.free(bytes);
+        var raw = try decodeForMap(testing.allocator, bytes, "fr");
         defer raw.deinit();
         try testing.expectEqual(tile.layers.len, raw.layers.len);
+        try testing.expect(raw.byteSize() < 2 * 1024 * 1024);
+        for (tile.layers, raw.layers) |all, compact| {
+            try testing.expectEqualStrings(all.name, compact.name);
+            try testing.expectEqual(all.features.len, compact.features.len);
+            for (all.features, compact.features) |f, g| {
+                try testing.expectEqual(f.id, g.id);
+                try testing.expectEqual(f.kind, g.kind);
+                try testing.expectEqual(f.paths.len, g.paths.len);
+                for (f.paths, g.paths) |a, b| try testing.expectEqualSlices(Point, a, b);
+                try testing.expectEqualStrings(f.name(), g.name());
+                try testing.expectEqualStrings(f.str("name:fr"), g.str("name:fr"));
+                try testing.expectEqualStrings(f.str("class"), g.str("class"));
+                try testing.expectEqual(f.number("rank"), g.number("rank"));
+            }
+        }
     }
 }
 
@@ -420,4 +520,27 @@ test "allocation failure and malformed protobuf cleanup" {
     try testing.expectError(error.InvalidVarint, decode(testing.allocator, "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"));
     try testing.expectError(error.Truncated, decode(testing.allocator, "\x1a\x08\x0a"));
     try testing.expectError(error.InvalidGeometry, decode(testing.allocator, sample[0..11] ++ "\x0a" ++ sample[12..]));
+}
+
+test "reject corrupted gzip CRC and truncated geometry" {
+    const bytes = try testing.allocator.dupe(u8, @embedFile("portland.pbf"));
+    defer testing.allocator.free(bytes);
+    bytes[bytes.len - 8] ^= 1;
+    try testing.expectError(error.InvalidGzip, decode(testing.allocator, bytes));
+    try testing.expectError(error.InvalidGeometry, decode(testing.allocator, sample[0..11] ++ "\x19" ++ sample[12..]));
+}
+
+test "protobuf values and multipart polygon cursor" {
+    try testing.expectEqual(@as(i64, -2), (try parseValue("\x30\x03")).signed);
+    try testing.expectEqual(@as(i64, 3), (try parseValue("\x20\x03")).signed);
+    try testing.expectEqual(@as(u64, 150), (try parseValue("\x28\x96\x01")).unsigned);
+    try testing.expect((try parseValue("\x38\x01")).boolean);
+    try testing.expectEqual(1.0, (try parseValue("\x15\x00\x00\x80\x3f")).float);
+    try testing.expectEqual(1.0, (try parseValue("\x19\x00\x00\x00\x00\x00\x00\xf0\x3f")).float);
+    var s = Scratch{ .gpa = testing.allocator };
+    defer s.deinit();
+    const ring = "\x09\x02\x02\x12\x04\x00\x00\x04\x0f";
+    try s.geometry(.polygon, ring ++ ring);
+    try testing.expectEqualSlices(usize, &.{ 3, 6 }, s.ends.items);
+    try testing.expectEqual(Point{ .x = 4, .y = 4 }, s.points.items[3]);
 }
