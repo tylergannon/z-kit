@@ -2,6 +2,7 @@
 //! optional comparison pane. Each part owns its widgets and follows the app's
 //! signals through its own effects. Handlers only call `state.App` input methods.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("c");
 const g = @import("reactive_graph");
 const geo = @import("geo.zig");
@@ -15,6 +16,8 @@ const hours = @import("hours.zig");
 const search = @import("search.zig");
 const jump = @import("jump.zig");
 const prefs = @import("prefs.zig");
+const carto = @import("carto.zig");
+const wt = @import("world_tiles");
 const Header = @import("header.zig").Header;
 const PrefsDialog = @import("prefs_dialog.zig").PrefsDialog;
 const RegionsPanel = @import("regions_panel.zig").RegionsPanel;
@@ -306,8 +309,18 @@ pub const Shell = struct {
             self.compare = null;
             c.gtk_paned_set_end_child(@ptrCast(self.paned), null);
             pane.destroy();
+            giveBack();
         };
     }
+
+    /// A closed map view frees tens of megabytes of pictures. The C allocator
+    /// keeps freed memory for reuse; this hands it back to the system, so
+    /// closing a view shows in the system monitor too.
+    fn giveBack() void {
+        if (builtin.os.tag == .linux and builtin.abi.isGnu()) _ = malloc_trim(0);
+    }
+
+    extern "c" fn malloc_trim(pad: usize) c_int;
 
     // ---- handlers ----
 
@@ -762,9 +775,13 @@ const Sidebar = struct {
             // Listed places come from the map that ships with the app, which is downtown Portland.
             const pane = try app.panes[try app.active_pane.get()].get() orelse try app.panes[0].get();
             const near = if (pane) |view| (try view.camera.get()).viewport(try view.size.get()).overlaps(app.map.bounds) else true;
-            if (near) {
+            const close = if (pane) |view| state.Pane.pinsVisible(app.map.world, try view.camera.get()) else true;
+            if (near and close) {
                 ui.setText(self.empty_title, "Nothing here in this part of the map");
                 ui.setText(self.empty_hint, "Zoom out or move the map to see more.");
+            } else if (near) {
+                ui.setText(self.empty_title, "Zoom in on Portland to list places");
+                ui.setText(self.empty_hint, "Places to browse and save are in downtown Portland. They are listed once their pins are on the map.");
             } else {
                 ui.setText(self.empty_title, "Places are listed for Portland");
                 ui.setText(self.empty_hint, "The map covers the whole world. Type a city or coordinates above to go there; places to browse and save are in downtown Portland for now.");
@@ -804,6 +821,8 @@ const Sidebar = struct {
         if (index >= self.jump_count) return;
         const hit = self.jump_hits[index];
         ui.report(self.app.jumpTo(hit.at.lat, hit.at.lon, hit.level));
+        // The typed city has done its work; left there it would go on offering the same jump.
+        c.gtk_editable_set_text(@ptrCast(self.search), "");
     }
 
     fn onJump(button: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
@@ -1370,10 +1389,12 @@ const Overview = struct {
     owner: g.Owner,
     root: *c.GtkWidget,
     area: *c.GtkWidget,
-    /// The static base map, painted once per size and reused every frame.
+    /// The whole planet, painted once per size and look and reused every frame.
     base: ?*c.cairo_surface_t = null,
     base_size: geo.Size = .{},
-    base_dark: bool = false,
+    base_look: prefs.Look = .{},
+    /// The planet's tile, which ships with the app. Null if it could not be read.
+    planet: ?wt.mvt.Tile = null,
     signals: ui.Connections = .{},
 
     const height = 204;
@@ -1389,6 +1410,8 @@ const Overview = struct {
             .root = ui.widget(c.gtk_overlay_new()),
             .area = ui.widget(c.gtk_drawing_area_new()),
         };
+        if (shell.app.world_hub) |hub| self.planet = hub.wholePlanet(shell.app.worker.io, shell.gpa) catch null;
+        errdefer if (self.planet) |*planet| planet.deinit();
         ui.addClass(self.root, "card");
         ui.addClass(self.root, "overview");
         c.gtk_widget_set_overflow(self.root, c.GTK_OVERFLOW_HIDDEN);
@@ -1431,6 +1454,7 @@ const Overview = struct {
         c.gtk_box_remove(@ptrCast(shell.sidebar.root), self.root);
         c.g_object_unref(self.root);
         if (self.base) |base| c.cairo_surface_destroy(base);
+        if (self.planet) |*planet| planet.deinit();
         shell.gpa.destroy(self);
     }
 
@@ -1440,50 +1464,75 @@ const Overview = struct {
 
     fn repaint(self: *Overview) anyerror!void {
         _ = try self.app.active_pane.get();
-        _ = try self.app.prefs.dark.get();
+        _ = try self.app.prefs.look.get();
         for (self.app.panes) |slot| if (try slot.get()) |pane| {
             _ = try pane.viewport.get();
         };
         c.gtk_widget_queue_draw(self.area);
     }
 
+    /// The overview shows the Mercator square across its width, cut to its
+    /// height about the middle latitudes. This is how far down the square the top edge is.
+    fn lift(size: geo.Size) f32 {
+        return @max(0, (size.w - size.h) * 0.42);
+    }
+
+    /// A spot on the planet (as fractions of the Mercator square) in overview pixels.
+    fn place(size: geo.Size, at: geo.World.Spot) geo.Point {
+        return .{ .x = @floatCast(at.x * size.w), .y = @as(f32, @floatCast(at.y * size.w)) - lift(size) };
+    }
+
     fn onDraw(_: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, w: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         const size: geo.Size = .{ .w = @floatFromInt(w), .h = @floatFromInt(h) };
-        const dark = self.app.prefs.dark.getUntracked() catch false;
-        if (self.base == null or !std.meta.eql(self.base_size, size) or self.base_dark != dark) {
+        const look = self.app.prefs.look.getUntracked() catch prefs.Look{};
+        if (self.base == null or !std.meta.eql(self.base_size, size) or !std.meta.eql(self.base_look, look)) {
             if (self.base) |old| c.cairo_surface_destroy(old);
             // Match the window's pixel density so the cached map stays sharp.
             const base = c.cairo_surface_create_similar(c.cairo_get_target(cr), c.CAIRO_CONTENT_COLOR, w, h).?;
             const paint = c.cairo_create(base).?;
             defer c.cairo_destroy(paint);
-            render.drawOverviewBase(paint, self.app.map, size, dark);
+            const pal = carto.Palette.of(look);
+            c.cairo_set_source_rgb(paint, pal.water.r, pal.water.g, pal.water.b);
+            c.cairo_paint(paint);
+            if (self.planet) |*planet| {
+                c.cairo_translate(paint, 0, -lift(size));
+                carto.draw(paint, planet, .{ .zoom = 0, .side = size.w, .look = look });
+            }
             self.base = base;
             self.base_size = size;
-            self.base_dark = dark;
+            self.base_look = look;
         }
         c.cairo_set_source_surface(cr, self.base, 0, 0);
         c.cairo_paint(cr);
         const active = self.app.active_pane.getUntracked() catch 0;
+        const world = self.app.map.world;
         // The active pane's box is drawn last so it stays on top.
         for ([_]bool{ false, true }) |active_pass| {
             for (self.app.panes, 0..) |slot, i| {
                 const pane = (slot.getUntracked() catch null) orelse continue;
                 if ((i == active) != active_pass) continue;
                 const viewport = pane.viewport.getUntracked() catch continue;
-                render.drawOverviewBox(cr.?, self.app.map, size, viewport, @intCast(i), i == active);
+                const a = place(size, world.unit(.{ .x = viewport.x0, .y = viewport.y0 }));
+                const b = place(size, world.unit(.{ .x = viewport.x1, .y = viewport.y1 }));
+                render.drawOverviewBox(cr.?, size, a, b, @intCast(i), i == active);
             }
         }
     }
 
     /// Centres the active pane on the overview point that was pressed or dragged to.
+    /// A flight in progress stops: the hand on the overview wins.
     fn steer(self: *Overview, x: f64, y: f64) !void {
         const size: geo.Size = .{ .w = @floatFromInt(c.gtk_widget_get_width(self.area)), .h = @floatFromInt(c.gtk_widget_get_height(self.area)) };
-        const world = render.overviewCamera(self.app.map, size).toWorld(size, .{ .x = @floatCast(x), .y = @floatCast(y) });
+        if (size.w < 1) return;
+        const spot = self.app.map.world.fromUnit(.{
+            .x = std.math.clamp(x / size.w, 0, 1),
+            .y = std.math.clamp((y + lift(size)) / size.w, 0, 1),
+        });
         const active = try self.app.active_pane.getUntracked();
         const pane = try self.app.panes[active].getUntracked() orelse return;
         const cam = try pane.camera.getUntracked();
-        try pane.steer(.{ .x = world.x, .y = world.y, .zoom = cam.zoom });
+        try pane.steer(.{ .x = spot.x, .y = spot.y, .zoom = cam.zoom });
     }
 
     fn onDragBegin(_: ?*c.GtkGestureDrag, x: f64, y: f64, data: ?*anyopaque) callconv(.c) void {

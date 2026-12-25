@@ -165,6 +165,7 @@ test {
     _ = @import("prefs.zig");
     _ = @import("netctl.zig");
     _ = @import("jump.zig");
+    _ = @import("landmarks.zig");
     _ = @import("header.zig");
     _ = @import("carto.zig");
     _ = @import("worldview.zig");

@@ -32,6 +32,7 @@ Needs Zig 0.17.1 and GTK 4 development files (`pkg-config gtk4`).
 | **Directions** | Show or hide the trip panel |
 | Share button | Copy a link to this view (it opens in a browser), or its coordinates |
 | Menu button (☰) | Show or hide Compare Two Maps, Overview Map, Coordinates Readout and the Offline Regions button; open Preferences |
+| Overview Map | The whole world, with a box where each map is looking. Click or drag in it to move the active map there; a flight in progress stops. |
 | Ctrl+, | Preferences: theme, map style, kilometres or miles, what the mouse wheel does, reduce motion, **Offline only**, the map cache's size limit, how full it is and **Clear Cache**, and the list of data services the app can contact |
 | **Regions** (after switching it on in the menu) | Make offline packs of four neighbourhoods, several at once, each with its own progress, Cancel and Remove. With the list closed, the button shows a spinner and how many are packing, then names a pack when it is ready. |
 | Category chips (Coffee, Food, Bars, …) | Show only those categories. Several chips combine. Typed words search every category, and the chips fade while they do. |
@@ -170,6 +171,7 @@ the query and what was changed. Place details are copied from OSM tags; nothing 
 | `src/carto.zig` | Draws one vector tile in a map style, and picks out its names |
 | `src/worldview.zig`, `src/canvas.zig` | The world under a view: pictures as GPU textures, stand-ins, names; the widget they are drawn in |
 | `src/jump.zig` | Cities and typed coordinates for the search box |
+| `src/landmarks.zig` | About eighty of the world's best-known sights, named from the city view on (the tiles do not say which sights are famous, and leave some out) |
 | `src/render.zig`, `src/pins.zig` | Cairo and Pango drawing; pin layout and hit-testing |
 | `src/sprites.zig` | Ready-drawn pictures of labels and pins, bounded in memory |
 | `src/bridge.zig` | Runs the reactive executor and delivers finished background work from a GLib main-loop source |

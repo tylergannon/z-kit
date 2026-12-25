@@ -1177,34 +1177,28 @@ pub fn drawStar(cr: *c.cairo_t, x: f64, y: f64, k: f64) void {
     c.cairo_fill(cr);
 }
 
-/// Camera that fits the whole mapped area into a small overview.
-pub fn overviewCamera(map: *const Map, size: geo.Size) Camera {
-    const b = map.bounds;
-    return .{ .x = b.center().x, .y = b.center().y, .zoom = @max(0.01, @min(size.w / b.width(), size.h / b.height())) };
-}
-
-/// The simplified whole-area map behind the overview's viewport boxes.
-pub fn drawOverviewBase(cr: *c.cairo_t, map: *const Map, size: geo.Size, dark: bool) void {
-    const cam = overviewCamera(map, size);
-    const view: View = .{ .cam = cam, .size = size, .world = cam.viewport(size) };
-    const pal = Ground.of(dark);
-    color(cr, pal.land, 1);
-    c.cairo_paint(cr);
-    c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
-    c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
-    drawAreas(cr, view, map, cam.zoom, true, pal);
-    drawRoads(cr, view, map, cam.zoom, true, pal);
-}
-
-/// One pane's viewport as a tinted box on the overview.
-pub fn drawOverviewBox(cr: *c.cairo_t, map: *const Map, size: geo.Size, viewport: Rect, pane: u8, active: bool) void {
-    const cam = overviewCamera(map, size);
-    const a = cam.toScreen(size, .{ .x = viewport.x0, .y = viewport.y0 });
-    const b = cam.toScreen(size, .{ .x = viewport.x1, .y = viewport.y1 });
-    const x = std.math.clamp(a.x, 1, size.w - 1);
-    const y = std.math.clamp(a.y, 1, size.h - 1);
-    const w = @max(4, std.math.clamp(b.x, 1, size.w - 1) - x);
-    const h = @max(4, std.math.clamp(b.y, 1, size.h - 1) - y);
+/// One pane's view as a tinted box on the overview, from corner `a` to corner
+/// `b` in the overview's pixels. A view too small to see is a small box round its middle.
+pub fn drawOverviewBox(cr: *c.cairo_t, size: geo.Size, a: Point, b: Point, pane: u8, active: bool) void {
+    const least: f32 = 9;
+    var x0 = a.x;
+    var y0 = a.y;
+    var x1 = b.x;
+    var y1 = b.y;
+    if (x1 - x0 < least) {
+        const mid = (x0 + x1) / 2;
+        x0 = mid - least / 2.0;
+        x1 = mid + least / 2.0;
+    }
+    if (y1 - y0 < least) {
+        const mid = (y0 + y1) / 2;
+        y0 = mid - least / 2.0;
+        y1 = mid + least / 2.0;
+    }
+    const x = std.math.clamp(x0, 1, size.w - 5);
+    const y = std.math.clamp(y0, 1, size.h - 5);
+    const w = @max(4, std.math.clamp(x1, 5, size.w - 1) - x);
+    const h = @max(4, std.math.clamp(y1, 5, size.h - 1) - y);
     const rgb = if (pane == 0) palette.accent else palette.compare;
     c.cairo_rectangle(cr, x, y, w, h);
     color(cr, rgb, if (active) 0.18 else 0.08);
