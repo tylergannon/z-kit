@@ -101,3 +101,135 @@ test "subscriber cursor retains live handles in order across removal and expired
     try t.expect(cursor.next() == null);
     try t.expectEqual(2, set.count());
 }
+
+test "subscriber cursor compacts interleaved expiry across 1024 registrations" {
+    var allocator = t.FailingAllocator.init(t.allocator, .{});
+    const a = allocator.allocator();
+    var rt = g.Runtime.init(a);
+    defer rt.deinit();
+    var set: g.SubscriberSet = .{};
+    defer set.deinit(a);
+    var triggers: [1024]?g.ArcTrigger = @splat(null);
+    defer for (triggers) |trigger| if (trigger) |live| live.deinit();
+    try registerTriggers(&rt, &set, &triggers);
+
+    for (0..triggers.len / 2) |index| expire(&triggers[index * 2]);
+    try t.expectEqual(triggers.len, set.count());
+    try t.expectEqual(triggers.len / 2, rt.stats.nodes);
+    const deallocations = allocator.deallocations;
+    const allocations = allocator.alloc_index;
+    const resizes = allocator.resize_index;
+
+    for (0..2) |_| {
+        var cursor = set.cursor();
+        for (triggers) |trigger| if (trigger) |live| try expectNext(&cursor, live);
+        try t.expect(cursor.next() == null);
+        try t.expectEqual(triggers.len / 2, set.count());
+    }
+    try t.expectEqual(deallocations + triggers.len / 2, allocator.deallocations);
+    try t.expectEqual(allocations, allocator.alloc_index);
+    try t.expectEqual(resizes, allocator.resize_index);
+}
+
+test "subscriber cursors can stop early and restart across a partially pruned set" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    var set: g.SubscriberSet = .{};
+    defer set.deinit(t.allocator);
+    var triggers: [8]?g.ArcTrigger = @splat(null);
+    defer for (triggers) |trigger| if (trigger) |live| live.deinit();
+    try registerTriggers(&rt, &set, &triggers);
+    for ([_]usize{ 1, 4, 5, 7 }) |index| expire(&triggers[index]);
+
+    {
+        var cursor = set.cursor();
+        try expectNext(&cursor, triggers[0].?);
+        try expectNext(&cursor, triggers[2].?);
+        try t.expectEqual(7, set.count());
+    }
+
+    // The next walk encounters a newly expired entry before the old gap.
+    expire(&triggers[0]);
+    {
+        var cursor = set.cursor();
+        try expectNext(&cursor, triggers[2].?);
+        try t.expectEqual(6, set.count());
+    }
+    set.remove(triggers[3].?.ref.get());
+    try t.expectEqual(5, set.count());
+
+    var cursor = set.cursor();
+    try expectNext(&cursor, triggers[2].?);
+    try expectNext(&cursor, triggers[6].?);
+    try t.expectEqual(3, set.count());
+    try t.expect(cursor.next() == null);
+    try t.expectEqual(2, set.count());
+
+    var last_walk = set.cursor();
+    try expectNext(&last_walk, triggers[2].?);
+    expire(&triggers[6]);
+    try t.expect(last_walk.next() == null);
+    try t.expectEqual(1, set.count());
+}
+
+test "subscriber reserve OOM preserves edges and an abandoned cursor frees a slot" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const first = try g.ArcTrigger.new(&rt);
+    defer first.deinit();
+    const second = try g.ArcTrigger.new(&rt);
+    defer second.deinit();
+    const live = [_]g.ArcTrigger{ first, second };
+    var expired: ?g.ArcTrigger = try g.ArcTrigger.new(&rt);
+    defer if (expired) |trigger| trigger.deinit();
+    var allocator = t.FailingAllocator.init(t.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
+    const a = allocator.allocator();
+    var set: g.SubscriberSet = .{};
+    defer set.deinit(a);
+
+    try set.reserve(a);
+    set.append(expired.?.ref);
+    var live_count: usize = 0;
+    while (set.reserve(a)) |_| : (live_count += 1) {
+        set.append(live[live_count % live.len].ref);
+    } else |err| try t.expectEqual(error.OutOfMemory, err);
+    try t.expect(live_count > 0);
+    try t.expectEqual(live_count + 1, set.count());
+
+    expire(&expired);
+    {
+        var cursor = set.cursor();
+        try expectNext(&cursor, first);
+    }
+    try t.expectEqual(live_count, set.count());
+    try set.reserve(a);
+    set.append(live[live_count % live.len].ref);
+    try t.expectError(error.OutOfMemory, set.reserve(a));
+    try t.expectEqual(live_count + 1, set.count());
+
+    var cursor = set.cursor();
+    for (0..live_count + 1) |index| try expectNext(&cursor, live[index % live.len]);
+    try t.expect(cursor.next() == null);
+    set.remove(first.ref.get());
+    try t.expectEqual(live_count, set.count());
+}
+
+fn registerTriggers(rt: *g.Runtime, set: *g.SubscriberSet, triggers: []?g.ArcTrigger) !void {
+    for (triggers) |*slot| {
+        const trigger = try g.ArcTrigger.new(rt);
+        slot.* = trigger;
+        try set.reserve(rt.allocator);
+        set.append(trigger.ref);
+    }
+}
+
+fn expire(slot: *?g.ArcTrigger) void {
+    slot.*.?.deinit();
+    slot.* = null;
+}
+
+fn expectNext(cursor: *g.SubscriberSet.Cursor, trigger: g.ArcTrigger) !void {
+    const handle = cursor.next() orelse return error.MissingSubscriber;
+    defer handle.deinit();
+    try t.expectEqual(trigger.ref.get(), handle.get());
+}
