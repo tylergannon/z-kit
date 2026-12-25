@@ -23,6 +23,8 @@ const PrefsDialog = @import("prefs_dialog.zig").PrefsDialog;
 const RegionsPanel = @import("regions_panel.zig").RegionsPanel;
 const trip = @import("trip.zig");
 const world_ui = @import("world_ui.zig");
+const tools_ui = @import("tools_ui.zig");
+const tools_mod = @import("tools.zig");
 const App = state.App;
 const Category = mapdata.Category;
 const PlaceIndex = mapdata.PlaceIndex;
@@ -52,6 +54,10 @@ pub const Shell = struct {
     details: Details = undefined,
     /// The card for a place anywhere in the world. It stands where `details` does; only one is open.
     world_card: world_ui.Card = undefined,
+    /// The card for a dropped pin, the bar shown while measuring, and the short notice with Undo.
+    pin_card: tools_ui.PinCard = undefined,
+    measure_bar: tools_ui.MeasureBar = undefined,
+    toast: tools_ui.Toast = undefined,
 
     pub fn create(gpa: std.mem.Allocator, app: *App, camera: geo.Camera) !*Shell {
         const self = try gpa.create(Shell);
@@ -96,6 +102,12 @@ pub const Shell = struct {
         c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.details.root);
         self.world_card.build(app, self.window);
         c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.world_card.root);
+        self.pin_card.build(app, self.window);
+        c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.pin_card.root);
+        self.measure_bar.build(app);
+        c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.measure_bar.root);
+        self.toast.build(app);
+        c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.toast.root);
         self.main.covered_left = Details.width + 24;
         self.main.card_cover = world_ui.Card.width + 24;
 
@@ -119,6 +131,11 @@ pub const Shell = struct {
         try self.details.watch();
         _ = try g.RenderEffect.new(owner, self, placeWorldCard);
         try self.world_card.watch();
+        _ = try g.RenderEffect.new(owner, self, placePinCard);
+        try self.pin_card.watch();
+        try self.measure_bar.watch();
+        try self.toast.watch();
+        _ = try g.watch(owner, self, askedNearby, focusSearch, false);
         try self.regions.build(owner, &app.regions);
         c.gtk_header_bar_pack_end(@ptrCast(self.header.bar), self.regions.button);
         _ = try g.RenderEffect.new(owner, self, showRegions);
@@ -143,6 +160,7 @@ pub const Shell = struct {
         _ = c.g_signal_handlers_disconnect_matched(settings, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
         self.details.deinit();
         self.world_card.deinit();
+        self.toast.deinit();
         self.sidebar.stop();
         if (self.trip) |panel| {
             c.gtk_box_remove(@ptrCast(self.body), panel.root);
@@ -369,7 +387,8 @@ pub const Shell = struct {
         } else if (!wanted) if (self.compare) |pane| {
             self.compare = null;
             // The card goes home first: it is closing with this map, not being destroyed with it.
-            self.moveWorldCard(self.main.root);
+            self.moveCard(self.world_card.root, self.main.root);
+            self.moveCard(self.pin_card.root, self.main.root);
             c.gtk_paned_set_end_child(@ptrCast(self.paned), null);
             pane.destroy();
             giveBack();
@@ -379,23 +398,28 @@ pub const Shell = struct {
     /// The card for a place of the world sits over the map it was opened from,
     /// so the click, the marker and the card read together.
     fn placeWorldCard(self: *Shell) anyerror!void {
-        const card = try self.app.world.card.get() orelse {
-            // The keyboard was on one of the card's buttons: it goes to the map the
-            // card was over, not into the air, so the next key still means something.
-            const root = self.world_card.root;
-            const focus = c.gtk_window_get_focus(@ptrCast(self.window));
-            if (focus != null and c.gtk_widget_is_ancestor(focus, root) != 0) {
-                const over_compare = if (self.compare) |pane| c.gtk_widget_get_parent(root) == pane.root else false;
-                _ = c.gtk_widget_grab_focus(if (over_compare) self.compare.?.area else self.main.area);
-            }
-            return;
-        };
+        const card = try self.app.world.card.get() orelse return self.leaveCard(self.world_card.root);
         const compare = if (card.pane == 1) self.compare else null;
-        self.moveWorldCard(if (compare) |pane| pane.root else self.main.root);
+        self.moveCard(self.world_card.root, if (compare) |pane| pane.root else self.main.root);
     }
 
-    fn moveWorldCard(self: *Shell, to: *c.GtkWidget) void {
-        const card = self.world_card.root;
+    /// The same for a dropped pin's card.
+    fn placePinCard(self: *Shell) anyerror!void {
+        const card = try self.app.tools.card.get() orelse return self.leaveCard(self.pin_card.root);
+        const compare = if (card.pane == 1) self.compare else null;
+        self.moveCard(self.pin_card.root, if (compare) |pane| pane.root else self.main.root);
+    }
+
+    /// A card has closed. If the keyboard was on one of its buttons it goes to
+    /// the map the card was over, not into the air, so the next key still means something.
+    fn leaveCard(self: *Shell, root: *c.GtkWidget) void {
+        const focus = c.gtk_window_get_focus(@ptrCast(self.window));
+        if (focus == null or c.gtk_widget_is_ancestor(focus, root) == 0) return;
+        const over_compare = if (self.compare) |pane| c.gtk_widget_get_parent(root) == pane.root else false;
+        _ = c.gtk_widget_grab_focus(if (over_compare) self.compare.?.area else self.main.area);
+    }
+
+    fn moveCard(self: *Shell, card: *c.GtkWidget, to: *c.GtkWidget) void {
         const from = c.gtk_widget_get_parent(card);
         if (from == to) return;
         _ = c.g_object_ref(card);
@@ -404,6 +428,16 @@ pub const Shell = struct {
         c.g_object_unref(card);
         // Below the comparison map's own title, not on top of it.
         if (to == self.main.root) c.gtk_widget_remove_css_class(card, "under-title") else c.gtk_widget_add_css_class(card, "under-title");
+    }
+
+    /// "Search Nearby" was chosen from a map's menu: the keyboard goes to the search box.
+    fn askedNearby(self: *Shell) anyerror!u32 {
+        const toast = try self.app.tools.toast.get() orelse return 0;
+        return if (toast.kind == .search_near) toast.serial else 0;
+    }
+
+    fn focusSearch(self: *Shell, serial: u32, _: ?u32) anyerror!void {
+        if (serial != 0) _ = c.gtk_widget_grab_focus(self.sidebar.search);
     }
 
     /// A closed map view frees tens of megabytes of pictures. The C allocator
@@ -423,6 +457,16 @@ pub const Shell = struct {
         }
         if ((self.app.world.card.getUntracked() catch null) != null) {
             ui.report(self.app.world.close());
+            return true;
+        }
+        const tools = &self.app.tools;
+        if (tools.card.getUntracked() catch null) |card| {
+            // A move not yet made is given up first; the card stays.
+            ui.report(if (card.moving) tools.setMoving(false) else tools.closeCard());
+            return true;
+        }
+        if ((tools.measure.getUntracked() catch tools_mod.Measure{}).on) {
+            ui.report(tools.endMeasure());
             return true;
         }
         return false;
@@ -447,6 +491,12 @@ pub const Shell = struct {
         }
         if (ctrl and keyval == c.GDK_KEY_q) {
             c.gtk_window_close(@ptrCast(self.window));
+            return 1;
+        }
+        if (keyval == c.GDK_KEY_Menu or (keyval == c.GDK_KEY_F10 and mods & c.GDK_SHIFT_MASK != 0)) {
+            // Wherever the keyboard is: the menu for the map last touched.
+            const active = self.app.active_pane.getUntracked() catch 0;
+            (if (active == 1) self.compare orelse self.main else self.main).openMenuByKey();
             return 1;
         }
         if (keyval == c.GDK_KEY_Escape) {
@@ -861,7 +911,12 @@ const Sidebar = struct {
         const noun: []const u8 = if (n == 1) "place" else "places";
         const searching = mode != .saved and try app.searching.get();
         // Saved places around the world are listed above, by the world panel.
-        const elsewhere = if (mode == .saved) try app.world.book.field(.saved).len() else 0;
+        var elsewhere = if (mode == .saved) try app.world.book.field(.saved).len() else 0;
+        if (mode == .saved) {
+            var pins = try app.tools.pins.read();
+            defer pins.deinit();
+            for (pins.value.list.slice()) |*pin| elsewhere += @intFromBool(pin.saved);
+        }
         const world_status = try app.world.status.get();
         if (mode == .saved) {
             if (elsewhere != 0) ui.setTextFmt(self.count, "{d} saved in Portland", .{n}) else ui.setTextFmt(self.count, "{d} saved {s}", .{ n, noun });

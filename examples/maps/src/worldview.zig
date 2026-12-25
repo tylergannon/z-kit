@@ -45,6 +45,52 @@ pub const Trouble = enum {
 /// Room on the map that something of the app's own (a pin) has taken: the
 /// world's names keep off it. A square, `half` window pixels each way from a
 /// spot given as fractions of the planet, moved `dy` pixels down the window.
+/// A name of the world's on the map, and the place it names.
+pub const Named = struct {
+    kind: carto.LabelKind,
+    group: carto.PoiGroup,
+    /// Where the place is, as fractions of the planet.
+    u: f64,
+    v: f64,
+    name: [72]u8,
+    name_len: u8,
+
+    pub fn text(n: *const Named) []const u8 {
+        return n.name[0..n.name_len];
+    }
+
+    /// What kind of place it is, in a word or two.
+    pub fn word(n: *const Named) []const u8 {
+        return switch (n.kind) {
+            .country => "Country",
+            .state => "Region",
+            .city => "City",
+            .town => "Town",
+            .village => "Village",
+            .suburb => "Neighbourhood",
+            .water => "Water",
+            .park => "Park",
+            .peak => "Peak",
+            .airport => "Airport",
+            .station => "Station",
+            .landmark => "Landmark",
+            .poi => switch (n.group) {
+                .none => "Place",
+                .food => "Food and drink",
+                .shop => "Shop",
+                .lodging => "Place to stay",
+                .culture => "Culture",
+                .park => "Park",
+                .transit => "Transit",
+                .health => "Health",
+                .learning => "School",
+                .civic => "Public building",
+            },
+            .continent, .ocean, .shield, .highway, .road, .street => "",
+        };
+    }
+};
+
 pub const Claim = struct { u: f64, v: f64, dy: f32 = 0, half: f32 };
 
 /// Shared by every view: where the vector tiles come from and which language names are in.
@@ -1240,6 +1286,11 @@ pub const Layer = struct {
         return out[0..layer.names.boxes(.of(layer.world, cam, size, sharp), within, out)];
     }
 
+    /// The named place under a point of the window, if a name of the world's is drawn there.
+    pub fn nameAt(layer: *const Layer, cam: Camera, size: geo.Size, sharp: f64, point: geo.Point) ?Named {
+        return layer.names.under(.of(layer.world, cam, size, sharp), point);
+    }
+
     /// The look the last frame was drawn in: names and pins over it should match.
     pub fn shownLook(layer: *const Layer) Look {
         return lookOf(layer.look);
@@ -1372,6 +1423,13 @@ const Names = struct {
         dy: f32,
         angle: f32,
         id: u64,
+        /// What it names, and where that is: a click on the name is a click on the place.
+        kind: carto.LabelKind = .poi,
+        group: carto.PoiGroup = .none,
+        at_u: f64 = 0,
+        at_v: f64 = 0,
+        name: [72]u8 = undefined,
+        name_len: u8 = 0,
     };
     const SpriteKey = struct { id: u64, look: u8, sharp: u16 };
     const Sprite = struct { texture: *c.GdkTexture, w: f32, h: f32, dy: f32, bytes: usize, used: u32 };
@@ -1442,6 +1500,30 @@ const Names = struct {
     }
 
     /// A picture is going away: nothing placed may point into it any more.
+    /// The named place whose name (or the spot it names) is under a point of
+    /// the window. Roads, seas and continents are not places to open a card for.
+    fn under(names: *const Names, sight: Sight, point: geo.Point) ?Named {
+        const sharp: f32 = @floatCast(sight.sharp);
+        var i: usize = names.placed.items.len;
+        while (i != 0) {
+            i -= 1;
+            const p = &names.placed.items[i];
+            if (p.name_len == 0) continue;
+            switch (p.kind) {
+                .continent, .ocean, .shield, .highway, .road, .street => continue,
+                else => {},
+            }
+            const cx: f32 = @floatCast((p.u - sight.u0) * sight.span);
+            const cy: f32 = @floatCast((p.v - sight.v0) * sight.span);
+            const w = p.w / sharp;
+            const h = p.h / sharp;
+            const box: geo.Rect = .{ .x0 = cx - w / 2 - 3, .y0 = cy + p.dy / sharp - h / 2 - 3, .x1 = cx + w / 2 + 3, .y1 = cy + p.dy / sharp + h / 2 + 3 };
+            if (!box.contains(point) and std.math.hypot(cx - point.x, cy - point.y) > 9) continue;
+            return .{ .kind = p.kind, .group = p.group, .u = p.at_u, .v = p.at_v, .name = p.name, .name_len = p.name_len };
+        }
+        return null;
+    }
+
     fn forget(names: *Names) void {
         names.offered.clearRetainingCapacity();
         names.generation = std.math.maxInt(u64);
@@ -1576,7 +1658,17 @@ const Names = struct {
                 .dy = pic.dy,
                 .angle = if (label.kind.along()) label.angle else 0,
                 .id = label.id,
+                .kind = label.kind,
+                .group = label.group,
+                .at_u = label.x,
+                .at_v = label.y,
             }) catch break;
+            // The text is copied: the picture it came from can go before the name does.
+            const kept = &names.placed.items[names.placed.items.len - 1];
+            var keep = @min(label.text.len, kept.name.len);
+            while (keep > 0 and keep < label.text.len and label.text[keep] & 0xC0 == 0x80) keep -= 1;
+            @memcpy(kept.name[0..keep], label.text[0..keep]);
+            kept.name_len = @intCast(keep);
         }
         names.offered.clearRetainingCapacity();
         names.sweep();

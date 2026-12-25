@@ -8,6 +8,7 @@ const g = @import("reactive_graph");
 const state = @import("state.zig");
 const mapdata = @import("mapdata.zig");
 const world = @import("world.zig");
+const tools = @import("tools.zig");
 
 pub const Session = struct {
     app: *state.App,
@@ -95,10 +96,51 @@ pub const Session = struct {
             try self.app.saved.set(set);
         }
         try self.app.world.book.patch(readBook(file));
+        var pins: [tools.max_pins]tools.Dropped = undefined;
+        try self.app.tools.restore(readPins(file, &pins));
         return camera;
     }
 
     const book_group = "world";
+
+    /// Saved pins: one group each. A pin that was not saved is not written.
+    fn readPins(file: ?*c.GKeyFile, out: *[tools.max_pins]tools.Dropped) []const tools.Dropped {
+        var n: usize = 0;
+        var index: usize = 0;
+        while (index < tools.max_pins) : (index += 1) {
+            var group_buf: [24]u8 = undefined;
+            const at = std.fmt.bufPrintSentinel(&group_buf, "pin.{d}", .{index}, 0) catch break;
+            if (c.g_key_file_has_group(file, at.ptr) == 0) break;
+            var pin: tools.Dropped = .{
+                .id = 0,
+                .lat = c.g_key_file_get_double(file, at.ptr, "lat", null),
+                .lon = c.g_key_file_get_double(file, at.ptr, "lon", null),
+                .saved = true,
+            };
+            if (!std.math.isFinite(pin.lat + pin.lon) or @abs(pin.lat) > 90 or @abs(pin.lon) > 180) continue;
+            fill(file, at.ptr, "name", &pin.name);
+            fill(file, at.ptr, "note", &pin.note);
+            fill(file, at.ptr, "address", &pin.address);
+            out[n] = pin;
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    fn writePins(file: ?*c.GKeyFile, pins: []const tools.Dropped) void {
+        var index: usize = 0;
+        for (pins) |*pin| {
+            if (!pin.saved) continue;
+            var group_buf: [24]u8 = undefined;
+            const at = std.fmt.bufPrintSentinel(&group_buf, "pin.{d}", .{index}, 0) catch break;
+            index += 1;
+            c.g_key_file_set_double(file, at.ptr, "lat", pin.lat);
+            c.g_key_file_set_double(file, at.ptr, "lon", pin.lon);
+            put(file, at.ptr, "name", pin.name.text());
+            put(file, at.ptr, "note", pin.note.text());
+            put(file, at.ptr, "address", pin.address.text());
+        }
+    }
 
     fn fill(file: ?*c.GKeyFile, group_name: [*:0]const u8, key: [*:0]const u8, into: anytype) void {
         const text = c.g_key_file_get_string(file, group_name, key, null);
@@ -247,6 +289,8 @@ pub const Session = struct {
     fn bookEdits(self: *Session) anyerror!u32 {
         var guard = try self.app.world.book.read();
         defer guard.deinit();
+        var pins = try self.app.tools.pins.read();
+        defer pins.deinit();
         self.book_edits +%= 1;
         return self.book_edits;
     }
@@ -328,6 +372,11 @@ pub const Session = struct {
             var guard = app.world.book.readUntracked() catch return;
             defer guard.deinit();
             writeBook(file, guard.value);
+        }
+        {
+            var guard = app.tools.pins.readUntracked() catch return;
+            defer guard.deinit();
+            writePins(file, guard.value.list.slice());
         }
 
         const dir = c.g_path_get_dirname(path);

@@ -147,6 +147,42 @@ stars, and open with no network. With **Offline only** on, nothing here opens a
 connection: Portland search and coordinates go on working and the list says
 that searching the world needs a connection.
 
+A word for a kind of place (bakery, cafe, pharmacy, fuel) is looked for around
+the view, nearest first; **Search This Area** keeps to the part of the map on
+show, and Retry asks for the same area again. A name printed on the map can be
+clicked: its card opens at once with the name, what kind of place it is and its
+coordinates, and its details follow if the services know a place of that name
+at that spot.
+
+## The menu at a point, pins and measuring
+
+Right-click the map, or press the Menu key or Shift+F10, for a menu at that
+point. It is whole the moment it opens: coordinates in the heading, the address
+filled in below them when it arrives without the menu changing size, and a mark
+on the map showing the point. Every item acts on that point: **Directions From
+Here**, **Directions To Here**, **Drop Pin**, **What's Here?**, **Search
+Nearby**, **Measure Distance**, **Copy Coordinates** (`lat, lon`, which the
+search box reads back) and **Center Map Here**. On a pin, a place or a measured
+point the menu adds what suits it. With **Offline only** on, the items that need
+the services are greyed with the reason written on them; dropping, measuring,
+copying and centring work.
+
+A dropped pin stands with the foot of its stem on the exact point. Its card
+shows the coordinates at once and the address when known, and lets you name it,
+add a note, move it (drag the pin, or **Move** and click), save it and remove
+it; **Undo** puts a removed pin back. A pin not saved is hollow and lasts until
+the app closes; a saved one is filled, is listed on the Saved tab and is kept in
+the session file. An address that arrives late is kept only if the pin is still
+where it was when asked; it never replaces a name you typed.
+
+**Measure Distance** draws a line through the points you click, each leg the
+shortest way over the globe (so Portland to Tokyo bends north, and a line across
+the date line goes the short way). Each leg's length is at its middle, the total
+at the last point and in the bar at the top, in the units chosen in Preferences.
+Points can be dragged; **Undo** takes the last one back, **Clear** all of them,
+and **Done** or Esc ends it. While measuring, clicks add points and open no
+cards. It needs no connection.
+
 ## Planning a trip
 
 The trip panel lists your visits in order. Each one can be moved up or down or removed,

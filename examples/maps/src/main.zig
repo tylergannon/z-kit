@@ -204,5 +204,6 @@ test {
     _ = @import("route.zig");
     _ = @import("trail.zig");
     _ = @import("world.zig");
+    _ = @import("tools.zig");
     _ = g;
 }

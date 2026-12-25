@@ -295,8 +295,38 @@ pub const Panel = struct {
         const places = guard.value.slice();
         // The highlight never points at a row about to go.
         while (c.gtk_widget_get_first_child(self.saved_list)) |child| c.gtk_box_remove(@ptrCast(self.saved_list), child);
-        c.gtk_widget_set_visible(self.saved, @intFromBool(on and places.len != 0));
+        // Saved pins are listed with them: both are places of the user's own choosing.
+        var pins = try self.app.tools.pins.read();
+        defer pins.deinit();
+        var kept: usize = 0;
+        for (pins.value.list.slice()) |*pin| kept += @intFromBool(pin.saved);
+        c.gtk_widget_set_visible(self.saved, @intFromBool(on and places.len + kept != 0));
         if (!on) return;
+        for (pins.value.list.slice()) |*pin| {
+            if (!pin.saved) continue;
+            const row = button("world-row");
+            const inside = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 9);
+            const dot = ui.label("\u{25CF}", "world-pin-dot");
+            c.gtk_widget_set_valign(dot, c.GTK_ALIGN_START);
+            ui.append(inside, dot);
+            const text = ui.box(c.GTK_ORIENTATION_VERTICAL, 1);
+            c.gtk_widget_set_hexpand(text, 1);
+            const name = line("row-name");
+            ui.setText(name, pin.title());
+            ui.append(text, name);
+            var buf: [260]u8 = undefined;
+            const sub = line("dim");
+            // The note first: it is what the user wrote to know the pin by.
+            const about: []const u8 = if (pin.note.len != 0) pin.note.text() else if (pin.name.len != 0 and pin.address.len != 0) pin.address.text() else "";
+            const sep: []const u8 = if (about.len != 0) " \u{00B7} " else "";
+            ui.setText(sub, std.fmt.bufPrint(&buf, "Pin{s}{s}", .{ sep, about }) catch "Pin");
+            ui.append(text, sub);
+            ui.append(inside, text);
+            c.gtk_button_set_child(@ptrCast(row), inside);
+            setIndex(row, pin.id);
+            ui.connect(row, "clicked", onSavedPin, self);
+            ui.append(self.saved_list, row);
+        }
         for (places, 0..) |*entry, i| {
             const row = button("world-row");
             const inside = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 9);
@@ -336,6 +366,15 @@ pub const Panel = struct {
     }
 
     // ---- handlers ----
+
+    fn onSavedPin(button_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        const id: u32 = @intCast(indexOf(button_));
+        const t = &self.app.tools;
+        const pin = (t.pinById(id) catch null) orelse return;
+        ui.report(t.openPin(id));
+        ui.report(self.app.jumpTo(pin.lat, pin.lon, 16));
+    }
 
     /// Enter with the highlight on a row. False when there is no highlight.
     pub fn activate(self: *Panel) bool {
@@ -586,7 +625,8 @@ pub const Card = struct {
         const whole: []const u8 = if (place.address.len != 0) place.address.text() else if (near.len != place.where.len) place.where.text() else "";
         const gap: []const u8 = if (whole.len != 0) "\n" else "";
         ui.setTextFmt(self.address, "{s}{s}\u{2066}{d:.5}, {d:.5}\u{2069}", .{ whole, gap, place.lat, place.lon });
-        c.gtk_widget_set_visible(self.address, @intFromBool(place.osm != null or place.address.len != 0));
+        const typed = std.mem.eql(u8, place.kind.text(), "Coordinates") and place.osm == null and place.address.len == 0;
+        c.gtk_widget_set_visible(self.address, @intFromBool(!typed));
     }
 
     fn showSaved(self: *Card) anyerror!void {
@@ -629,7 +669,7 @@ pub const Card = struct {
         const settled = facts != .loading;
         const no_site = known.website.len == 0;
         ui.setText(self.lacking, if (!has_address and no_site) "No address or website is recorded for this place." else if (!has_address) "No address is recorded for this place." else "No website is recorded for this place.");
-        c.gtk_widget_set_visible(self.lacking, @intFromBool(settled and (no_site or !has_address) and card.place.osm != null));
+        c.gtk_widget_set_visible(self.lacking, @intFromBool(settled and (no_site or !has_address)));
         var site_z: [201]u8 = undefined;
         c.gtk_widget_set_tooltip_text(self.website, if (known.website.len != 0) known.website.z(&site_z) else if (facts == .loading) "Looking for this place's website\u{2026}" else "No website is recorded for this place");
     }

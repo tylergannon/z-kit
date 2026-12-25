@@ -213,12 +213,17 @@ pub const Details = struct {
 
 /// Who answers. In the app it is `world_services`; a test puts its own two
 /// functions here and needs no network.
+/// A question about one point: what stands there.
+pub const WhereInput = struct { backend: Backend, lat: f64, lon: f64 };
+pub const Where = struct { found: bool, place: Place = .{ .lat = 0, .lon = 0 } };
+
 pub const Backend = struct {
     client: ?*ws.Client = null,
     /// Added before every call, to watch overlapping ones. `ZKIT_MAPS_SERVICE_DELAY_MS`.
     delay_ms: u32 = 0,
     find: *const fn (g.Control, *const SearchInput) anyerror!Found = findByService,
     look: *const fn (g.Control, *const DetailsInput) anyerror!Details = lookByService,
+    where: *const fn (g.Control, *const WhereInput) anyerror!Where = whereByService,
 };
 
 /// A mark on the map for a world place.
@@ -278,6 +283,10 @@ pub const World = struct {
     search_ticket: ?SearchAction.Ticket = null,
     details: DetailsAction,
     details_ticket: ?DetailsAction.Ticket = null,
+    /// Which record a name clicked on the map belongs to.
+    named: g.Action(WhereInput, Where) = undefined,
+    named_ticket: ?g.Action(WhereInput, Where).Ticket = null,
+    named_asked: ?struct { ticket: u64, visit: u32 } = null,
     serial: u32 = 0,
     visits: u32 = 0,
     /// The pause after typing. Removed in `deinit`.
@@ -321,12 +330,14 @@ pub const World = struct {
         world.pins = try .new(owner, world, computePins);
         world.moved = try .new(owner, world, computeMoved);
         world.away = try .new(owner, world, computeAway);
+        world.named = try .new(owner, worker, whereAt);
         world.facts = try .new(owner, world, computeFacts);
         world.card_saved = try .new(owner, world, computeCardSaved);
         // Immediate: the switch has stopped everything by the time setting it returns.
         _ = try g.ImmediateEffect.new(owner, world, offlineChanged);
         _ = try g.watch(owner, world, arrivedDetails, keepDetails, false);
         _ = try g.watch(owner, world, cardOrphaned, closeOrphan, false);
+        _ = try g.watch(owner, world, arrivedNamed, knowNamed, false);
     }
 
     pub fn deinit(world: *World) void {
@@ -594,6 +605,21 @@ pub const World = struct {
         return pins;
     }
 
+    /// The place a pin stands for.
+    pub fn pinPlace(world: *World, pin: Pin) ?Place {
+        switch (pin.kind) {
+            .open => return if (world.card.getUntracked() catch null) |card| card.place else null,
+            .result => {
+                const rows = world.rows.getUntracked() catch return null;
+                return if (pin.index < rows.len) rows.items[pin.index] else null;
+            },
+            .saved => {
+                const book = world.book.getUntracked() catch return null;
+                return if (pin.index < book.saved.len) book.saved.slice()[pin.index].place else null;
+            },
+        }
+    }
+
     /// Opens the place a pin stands for.
     pub fn openPin(world: *World, pin: Pin) !void {
         switch (pin.kind) {
@@ -628,11 +654,80 @@ pub const World = struct {
     /// one card is open at a time: the Portland card closes.
     pub fn open(world: *World, place: Place) !void {
         try world.dropDetails();
+        try world.dropNamed();
         world.visits +%= 1;
         try world.app.select(null);
+        try world.app.tools.closeCard();
         if (try world.note.getUntracked() != .none) try world.note.set(.none);
         try world.card.set(.{ .place = place, .visit = world.visits, .pane = try world.app.active_pane.getUntracked() });
         try world.fetchDetails();
+    }
+
+    /// The open card learns more about its place: what stands at a point that
+    /// was opened as coordinates, or which record a name on the map belongs to.
+    /// Only the card of that visit; one opened since is left alone.
+    pub fn adopt(world: *World, visit_id: u32, place: Place) !void {
+        const card = try world.card.getUntracked() orelse return;
+        if (card.visit != visit_id) return;
+        try world.dropDetails();
+        try world.card.set(.{ .place = place, .visit = card.visit, .pane = card.pane });
+        try world.fetchDetails();
+    }
+
+    /// Opens the card for a place named on the map. The name and the spot are
+    /// known at once; which record it is, and so its details, is asked for and
+    /// taken only if what comes back has that name.
+    pub fn openNamed(world: *World, place: Place, fly: bool) !void {
+        if (fly) try world.visit(place) else try world.open(place);
+        const card = try world.card.getUntracked() orelse return;
+        const backend = world.backend orelse return;
+        if (try world.app.prefs.offline_only.getUntracked()) return;
+        world.named_ticket = world.named.dispatchLatest(.{ .backend = backend, .lat = place.lat, .lon = place.lon }) catch |err| switch (err) {
+            error.Disposed => return err,
+            else => null,
+        };
+        world.named_asked = if (world.named_ticket) |ticket| .{ .ticket = ticket.id, .visit = card.visit } else null;
+    }
+
+    fn arrivedNamed(world: *World) anyerror!usize {
+        return (try world.named.version()).get();
+    }
+
+    fn knowNamed(world: *World, _: usize, _: ?usize) anyerror!void {
+        const asked = world.named_asked orelse return;
+        if (try world.named.pending()) return;
+        world.named_asked = null;
+        world.named_ticket = null;
+        if (try world.named.publishedId() != asked.ticket) return;
+        const card = try world.card.getUntracked() orelse return;
+        if (card.visit != asked.visit) return;
+        var found: ?Place = null;
+        {
+            var guard = try (try world.named.value()).readUntracked();
+            defer guard.deinit();
+            const outcome = guard.value.* orelse return;
+            switch (outcome) {
+                .ok => |where| if (where.found) {
+                    found = where.place;
+                },
+                .err => {},
+            }
+        }
+        var place = found orelse return;
+        // The nearest thing to the spot may be the shop next door. Only the one with this name is it.
+        if (!sameName(place.name.text(), card.place.name.text())) return;
+        place.lat = card.place.lat;
+        place.lon = card.place.lon;
+        place.name = card.place.name;
+        place.level = card.place.level;
+        try world.adopt(asked.visit, place);
+    }
+
+    fn dropNamed(world: *World) !void {
+        world.named_asked = null;
+        const ticket = world.named_ticket orelse return;
+        world.named_ticket = null;
+        try ticket.abort();
     }
 
     /// The open card's map is gone.
@@ -648,6 +743,7 @@ pub const World = struct {
 
     pub fn close(world: *World) !void {
         try world.dropDetails();
+        try world.dropNamed();
         if (try world.card.getUntracked() != null) try world.card.set(null);
     }
 
@@ -860,6 +956,7 @@ pub const World = struct {
         world.rest();
         try world.callBack();
         try world.dropDetails();
+        try world.dropNamed();
         // What was asked is no longer being asked. Back online, the text
         // waits for Enter or Retry; it is not sent again by itself.
         if (try world.asked.getUntracked() != null) try world.asked.set(null);
@@ -971,6 +1068,34 @@ fn findByService(control: g.Control, in: *const SearchInput) anyerror!Found {
         found.len += 1;
     }
     return found;
+}
+
+/// Two spellings of one name: the map's and the record's can differ in case and in what follows.
+fn sameName(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const short = if (a.len <= b.len) a else b;
+    const long = if (a.len <= b.len) b else a;
+    return std.ascii.startsWithIgnoreCase(long, short);
+}
+
+/// On a worker: what stands at a point.
+pub fn whereAt(control: g.Control, in: *const WhereInput) anyerror!Where {
+    try wait(control, in.backend.delay_ms);
+    return in.backend.where(control, in);
+}
+
+fn whereByService(control: g.Control, in: *const WhereInput) anyerror!Where {
+    const client = in.backend.client orelse return error.Unavailable;
+    var results = try ws.geocode.reverse(client, .{ .lat = in.lat, .lon = in.lon }, control.flag);
+    defer results.deinit();
+    for (results.places) |from| {
+        var place = placeOf(from);
+        // A street with no name of its own is known by its address.
+        if (place.name.len == 0) place.name.set(nearestParts(from.formatted_address, 1));
+        if (place.name.len == 0 and place.where.len == 0) continue;
+        return .{ .found = true, .place = place };
+    }
+    return .{ .found = false };
 }
 
 fn lookByService(control: g.Control, in: *const DetailsInput) anyerror!Details {
@@ -1270,16 +1395,19 @@ const route = @import("route.zig");
 
 /// Answers by script. A text or place whose turn is "held" waits until
 /// `release` is set (or it is called back), then gives its scripted answer.
-const Fake = struct {
-    var calls: std.atomic.Value(u32) = .init(0);
-    var canceled: std.atomic.Value(u32) = .init(0);
-    var release: std.atomic.Value(bool) = .init(false);
-    /// Which calls (counted from 0) are held, as bits.
-    var held: std.atomic.Value(u32) = .init(0);
-    /// Which calls fail with a timeout once let go, as bits.
-    var failing: std.atomic.Value(u32) = .init(0);
+pub const TestFake = Fake;
+pub const TestRig = Rig;
 
-    fn reset() void {
+const Fake = struct {
+    pub var calls: std.atomic.Value(u32) = .init(0);
+    pub var canceled: std.atomic.Value(u32) = .init(0);
+    pub var release: std.atomic.Value(bool) = .init(false);
+    /// Which calls (counted from 0) are held, as bits.
+    pub var held: std.atomic.Value(u32) = .init(0);
+    /// Which calls fail with a timeout once let go, as bits.
+    pub var failing: std.atomic.Value(u32) = .init(0);
+
+    pub fn reset() void {
         calls.store(0, .seq_cst);
         canceled.store(0, .seq_cst);
         release.store(false, .seq_cst);
@@ -1287,7 +1415,7 @@ const Fake = struct {
         failing.store(0, .seq_cst);
     }
 
-    fn turn(control: g.Control) !u32 {
+    pub fn turn(control: g.Control) !u32 {
         const n = calls.fetchAdd(1, .seq_cst);
         const bit = @as(u32, 1) << @intCast(n);
         if (held.load(.seq_cst) & bit != 0) {
@@ -1304,7 +1432,7 @@ const Fake = struct {
     }
 
     /// One row, named after the text and the call that answered it.
-    fn answer(control: g.Control, in: *const SearchInput) anyerror!Found {
+    pub fn answer(control: g.Control, in: *const SearchInput) anyerror!Found {
         const n = try turn(control);
         var found: Found = .{ .serial = in.serial };
         if (std.mem.eql(u8, in.text.text(), "zzzz")) return found;
@@ -1316,7 +1444,7 @@ const Fake = struct {
         return found;
     }
 
-    fn look(control: g.Control, in: *const DetailsInput) anyerror!Details {
+    pub fn look(control: g.Control, in: *const DetailsInput) anyerror!Details {
         const n = try turn(control);
         var facts: Facts = .{};
         var buf: [48]u8 = undefined;
@@ -1324,7 +1452,17 @@ const Fake = struct {
         return .{ .osm = in.osm, .found = true, .facts = facts };
     }
 
-    const backend: Backend = .{ .find = answer, .look = look };
+    /// What stands at a point: named after the point and the call that answered.
+    pub fn whereIs(control: g.Control, in: *const WhereInput) anyerror!Where {
+        const n = try turn(control);
+        var place: Place = .{ .lat = in.lat + 0.001, .lon = in.lon + 0.001, .osm = .{ .type = .way, .id = 700 + n } };
+        var buf: [64]u8 = undefined;
+        place.name.set(std.fmt.bufPrint(&buf, "Near {d:.2}", .{in.lat}) catch unreachable);
+        place.where.set(std.fmt.bufPrint(&buf, "{d:.2} (call {d})", .{ in.lon, n }) catch unreachable);
+        return .{ .found = true, .place = place };
+    }
+
+    pub const backend: Backend = .{ .find = answer, .look = look, .where = whereIs };
 };
 
 const Rig = struct {
@@ -1336,7 +1474,7 @@ const Rig = struct {
     main: state.Pane = undefined,
 
     /// `rig` must stay at this address.
-    fn start(rig: *Rig) !void {
+    pub fn start(rig: *Rig) !void {
         Fake.reset();
         rig.* = .{ .map = try mapdata.Map.load(t.allocator, mapdata.Map.embedded) };
         rig.host.init();
@@ -1346,7 +1484,7 @@ const Rig = struct {
         try rig.main.resize(.{ .w = 1200, .h = 800 });
     }
 
-    fn stop(rig: *Rig) !void {
+    pub fn stop(rig: *Rig) !void {
         Fake.release.store(true, .seq_cst);
         rig.main.deinit();
         rig.app.deinit();
@@ -1357,14 +1495,14 @@ const Rig = struct {
     }
 
     /// Types and sends at once, as Enter does.
-    fn enter(rig: *Rig, text: []const u8) !void {
+    pub fn enter(rig: *Rig, text: []const u8) !void {
         try rig.app.world.typed(text);
         try rig.app.world.ask();
         try rig.host.turn();
     }
 
     /// Waits until this many calls have reached the stand-in service.
-    fn reached(rig: *Rig, calls: u32) !void {
+    pub fn reached(rig: *Rig, calls: u32) !void {
         for (0..5000) |_| {
             if (Fake.calls.load(.seq_cst) >= calls) return;
             try rig.host.turn();
@@ -1373,7 +1511,7 @@ const Rig = struct {
         return error.Timeout;
     }
 
-    fn firstRow(rig: *Rig) ![]const u8 {
+    pub fn firstRow(rig: *Rig) ![]const u8 {
         const rows = try rig.app.world.rows.get();
         try t.expect(rows.len != 0);
         // Copied out by the caller before the next read.

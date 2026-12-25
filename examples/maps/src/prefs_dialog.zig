@@ -37,7 +37,7 @@ pub const PrefsDialog = struct {
         .{ .name = "OpenFreeMap", .what = "Map tiles, from tiles.openfreemap.org. No key, no account." },
         .{ .name = "OpenStreetMap", .what = "The map data itself. \u{00A9} OpenStreetMap contributors, ODbL." },
         .{ .name = "OpenMapTiles", .what = "The layout of the tiles. \u{00A9} OpenMapTiles, CC-BY." },
-        .{ .name = "Photon", .what = "Place search, at photon.komoot.io. Sent: the text you type once you pause, and the middle of the map so nearby places come first. No key, no account." },
+        .{ .name = "Photon", .what = "Place search, at photon.komoot.io. Sent: the text you type once you pause, with the middle of the map so nearby places come first, and the part of the map on show when you search for a kind of place or press Search This Area. Also the address of a point: sent then is the point you right-click, drop a pin on, or the place whose name you click. No key, no account." },
         .{ .name = "Overpass", .what = "A place's hours, phone and website, at overpass-api.de. Sent: the OpenStreetMap number of the place whose card you open. No key, no account." },
     };
 

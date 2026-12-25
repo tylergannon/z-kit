@@ -266,6 +266,8 @@ pub const App = struct {
     trips: trip.Trips,
     /// Places anywhere: world search, the card for one, the ones saved.
     world: @import("world.zig").World = undefined,
+    /// What the user does to a point by hand: the menu there, pins, measuring.
+    tools: @import("tools.zig").Tools = undefined,
 
     /// A search or a category chip is narrowing the map.
     focused: g.Memo(bool),
@@ -367,6 +369,7 @@ pub const App = struct {
         try app.trail.init(rt.allocator, owner, map, &app.trips);
         app.anchor = try .new(owner, app, computeAnchor);
         try app.world.init(app, owner, worker);
+        try app.tools.init(app, owner, worker);
     }
 
     /// Every published pane has reported the chosen look. A pane that closes
@@ -385,6 +388,7 @@ pub const App = struct {
     }
 
     pub fn deinit(app: *App) void {
+        app.tools.deinit();
         app.world.deinit();
         app.gate.deinit();
         app.trips.deinit();
@@ -590,7 +594,10 @@ pub const App = struct {
 
     /// Only one card is open at a time: a Portland place closes a world place's card.
     pub fn select(app: *App, place: ?PlaceIndex) !void {
-        if (place != null) try app.world.close();
+        if (place != null) {
+            try app.world.close();
+            try app.tools.closeCard();
+        }
         if (try app.selected.getUntracked() != place) try app.selected.set(place);
     }
 

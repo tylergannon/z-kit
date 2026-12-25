@@ -1,0 +1,518 @@
+//! Draws what the user's own tools leave on a map (`tools.zig`): dropped pins,
+//! the line being measured, the point a menu was opened at, and the names
+//! beside pins. It also answers what is under the pointer, from the same
+//! numbers it draws with, so a click and the picture always agree.
+//!
+//! Every mark is drawn by the GPU from a few shapes, at the copy of the planet
+//! nearest the middle of the view, so it costs the same anywhere and stays put
+//! across the date line.
+
+const std = @import("std");
+const c = @import("c");
+const ws = @import("world_services");
+const geo = @import("geo.zig");
+const state = @import("state.zig");
+const prefs = @import("prefs.zig");
+const tools_mod = @import("tools.zig");
+const world_mod = @import("world.zig");
+
+const Point = geo.Point;
+const Camera = geo.Camera;
+
+/// A dropped pin: a round head on a stem, the foot of the stem on the spot.
+pub const head_radius: f32 = 9;
+pub const stem: f32 = 22;
+const point_radius: f32 = 6.5;
+
+pub const Hit = union(enum) {
+    /// A point of the measured line.
+    point: u8,
+    dropped: u32,
+};
+
+pub const View = struct { cam: Camera, size: geo.Size };
+
+const Rgba = c.GdkRGBA;
+const white: Rgba = .{ .red = 1, .green = 1, .blue = 1, .alpha = 1 };
+const shade: Rgba = .{ .red = 0, .green = 0, .blue = 0, .alpha = 0.35 };
+const berry: Rgba = .{ .red = 0.76, .green = 0.13, .blue = 0.44, .alpha = 1 };
+const line_blue: Rgba = .{ .red = 0.04, .green = 0.48, .blue = 1.0, .alpha = 1 };
+const line_edge: Rgba = .{ .red = 1, .green = 1, .blue = 1, .alpha = 0.95 };
+const line_edge_dark: Rgba = .{ .red = 0.05, .green = 0.07, .blue = 0.10, .alpha = 0.9 };
+
+pub const Marks = struct {
+    app: *state.App,
+    area: *c.GtkWidget,
+    index: u8,
+    /// Where a pin being dragged is now: drawn there, and put there when let go.
+    carried: ?struct { id: u32, at: ws.LatLon } = null,
+    /// Texts set once and kept: shaping a name costs more than drawing it.
+    texts: [96]Text = undefined,
+    texts_len: usize = 0,
+    /// The names this frame, each where it was given room; drawn after the marks.
+    plates: [128]Plate = undefined,
+    plates_len: usize = 0,
+    /// What the user's own marks and their names take of this frame.
+    taken: Taken = .{},
+    planned: Plan = .{},
+
+    const Plate = struct { set: Text, box: geo.Rect };
+    const Plan = struct { m: tools_mod.Measure = .{}, open_id: ?u32 = null };
+
+    const Text = struct { key: u64, layout: *c.PangoLayout, w: f32, h: f32 };
+
+    pub fn deinit(self: *Marks) void {
+        self.clearPlates();
+        self.forget();
+    }
+
+    /// Drops the kept texts: the fonts or the scale changed.
+    pub fn forget(self: *Marks) void {
+        for (self.texts[0..self.texts_len]) |text| c.g_object_unref(text.layout);
+        self.texts_len = 0;
+    }
+
+    /// A plate keeps its own hold on its text, so the kept texts can be dropped under it.
+    fn clearPlates(self: *Marks) void {
+        for (self.plates[0..self.plates_len]) |made| c.g_object_unref(made.set.layout);
+        self.plates_len = 0;
+    }
+
+    // ---- where things are ----
+
+    pub fn onScreen(self: *const Marks, view: View, at: ws.LatLon) Point {
+        const world = self.app.map.world;
+        var spot = world.fromLatLon(.{ .lat = at.lat, .lon = at.lon });
+        spot.x = world.nearest(view.cam.x, spot.x);
+        return view.cam.spotToScreen(view.size, spot);
+    }
+
+    pub fn latLon(self: *const Marks, view: View, at: Point) ws.LatLon {
+        const found = self.app.map.world.latLon(view.cam.toSpot(view.size, at));
+        return .{ .lat = std.math.clamp(found.lat, -85.05, 85.05), .lon = found.lon };
+    }
+
+    fn pinAt(self: *const Marks, pin: *const tools_mod.Dropped) ws.LatLon {
+        if (self.carried) |carried| if (carried.id == pin.id) return carried.at;
+        return .{ .lat = pin.lat, .lon = pin.lon };
+    }
+
+    /// What of the user's own is under a point of the view, topmost first.
+    pub fn hit(self: *const Marks, view: View, at: Point) ?Hit {
+        const tools = &self.app.tools;
+        const m = tools.measure.getUntracked() catch return null;
+        if (m.on) {
+            var i: usize = m.len;
+            while (i != 0) {
+                i -= 1;
+                const on = self.onScreen(view, m.points[i]);
+                if (std.math.hypot(on.x - at.x, on.y - at.y) <= point_radius + 5) return .{ .point = @intCast(i) };
+            }
+        }
+        var guard = tools.pins.readUntracked() catch return null;
+        defer guard.deinit();
+        const pins = guard.value.list.slice();
+        var i: usize = pins.len;
+        while (i != 0) {
+            i -= 1;
+            const foot = self.onScreen(view, self.pinAt(&pins[i]));
+            // The head, the stem, and a little around both.
+            const on_head = std.math.hypot(foot.x - at.x, foot.y - stem - at.y) <= head_radius + 5;
+            const on_stem = @abs(foot.x - at.x) <= 5 and at.y <= foot.y + 4 and at.y >= foot.y - stem;
+            if (on_head or on_stem) return .{ .dropped = pins[i].id };
+        }
+        return null;
+    }
+
+    /// Where on the view the thing that was hit stands: a pin's foot, a point's middle.
+    pub fn standing(self: *const Marks, view: View, what: Hit) ?Point {
+        const tools = &self.app.tools;
+        switch (what) {
+            .point => |index| {
+                const m = tools.measure.getUntracked() catch return null;
+                if (index >= m.len) return null;
+                return self.onScreen(view, m.points[index]);
+            },
+            .dropped => |id| {
+                var guard = tools.pins.readUntracked() catch return null;
+                defer guard.deinit();
+                for (guard.value.list.slice()) |*pin| if (pin.id == id) return self.onScreen(view, self.pinAt(pin));
+                return null;
+            },
+        }
+    }
+
+    // ---- drawing ----
+
+    fn disc(snapshot: *c.GtkSnapshot, at: Point, r: f32, fill: *const Rgba, ring: f32, ring_color: *const Rgba, shadow: bool) void {
+        const box: c.graphene_rect_t = .{ .origin = .{ .x = at.x - r, .y = at.y - r }, .size = .{ .width = 2 * r, .height = 2 * r } };
+        var round: c.GskRoundedRect = undefined;
+        _ = c.gsk_rounded_rect_init_from_rect(&round, &box, r);
+        if (shadow) c.gtk_snapshot_append_outset_shadow(snapshot, &round, &shade, 0, 1, 0.5, 3);
+        c.gtk_snapshot_push_rounded_clip(snapshot, &round);
+        c.gtk_snapshot_append_color(snapshot, fill, &box);
+        c.gtk_snapshot_pop(snapshot);
+        if (ring > 0) c.gtk_snapshot_append_border(snapshot, &round, &[4]f32{ ring, ring, ring, ring }, &[4]Rgba{ ring_color.*, ring_color.*, ring_color.*, ring_color.* });
+    }
+
+    fn bar(snapshot: *c.GtkSnapshot, x: f32, y: f32, w: f32, h: f32, color: *const Rgba) void {
+        const box: c.graphene_rect_t = .{ .origin = .{ .x = x, .y = y }, .size = .{ .width = w, .height = h } };
+        c.gtk_snapshot_append_color(snapshot, color, &box);
+    }
+
+    /// A text set in the app's font, kept for the frames to come.
+    fn shaped(self: *Marks, words: []const u8, bold: bool) ?Text {
+        if (words.len == 0) return null;
+        var hash = std.hash.Wyhash.init(@intFromBool(bold));
+        hash.update(words);
+        const key = hash.final();
+        for (self.texts[0..self.texts_len]) |kept| if (kept.key == key) return kept;
+        if (self.texts_len == self.texts.len) self.forget();
+        const layout = c.gtk_widget_create_pango_layout(self.area, null) orelse return null;
+        c.pango_layout_set_text(layout, words.ptr, @intCast(words.len));
+        const attrs = c.pango_attr_list_new();
+        c.pango_attr_list_insert(attrs, c.pango_attr_weight_new(if (bold) c.PANGO_WEIGHT_BOLD else c.PANGO_WEIGHT_SEMIBOLD));
+        c.pango_attr_list_insert(attrs, c.pango_attr_size_new_absolute(12 * c.PANGO_SCALE));
+        c.pango_layout_set_attributes(layout, attrs);
+        c.pango_attr_list_unref(attrs);
+        // A long name is cut short here; the whole of it is on the card.
+        c.pango_layout_set_width(layout, 170 * c.PANGO_SCALE);
+        c.pango_layout_set_ellipsize(layout, c.PANGO_ELLIPSIZE_END);
+        c.pango_layout_set_single_paragraph_mode(layout, 1);
+        var w: c_int = 0;
+        var h: c_int = 0;
+        c.pango_layout_get_pixel_size(layout, &w, &h);
+        const made: Text = .{ .key = key, .layout = layout, .w = @floatFromInt(w), .h = @floatFromInt(h) };
+        self.texts[self.texts_len] = made;
+        self.texts_len += 1;
+        return made;
+    }
+
+    /// A name on a small plate, so it reads on water, parks, roads and a dark map alike.
+    fn plate(snapshot: *c.GtkSnapshot, words: Text, box: geo.Rect, dark: bool) void {
+        const paper: Rgba = if (dark) .{ .red = 0.13, .green = 0.14, .blue = 0.16, .alpha = 0.94 } else .{ .red = 1, .green = 1, .blue = 1, .alpha = 0.94 };
+        const ink: Rgba = if (dark) .{ .red = 0.96, .green = 0.96, .blue = 0.97, .alpha = 1 } else .{ .red = 0.10, .green = 0.11, .blue = 0.13, .alpha = 1 };
+        const edge: Rgba = if (dark) .{ .red = 1, .green = 1, .blue = 1, .alpha = 0.22 } else .{ .red = 0, .green = 0, .blue = 0, .alpha = 0.18 };
+        const rect: c.graphene_rect_t = .{ .origin = .{ .x = box.x0, .y = box.y0 }, .size = .{ .width = box.width(), .height = box.height() } };
+        var round: c.GskRoundedRect = undefined;
+        _ = c.gsk_rounded_rect_init_from_rect(&round, &rect, 6);
+        c.gtk_snapshot_push_rounded_clip(snapshot, &round);
+        c.gtk_snapshot_append_color(snapshot, &paper, &rect);
+        c.gtk_snapshot_pop(snapshot);
+        c.gtk_snapshot_append_border(snapshot, &round, &[4]f32{ 1, 1, 1, 1 }, &[4]Rgba{ edge, edge, edge, edge });
+        c.gtk_snapshot_save(snapshot);
+        c.gtk_snapshot_translate(snapshot, &c.graphene_point_t{ .x = box.x0 + 6, .y = box.y0 + 2 });
+        c.gtk_snapshot_append_layout(snapshot, words.layout, &ink);
+        c.gtk_snapshot_restore(snapshot);
+    }
+
+    /// Rooms taken on this frame: a name is drawn only where nothing else is.
+    const Taken = struct {
+        rects: [220]geo.Rect = undefined,
+        len: usize = 0,
+
+        fn free(taken: *const Taken, box: geo.Rect) bool {
+            for (taken.rects[0..taken.len]) |held| if (held.overlaps(box)) return false;
+            return true;
+        }
+
+        fn take(taken: *Taken, box: geo.Rect) void {
+            if (taken.len == taken.rects.len) return;
+            taken.rects[taken.len] = box;
+            taken.len += 1;
+        }
+    };
+
+    /// Puts a name beside a mark: to its right, else its left, else under it.
+    /// Left out when none of those is free, so names never pile on each other.
+    fn name(self: *Marks, view: View, words: []const u8, bold: bool, centre: Point, r: f32) void {
+        const taken = &self.taken;
+        if (self.plates_len == self.plates.len) return;
+        const set = self.shaped(words, bold) orelse return;
+        const w = set.w + 12;
+        const h = set.h + 4;
+        const places = [_]Point{
+            .{ .x = centre.x + r + 4, .y = centre.y - h / 2 },
+            .{ .x = centre.x - r - 4 - w, .y = centre.y - h / 2 },
+            .{ .x = centre.x - w / 2, .y = centre.y + r + 4 },
+            .{ .x = centre.x - w / 2, .y = centre.y - r - 4 - h },
+        };
+        for (places) |at| {
+            const box: geo.Rect = .{ .x0 = at.x, .y0 = at.y, .x1 = at.x + w, .y1 = at.y + h };
+            if (box.x1 < 0 or box.y1 < 0 or box.x0 > view.size.w or box.y0 > view.size.h) continue;
+            if (!taken.free(box)) continue;
+            taken.take(box);
+            _ = c.g_object_ref(set.layout);
+            self.plates[self.plates_len] = .{ .set = set, .box = box };
+            self.plates_len += 1;
+            return;
+        }
+    }
+
+    /// Gives every mark and name of this frame its room, before anything is
+    /// drawn. `busy` is room others hold already; what comes back is the room
+    /// taken here, for whoever draws names after to keep off.
+    pub fn plan(self: *Marks, view: View, busy: []const geo.Rect, units: prefs.Units) []const geo.Rect {
+        const tools = &self.app.tools;
+        self.clearPlates();
+        self.taken = .{};
+        self.planned = .{};
+        const taken = &self.taken;
+        const m = tools.measure.getUntracked() catch tools_mod.Measure{};
+
+        // Marks first take their own room, so no name lands on a mark.
+        const world_marks = self.app.world.pins.getUntracked() catch world_mod.Pins{};
+        for (world_marks.list()) |mark| {
+            const at = self.worldPinOnScreen(view, mark);
+            const r: f32 = switch (mark.kind) {
+                .result => 7,
+                .saved => 9,
+                .open => 11,
+            };
+            taken.take(.{ .x0 = at.x - r, .y0 = at.y - r, .x1 = at.x + r, .y1 = at.y + r });
+        }
+        var guard = tools.pins.readUntracked() catch return &.{};
+        defer guard.deinit();
+        const pins = guard.value.list.slice();
+        const open_id: ?u32 = if (tools.card.getUntracked() catch null) |card| card.id else null;
+        self.planned = .{ .m = m, .open_id = open_id };
+        for (pins) |*pin| {
+            const foot = self.onScreen(view, self.pinAt(pin));
+            taken.take(.{ .x0 = foot.x - head_radius - 2, .y0 = foot.y - stem - head_radius - 2, .x1 = foot.x + head_radius + 2, .y1 = foot.y + 2 });
+        }
+        if (m.on) for (m.list()) |point| {
+            const at = self.onScreen(view, point);
+            taken.take(.{ .x0 = at.x - point_radius, .y0 = at.y - point_radius, .x1 = at.x + point_radius, .y1 = at.y + point_radius });
+        };
+        // All of that is this frame's own; the room of others is kept off but not handed back.
+        const own = taken.len;
+        for (busy) |held| taken.take(held);
+        const lent = taken.len - own;
+
+        // Names: the measured lengths, then pins, then the world's marked places.
+        if (m.on) self.lengths(view, &m, units);
+        for ([_]bool{ true, false }) |open_pass| for (pins) |*pin| {
+            const is_open = open_id != null and open_id.? == pin.id;
+            if (is_open != open_pass) continue;
+            const foot = self.onScreen(view, self.pinAt(pin));
+            if (foot.x < -30 or foot.y < -4 or foot.x > view.size.w + 30 or foot.y > view.size.h + stem + 30) continue;
+            self.name(view, pin.title(), is_open, .{ .x = foot.x, .y = foot.y - stem }, head_radius + 2);
+        };
+        self.worldNames(view, world_marks);
+        // The lent room goes back out of the list: its last places are filled from the end.
+        std.mem.copyForwards(geo.Rect, taken.rects[own .. taken.len - lent], taken.rects[own + lent .. taken.len]);
+        taken.len -= lent;
+        return taken.rects[0..taken.len];
+    }
+
+    /// Everything of the user's own on this map, and the names of the world's
+    /// places marked on it, as `plan` placed them.
+    pub fn paint(self: *Marks, snapshot: *c.GtkSnapshot, view: View, dark: bool) void {
+        const tools = &self.app.tools;
+        const m = self.planned.m;
+        const open_id = self.planned.open_id;
+        if (m.on) self.line(snapshot, view, &m, dark);
+        var guard = tools.pins.readUntracked() catch return;
+        defer guard.deinit();
+        const pins = guard.value.list.slice();
+
+        // The pins, the open one last so it is on top.
+        for ([_]bool{ false, true }) |open_pass| for (pins) |*pin| {
+            const is_open = open_id != null and open_id.? == pin.id;
+            if (is_open != open_pass) continue;
+            const foot = self.onScreen(view, self.pinAt(pin));
+            if (foot.x < -30 or foot.y < -4 or foot.x > view.size.w + 30 or foot.y > view.size.h + stem + 30) continue;
+            const r: f32 = if (is_open) head_radius + 2 else head_radius;
+            const head: Point = .{ .x = foot.x, .y = foot.y - stem };
+            // The stem, white-edged, down to the exact spot.
+            bar(snapshot, foot.x - 2.5, head.y, 5, stem, &white);
+            bar(snapshot, foot.x - 1.25, head.y, 2.5, stem, &berry);
+            disc(snapshot, foot, 2.5, &berry, 0, &white, false);
+            // A saved pin is filled. One not saved is hollow: it is only passing through.
+            if (pin.saved) {
+                disc(snapshot, head, r, &berry, 2, &white, true);
+                disc(snapshot, head, 3, &white, 0, &white, false);
+            } else {
+                disc(snapshot, head, r, &white, 3, &berry, true);
+                disc(snapshot, head, 2.5, &berry, 0, &white, false);
+            }
+        };
+
+        for (self.plates[0..self.plates_len]) |made| plate(snapshot, made.set, made.box, dark);
+
+        // The point a menu is open at.
+        if (tools.menu.getUntracked() catch null) |menu| if (menu.pane == self.index) {
+            const at = self.onScreen(view, .{ .lat = menu.lat, .lon = menu.lon });
+            const halo: Rgba = .{ .red = 0.04, .green = 0.48, .blue = 1.0, .alpha = 0.22 };
+            disc(snapshot, at, 13, &halo, 1.5, &line_blue, false);
+            disc(snapshot, at, 4.5, &line_blue, 2, &white, true);
+        };
+    }
+
+    fn worldPinOnScreen(self: *const Marks, view: View, mark: world_mod.Pin) Point {
+        const x = self.app.map.world.nearest(view.cam.x, mark.x);
+        return view.cam.spotToScreen(view.size, .{ .x = x, .y = mark.y });
+    }
+
+    /// Names beside the world's marked places: the open one, the saved ones,
+    /// then results in the order of the list.
+    fn worldNames(self: *Marks, view: View, marks: world_mod.Pins) void {
+        const world = &self.app.world;
+        const rows = world.rows.getUntracked() catch world_mod.Found{};
+        const card = world.card.getUntracked() catch null;
+        var book = world.book.readUntracked() catch return;
+        defer book.deinit();
+        const saved = book.value.saved.slice();
+        for ([_]world_mod.Pin.Kind{ .open, .saved, .result }) |kind| for (marks.list()) |mark| {
+            if (mark.kind != kind) continue;
+            const at = self.worldPinOnScreen(view, mark);
+            if (at.x < -20 or at.y < -20 or at.x > view.size.w + 20 or at.y > view.size.h + 20) continue;
+            const words: []const u8 = switch (kind) {
+                .open => if (card) |open| open.place.name.text() else "",
+                .saved => if (mark.index < saved.len) saved[mark.index].place.name.text() else "",
+                .result => if (mark.index < rows.len) rows.items[mark.index].name.text() else "",
+            };
+            const r: f32 = switch (kind) {
+                .result => 7,
+                .saved => 9,
+                .open => 11,
+            };
+            self.name(view, words, kind == .open, at, r + 1);
+        };
+    }
+
+    /// How many straight pieces a leg is drawn in: enough that it bends as the globe does.
+    fn pieces(a: ws.LatLon, b: ws.LatLon) usize {
+        const degrees = tools_mod.between(a, b) / 111_195.0;
+        return @intFromFloat(std.math.clamp(@ceil(degrees * 1.5), 1, 96));
+    }
+
+    /// The measured line, each leg the shortest way over the globe, and a
+    /// dashed leg from the last point to the pointer.
+    fn line(self: *Marks, snapshot: *c.GtkSnapshot, view: View, m: *const tools_mod.Measure, dark: bool) void {
+        const world = self.app.map.world;
+        const pointer: ?Point = blk: {
+            const pane = (self.app.panes[self.index].getUntracked() catch null) orelse break :blk null;
+            if (pane.dragging.getUntracked() catch false) break :blk null;
+            break :blk pane.pointer.getUntracked() catch null;
+        };
+        const edge = if (dark) &line_edge_dark else &line_edge;
+        const span: f32 = @floatCast(world.width() * view.cam.zoom);
+        // Drawn on each copy of the planet that can be in view.
+        const copies: [3]f32 = .{ 0, -span, span };
+        const shown: usize = if (span > view.size.w * 4) 1 else 3;
+
+        if (m.len >= 2) {
+            const builder = c.gsk_path_builder_new();
+            var last_x: f64 = undefined;
+            for (m.list(), 0..) |point, i| {
+                if (i == 0) {
+                    var spot = world.fromLatLon(.{ .lat = point.lat, .lon = point.lon });
+                    spot.x = world.nearest(view.cam.x, spot.x);
+                    last_x = spot.x;
+                    const at = view.cam.spotToScreen(view.size, spot);
+                    c.gsk_path_builder_move_to(builder, at.x, at.y);
+                    continue;
+                }
+                const from = m.points[i - 1];
+                const n = pieces(from, point);
+                for (1..n + 1) |step| {
+                    const on = if (step == n) point else tools_mod.along(from, point, @as(f64, @floatFromInt(step)) / @as(f64, @floatFromInt(n)));
+                    var spot = world.fromLatLon(.{ .lat = on.lat, .lon = on.lon });
+                    // Each piece carries on from the one before, so the line never jumps round the planet.
+                    spot.x = world.nearest(last_x, spot.x);
+                    last_x = spot.x;
+                    const at = view.cam.spotToScreen(view.size, spot);
+                    c.gsk_path_builder_line_to(builder, at.x, at.y);
+                }
+            }
+            const path = c.gsk_path_builder_free_to_path(builder);
+            defer c.gsk_path_unref(path);
+            const wide = c.gsk_stroke_new(6.5);
+            defer c.gsk_stroke_free(wide);
+            c.gsk_stroke_set_line_join(wide, c.GSK_LINE_JOIN_ROUND);
+            c.gsk_stroke_set_line_cap(wide, c.GSK_LINE_CAP_ROUND);
+            const thin = c.gsk_stroke_new(3.5);
+            defer c.gsk_stroke_free(thin);
+            c.gsk_stroke_set_line_join(thin, c.GSK_LINE_JOIN_ROUND);
+            c.gsk_stroke_set_line_cap(thin, c.GSK_LINE_CAP_ROUND);
+            for (copies[0..shown]) |dx| {
+                c.gtk_snapshot_save(snapshot);
+                c.gtk_snapshot_translate(snapshot, &c.graphene_point_t{ .x = dx, .y = 0 });
+                c.gtk_snapshot_append_stroke(snapshot, path, wide, edge);
+                c.gtk_snapshot_append_stroke(snapshot, path, thin, &line_blue);
+                c.gtk_snapshot_restore(snapshot);
+            }
+        }
+
+        // To the pointer: where the next click would take the line.
+        if (pointer) |to| if (m.len >= 1 and m.len < tools_mod.max_points) {
+            const from = m.points[m.len - 1];
+            const target = self.latLon(view, to);
+            const builder = c.gsk_path_builder_new();
+            var spot = world.fromLatLon(.{ .lat = target.lat, .lon = target.lon });
+            // From the pointer back to the point, so the pointer's end is under the pointer.
+            spot.x = view.cam.toSpot(view.size, to).x;
+            var last_x = spot.x;
+            c.gsk_path_builder_move_to(builder, to.x, to.y);
+            const n = pieces(target, from);
+            for (1..n + 1) |step| {
+                const on = if (step == n) from else tools_mod.along(target, from, @as(f64, @floatFromInt(step)) / @as(f64, @floatFromInt(n)));
+                var next = world.fromLatLon(.{ .lat = on.lat, .lon = on.lon });
+                next.x = world.nearest(last_x, next.x);
+                last_x = next.x;
+                const at = view.cam.spotToScreen(view.size, next);
+                c.gsk_path_builder_line_to(builder, at.x, at.y);
+            }
+            const path = c.gsk_path_builder_free_to_path(builder);
+            defer c.gsk_path_unref(path);
+            const wide = c.gsk_stroke_new(5.5);
+            defer c.gsk_stroke_free(wide);
+            const dashed = c.gsk_stroke_new(2.5);
+            defer c.gsk_stroke_free(dashed);
+            c.gsk_stroke_set_dash(dashed, &[2]f32{ 7, 5 }, 2);
+            c.gtk_snapshot_append_stroke(snapshot, path, wide, edge);
+            c.gtk_snapshot_append_stroke(snapshot, path, dashed, &line_blue);
+        };
+
+        for (m.list(), 0..) |point, i| {
+            const at = self.onScreen(view, point);
+            for (copies[0..shown]) |dx| {
+                const here: Point = .{ .x = at.x + dx, .y = at.y };
+                if (here.x < -20 or here.x > view.size.w + 20) continue;
+                // The last point is the one the next leg starts from: it is filled.
+                if (i + 1 == m.len) disc(snapshot, here, point_radius, &line_blue, 2.5, &white, true) else disc(snapshot, here, point_radius, &white, 2.5, &line_blue, true);
+            }
+        }
+    }
+
+    /// Each leg's length at its middle, the running total at each point after
+    /// the first, and the length to the pointer beside it.
+    fn lengths(self: *Marks, view: View, m: *const tools_mod.Measure, units: prefs.Units) void {
+        var buf: [48]u8 = undefined;
+        var sum: f64 = 0;
+        // Totals first: where there is room for only one, the total is the one to keep.
+        for (1..@max(1, m.len)) |i| {
+            sum += m.leg(i);
+            if (i + 1 != m.len) continue;
+            var whole: [64]u8 = undefined;
+            const words = std.fmt.bufPrint(&whole, "Total {s}", .{tools_mod.length(&buf, sum, units)}) catch continue;
+            self.name(view, words, true, self.onScreen(view, m.points[i]), point_radius + 2);
+        }
+        if (m.len > 2) for (1..m.len) |i| {
+            const mid = tools_mod.along(m.points[i - 1], m.points[i], 0.5);
+            self.name(view, tools_mod.length(&buf, m.leg(i), units), false, self.onScreen(view, mid), 3);
+        };
+        const pane = (self.app.panes[self.index].getUntracked() catch null) orelse return;
+        if (pane.dragging.getUntracked() catch false) return;
+        const to = (pane.pointer.getUntracked() catch null) orelse return;
+        if (m.len == 0 or m.len == tools_mod.max_points) return;
+        const next = tools_mod.between(m.points[m.len - 1], self.latLon(view, to));
+        var words_buf: [80]u8 = undefined;
+        const words = if (m.len >= 2)
+            std.fmt.bufPrint(&words_buf, "+{s}", .{tools_mod.length(&buf, next, units)}) catch return
+        else
+            tools_mod.length(&buf, next, units);
+        self.name(view, words, false, .{ .x = to.x + 6, .y = to.y + 14 }, 8);
+    }
+};
