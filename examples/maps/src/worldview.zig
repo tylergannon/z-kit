@@ -757,7 +757,9 @@ pub const Layer = struct {
         var wanted: [5]?Sight.Range = @splat(null);
         if (code != show) {
             // Another look is on its way in: only what it needs to take over.
-            wanted[0] = layer.takeover(range, device);
+            const need = layer.takeover(range, device, now);
+            wanted[0] = need.cover;
+            if (need.full) wanted[1] = range;
         } else if (ahead) |to| {
             const there: Sight = .of(layer.world, to, size, sharp);
             var r = there.rank();
@@ -811,33 +813,51 @@ pub const Layer = struct {
         return true;
     }
 
-    /// Whether some picture of `range` is neither here nor to be had from anywhere for now.
-    fn outOfReach(layer: *Layer, range: Sight.Range, code: u8, device: u16, now: i64) bool {
-        const hub = layer.hub orelse return true;
-        if (hub.worker == null) return true;
+    /// Whether nothing more of `range` is to come: every picture is here, or
+    /// cannot be had from anywhere for now (refused, and not ground that ships
+    /// with the app). A picture merely not asked for yet, or in the air, is to come.
+    fn settled(layer: *Layer, hub: *const Hub, range: Sight.Range, code: u8, device: u16, now: i64) bool {
         var y = range.y0;
         while (y <= range.y1) : (y += 1) {
             var x = range.x0;
             while (x <= range.x1) : (x += 1) {
                 const key: Key = .{ .rank = range.rank, .x = range.column(x), .y = @intCast(y), .look = code, .device = device };
                 if (layer.find(key) != null) continue;
-                const old = layer.refusal(key, now) orelse continue;
-                if (old.dry or !shipped(hub, key)) return true;
+                const old = layer.refusal(key, now) orelse return false;
+                if (!old.dry and shipped(hub, key)) return false;
             }
         }
-        return false;
+        return true;
     }
 
-    /// What of another look must be here before the window changes to it. The
-    /// window's own pictures, when it is whole now and both looks fit in memory
-    /// side by side: then the change is from sharp to sharp. Otherwise a cover
-    /// two steps coarser, a sixteenth of the pictures: the change is to a soft
-    /// whole map in the new look, which then sharpens. Null where the planet's
-    /// four pictures are cover enough.
-    fn takeover(layer: *Layer, range: Sight.Range, device: u16) ?Sight.Range {
-        if (range.count() * tileBytes(device) * 2 <= budget and layer.has(range, layer.look, device)) return range;
-        if (range.rank <= base_rank + 2) return null;
-        return .{ .rank = range.rank - 2, .x0 = @divFloor(range.x0, 4), .y0 = @divFloor(range.y0, 4), .x1 = @divFloor(range.x1, 4), .y1 = @divFloor(range.y1, 4) };
+    /// What of another look must be here before the window changes to it.
+    const Takeover = struct {
+        /// The window's ground two steps coarser, a sixteenth of the pictures:
+        /// asked for first, so whatever else is late, the new look has real
+        /// ground under every part of the window. Null where the planet's four
+        /// pictures are cover enough.
+        cover: ?Sight.Range,
+        /// Whether the window's own pictures are waited for too: when it is as
+        /// whole now as it can be (nothing of it still to come; a square that
+        /// cannot be had at all, like ground past the edge of the bundled map
+        /// offline, does not count against it) and both looks, the cover and
+        /// the planet fit in memory side by side. Then the change is from sharp to sharp. Otherwise it is to
+        /// the cover, a soft whole map in the new look, which then sharpens.
+        full: bool,
+    };
+
+    fn takeover(layer: *Layer, range: Sight.Range, device: u16, now: i64) Takeover {
+        const cover: ?Sight.Range = if (range.rank <= base_rank + 2) null else .{
+            .rank = range.rank - 2,
+            .x0 = @divFloor(range.x0, 4),
+            .y0 = @divFloor(range.y0, 4),
+            .x1 = @divFloor(range.x1, 4),
+            .y1 = @divFloor(range.y1, 4),
+        };
+        // Both looks of the window, the cover, and the planet in both looks.
+        const pictures = range.count() * 2 + (if (cover) |cv| cv.count() else 0) + 2 * whole_planet.count();
+        const hub = layer.hub orelse return .{ .cover = cover, .full = false };
+        return .{ .cover = cover, .full = pictures * tileBytes(device) <= budget and layer.settled(hub, range, layer.look, device, now) };
     }
 
     const whole_planet: Sight.Range = .{ .rank = base_rank, .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 };
@@ -854,8 +874,9 @@ pub const Layer = struct {
         if (hub.worker == null) return true;
         // The planet is in the app, so its pictures in the new look always come.
         if (!layer.has(whole_planet, code, layer.device)) return false;
-        const need = layer.takeover(range, layer.device) orelse return true;
-        return layer.has(need, code, layer.device) or layer.outOfReach(need, code, layer.device, now);
+        const need = layer.takeover(range, layer.device, now);
+        if (need.cover) |cover| if (!layer.settled(hub, cover, code, layer.device, now)) return false;
+        return !need.full or layer.settled(hub, range, code, layer.device, now);
     }
 
     /// What the refusals of the pictures on show add up to.
@@ -2142,8 +2163,10 @@ fn fillRange(layer: *Layer, range: Sight.Range, look: Look) !void {
 
 fn fillWindow(layer: *Layer, cam: Camera, size: geo.Size, look: Look) !void {
     const sight: Sight = .of(layer.world, cam, size, 1);
-    try fillRange(layer, sight.range(sight.rank()), look);
+    const range = sight.range(sight.rank());
+    try fillRange(layer, range, look);
     try fillRange(layer, Layer.whole_planet, look);
+    if (layer.takeover(range, edge, 0).cover) |cover| try fillRange(layer, cover, look);
 }
 
 fn callBackAll(layer: *Layer) void {
@@ -2253,7 +2276,8 @@ test "a window too big to hold two looks changes to a coarse whole cover of the 
     };
     try t.expect(layer.has(range, lookCode(day), edge));
     try t.expect(!layer.ready(night, c.g_get_monotonic_time()));
-    const cover = layer.takeover(range, edge).?;
+    try t.expect(!layer.takeover(range, edge, c.g_get_monotonic_time()).full);
+    const cover = layer.takeover(range, edge, c.g_get_monotonic_time()).cover.?;
     try t.expectEqual(range.rank - 2, cover.rank);
     try t.expect(cover.count() * 8 <= range.count());
     try fillRange(&layer, Layer.whole_planet, night);
@@ -2307,7 +2331,7 @@ test "offline over Portland a change of look redraws the bundled map, whole, wit
             try t.expect(layer.bundled_shown);
             try t.expectEqual(Trouble.offline_own, try layer.trouble.get());
             try host.settle();
-            if (layer.ready(chosen, c.g_get_monotonic_time()) and layer.has(range, lookCode(chosen), edge)) shown = chosen;
+            if (layer.ready(chosen, c.g_get_monotonic_time())) shown = chosen;
         }
         try t.expectEqual(chosen, shown);
         try t.expectEqual(chosen, layer.shownLook());
@@ -2320,6 +2344,59 @@ test "offline over Portland a change of look redraws the bundled map, whole, wit
         try host.settle();
     }
     try t.expectEqual(asked, layer.ordered);
+    owner.deinit();
+    layer.deinit();
+    try host.settle();
+    try t.expectEqual(0, host.rt.stats.owners);
+}
+
+test "offline at the edge of the bundled map a change of look is still from sharp to sharp, and the notice does not waver" {
+    var map = try mapdata.Map.load(t.allocator, mapdata.Map.embedded);
+    defer map.deinit();
+    var hub: Hub = .{};
+    defer hub.deinit();
+    var host: Host = undefined;
+    host.init();
+    defer host.deinit();
+    hub.open(&host.worker, null, .en, 0);
+    hub.bundled = &map;
+    const size: geo.Size = .{ .w = 1280, .h = 720 };
+    // The window's left side is past the bundled map: those squares can never be had offline.
+    const here: Camera = .{ .x = map.bounds.x0 + 450, .y = 0, .zoom = map.world.zoomOf(15) };
+    const owner = try g.Owner.new(&host.rt);
+    var layer: Layer = undefined;
+    try layer.init(t.allocator, owner, &hub, map.world);
+    var shown: Look = .{ .dark = true };
+    for (0..60) |_| {
+        layer.paint(null, here, size, 1, shown, null);
+        try host.settle();
+    }
+    const range = layer.window.?;
+    try t.expect(!layer.has(range, lookCode(shown), edge));
+    try t.expect(layer.bundled_shown);
+    const said = try layer.trouble.get();
+    var chosen = shown;
+    chosen.dark = false;
+    var here_before: usize = 0;
+    for (layer.slots) |slot| if (slot) |tile| {
+        if (tile.key.rank == range.rank and tile.key.look == lookCode(shown)) here_before += 1;
+    };
+    try t.expect(here_before > 0);
+    for (0..60) |_| {
+        layer.paintAs(null, here, size, 1, shown, chosen, null);
+        try t.expectEqual(said, try layer.trouble.get());
+        try host.settle();
+        if (shown.dark and layer.ready(chosen, c.g_get_monotonic_time())) {
+            // At the moment it is ready, the new look has every picture the old one had.
+            var here_now: usize = 0;
+            for (layer.slots) |slot| if (slot) |tile| {
+                if (tile.key.rank == range.rank and tile.key.look == lookCode(chosen)) here_now += 1;
+            };
+            try t.expectEqual(here_before, here_now);
+            shown = chosen;
+        }
+    }
+    try t.expectEqual(chosen, shown);
     owner.deinit();
     layer.deinit();
     try host.settle();

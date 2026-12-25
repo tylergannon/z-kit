@@ -67,8 +67,11 @@ style or of light and dark is shown all at once. The look chosen and the look on
 are two values (`src/lookgate.zig`): the choice is saved and sets the workers going at
 once, and the window, the Overview, every map and the names change together in one
 frame, once each map on screen has the new look whole, or one of its pictures turns out
-not to be had (at most three seconds). A window too big to hold two looks within its
-64 MiB changes to a whole cover of the new look two steps coarser, then sharpens. A
+not to be had (at most three seconds). Every change of look asks first for a cover of the window two steps coarser in the new
+look (a sixteenth of the pictures). A window that can hold both looks within its 64 MiB
+then waits for its own pictures and changes from sharp to sharp; one that cannot changes
+to the cover, whole but soft, and sharpens. If the wait runs out, the cover is what
+fills any square still missing, so the ground stays continuous. A
 frame never borrows a picture from another look, and nothing in the window fades
 between the two. Offline, the new look of the map that ships with the app is drawn at
 once from the app itself; the wait before the network is asked again is untouched by it.

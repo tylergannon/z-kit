@@ -277,7 +277,7 @@ pub const Shell = struct {
     /// changed here, another window of the app (Preferences, which has its own
     /// frames) could repaint in the new colours before the map has.
     fn showDark(self: *Shell) anyerror!void {
-        _ = try self.app.look_shown.get();
+        _ = try self.app.look_due.get();
         if (c.gtk_widget_get_mapped(self.window) == 0) return self.dress();
         if (self.dress_tick == 0) self.dress_tick = c.gtk_widget_add_tick_callback(self.window, onDress, self, null);
     }
@@ -293,8 +293,16 @@ pub const Shell = struct {
     /// Puts the look on show on everything GTK draws: its own widgets' colour
     /// scheme, this window's colours, and the Preferences window's.
     fn dress(self: *Shell) void {
+        // The one write of the look on show. The maps read it when they paint,
+        // later in this same frame, so they are asked to paint in it.
+        const due = self.app.look_due.getUntracked() catch return;
+        const was = self.app.look_shown.getUntracked() catch return;
+        if (!std.meta.eql(due, was)) ui.report(self.app.look_shown.set(due));
+        c.gtk_widget_queue_draw(self.main.area);
+        if (self.compare) |compare| c.gtk_widget_queue_draw(compare.area);
+        if (self.overview) |overview| c.gtk_widget_queue_draw(overview.area);
         self.readSystem();
-        const dark = (self.app.look_shown.getUntracked() catch prefs.Look{}).dark;
+        const dark = due.dark;
         if (dark) c.gtk_widget_add_css_class(self.window, "dark") else c.gtk_widget_remove_css_class(self.window, "dark");
         self.prefs_dialog.dress(dark);
     }
