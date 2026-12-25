@@ -137,6 +137,7 @@ pub const Draft = struct {
     /// Owned. Null when saving is switched off.
     path: ?[*:0]u8,
     timer: c.guint = 0,
+    listener: ?g.ImmediateEffect = null,
 
     pub fn init(trips: *trip.Trips) Draft {
         return .{ .trips = trips, .path = defaultPath() };
@@ -145,10 +146,12 @@ pub const Draft = struct {
     /// Call after the first trip is open, so opening it is not itself written back.
     pub fn watch(self: *Draft, owner: g.Owner) !void {
         if (self.path == null) return;
-        _ = try g.watch(owner, self, whole, changed, false);
+        self.listener = try g.ImmediateEffect.new(owner, self, changed);
     }
 
     pub fn deinit(self: *Draft) void {
+        if (self.listener) |listener| listener.deinit();
+        self.listener = null;
         if (self.timer != 0) {
             _ = c.g_source_remove(self.timer);
             self.timer = 0;
@@ -157,12 +160,13 @@ pub const Draft = struct {
         if (self.path) |path| c.g_free(path);
     }
 
-    fn whole(self: *Draft) anyerror!trip.Trip {
-        const doc = try self.trips.current.get() orelse return .{};
-        return doc.store.get();
-    }
-
-    fn changed(self: *Draft, _: trip.Trip, _: ?trip.Trip) anyerror!void {
+    // Track the active document without copying it. Arm synchronously so
+    // shutdown can flush even when the executor gets no further turn.
+    fn changed(self: *Draft) anyerror!void {
+        const doc = try self.trips.current.get() orelse return;
+        var guard = try doc.store.read();
+        guard.deinit();
+        if (self.listener == null) return; // initial subscription
         if (self.timer == 0) self.timer = c.g_timeout_add(400, onTimer, self);
     }
 

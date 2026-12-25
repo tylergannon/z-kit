@@ -477,7 +477,13 @@ fn drawTripMarkers(cr: *c.cairo_t, ink: *Ink, fonts: *const Fonts, view: View, m
         c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
         c.cairo_fill(cr);
         c.cairo_arc(cr, x, y, r, 0, 2 * std.math.pi);
-        color(cr, if (inspected) palette.accent else palette.route_marker, 1);
+        // Green where the trip starts and red where it ends, so the two read at a glance.
+        if (inspected) color(cr, palette.accent, 1) else if (seq.len >= 2 and i == 0)
+            c.cairo_set_source_rgba(cr, 0.13, 0.63, 0.29, 1)
+        else if (seq.len >= 2 and i + 1 == seq.len)
+            c.cairo_set_source_rgba(cr, 0.85, 0.23, 0.19, 1)
+        else
+            color(cr, palette.route_marker, 1);
         c.cairo_fill(cr);
         var buf: [8]u8 = undefined;
         const text = measure(ink, fonts.pin_small, std.mem.print(&buf, "{d}", .{i + 1}) catch "");

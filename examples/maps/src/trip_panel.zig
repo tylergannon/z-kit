@@ -445,6 +445,8 @@ const DocView = struct {
     steps: *c.GtkWidget,
     step_at: [max_steps]Trips.Turn = undefined,
     step_signals: ui.ConnectionsOf(max_steps) = .{},
+    step_buttons: [max_steps]*c.GtkWidget = undefined,
+    step_count: usize = 0,
     /// The turn lit in the list.
     lit: ?Trips.Lit = null,
 
@@ -705,6 +707,7 @@ const DocView = struct {
         _ = try g.RenderEffect.new(owner, self, showBusy);
         _ = try g.RenderEffect.new(owner, self, showRoutes);
         _ = try g.RenderEffect.new(owner, self, showSteps);
+        _ = try g.RenderEffect.new(owner, self, showLit);
         _ = try g.RenderEffect.new(owner, self, showRows);
         _ = try g.RenderEffect.new(owner, self, showFromSaved);
         _ = try g.RenderEffect.new(owner, self, showInspector);
@@ -850,6 +853,8 @@ const DocView = struct {
         const shown = !legs.none and legs.seq.len >= 2;
         c.gtk_widget_set_visible(self.routes, @intFromBool(shown));
         c.gtk_widget_set_sensitive(self.routes, @intFromBool(!legs.stale));
+        // The route before, while the new one is on its way: its time is not this mode's, and is not shown as if it were.
+        if (legs.stale) ui.addClass(self.routes, "stale") else c.gtk_widget_remove_css_class(self.routes, "stale");
         if (!shown or legs.stale) return;
         var ways: [2]trip.Legs.Total = undefined;
         switch (legs.source) {
@@ -883,7 +888,21 @@ const DocView = struct {
                 if (i == 0) "" else compared(&than, way, ways[0], units),
             }, 0);
             c.gtk_button_set_label(@ptrCast(button), label.ptr);
-            if (c.gtk_button_get_child(@ptrCast(button))) |child| c.gtk_label_set_justify(@ptrCast(child), c.GTK_JUSTIFY_CENTER);
+            if (c.gtk_button_get_child(@ptrCast(button))) |child| {
+                c.gtk_label_set_justify(@ptrCast(child), c.GTK_JUSTIFY_CENTER);
+                // A long comparison is cut short; it never widens the panel and pushes the map aside.
+                // The comparison is the small print, so that "same time · 130 m shorter" fits its half of the bar.
+                if (i == 1) {
+                    var marked: [224]u8 = undefined;
+                    const than_text = compared(&than, way, ways[0], units);
+                    const markup = try std.mem.printSentinel(&marked, "Route B \u{00B7} {s}\n{s}\n<span size=\"smaller\">{s}</span>", .{
+                        duration(&time, way.seconds), distanceIn(&dist, way.metres, units), std.mem.trimStart(u8, than_text, "\n"),
+                    }, 0);
+                    c.gtk_label_set_markup(@ptrCast(child), markup.ptr);
+                }
+                c.gtk_label_set_ellipsize(@ptrCast(child), c.PANGO_ELLIPSIZE_END);
+                c.gtk_label_set_max_width_chars(@ptrCast(child), 1);
+            }
             if ((i == 1) == legs.alternate) c.gtk_toggle_button_set_active(@ptrCast(button), 1);
         }
     }
@@ -911,14 +930,15 @@ const DocView = struct {
     fn showSteps(self: *DocView) anyerror!void {
         const legs = try self.trips.legs.get();
         const units = try self.panel.app.prefs.units.get();
-        // Read here so the list is redrawn, at the same place, when a turn is chosen.
-        self.lit = try self.trips.turn.get();
+        // Which turn is lit is `showLit`'s: lighting one never rebuilds the list, so the keyboard keeps its place in it.
+        self.lit = try self.trips.turn.getUntracked();
         const greyed = legs.stale and !legs.none and legs.seq.len >= 2;
         c.gtk_widget_set_sensitive(self.steps, @intFromBool(!greyed));
         c.gtk_widget_set_sensitive(self.steps_head, @intFromBool(!greyed));
         if (greyed) return;
         self.step_signals.disconnectAll();
         while (c.gtk_widget_get_first_child(self.steps)) |child| c.gtk_box_remove(@ptrCast(self.steps), child);
+        self.step_count = 0;
         var count: usize = 0;
         defer {
             c.gtk_widget_set_visible(self.steps_head, @intFromBool(count != 0));
@@ -958,6 +978,14 @@ const DocView = struct {
             c.gtk_label_set_xalign(@ptrCast(more), 0);
             c.gtk_widget_set_margin_start(more, 8);
             ui.append(self.steps, more);
+        }
+    }
+
+    /// Lights the turn chosen, on the rows as they stand.
+    fn showLit(self: *DocView) anyerror!void {
+        self.lit = try self.trips.turn.get();
+        for (self.step_buttons[0..self.step_count], 0..) |button, i| {
+            if (self.lit != null and self.lit.?.row == i) ui.addClass(button, "lit") else c.gtk_widget_remove_css_class(button, "lit");
         }
     }
 
@@ -1003,6 +1031,8 @@ const DocView = struct {
         c.gtk_widget_set_tooltip_text(button, "Show this turn on the map");
         c.g_object_set_data(@ptrCast(button), "zk-step", @ptrFromInt(i + 1));
         self.step_at[i] = at;
+        self.step_buttons[i] = button;
+        self.step_count = i + 1;
         self.step_signals.connect(button, "clicked", onStep, self);
         ui.append(self.steps, button);
     }
@@ -1078,6 +1108,8 @@ const DocView = struct {
             ui.addClass(line, "visit-line");
             var num: [8]u8 = undefined;
             const number = ui.label((std.mem.printSentinel(&num, "{d}", .{i + 1}, 0) catch unreachable).ptr, "visit-number");
+            if (seq.len >= 2 and i == 0) ui.addClass(number, "start");
+            if (seq.len >= 2 and i + 1 == seq.len) ui.addClass(number, "end");
             c.gtk_widget_set_valign(number, c.GTK_ALIGN_START);
             c.gtk_label_set_xalign(@ptrCast(number), 0.5);
             ui.append(line, number);

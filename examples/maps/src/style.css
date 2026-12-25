@@ -127,7 +127,7 @@ button.trip-reverse { margin: 2px 0 0 14px; padding: 2px 8px; min-height: 22px; 
 button.trip-reverse:hover { background: alpha(var(--ink), 0.06); }
 .visit:drop(active) { box-shadow: inset 0 2px 0 0 #0a84ff; }
 .step-length { font-size: 11.5px; color: alpha(var(--ink), 0.5); margin-left: 4px; }
-.route-choice button { padding-top: 3px; padding-bottom: 3px; }
+.route-choice button { padding: 3px 2px; font-size: 12px; }
 .trip-summary { margin: 2px 16px 8px 16px; font-size: 12.5px; font-weight: 600; color: alpha(var(--ink), 0.6); }
 .trip-list { margin: 0 6px; }
 .visit .visit-line { padding: 7px 6px 7px 8px; border-radius: 9px; }
@@ -135,7 +135,10 @@ button.trip-reverse:hover { background: alpha(var(--ink), 0.06); }
 .visit.inspected .visit-line { background: alpha(#0a84ff, 0.14); }
 .visit-number { min-width: 20px; min-height: 20px; border-radius: 10px; background: #1d2b4f; color: white;
   font-size: 11.5px; font-weight: 700; margin-top: 1px; }
+.visit-number.start { background: #21a14a; }
+.visit-number.end { background: #d93b30; }
 .visit.inspected .visit-number { background: #0a84ff; }
+.route-choice.stale button, .route-choice.stale button:checked { font-weight: 400; color: alpha(var(--ink), 0.4); }
 .visit .leg { margin: 1px 0 1px 36px; font-size: 11.5px; color: #4a8cf0; font-weight: 600; }
 .visit-tool { min-width: 24px; min-height: 24px; padding: 0; border-radius: 12px; border: none; box-shadow: none;
   background: transparent; font-size: 13px; }

@@ -525,7 +525,11 @@ pub const Shell = struct {
             return 1;
         }
         if (keyval == c.GDK_KEY_Escape) {
-            // First Esc closes the card that is open; with none open it clears the search.
+            // First Esc puts out a lit turn; then it closes the card that is open; with none open it clears the search.
+            if ((self.app.trips.turn.getUntracked() catch null) != null) {
+                ui.report(self.app.trips.showTurn(null));
+                return 1;
+            }
             if (!self.closeCard()) c.gtk_editable_set_text(@ptrCast(self.sidebar.search), "");
             return 1;
         }
@@ -1006,7 +1010,7 @@ const Sidebar = struct {
                 ui.setText(self.empty_hint, "Places to browse and save are in downtown Portland. They are listed once their pins are on the map.");
             } else {
                 ui.setText(self.empty_title, "Search for a place anywhere");
-                ui.setText(self.empty_hint, "Type a name, an address or coordinates above. Browsing by category, opening hours and trips are for downtown Portland for now.");
+                ui.setText(self.empty_hint, "Type a name, an address or coordinates above. Directions work anywhere: right-click the map, or open a place. Browsing by category and opening hours are for downtown Portland for now.");
             }
         }
     }

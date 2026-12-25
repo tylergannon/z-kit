@@ -779,6 +779,12 @@ pub const MapPane = struct {
         };
         c.gtk_snapshot_translate(snapshot, &nudge);
         self.world.paintAs(snapshot, view.cam, view.size, sharp, shown, chosen, ahead);
+        // The trip's line lies on the ground and under the names, so a street or a station on the way stays readable.
+        c.gtk_snapshot_restore(snapshot);
+        self.marks.paintTrip(snapshot, .{ .cam = view.cam, .size = view.size }, shown.dark);
+        c.gtk_snapshot_save(snapshot);
+        c.gtk_snapshot_scale(snapshot, inv, inv);
+        c.gtk_snapshot_translate(snapshot, &nudge);
         // Where the app's own pins stand, it names the ground too, so pins and
         // street names share one claim on room; the world's names stop at its edge.
         const own_places: ?geo.Rect = if (self.ownNames(view.cam)) self.app.map.bounds else null;
@@ -826,7 +832,6 @@ pub const MapPane = struct {
         const mine: marks_mod.View = .{ .cam = view.cam, .size = view.size };
         const marked_room = self.marks.plan(mine, badges[0..badged], self.app.prefs.units.getUntracked() catch .km);
         self.snapshotPortland(snapshot, view, sharp, marked_room);
-        self.marks.paintTrip(snapshot, mine, shown.dark);
         self.snapshotWorldPins(snapshot, view);
         self.marks.paint(snapshot, mine, shown.dark);
         self.marks.paintStops(snapshot, mine);

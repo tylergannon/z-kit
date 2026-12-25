@@ -44,6 +44,9 @@ const line_measure: Rgba = .{ .red = 1.0, .green = 0.33, .blue = 0.10, .alpha = 
 /// The way not taken, and a numbered visit.
 const line_other: Rgba = .{ .red = 0.47, .green = 0.62, .blue = 0.86, .alpha = 1 };
 const stop_fill: Rgba = .{ .red = 0.114, .green = 0.169, .blue = 0.31, .alpha = 1 };
+/// Where the trip starts, and where it ends.
+const stop_start: Rgba = .{ .red = 0.13, .green = 0.63, .blue = 0.29, .alpha = 1 };
+const stop_end: Rgba = .{ .red = 0.85, .green = 0.23, .blue = 0.19, .alpha = 1 };
 const line_edge: Rgba = .{ .red = 1, .green = 1, .blue = 1, .alpha = 0.95 };
 const line_edge_dark: Rgba = .{ .red = 0.05, .green = 0.07, .blue = 0.10, .alpha = 0.9 };
 
@@ -417,7 +420,8 @@ pub const Marks = struct {
             }
             if (at.x < -20 or at.y < -20 or at.x > view.size.w + 20 or at.y > view.size.h + 20) continue;
             const chosen = inspected != null and inspected.? == id;
-            disc(snapshot, at, 11, if (chosen) &line_blue else &stop_fill, 2, &white, true);
+            const role = if (seq.len >= 2 and i == 0) &stop_start else if (seq.len >= 2 and i + 1 == seq.len) &stop_end else &stop_fill;
+            disc(snapshot, at, 11, if (chosen) &line_blue else role, 2, &white, true);
             var buf: [4]u8 = undefined;
             const number = self.shaped(std.fmt.bufPrint(&buf, "{d}", .{i + 1}) catch continue, true) orelse continue;
             c.gtk_snapshot_save(snapshot);
