@@ -16,17 +16,22 @@ pub const History = struct {
     }
 
     /// Reserve a deep copy before applying a nonempty edit.
+    /// After commit, undo or redo, the UI calls Engine.invalidate(delta.changes)
+    /// once for each applied delta. An empty history returns null without a change.
     pub fn commit(self: *History, grid: *Grid, delta: t.EditDelta) !void {
         if (delta.changes.len > self.max_bytes / @sizeOf(t.EditDelta.Change)) return error.HistoryLimit;
         if (delta.changes.len != 0) return error.Unsupported;
         try grid.apply(delta.changes);
     }
 
-    pub fn undo(_: *History, _: *Grid) !?t.Range {
+    /// Restore selection_before. The original delta borrows history storage
+    /// until the next mutation of this History.
+    pub fn undo(_: *History, _: *Grid) !?t.EditDelta {
         return null;
     }
 
-    pub fn redo(_: *History, _: *Grid) !?t.Range {
+    /// Restore selection_after. The same borrowing rule as undo applies.
+    pub fn redo(_: *History, _: *Grid) !?t.EditDelta {
         return null;
     }
 };

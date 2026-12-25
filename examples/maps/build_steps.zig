@@ -16,7 +16,6 @@ const Options = struct {
     optimize: std.builtin.Optimize,
     gtk: ?*std.Build.Step,
     modules: ?GtkModules = null,
-    lane: ?[]const u8 = null,
     run: *std.Build.Step,
     tests: *std.Build.Step,
 };
@@ -25,13 +24,7 @@ const Options = struct {
 const Lane = enum { all, ground, pane, shell, portland, places, points, guides, trips, offline, session };
 
 pub fn addSteps(b: *std.Build, options: Options) void {
-    const lane = if (options.lane) |name|
-        std.meta.stringToEnum(Lane, name) orelse blk: {
-            options.tests.dependOn(&b.addFail(b.fmt("Unknown Maps lane: {s}", .{name})).step);
-            break :blk Lane.all;
-        }
-    else
-        b.option(Lane, "lane", "Maps test directory under src/ (default all)") orelse .all;
+    const lane = b.option(Lane, "lane", "Maps test directory under src/ (default all)") orelse .all;
     const require_gtk = options.gtk orelse {
         const missing = b.addFail("GTK targets require Linux and GTK 4 development files (pkg-config gtk4)");
         options.run.dependOn(&missing.step);

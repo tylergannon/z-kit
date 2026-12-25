@@ -8,7 +8,6 @@ const Options = struct {
     graph: *Build.Module,
     c: ?*Build.Module,
     bridge: ?*Build.Module,
-    lane: []const u8,
     core: *Build.Step,
     run: *Build.Step,
     tests: *Build.Step,
@@ -17,7 +16,8 @@ const Options = struct {
 const Lane = enum { all, model, formula, syntax, eval, recalc, io, ui };
 
 pub fn addSteps(b: *Build, options: Options) void {
-    addTests(b, options, options.core, false);
+    const lane = b.option(Lane, "sheets-lane", "Sheets test lane (default all)") orelse .all;
+    addTests(b, options, options.core, lane, false);
     if (options.c == null) {
         const missing = b.addFail("GTK targets require Linux and GTK 4 development files (pkg-config gtk4)");
         options.run.dependOn(&missing.step);
@@ -32,7 +32,7 @@ pub fn addSteps(b: *Build, options: Options) void {
     options.run.dependOn(&run.step);
 
     options.tests.dependOn(&sheets_exe.step);
-    addTests(b, options, options.tests, true);
+    addTests(b, options, options.tests, lane, true);
 }
 
 fn module(b: *Build, options: Options, gtk: bool) *Build.Module {
@@ -50,11 +50,7 @@ fn module(b: *Build, options: Options, gtk: bool) *Build.Module {
     return mod;
 }
 
-fn addTests(b: *Build, options: Options, step: *Build.Step, gtk: bool) void {
-    const lane = std.meta.stringToEnum(Lane, options.lane) orelse {
-        step.dependOn(&b.addFail(b.fmt("Unknown Sheets lane: {s}", .{options.lane})).step);
-        return;
-    };
+fn addTests(b: *Build, options: Options, step: *Build.Step, lane: Lane, gtk: bool) void {
     const filters: []const []const u8 = switch (lane) {
         .all => &.{},
         .syntax => &.{ "formula.lexer.", "formula.parser.", "formula.syntax_tests." },

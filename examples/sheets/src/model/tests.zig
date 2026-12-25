@@ -23,6 +23,8 @@ test "a refused edit leaves the cell blank and history empty" {
         .selection_after = selection,
     }));
     try std.testing.expect((try grid.read(at)).content.literal == .blank);
-    try std.testing.expect(try history.undo(&grid) == null);
-    try std.testing.expect(try history.redo(&grid) == null);
+    const undone: ?t.EditDelta = try history.undo(&grid);
+    const redone: ?t.EditDelta = try history.redo(&grid);
+    try std.testing.expect(undone == null);
+    try std.testing.expect(redone == null);
 }

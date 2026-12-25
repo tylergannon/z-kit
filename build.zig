@@ -57,7 +57,6 @@ pub fn build(b: *std.Build) void {
 
     const gtk = maps.gtkPrerequisite(b, target);
     const modules = if (gtk) |step| maps.gtkModules(b, b.path("hosts/gtk_support"), target, optimize, step) else null;
-    const lane = b.option([]const u8, "lane", "Maps directory or Sheets lane (model, formula, syntax, eval, recalc, io, ui, all)") orelse "all";
     todo.addGtk(b, root_mod, todo_app, gtk);
     maps.addSteps(b, .{
         .base = b.path("examples/maps"),
@@ -65,7 +64,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .gtk = gtk,
         .modules = modules,
-        .lane = lane,
         .run = b.step("run-maps", "Open the interactive GTK 4 Portland Maps window"),
         .tests = b.step("test-maps", "Run the GTK 4 Maps unit tests (no display needed)"),
     });
@@ -75,7 +73,6 @@ pub fn build(b: *std.Build) void {
         .graph = graph.module("reactive_graph"),
         .c = if (modules) |m| m.c else null,
         .bridge = if (modules) |m| m.bridge else null,
-        .lane = lane,
         .core = suite(b, portable, "sheets-core"),
         .run = b.step("run-sheets", "Open Z-Kit Sheets in GTK 4"),
         .tests = b.step("test-sheets", "Build Sheets and run its tests (no display needed)"),
