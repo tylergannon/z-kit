@@ -10,6 +10,48 @@ pub const endpoint = "https://tiles.openfreemap.org/planet";
 pub const user_agent = "ZKitMaps/0.2 (+https://github.com/tylergannon/z-kit)";
 pub const tick: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(25), .clock = .awake } };
 
+pub const Loopback = struct {
+    buf: [256]u8,
+    len: usize,
+    origin_len: usize,
+    port: u16,
+
+    pub fn parse(url: []const u8) !Loopback {
+        if (url.len > 256) return error.InvalidTileJsonUrl;
+        for ([_][]const u8{ "http://127.0.0.1:", "http://[::1]:", "http://localhost:" }) |prefix| {
+            if (!std.mem.startsWith(u8, url, prefix)) continue;
+            const end = std.mem.findScalarPos(u8, url, prefix.len, '/') orelse url.len;
+            const digits = url[prefix.len..end];
+            if (digits.len == 0 or digits.len > 5 or digits[0] == '0') return error.InvalidTileJsonUrl;
+            for (digits) |d| if (!std.ascii.isDigit(d)) return error.InvalidTileJsonUrl;
+            const port = std.fmt.parseInt(u16, digits, 10) catch return error.InvalidTileJsonUrl;
+            if (!validPath(url[end..])) return error.InvalidTileJsonUrl;
+            var local = Loopback{ .buf = undefined, .len = url.len, .origin_len = end, .port = port };
+            @memcpy(local.buf[0..url.len], url);
+            return local;
+        }
+        return error.InvalidTileJsonUrl;
+    }
+
+    fn validPath(path: []const u8) bool {
+        for (path) |b| if (b <= ' ' or b >= 127 or b == '#' or b == '\\') return false;
+        return true;
+    }
+
+    fn matches(local_origin: []const u8, url: []const u8) bool {
+        return std.mem.startsWith(u8, url, local_origin) and url.len > local_origin.len and
+            url[local_origin.len] == '/' and validPath(url[local_origin.len..]);
+    }
+};
+
+pub fn tileJsonUrl(h: *const Http) []const u8 {
+    return if (h.local) |*l| l.buf[0..l.len] else endpoint;
+}
+
+pub fn origin(h: *const Http) ?[]const u8 {
+    return if (h.local) |*l| l.buf[0..l.origin_len] else null;
+}
+
 pub const Template = struct {
     const suffix = "{z}/{x}/{y}.pbf";
     buf: [256]u8,
@@ -19,24 +61,27 @@ pub const Template = struct {
         return t.buf[0..t.len];
     }
 
-    pub fn parse(s: []const u8) !Template {
-        // Only accept the provider's versioned XYZ paths. Cache contents
-        // and TileJSON cannot redirect requests to an arbitrary host.
-        if (s.len > 256 or !std.mem.startsWith(u8, s, endpoint ++ "/") or
-            !std.mem.endsWith(u8, s, "/" ++ suffix) or s.len <= endpoint.len + 2 + suffix.len)
-            return error.BadTemplate;
-        for (s[endpoint.len + 1 .. s.len - suffix.len - 1]) |b| {
-            if (!std.ascii.isAlphanumeric(b) and b != '_' and b != '-') return error.BadTemplate;
+    pub fn parse(s: []const u8, local_origin: ?[]const u8) !Template {
+        if (s.len > 256 or !std.mem.endsWith(u8, s, "/" ++ suffix)) return error.BadTemplate;
+        if (local_origin) |base| {
+            if (!Loopback.matches(base, s)) return error.BadTemplate;
+        } else {
+            // Production accepts only OpenFreeMap's versioned XYZ paths.
+            if (!std.mem.startsWith(u8, s, endpoint ++ "/") or s.len <= endpoint.len + 2 + suffix.len)
+                return error.BadTemplate;
+            for (s[endpoint.len + 1 .. s.len - suffix.len - 1]) |b| {
+                if (!std.ascii.isAlphanumeric(b) and b != '_' and b != '-') return error.BadTemplate;
+            }
         }
         var result = Template{ .buf = undefined, .len = s.len };
         @memcpy(result.buf[0..s.len], s);
         return result;
     }
 
-    pub fn fromJson(gpa: std.mem.Allocator, json: []const u8) !Template {
+    pub fn fromJson(gpa: std.mem.Allocator, json: []const u8, local_origin: ?[]const u8) !Template {
         const parsed = try std.json.parseFromSlice(struct { tiles: []const []const u8 }, gpa, json, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
-        for (parsed.value.tiles) |s| return parse(s) catch continue;
+        for (parsed.value.tiles) |s| return parse(s, local_origin) catch continue;
         return error.BadTemplate;
     }
 
@@ -46,6 +91,7 @@ pub const Template = struct {
 };
 
 client: std.http.Client,
+local: ?Loopback = null,
 timeout_ms: u32,
 offline: std.atomic.Value(bool),
 epoch: std.atomic.Value(u64) = .init(0),
@@ -88,7 +134,8 @@ fn backoff(h: *Http, limited: bool, retry_seconds: u32) void {
 }
 
 fn download(h: *Http, url: []const u8, budget: usize) ![]u8 {
-    const metadata = std.mem.eql(u8, url, endpoint);
+    const metadata = std.mem.eql(u8, url, h.tileJsonUrl());
+    if (h.local) |*local| return h.downloadLocal(local, url, metadata, budget);
     var req = try h.client.request(.GET, try std.Uri.parse(url), .{
         .redirect_behavior = .unhandled,
         .headers = .{
@@ -102,10 +149,42 @@ fn download(h: *Http, url: []const u8, budget: usize) ![]u8 {
         connection.closing = true;
     };
     try req.sendBodiless();
-    var res = try req.receiveHead(&.{});
-    const status = @backingInt(res.head.status);
+    const res = try req.receiveHead(&.{});
+    return h.readResponse(res.head, &req.reader, metadata, budget);
+}
+
+// Connect directly to loopback, bypassing DNS even for "localhost". Zig's
+// HTTP hostname parser does not accept bracketed IPv6 literals.
+fn downloadLocal(h: *Http, local: *const Loopback, url: []const u8, metadata: bool, budget: usize) ![]u8 {
+    const base = local.buf[0..local.origin_len];
+    if (!metadata and !Loopback.matches(base, url)) return error.BadTemplate;
+    const path = if (url.len == base.len) "/" else url[base.len..];
+    const io = h.client.io;
+    const v4 = Io.net.IpAddress{ .ip4 = .loopback(local.port) };
+    const v6 = Io.net.IpAddress{ .ip6 = .loopback(local.port) };
+    const address = if (std.mem.startsWith(u8, base, "http://[::1]")) v6 else v4;
+    const stream = address.connect(io, .{ .mode = .stream }) catch |err| blk: {
+        if (err != error.ConnectionRefused or !std.mem.startsWith(u8, base, "http://localhost:")) return err;
+        break :blk try v6.connect(io, .{ .mode = .stream });
+    };
+    defer stream.close(io);
+    var out_buf: [1024]u8 = undefined;
+    var out = stream.writer(io, &out_buf);
+    try out.interface.print("GET {s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: {s}\r\nAccept-Encoding: {s}\r\nConnection: close\r\n\r\n", .{
+        path, base["http://".len..], user_agent, if (metadata) "identity" else "gzip, identity",
+    });
+    try out.interface.flush();
+    var in_buf: [16384]u8 = undefined;
+    var input = stream.reader(io, &in_buf);
+    var reader = std.http.Reader{ .in = &input.interface, .state = .ready, .interface = undefined, .max_head_len = in_buf.len, .side = .response };
+    const head = try std.http.Client.Response.Head.parse(try reader.receiveHead());
+    return h.readResponse(head, &reader, metadata, budget);
+}
+
+fn readResponse(h: *Http, head: std.http.Client.Response.Head, response: *std.http.Reader, metadata: bool, budget: usize) ![]u8 {
+    const status = @backingInt(head.status);
     if (status == 429 or status >= 500) {
-        var headers = res.head.iterateHeaders();
+        var headers = head.iterateHeaders();
         var seconds: u32 = 0;
         while (headers.next()) |field| {
             if (std.ascii.eqlIgnoreCase(field.name, "retry-after")) seconds = std.fmt.parseInt(u32, field.value, 10) catch 0;
@@ -116,17 +195,17 @@ fn download(h: *Http, url: []const u8, budget: usize) ![]u8 {
     if (status == 404 or status == 204) return error.NotFound;
     if (status != 200) return error.HttpStatus;
     const limit: usize = if (metadata) 256 * 1024 else @min(budget, mvt.max_bytes);
-    if (res.head.content_length) |n| if (n > limit) return if (n > mvt.max_bytes or metadata) error.StreamTooLong else error.RegionTooLarge;
+    if (head.content_length) |n| if (n > limit) return if (n > mvt.max_bytes or metadata) error.StreamTooLong else error.RegionTooLarge;
     var transfer: [128]u8 = undefined;
     // Preserve the original gzip member on disk. mvt.decode validates its
     // CRC and applies the decompressed size limit even on offline reads.
-    const reader = res.reader(&transfer);
+    const reader = response.bodyReader(&transfer, head.transfer_encoding, head.content_length);
     const data = reader.allocRemaining(h.client.allocator, .limited(limit)) catch |err| {
         if (err == error.StreamTooLong and !metadata and limit < mvt.max_bytes) return error.RegionTooLarge;
         return err;
     };
     errdefer h.client.allocator.free(data);
-    if (res.head.content_length) |n| if (data.len != n) return error.Truncated;
+    if (head.content_length) |n| if (data.len != n) return error.Truncated;
     if (data.len == 0) return error.Truncated;
     return data;
 }
@@ -205,5 +284,30 @@ test "shared cooldown and Retry-After, then recovery" {
     h.backoff(false, 0);
     try std.testing.expectError(error.Unavailable, h.ready());
     try std.testing.expect(h.retry_at >= before + 2000);
-    try std.testing.expectError(error.BadTemplate, Template.parse("https://example.org/{z}/{x}/{y}.pbf"));
+    try std.testing.expectError(error.BadTemplate, Template.parse("https://example.org/{z}/{x}/{y}.pbf", null));
+}
+
+test "TileJSON override only accepts explicit HTTP loopback authorities" {
+    const t = std.testing;
+    for ([_][]const u8{
+        "",                               "http://localhost",          "http://localhost:0",    "http://localhost:65536/",
+        "https://127.0.0.1:443",          "http://127.0.0.2:8000",     "http://[::]:80/",       "http://localhost.evil:80/",
+        "http://localhost:80@elsewhere/", "http://user@localhost:80/", "http://localhost:+80/", "http://localhost:80/\r\nBad",
+        endpoint,
+    }) |url| try t.expectError(error.InvalidTileJsonUrl, Loopback.parse(url));
+
+    inline for (.{ "http://127.0.0.1:8000", "http://[::1]:8000", "http://localhost:8000" }) |base| {
+        const local = try Loopback.parse(base ++ "/tile.json");
+        const pin = local.buf[0..local.origin_len];
+        _ = try Template.parse(base ++ "/{z}/{x}/{y}.pbf", pin);
+        const template = try Template.fromJson(t.allocator, "{\"tiles\":[\"" ++ base ++ "/tiles/v1/{z}/{x}/{y}.pbf\"]}", pin);
+        var buf: [288]u8 = undefined;
+        try t.expectEqualStrings(base ++ "/tiles/v1/1/0/1.pbf", template.url(&buf, .{ .z = 1, .x = 0, .y = 1 }));
+        try t.expectError(error.BadTemplate, Template.parse(base ++ "1/{z}/{x}/{y}.pbf", pin));
+        try t.expectError(error.BadTemplate, Template.parse(base ++ "@elsewhere/{z}/{x}/{y}.pbf", pin));
+        try t.expectError(error.BadTemplate, Template.parse(endpoint ++ "/v1/{z}/{x}/{y}.pbf", pin));
+        try t.expectError(error.BadTemplate, Template.parse(template.text(), null));
+    }
+    _ = try Template.parse(endpoint ++ "/v1/{z}/{x}/{y}.pbf", null);
+    try t.expectError(error.BadTemplate, Template.parse(endpoint ++ "/a/b/{z}/{x}/{y}.pbf", null));
 }

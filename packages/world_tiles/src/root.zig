@@ -2,6 +2,7 @@
 pub const mercator = @import("mercator.zig");
 pub const mvt = @import("mvt.zig");
 pub const store = @import("store.zig");
+pub const Options = store.Options;
 pub const regions = @import("regions.zig");
 
 test {
