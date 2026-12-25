@@ -92,6 +92,11 @@ It is a simulated GPS trail, not a real position. **Export…** writes it as a G
 `ZKIT_MAPS_TRIP=<path>` moves the trip file and `ZKIT_MAPS_TRIP=none` turns saving off.
 A trip holds up to 24 visits. The file is plain text, one `stop=` line per visit.
 
+A known cost of a long-lived trip: every visit ever added keeps about 1.9 kB in the trip's
+store after it is removed, roughly 1.9 MB per thousand visits added and removed. This is
+how the adopted upstream store design behaves, not something this app added. **New**,
+**Reopen** and quitting release all of it.
+
 ## Knobs for testing
 
 These make background work slow enough to watch. All are milliseconds.
