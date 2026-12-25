@@ -58,6 +58,7 @@ pub const Shell = struct {
     pin_card: tools_ui.PinCard = undefined,
     measure_bar: tools_ui.MeasureBar = undefined,
     toast: tools_ui.Toast = undefined,
+    save_notice: SaveNotice = undefined,
     /// A pending handing of the keyboard to the search box.
     focus_later: c.guint = 0,
 
@@ -94,7 +95,13 @@ pub const Shell = struct {
         c.gtk_scrolled_window_set_min_content_width(@ptrCast(frame), 360);
         c.gtk_scrolled_window_set_propagate_natural_width(@ptrCast(frame), 1);
         c.gtk_scrolled_window_set_propagate_natural_height(@ptrCast(frame), 1);
-        c.gtk_scrolled_window_set_child(@ptrCast(frame), body);
+        // Above everything else, for as long as it is so: what you save is not being kept.
+        const column = ui.box(c.GTK_ORIENTATION_VERTICAL, 0);
+        self.save_notice.build(app);
+        ui.append(column, self.save_notice.root);
+        c.gtk_widget_set_vexpand(body, 1);
+        ui.append(column, body);
+        c.gtk_scrolled_window_set_child(@ptrCast(frame), column);
         c.gtk_window_set_child(window, frame);
         try self.sidebar.build(self);
         errdefer self.sidebar.deinit(gpa);
@@ -147,6 +154,7 @@ pub const Shell = struct {
         try self.pin_card.watch();
         try self.measure_bar.watch();
         try self.toast.watch();
+        try self.save_notice.watch();
         _ = try g.watch(owner, self, askedNearby, focusSearch, false);
         try self.regions.build(owner, &app.regions);
         c.gtk_header_bar_pack_end(@ptrCast(self.header.bar), self.regions.button);
@@ -538,6 +546,72 @@ pub const Shell = struct {
 };
 
 // ---------------------------------------------------------------------------
+
+/// A band across the top of the window that says, for as long as it is so,
+/// that what the user saves is not being written to disk: why, that the file
+/// was not touched, and where the file is. A Save that seems to work while
+/// nothing is kept would be worse than no Save.
+const SaveNotice = struct {
+    app: *App,
+    root: *c.GtkWidget,
+    title: *c.GtkWidget,
+    why: *c.GtkWidget,
+    file: *c.GtkWidget,
+
+    fn build(self: *SaveNotice, app: *App) void {
+        self.* = .{
+            .app = app,
+            .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 2),
+            .title = ui.label("", "save-notice-title"),
+            .why = ui.label("", null),
+            .file = ui.label("", "save-notice-file"),
+        };
+        ui.addClass(self.root, "save-notice");
+        c.gtk_widget_set_visible(self.root, 0);
+        for ([_]*c.GtkWidget{ self.title, self.why, self.file }) |line| {
+            c.gtk_label_set_wrap(@ptrCast(line), 1);
+            c.gtk_label_set_wrap_mode(@ptrCast(line), c.PANGO_WRAP_WORD_CHAR);
+            c.gtk_label_set_selectable(@ptrCast(line), 1);
+            c.gtk_widget_set_can_focus(line, 0);
+            ui.append(self.root, line);
+        }
+    }
+
+    fn watch(self: *SaveNotice) !void {
+        _ = try g.RenderEffect.new(self.app.owner, self, show);
+    }
+
+    fn show(self: *SaveNotice) anyerror!void {
+        const saving = try self.app.saving.get();
+        c.gtk_widget_set_visible(self.root, @intFromBool(saving != .fine));
+        if (saving == .fine) return;
+        ui.setText(self.title, if (saving.locks())
+            "Nothing you save or change in this window is being kept."
+        else
+            "Your last change has not been saved yet.");
+        const file_is = "The file that holds your saved places and settings ";
+        const untouched = " It has been left exactly as it is.";
+        ui.setTextFmt(self.why, "{s}{s}", .{
+            switch (saving) {
+                .fine => unreachable,
+                .not_written => file_is ++ "could not be written. Maps will try again the next time something changes.",
+                .unreadable => file_is ++ "is there but could not be opened." ++ untouched,
+                .damaged => file_is ++ "is damaged or incomplete." ++ untouched ++ " What could be read from it is shown.",
+                .newer => file_is ++ "was written by a newer version of Maps." ++ untouched,
+                .no_copy => "Your saved places are in an older format, and a safety copy could not be made before updating the file." ++ untouched,
+                .changed_elsewhere => "Another window of Maps changed the file that holds your saved places and settings. It has been left as that window wrote it. Close this window and open Maps again to carry on from there.",
+            },
+            if (self.app.offline_forced) " Offline Only is on because that setting could not be read; you can switch it off in Preferences." else "",
+        });
+        const path: []const u8 = if (self.app.session_file) |file| std.mem.span(file) else "";
+        c.gtk_widget_set_visible(self.file, @intFromBool(path.len != 0));
+        if (saving == .no_copy) {
+            ui.setTextFmt(self.file, "File: {s}\nThe copy would be: {s}.pre-w4.bak", .{ path, path });
+        } else {
+            ui.setTextFmt(self.file, "File: {s}", .{path});
+        }
+    }
+};
 
 const Sidebar = struct {
     const width = 312;

@@ -249,3 +249,9 @@ button.world-tool:hover { background: alpha(var(--ink), 0.06); }
 /* Where the keyboard is, on every card: unmistakable in light and in dark. */
 .card button:focus-visible, .card entry:focus-within { outline: 2px solid #0a84ff; outline-offset: 1px; }
 .measure-bar button:focus-visible, .tool-toast button:focus-visible { outline: 2px solid #0a84ff; outline-offset: 1px; }
+
+/* What you save is not being kept: said across the top for as long as it is so. */
+.save-notice { padding: 8px 14px; background: #ffe9a8; color: #3a2a00; border-bottom: 1px solid #d9b64a; font-size: 13px; }
+.save-notice-title { font-weight: 700; }
+.save-notice-file { font-size: 12px; opacity: 0.85; }
+window.dark .save-notice { background: #4a3a08; color: #ffe9a8; border-bottom-color: #7a6214; }
