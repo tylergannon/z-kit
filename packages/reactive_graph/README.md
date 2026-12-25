@@ -241,6 +241,32 @@ if (result.value.*) |outcome| switch (outcome) {
   callback. Call `try t.resolve(result)` or `try t.abort()`. Late or
   duplicate resolutions drop their result.
 
+For searches and other replaceable work, `dispatchLatest(input)` and
+`beginLatest(input)` retire **all** older tickets on the same action and
+request cooperative cancellation of their workers. A rejected submission
+leaves earlier work alone. Once accepted, the replacement is the only
+pending ticket, even while old workers drain. An edit or close without
+a replacement can still call `ticket.abort()`.
+
+The last published value stays readable during a retry and after an abort.
+`try search.publishedId()` tracks that value and returns its ticket ID for
+both success and failure, or null before the first publication. IDs are
+local to one action. Keep the ticket for the current request, clearing it
+if submission fails or the view leaves. To display only its own answer,
+check the ID before interpreting either branch of the outcome.
+
+```zig
+const published = try search.publishedId();
+const ticket = current_ticket orelse return;
+if (published != ticket.id) return;
+var result = try (try search.value()).read();
+defer result.deinit();
+switch (result.value.*.?) {
+    .ok => |items| show(items),
+    .err => |err| showError(err),
+}
+```
+
 ### Independent submissions
 
 `const jobs = try g.MultiAction(I, O).new(owner, &worker, work)` uses the
