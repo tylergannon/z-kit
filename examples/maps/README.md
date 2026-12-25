@@ -158,8 +158,14 @@ To and Directions From make the place the end or the start of the trip (see
 Saved world places are kept in the session file with everything
 that was known about them, are listed on the Saved tab, stand on the map as gold
 stars, and open with no network. With **Offline only** on, nothing here opens a
-connection: Portland search and coordinates go on working and the list says
-that searching the world needs a connection.
+connection: Portland search and coordinates go on working. Where you have
+downloaded an offline area, the names on that map are searched instead, in the
+background (a newer search puts an older one away): places, places of interest and
+streets, nearest first. The rows stand under **From downloaded maps** with the notice
+"Search names on the downloaded map. Street locations are approximate. House numbers
+and some businesses won't appear." The same happens with a connection when the search
+service fails or is slow. With no area downloaded the list says that searching the
+world needs a connection.
 
 A word for a kind of place (bakery, cafe, pharmacy, fuel) is looked for around
 the view, nearest first; **Search This Area** keeps to the part of the map on
@@ -359,8 +365,13 @@ Several quick edits are answered once, for the newest trip. When there is a seco
 way no more than half again as slow, it is drawn dashed: click it, or **Route B**, to take it. Under the visits is
 the turn-by-turn list; clicking a step shows that turn on the map. **Show All** fits the whole trip in view.
 
-**Record** walks the route on show at 30 times normal speed and draws where it has been.
-It is a simulated GPS trail, not a real position. **Export…** writes it as a GPX file.
+**Record** walks the route on show and draws where it has been, for a Portland trip
+or a route anywhere in the world, through every visit and along the way you chose
+(Route A or B). It plays at 30 times normal speed, or faster for a long route so that
+none takes more than a minute and a half; the strip says the speed. It is a simulated
+GPS trail, not a real position. Changing the route in any way (a visit, the way of
+travel, the other route) puts the trail away: two routes are never joined into one
+trail. **Export…** writes the recorded trail as a GPX 1.1 file.
 
 | Button | What it does |
 | --- | --- |
@@ -428,7 +439,7 @@ the server busy, slow or out of reach (with **Try Again**), or an answer too
 long to take. No straight line is ever drawn in place of a route.
 
 Not here: live navigation, voice, traffic, transit and avoiding tolls or
-ferries. The simulated GPS trail follows Portland trips only. The trip file
+ferries. The trip file
 (`.zktrip`) keeps points as `spot=` lines, which older versions skip.
 
 ## Map data

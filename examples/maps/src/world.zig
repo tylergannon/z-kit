@@ -17,6 +17,7 @@ const c = @import("c");
 const g = @import("reactive_graph");
 const s = @import("reactive_stores");
 const ws = @import("world_services");
+const wt = @import("world_tiles");
 const state = @import("state.zig");
 const jump = @import("jump.zig");
 
@@ -118,6 +119,8 @@ pub const max_recents = 8;
 pub const Found = struct {
     /// The question this answers.
     serial: u32 = 0,
+    /// Read from the downloaded maps: names only, and a street's place is roughly right.
+    local: bool = false,
     items: [max_results]Place = undefined,
     len: u8 = 0,
 
@@ -177,6 +180,8 @@ pub const Asked = struct {
     /// The part of the world it was asked for, when it was for a part: the area
     /// on show, or the neighbourhood of the view for a kind of place ("bakery").
     within: ?ws.Bounds = null,
+    /// Answered from the names on the downloaded maps, not by the search service.
+    local: bool = false,
 };
 
 pub const Status = enum {
@@ -228,6 +233,8 @@ pub const SearchInput = struct {
     bias: ?ws.LatLon,
     /// Only places inside this are wanted.
     within: ?ws.Bounds = null,
+    /// When set, the names on the downloaded maps in this store answer, and nobody is asked.
+    local: ?*wt.store.Store = null,
 };
 
 pub const DetailsInput = struct {
@@ -293,6 +300,9 @@ const DetailsAction = g.Action(DetailsInput, Details);
 /// Typing pauses this long before a question is sent, so a word typed
 /// quickly is one or two questions, not one per letter.
 pub const typing_pause_ms = 300;
+
+/// What a search of the downloaded maps is, said wherever its answers are shown.
+pub const local_notice = "Search names on the downloaded map. Street locations are approximate. House numbers and some businesses won\u{2019}t appear.";
 
 pub const World = struct {
     app: *state.App,
@@ -368,6 +378,7 @@ pub const World = struct {
         world.card_saved = try .new(owner, world, computeCardSaved);
         // Immediate: the switch has stopped everything by the time setting it returns.
         _ = try g.ImmediateEffect.new(owner, world, offlineChanged);
+        _ = try g.watch(owner, world, statusOf, onStatus, false);
         _ = try g.watch(owner, world, arrivedDetails, keepDetails, false);
         // From the first look on: a map can close before this has looked once.
         _ = try g.watch(owner, world, cardOrphaned, closeOrphan, true);
@@ -398,7 +409,23 @@ pub const World = struct {
     /// Whether this text is a question for the search service at all.
     fn searchable(world: *World, text: Text) !bool {
         if (text.len < 2 or jump.coordinates(text.text()) != null) return false;
-        return world.backend != null and !try world.app.prefs.offline_only.getUntracked();
+        if (try world.app.prefs.offline_only.getUntracked()) return world.onDisk() != null;
+        return world.backend != null;
+    }
+
+    /// The store whose downloaded maps can be searched by name: there is one
+    /// once an offline area has been downloaded whole.
+    fn onDisk(world: *World) ?*wt.store.Store {
+        const areas = &world.app.areas;
+        const base = areas.base orelse return null;
+        for (areas.infos) |*info| if (info.updated_at != 0) return base.store;
+        return null;
+    }
+
+    /// The same, for a memo: it is told when the list of areas changes.
+    fn onDiskTracked(world: *World) !?*wt.store.Store {
+        _ = try world.app.areas.list();
+        return world.onDisk();
     }
 
     fn rest(world: *World) void {
@@ -435,25 +462,39 @@ pub const World = struct {
         return world.send(if (asked.text.eql(&text)) .{ .as_before = asked } else .anywhere);
     }
 
-    const Area = union(enum) { anywhere, here, as_before: Asked };
+    const Area = union(enum) {
+        anywhere,
+        here,
+        as_before: Asked,
+        /// The same question, put to the downloaded maps because the service could not be reached.
+        on_disk: Asked,
+    };
 
     fn send(world: *World, area: Area) !void {
         world.rest();
         const text = try world.text.getUntracked();
         if (!try world.searchable(text)) return;
-        const backend = world.backend orelse return;
+        const offline = try world.app.prefs.offline_only.getUntracked();
+        // Offline the downloaded maps answer; so they do for a question the service could not take.
+        const local: ?*wt.store.Store = if (offline or area == .on_disk or (area == .as_before and area.as_before.local)) world.onDisk() else null;
+        if (local == null and (offline or area == .on_disk)) return;
+        const backend = world.backend orelse if (local != null) Backend{} else return;
         var here = world.view();
         var here_only = area == .here and here.bounds != null;
         var within: ?ws.Bounds = switch (area) {
             .here => here.bounds,
             // A kind of place means the ones around here, not one far away that has the word in its name.
-            .anywhere => if (ws.geocode.categoryTags(text.text()).len != 0) around(here) else null,
-            .as_before => |asked| asked.within,
+            // The downloaded maps know names, not kinds: "bakery" there is a name like any other.
+            .anywhere => if (local == null and ws.geocode.categoryTags(text.text()).len != 0) around(here) else null,
+            .as_before, .on_disk => |asked| asked.within,
         };
-        if (area == .as_before) {
-            here.at = area.as_before.at;
-            here.level = area.as_before.level;
-            here_only = area.as_before.here;
+        switch (area) {
+            .as_before, .on_disk => |asked| {
+                here.at = asked.at;
+                here.level = asked.level;
+                here_only = asked.here;
+            },
+            else => {},
         }
         if (within) |box| if (!box.valid()) {
             within = null;
@@ -469,6 +510,7 @@ pub const World = struct {
             .serial = world.serial,
             .bias = here.at,
             .within = within,
+            .local = local,
         }) catch |err| switch (err) {
             error.Disposed => return err,
             // Could not start: the status says so, since no dispatch carries this question.
@@ -482,7 +524,22 @@ pub const World = struct {
             .ticket = if (world.search_ticket) |ticket| ticket.id else null,
             .here = here_only,
             .within = within,
+            .local = local != null,
         });
+    }
+
+    fn statusOf(world: *World) anyerror!Status {
+        return world.status.get();
+    }
+
+    /// The service could not be reached: where there are downloaded maps, their
+    /// names answer the same question instead, and the list says that is what it shows.
+    fn onStatus(world: *World, status: Status, _: ?Status) anyerror!void {
+        if (status != .failed and status != .slow) return;
+        const asked = try world.asked.getUntracked() orelse return;
+        if (asked.local or world.onDisk() == null) return;
+        if (!asked.text.eql(&try world.text.getUntracked())) return;
+        try world.send(.{ .on_disk = asked });
     }
 
     /// Calls back the question in the air, if any: its worker stops and the
@@ -535,8 +592,9 @@ pub const World = struct {
         if (text.len == 0) return .idle;
         if (jump.coordinates(text.text()) != null) return .coordinates;
         if (text.len < 2) return .idle;
-        if (try world.app.prefs.offline_only.get()) return .offline;
-        if (world.backend == null) return .failed;
+        const local = try world.onDiskTracked() != null;
+        if (try world.app.prefs.offline_only.get() and !local) return .offline;
+        if (world.backend == null and !local) return .failed;
         const asked = try world.asked.get() orelse return if (try world.pausing.get()) .waiting else .unsent;
         if (!asked.text.eql(&text)) return .waiting;
         const ticket = asked.ticket orelse return .failed;
@@ -1197,10 +1255,42 @@ fn wait(control: g.Control, ms: u32) !void {
     try control.check();
 }
 
+/// On a worker: the names on the downloaded maps that hold this text, nearest first among equals.
+fn findOnDisk(control: g.Control, store: *wt.store.Store, in: *const SearchInput) anyerror!Found {
+    const hits = try store.searchOffline(control.gpa, in.text.text(), .{
+        .near = if (in.bias) |at| .{ .lat = at.lat, .lon = at.lon } else null,
+        .limit = max_results,
+        .cancel = control.flag,
+    });
+    defer control.gpa.free(hits);
+    var found: Found = .{ .serial = in.serial, .local = true };
+    for (hits) |*hit| {
+        if (found.len == max_results) break;
+        var place: Place = .{ .lat = hit.position.lat, .lon = hit.position.lon };
+        place.name.set(hit.name());
+        if (place.name.len == 0) continue;
+        // What the map itself says it is, and no more: there is no address behind a name on a tile.
+        place.kind.set(switch (hit.kind) {
+            .place => "Place",
+            .poi => "Place of interest",
+            .street => "Street, about here",
+        });
+        place.where.set("Downloaded map");
+        place.level = switch (hit.kind) {
+            .place => 13,
+            .poi => 17,
+            .street => 16,
+        };
+        found.items[found.len] = place;
+        found.len += 1;
+    }
+    return found;
+}
+
 /// On a worker.
 fn find(control: g.Control, in: *const SearchInput) anyerror!Found {
     try wait(control, in.backend.delay_ms);
-    var found = try in.backend.find(control, in);
+    var found = if (in.local) |store| try findOnDisk(control, store, in) else try in.backend.find(control, in);
     const box = in.within orelse return found;
     // Asked for this part of the world only: what lies outside is not an answer.
     var kept: u8 = 0;

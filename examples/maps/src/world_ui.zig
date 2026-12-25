@@ -61,6 +61,8 @@ pub const Panel = struct {
     status_text: *c.GtkWidget,
     retry: *c.GtkWidget,
     results: *c.GtkWidget,
+    /// Says the rows below were read off the downloaded maps. There only then.
+    local_note: *c.GtkWidget,
     rows: [world.max_results]Row = undefined,
     tools: *c.GtkWidget,
     here: *c.GtkWidget,
@@ -84,6 +86,7 @@ pub const Panel = struct {
             .status_text = ui.label("", "world-status"),
             .retry = button("world-tool"),
             .results = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
+            .local_note = ui.box(c.GTK_ORIENTATION_VERTICAL, 1),
             .tools = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6),
             .here = button("world-tool"),
             .all = button("world-tool"),
@@ -103,6 +106,15 @@ pub const Panel = struct {
         ui.connect(self.retry, "clicked", onAsk, self);
         ui.append(self.status, self.retry);
         ui.append(self.root, self.status);
+
+        // Above the rows when they are read off the downloaded maps: where they come from, and what that cannot know.
+        ui.addClass(self.local_note, "local-note");
+        ui.append(self.local_note, ui.label("From downloaded maps", "local-note-title"));
+        const limits = ui.label(world.local_notice, "dim");
+        wrapped(limits);
+        ui.append(self.local_note, limits);
+        c.gtk_widget_set_visible(self.local_note, 0);
+        ui.append(self.root, self.local_note);
 
         ui.a11yName(self.results, "Places around the world");
         for (&self.rows, 0..) |*row, i| {
@@ -211,14 +223,18 @@ pub const Panel = struct {
         const status = try w.status.get();
         const text = try w.text.get();
         var can_retry = false;
+        // Whether the downloaded maps were asked, not the search service.
+        const local = if (try w.asked.get()) |asked| asked.local else try self.app.prefs.offline_only.get();
         switch (status) {
             .idle, .coordinates, .ok => {},
-            .waiting => ui.setText(self.status_text, "Searching the world\u{2026}"),
-            .empty => if (if (try w.asked.get()) |asked| asked.within != null else false)
+            .waiting => ui.setText(self.status_text, if (local) "Searching the downloaded maps\u{2026}" else "Searching the world\u{2026}"),
+            .empty => if (local)
+                ui.setTextFmt(self.status_text, "No name with \u{201C}{s}\u{201D} on the downloaded maps. " ++ world.local_notice, .{text.text()})
+            else if (if (try w.asked.get()) |asked| asked.within != null else false)
                 ui.setTextFmt(self.status_text, "Nothing for \u{201C}{s}\u{201D} was found in or near this part of the map. Move or zoom out and search again.", .{text.text()})
             else
                 ui.setTextFmt(self.status_text, "No place in the world found for \u{201C}{s}\u{201D}. Check the spelling, or add a city or country.", .{text.text()}),
-            .offline => ui.setText(self.status_text, "Searching the world needs a connection, and Offline Only is on. Portland places and coordinates still work."),
+            .offline => ui.setText(self.status_text, "Searching the world needs a connection, and Offline Only is on. Portland places and coordinates still work. Download an area in Offline Areas to search the names on its map."),
             .limited => {
                 ui.setText(self.status_text, "The search service asked for a pause. Try again in half a minute.");
                 can_retry = true;
@@ -228,11 +244,14 @@ pub const Panel = struct {
                 can_retry = true;
             },
             .unsent => {
-                ui.setTextFmt(self.status_text, "The world has not been searched for \u{201C}{s}\u{201D} yet. Press Retry to search.", .{text.text()});
+                if (local)
+                    ui.setTextFmt(self.status_text, "The downloaded maps have not been searched for \u{201C}{s}\u{201D} yet. Press Retry to search.", .{text.text()})
+                else
+                    ui.setTextFmt(self.status_text, "The world has not been searched for \u{201C}{s}\u{201D} yet. Press Retry to search.", .{text.text()});
                 can_retry = true;
             },
             .failed => {
-                ui.setText(self.status_text, "The world search could not be reached.");
+                ui.setText(self.status_text, if (local) "The downloaded maps could not be read." else "The world search could not be reached.");
                 can_retry = true;
             },
         }
@@ -263,6 +282,8 @@ pub const Panel = struct {
             if (from) |at| ui.setText(row.dist, prefs.distanceText(&buf, world.metres(at.lat, at.lon, place.lat, place.lon), units));
         }
         c.gtk_widget_set_visible(self.results, @intFromBool(found.len != 0));
+        // Said above the rows whenever they come from the downloaded maps, so nobody takes them for the world's answer.
+        c.gtk_widget_set_visible(self.local_note, @intFromBool(found.len != 0 and found.local));
     }
 
     fn showTools(self: *Panel) anyerror!void {

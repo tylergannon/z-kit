@@ -18,6 +18,7 @@ const trip_file = @import("trip_file.zig");
 const far = @import("far.zig");
 const prefs = @import("prefs.zig");
 const tools_mod = @import("tools.zig");
+const trail_mod = @import("trail.zig");
 const ui = @import("ui.zig");
 const guides_mod = @import("guides.zig");
 const App = state.App;
@@ -151,15 +152,15 @@ pub const TripPanel = struct {
         const status = try trail.status.get();
         const count = try trail.count.get();
         const legs = try self.trips.legs.get();
-        // The simulated walk follows the bundled map's own streets.
-        const here = legs.source == .this_computer;
-        const routed = here and !legs.none and !legs.stale and legs.total().routed != 0;
+        // The simulated walk follows the route on show, wherever in the world it is.
+        const routed = !legs.none and !legs.stale and legs.failure == .none and legs.total().routed != 0;
+        const pace: u32 = if (legs.source == .service) @intFromFloat(trail_mod.speedFor(legs.total().seconds)) else trail_mod.speed;
         c.gtk_button_set_label(@ptrCast(self.trail_record), if (status == .recording) "Stop" else "Record");
         c.gtk_widget_set_tooltip_text(self.trail_record, if (status == .recording) "Stop recording" else "Walk the route on show and record where the simulated GPS goes");
         c.gtk_widget_set_sensitive(self.trail_record, @intFromBool(status == .recording or routed));
         c.gtk_widget_set_sensitive(self.trail_export, @intFromBool(status == .finished and count > 1));
         switch (status) {
-            .idle => ui.setText(self.trail_status, if (routed) "Plays at 30\u{00D7} speed" else if (here) "Needs a route" else "For trips in downtown Portland"),
+            .idle => if (routed) ui.setTextFmt(self.trail_status, "Plays at {d}\u{00D7} speed", .{pace}) else ui.setText(self.trail_status, "Needs a route"),
             .recording => ui.setTextFmt(self.trail_status, "Recording \u{00B7} {d} points", .{count}),
             .finished => ui.setTextFmt(self.trail_status, "{d} points recorded", .{count}),
         }

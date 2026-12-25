@@ -1156,3 +1156,123 @@ test "with no map folder there is nothing to frame and nothing is asked" {
     try t.expect(!try areas.loaded.get());
     try t.expectEqual(0, rig.host.worker.count);
 }
+
+test "offline, a name is found on the downloaded maps, said as such; with no area downloaded nothing is searched" {
+    var rig: Rig = undefined;
+    try rig.start();
+    defer rig.stop() catch @panic("the rig did not close");
+    // A frame over the west of Paris, with the real map of the tile the Eiffel Tower stands in.
+    const bounds = rig.frame(48.858, 2.305, 14);
+    _ = try rig.seed(bounds, 0);
+    try t.expect(inside(bounds, .{ .lat = 48.8583, .lon = 2.2945 }));
+    try rig.tmp.dir.writeFile(rig.host.threaded.io(), .{ .sub_path = "temporary/14-8296-5636.pbf", .data = @embedFile("paris.pbf") });
+    try rig.open();
+    const world = &rig.app.world;
+    try rig.app.prefs.offline_only.set(true);
+    try rig.host.settle();
+
+    // Offline with nothing downloaded: as before, the search says it needs a connection.
+    try world.typed("eiffel");
+    try t.expectEqual(.offline, try world.status.get());
+    try world.ask();
+    try rig.host.settle();
+    try t.expectEqual(.offline, try world.status.get());
+    try world.typed("");
+
+    // An area that was framed but has not one tile in yet is no map to search.
+    try rig.saveAt(35.68, 139.76, 14, "Not here yet");
+    try rig.host.settle();
+    try t.expect(rig.named("Not here yet").?.updated_at == 0);
+    try world.typed("eiffel");
+    try t.expectEqual(.offline, try world.status.get());
+    try world.typed("");
+
+    try rig.saveAt(48.858, 2.305, 14, "Paris West");
+    try rig.host.settle();
+    try t.expectEqual(.ready, rig.app.areas.phase(rig.named("Paris West").?));
+
+    // Now the same words are looked for among the names on that map, on a worker, and the answer says where it is from.
+    try world.typed("eiffel");
+    try t.expectEqual(.waiting, try world.status.get());
+    try world.ask();
+    try t.expect((try world.asked.get()).?.local);
+    try rig.host.settle();
+    try t.expectEqual(.ok, try world.status.get());
+    const rows = try world.rows.get();
+    try t.expect(rows.local and rows.len != 0);
+    const first = rows.items[0];
+    try t.expect(std.ascii.findIgnoreCase(first.name.text(), "eiffel") != null);
+    try t.expectEqualStrings("Downloaded map", first.where.text());
+    try t.expect(first.osm == null);
+    try t.expect(inside(bounds, .{ .lat = first.lat, .lon = first.lon }));
+
+    // A street is a street, about there; a name that is nowhere on the map is said to be nowhere.
+    try world.typed("avenue");
+    try world.ask();
+    try rig.host.settle();
+    const streets = try world.rows.get();
+    try t.expect(streets.local and streets.len != 0);
+    var street = false;
+    for (streets.list()) |place| street = street or std.mem.eql(u8, place.kind.text(), "Street, about here");
+    try t.expect(street);
+    try world.typed("zzyzx quux");
+    try world.ask();
+    try rig.host.settle();
+    try t.expectEqual(.empty, try world.status.get());
+
+    // A question still in the air when the next is typed is called off: one answer, the last one's.
+    try world.typed("avenue");
+    try world.ask();
+    try world.typed("eiffel");
+    try world.ask();
+    try rig.host.settle();
+    try t.expect(std.ascii.findIgnoreCase((try world.rows.get()).items[0].name.text(), "eiffel") != null);
+
+    // Not offline, but the search service cannot be reached: the same question
+    // is put to the downloaded maps instead, once, and the answer says so.
+    const Down = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+        fn find(_: g.Control, _: *const @import("world.zig").SearchInput) anyerror!@import("world.zig").Found {
+            _ = calls.fetchAdd(1, .seq_cst);
+            return error.Unavailable;
+        }
+    };
+    try world.typed("");
+    try rig.app.prefs.offline_only.set(false);
+    world.backend = .{ .find = Down.find };
+    try rig.host.settle();
+    try world.typed("eiffel");
+    try world.ask();
+    try rig.host.settle();
+    try t.expectEqual(1, Down.calls.load(.seq_cst));
+    try t.expectEqual(.ok, try world.status.get());
+    try t.expect((try world.rows.get()).local);
+    try t.expect((try world.asked.get()).?.local);
+    // A name the downloaded maps do not have either: said once, and the service is not asked again by itself.
+    try world.typed("zzyzx quux");
+    try world.ask();
+    try rig.host.settle();
+    try t.expectEqual(.empty, try world.status.get());
+    try t.expectEqual(2, Down.calls.load(.seq_cst));
+    // The service only slow to answer: the downloaded maps answer in its place the same way.
+    const Slow = struct {
+        fn find(_: g.Control, _: *const @import("world.zig").SearchInput) anyerror!@import("world.zig").Found {
+            return error.Timeout;
+        }
+    };
+    try world.typed("");
+    world.backend = .{ .find = Slow.find };
+    try world.typed("eiffel");
+    try world.ask();
+    try rig.host.settle();
+    try t.expectEqual(.ok, try world.status.get());
+    try t.expect((try world.rows.get()).local);
+    try rig.app.prefs.offline_only.set(true);
+    try rig.host.settle();
+
+    // The area deleted: nothing is left to search, and the search says what it needs.
+    try rig.app.areas.remove(rig.named("Paris West").?.id);
+    try rig.host.settle();
+    try t.expect(rig.named("Not here yet") != null);
+    try t.expectEqual(.offline, try world.status.get());
+}

@@ -45,6 +45,8 @@ const spot_blue: Rgba = .{ .red = 0.11, .green = 0.45, .blue = 0.91, .alpha = 1 
 const line_blue: Rgba = .{ .red = 0.04, .green = 0.48, .blue = 1.0, .alpha = 1 };
 /// The measured line: a colour no map style draws roads, rails or water in.
 const line_measure: Rgba = .{ .red = 1.0, .green = 0.33, .blue = 0.10, .alpha = 1 };
+/// Ink and gap along the way not taken, in pixels.
+const other_dash = [2]f32{ 9, 7 };
 /// The way not taken, and a numbered visit.
 const line_other: Rgba = .{ .red = 0.47, .green = 0.62, .blue = 0.86, .alpha = 1 };
 const stop_fill: Rgba = .{ .red = 0.114, .green = 0.169, .blue = 0.31, .alpha = 1 };
@@ -480,6 +482,46 @@ pub const Marks = struct {
                 .err => {},
             };
         }
+        self.walked(snapshot, view);
+    }
+
+    /// The simulated GPS trail along a route beyond the bundled map: where
+    /// "you" have been so far, and a dot where you are. Over the route, under the visits.
+    fn walked(self: *Marks, snapshot: *c.GtkSnapshot, view: View) void {
+        const spots = self.app.trail.spots.items;
+        if (spots.len == 0) return;
+        const world = self.app.map.world;
+        const last = spots[spots.len - 1];
+        // The whole trail is moved round the planet together, to the copy of its head nearest the view.
+        const shift = world.nearest(view.cam.x, last.x) - last.x;
+        const teal: Rgba = .{ .red = 0.047, .green = 0.604, .blue = 0.651, .alpha = 0.95 };
+        if (spots.len > 1) {
+            const builder = c.gsk_path_builder_new();
+            var pen: ?Point = null;
+            for (spots) |spot| {
+                const at = self.inView(view, spot, shift);
+                if (pen) |before| {
+                    // A step shorter than a pixel waits for the next point.
+                    if (@abs(at.x - before.x) + @abs(at.y - before.y) < 1) continue;
+                    c.gsk_path_builder_line_to(builder, at.x, at.y);
+                } else c.gsk_path_builder_move_to(builder, at.x, at.y);
+                pen = at;
+            }
+            const path = c.gsk_path_builder_free_to_path(builder);
+            defer c.gsk_path_unref(path);
+            const stroke = c.gsk_stroke_new(3.5);
+            defer c.gsk_stroke_free(stroke);
+            c.gsk_stroke_set_line_join(stroke, c.GSK_LINE_JOIN_ROUND);
+            c.gsk_stroke_set_line_cap(stroke, c.GSK_LINE_CAP_ROUND);
+            c.gtk_snapshot_append_stroke(snapshot, path, stroke, &teal);
+        }
+        const head = self.inView(view, last, shift);
+        if (head.x < -20 or head.y < -20 or head.x > view.size.w + 20 or head.y > view.size.h + 20) return;
+        var halo = teal;
+        halo.alpha = 0.2;
+        disc(snapshot, head, 15, &halo, 0, &white, false);
+        disc(snapshot, head, 8, &white, 0, &white, true);
+        disc(snapshot, head, 5.5, &teal, 0, &white, false);
     }
 
     /// The trip's numbered visits and the turn chosen in the list. Drawn after
@@ -597,6 +639,9 @@ pub const Marks = struct {
             c.gsk_stroke_set_line_cap(stroke, c.GSK_LINE_CAP_ROUND);
         }
         c.gtk_snapshot_append_stroke(snapshot, path, wide, &edge);
+        // The way not taken is broken into dashes, so it is told from the one taken, and
+        // from a railway line on the transit map, by its shape and not by its colour alone.
+        if (!chosen) c.gsk_stroke_set_dash(thin, &other_dash, other_dash.len);
         c.gtk_snapshot_append_stroke(snapshot, path, thin, &ink);
     }
 
