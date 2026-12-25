@@ -1017,3 +1017,45 @@ test "an input that expires during a cascade still counts toward its passes" {
     try t.expectError(error.Disposed, reader.get());
     try t.expectEqual(2, c.runs);
 }
+
+test "edge lists start at two, double, and stay allocation free on repeat edits" {
+    const Sum = struct {
+        inputs: []const g.RwSignal(u64),
+        fn compute(c: *@This()) !u64 {
+            var sum: u64 = 0;
+            for (c.inputs) |input| sum += try input.get();
+            return sum;
+        }
+    };
+    for ([_][2]usize{ .{ 1, 2 }, .{ 2, 2 }, .{ 3, 4 }, .{ 5, 8 }, .{ 9, 16 }, .{ 40, 64 } }) |case| {
+        const width, const capacity = case;
+        var failing = t.FailingAllocator.init(t.allocator, .{});
+        var rt = g.Runtime.init(failing.allocator());
+        defer rt.deinit();
+        const root = try g.Owner.new(&rt);
+        defer root.deinit();
+        var inputs: [40]g.RwSignal(u64) = undefined;
+        for (inputs[0..width]) |*input| input.* = try .new(root, 1);
+        var c = Sum{ .inputs = inputs[0..width] };
+        var memos: [40]g.Memo(u64) = undefined;
+        for (memos[0..width]) |*memo| {
+            memo.* = try .new(root, &c, Sum.compute);
+            try t.expectEqual(width, try memo.get());
+            const node = memo.ref.get().?.get();
+            try t.expectEqual(capacity, node.sources.reads.capacity);
+            // The staged list is already as large before any second run.
+            try t.expectEqual(capacity, node.next.reads.capacity);
+        }
+        const subscribers = &inputs[0].ref.get().?.get().subscribers;
+        try t.expectEqual(width, subscribers.count());
+        try t.expectEqual(capacity, subscribers.edges.capacity);
+
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        for (2..6) |value| {
+            try inputs[width - 1].set(value);
+            for (memos[0..width]) |memo| try t.expectEqual(width - 1 + value, try memo.get());
+        }
+        try t.expect(!failing.has_induced_failure);
+    }
+}

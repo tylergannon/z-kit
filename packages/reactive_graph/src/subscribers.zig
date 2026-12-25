@@ -3,6 +3,13 @@ const std = @import("std");
 const graph = @import("graph.zig");
 const Edge = @import("arc.zig").Weak(graph.Node);
 
+/// Grows an edge list 2, 4, 8 and so on. Most formulas have one or two edges,
+/// while the default first growth fills a whole cache line.
+pub fn reserveEdges(comptime T: type, list: *std.ArrayList(T), allocator: std.mem.Allocator, needed: usize) !void {
+    if (needed <= list.capacity) return;
+    try list.ensureTotalCapacityPrecise(allocator, @max(needed, 2, list.capacity *| 2));
+}
+
 pub const SubscriberSet = struct {
     edges: std.ArrayList(Edge) = .empty,
     // The gap owns no weak references. The prefix and suffix hold all edges in
@@ -13,7 +20,7 @@ pub const SubscriberSet = struct {
     /// Reserve one slot before either side of a subscription is published.
     pub fn reserve(self: *SubscriberSet, allocator: std.mem.Allocator) !void {
         if (self.edges.items.len == self.edges.capacity) self.compact();
-        try self.edges.ensureUnusedCapacity(allocator, 1);
+        try reserveEdges(Edge, &self.edges, allocator, self.edges.items.len + 1);
     }
 
     /// Borrows the observer and stores a new weak reference in the reserved slot.
@@ -22,14 +29,27 @@ pub const SubscriberSet = struct {
     }
 
     /// A node being torn down can no longer be upgraded. Match by identity.
+    /// A subscriber registers once, so the search order cannot matter.
     pub fn remove(self: *SubscriberSet, sub: *const graph.Node) void {
+        if (self.guess(sub)) |index| return self.removeAt(index);
         for (0..self.count()) |index| {
-            const w = self.edgeAt(index);
-            if (&w.block.value == sub) {
-                self.removeAt(index);
-                return;
-            }
+            if (self.isAt(index, sub)) return self.removeAt(index);
         }
+    }
+
+    /// Teardown usually follows registration order or its reverse. Trying
+    /// both sides of the gap and the tail finds either without a search.
+    pub fn guess(self: *const SubscriberSet, sub: *const graph.Node) ?usize {
+        const len = self.count();
+        if (len == 0) return null;
+        for ([_]usize{ self.gap_start -| 1, self.gap_start, len - 1 }) |index| {
+            if (index < len and self.isAt(index, sub)) return index;
+        }
+        return null;
+    }
+
+    fn isAt(self: *const SubscriberSet, index: usize, sub: *const graph.Node) bool {
+        return &self.edgeAt(index).block.value == sub;
     }
 
     fn edgeAt(self: *const SubscriberSet, index: usize) Edge {

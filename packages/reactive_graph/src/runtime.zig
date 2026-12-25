@@ -2,6 +2,7 @@ const std = @import("std");
 const owner = @import("owner.zig");
 const Executor = @import("executor.zig").Executor;
 const graph = @import("graph.zig");
+const Pool = @import("arc.zig").Pool;
 
 pub const Stats = struct {
     owners: usize = 0,
@@ -15,6 +16,7 @@ pub const Stats = struct {
 /// Keep this at a stable address. All graph operations are single-threaded.
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
+    nodes: Pool = .{},
     arena: owner.Arena = .{},
     executor: Executor = .{},
     immediate: Executor = .{},
@@ -84,6 +86,8 @@ pub const Runtime = struct {
         self.executor.runUntilIdle() catch @panic("unexpected task failure during shutdown");
         const s = self.stats;
         std.debug.assert(s.owners == 0 and s.nodes == 0 and s.effects == 0 and s.guards == 0 and s.tasks == 0);
+        // Exported weak handles may still hold slots of expired nodes.
+        self.nodes.deinit();
         self.* = undefined;
     }
 };
