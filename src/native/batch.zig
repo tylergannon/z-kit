@@ -9,8 +9,77 @@ pub const Ref = extern struct {
         return a.slot == b.slot and a.generation == b.generation;
     }
 };
-pub const Code = enum(u32) { create = 1, place, mount, text, value, disabled, checked, remove, destroy, attachment };
-pub const Widget = enum(u32) { column = 1, row, button, field, checkbox, scroll, heading, label };
+pub const Code = enum(u32) { create = 1, place, mount, text, attr, perform, remove, destroy, attachment };
+/// What an author can create. The numbers continue `Widget`, whose first member is a text node.
+pub const Element = enum(u32) {
+    column = 2,
+    row,
+    button,
+    field,
+    checkbox,
+    scroll,
+    heading,
+    label,
+    toggle,
+    separator,
+    spinner,
+    icon,
+    overlay,
+    split,
+    popover,
+    header,
+    surface,
+};
+pub const Widget = enum(u32) {
+    text = 1,
+    column,
+    row,
+    button,
+    field,
+    checkbox,
+    scroll,
+    heading,
+    label,
+    toggle,
+    separator,
+    spinner,
+    icon,
+    overlay,
+    split,
+    popover,
+    header,
+    surface,
+};
+pub const Attribute = enum(u32) {
+    /// The document's own; never sent to a host.
+    id = 0,
+    value,
+    checked,
+    disabled,
+    class,
+    hidden,
+    tooltip,
+    a11y_label,
+    gap,
+    @"align",
+    justify,
+    grow,
+    min_width,
+    min_height,
+    placeholder,
+    open,
+    focusable,
+    selectable,
+    wrap,
+    ellipsize,
+    surface_kind,
+    name,
+};
+/// `align` is vertical and `justify` horizontal, as `align-self` and `justify-self` are in CSS Grid.
+pub const Align = enum(u32) { fill = 0, start, center, end };
+pub const Wrap = enum(u32) { none = 0, word, word_char };
+pub const Ellipsize = enum(u32) { none = 0, start, middle, end };
+pub const Command = enum(u32) { focus = 1, select_all, scroll_into_view, invalidate };
 pub const InputKind = enum(u32) { click = 1, edit, toggle, keydown, focus, blur };
 pub const Key = enum(u32) {
     none = 0,
@@ -54,6 +123,8 @@ pub const Op = extern struct {
     parent: Ref = .{},
     after: Ref = .{},
     attachment: u64 = 0,
+    value: u32 = 0,
+    present: u32 = 0,
     bytes: ?[*]const u8 = null,
     len: usize = 0,
 
@@ -109,14 +180,31 @@ pub const Batch = struct {
     }
 };
 
+/// The numbers `tests/native/abi.c` holds `zvelte_sdk.h` to, held here by name.
+fn tags(comptime Tag: type, comptime first: u32, comptime names: []const []const u8) void {
+    std.debug.assert(@typeInfo(Tag).@"enum".field_names.len == names.len);
+    for (names, first..) |name, number| std.debug.assert(@backingInt(@field(Tag, name)) == number);
+}
+
 comptime {
+    @setEvalBranchQuota(20_000);
+    const elements = [_][]const u8{ "column", "row", "button", "field", "checkbox", "scroll", "heading", "label", "toggle", "separator", "spinner", "icon", "overlay", "split", "popover", "header", "surface" };
+    tags(Code, 1, &.{ "create", "place", "mount", "text", "attr", "perform", "remove", "destroy", "attachment" });
+    tags(Widget, 1, &([_][]const u8{"text"} ++ elements));
+    tags(Element, 2, &elements);
+    tags(Attribute, 0, &.{ "id", "value", "checked", "disabled", "class", "hidden", "tooltip", "a11y_label", "gap", "align", "justify", "grow", "min_width", "min_height", "placeholder", "open", "focusable", "selectable", "wrap", "ellipsize", "surface_kind", "name" });
+    tags(Align, 0, &.{ "fill", "start", "center", "end" });
+    tags(Wrap, 0, &.{ "none", "word", "word_char" });
+    tags(Ellipsize, 0, &.{ "none", "start", "middle", "end" });
+    tags(Command, 1, &.{ "focus", "select_all", "scroll_into_view", "invalidate" });
+    tags(InputKind, 1, &.{ "click", "edit", "toggle", "keydown", "focus", "blur" });
     const alignment = @max(@alignOf(u64), @alignOf(usize));
     std.debug.assert(version == 1);
     std.debug.assert(@sizeOf(Ref) == 8 and @alignOf(Ref) == 4);
     std.debug.assert(@offsetOf(Ref, "slot") == 0 and @offsetOf(Ref, "generation") == 4);
-    std.debug.assert(@sizeOf(Op) == std.mem.alignForward(usize, 40 + 2 * @sizeOf(usize), alignment));
+    std.debug.assert(@sizeOf(Op) == std.mem.alignForward(usize, 48 + 2 * @sizeOf(usize), alignment));
     std.debug.assert(@alignOf(Op) == alignment);
-    for (.{ "code", "detail", "target", "parent", "after", "attachment", "bytes", "len" }, .{ 0, 4, 8, 16, 24, 32, 40, 40 + @sizeOf(usize) }) |field, offset|
+    for (.{ "code", "detail", "target", "parent", "after", "attachment", "value", "present", "bytes", "len" }, .{ 0, 4, 8, 16, 24, 32, 40, 44, 48, 48 + @sizeOf(usize) }) |field, offset|
         std.debug.assert(@offsetOf(Op, field) == offset);
     std.debug.assert(@sizeOf(Input) == std.mem.alignForward(usize, 24 + 2 * @sizeOf(usize) + 12, alignment));
     std.debug.assert(@alignOf(Input) == alignment);

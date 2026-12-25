@@ -43,14 +43,23 @@ pub const Record = struct {
             .create => {
                 const kind: sdk.Widget = @fromBackingInt(op.detail);
                 try out.print(" {s}", .{@tagName(kind)});
-                if (kind == .label) try out.print(" \"{s}\"", .{op.payload()});
+                if (kind == .text) try out.print(" \"{s}\"", .{op.payload()});
             },
             .place => {
                 try out.print(" in {d} after ", .{op.parent.slot});
                 if (op.after.generation == 0) try out.writeAll("-") else try out.print("{d}", .{op.after.slot});
             },
-            .text, .value => try out.print(" \"{s}\"", .{op.payload()}),
-            .disabled, .checked => try out.print(" {any}", .{op.detail != 0}),
+            .text => try out.print(" \"{s}\"", .{op.payload()}),
+            .attr => {
+                const key: sdk.Attribute = @fromBackingInt(op.detail);
+                try out.print(" {s}", .{@tagName(key)});
+                if (op.present == 0) {
+                    try out.writeAll(" unset");
+                } else if (op.bytes != null) {
+                    try out.print(" \"{s}\"", .{op.payload()});
+                } else try out.print(" {d}", .{op.value});
+            },
+            .perform => try out.print(" {s}", .{@tagName(@as(sdk.Command, @fromBackingInt(op.detail)))}),
             .attachment => try out.print(" {d}", .{op.attachment}),
             .mount, .remove, .destroy => {},
         }
