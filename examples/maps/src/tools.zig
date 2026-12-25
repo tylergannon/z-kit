@@ -1159,6 +1159,45 @@ test "saved while still only a point: the save goes over to the place, one entry
     try rig.host.settle();
     try t.expectEqual(1, (try world.book.get()).saved.len);
     try t.expect(try world.card_saved.get());
+    try world.close();
+    try rig.host.settle();
+
+    // A bookmark of the bare point from an earlier visit is nobody's to move:
+    // looked at again and named, with nothing pressed, it stays, beside the place's own.
+    for ([_]bool{ false, true }) |by_name| {
+        const spot: Place = .fromCoordinates(at.lat + 1, at.lon);
+        try world.open(spot);
+        try t.expect(try world.toggleSaved());
+        try world.close();
+        try rig.host.settle();
+        const before = (try world.book.get()).saved.len;
+        Fake.reset();
+        Fake.held.store(0b1, .seq_cst);
+        if (by_name) {
+            var place = spot;
+            place.name.set("Near 31.27");
+            try world.openNamed(place, false);
+        } else {
+            try tools.openMenu(0, .{ .lat = spot.lat, .lon = spot.lon }, 400, 300, .ground);
+            try rig.reached(1);
+            try tools.act(.whats_here);
+        }
+        try rig.reached(1);
+        try t.expect(try world.card_saved.get());
+        Fake.release.store(true, .seq_cst);
+        try rig.host.settle();
+        try t.expect((try world.card.get()).?.place.osm != null);
+        const book = try world.book.get();
+        try t.expectEqual(before, book.saved.len);
+        const kept = for (book.saved.slice()) |entry| {
+            if (entry.id == spot.id()) break entry.place.osm == null;
+        } else false;
+        try t.expect(kept);
+        // Cleared away for the next way in.
+        try world.close();
+        try world.unsave(spot.id());
+        try rig.host.settle();
+    }
     try rig.stop();
 }
 

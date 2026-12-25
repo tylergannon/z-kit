@@ -189,6 +189,10 @@ pub const Card = struct {
     place: Place,
     /// Counts cards opened, so the same place opened twice is two visits.
     visit: u32,
+    /// This visit saved the place while it was still only a point. The book
+    /// says what is saved; this says only whose save it was, so that naming
+    /// the point moves this visit's save and no bookmark made before it.
+    saved_here: bool = false,
     /// The map it was opened from. When that map closes, the card goes with it.
     pane: u8 = 0,
 };
@@ -685,11 +689,12 @@ pub const World = struct {
         const card = try world.card.getUntracked() orelse return;
         if (card.visit != visit_id) return;
         try world.dropDetails();
-        // Saved while it was still only a point: the save is of this place, so
-        // it goes over to the place's own identity. One entry, never two.
+        // Saved on this visit while it was still only a point: the save is of
+        // this place, so it goes over to the place's own identity. One entry,
+        // never two. A bookmark of the bare point made on an earlier visit stays as it is.
         const was = card.place.id();
         const now = place.id();
-        if (was != now) {
+        if (card.saved_here and was != now) {
             var book = try world.book.getUntracked();
             const known = for (book.saved.slice()) |entry| {
                 if (entry.id == now) break true;
@@ -928,6 +933,11 @@ pub const World = struct {
             if (entry.id != id) continue;
             _ = try book.saved.orderedRemove(i);
             try world.book.patch(book);
+            if (card.saved_here) {
+                var mine = card;
+                mine.saved_here = false;
+                try world.card.set(mine);
+            }
             return true;
         }
         if (book.saved.len == max_saved) return false;
@@ -939,6 +949,11 @@ pub const World = struct {
         }
         try book.saved.append(entry);
         try world.book.patch(book);
+        if (card.place.osm == null) {
+            var mine = card;
+            mine.saved_here = true;
+            try world.card.set(mine);
+        }
         return true;
     }
 
