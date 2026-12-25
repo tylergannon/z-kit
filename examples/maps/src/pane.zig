@@ -19,6 +19,7 @@ const marks_mod = @import("marks.zig");
 const tools_mod = @import("tools.zig");
 const tools_ui = @import("tools_ui.zig");
 const guides_ui = @import("guides_ui.zig");
+const guides_mod = @import("guides.zig");
 const ws = @import("world_services");
 const Camera = geo.Camera;
 const Point = geo.Point;
@@ -73,6 +74,8 @@ pub const MapPane = struct {
     card_cover: f32 = 0,
     /// The star on a saved world place. Made on first use, dropped with the pane.
     star: ?*c.PangoLayout = null,
+    /// The symbols of guides, shaped once each.
+    badges: [guides_mod.symbols.len]?*c.PangoLayout = @splat(null),
     /// The user's own marks on this map: pins, the measured line, the menu's point.
     marks: marks_mod.Marks = undefined,
     /// The menu for a point of this map.
@@ -180,6 +183,7 @@ pub const MapPane = struct {
         self.world.deinit();
         self.sprites.deinit();
         if (self.star) |layout| c.g_object_unref(layout);
+        for (self.badges) |badge| if (badge) |layout| c.g_object_unref(layout);
         c.gtk_drawing_area_set_draw_func(@ptrCast(self.scale_area), null, null, null);
         c.g_object_unref(self.root);
         self.gpa.destroy(self);
@@ -902,7 +906,20 @@ pub const MapPane = struct {
     }
 
     const pin_blue: c.GdkRGBA = .{ .red = 0.11, .green = 0.45, .blue = 0.91, .alpha = 1 };
-    const pin_teal: c.GdkRGBA = .{ .red = 0.05, .green = 0.60, .blue = 0.65, .alpha = 1 };
+    /// The guides' colours, as the map paints them: the same six the sidebar shows.
+    const tints = blk: {
+        var out: [guides_mod.colours.len]c.GdkRGBA = undefined;
+        for (guides_mod.colours, &out) |hex, *slot| {
+            const n = std.fmt.parseInt(u24, hex[1..], 16) catch unreachable;
+            slot.* = .{
+                .red = @as(f32, @floatFromInt(n >> 16)) / 255.0,
+                .green = @as(f32, @floatFromInt((n >> 8) & 0xff)) / 255.0,
+                .blue = @as(f32, @floatFromInt(n & 0xff)) / 255.0,
+                .alpha = 1,
+            };
+        }
+        break :blk out;
+    };
 
     /// Where a world pin stands in this view: the copy of the planet nearest the middle.
     fn pinOnScreen(self: *MapPane, view: pins.View, pin: @import("world.zig").Pin) Point {
@@ -935,30 +952,37 @@ pub const MapPane = struct {
             c.gtk_snapshot_append_color(snapshot, switch (pin.kind) {
                 .saved => &pin_gold,
                 .home, .work => &pin_blue,
-                .guide => &pin_teal,
+                .guide => &tints[pin.tint % tints.len],
                 .result, .open => &pin_red,
             }, &box);
             c.gtk_snapshot_pop(snapshot);
             c.gtk_snapshot_append_border(snapshot, &disc, &[4]f32{ ring, ring, ring, ring }, &[4]c.GdkRGBA{ pin_white, pin_white, pin_white, pin_white });
             switch (pin.kind) {
                 .result => {},
-                .home, .work, .guide => {
+                .home, .work => {
                     const cr = c.gtk_snapshot_append_cairo(snapshot, &box) orelse continue;
                     defer c.cairo_destroy(cr);
                     c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
-                    switch (pin.kind) {
-                        .home => guides_ui.drawSpot(cr, .home, at.x, at.y, 0.72),
-                        .work => guides_ui.drawSpot(cr, .work, at.x, at.y, 0.72),
-                        else => {
-                            // A guide's place: a diamond.
-                            c.cairo_move_to(cr, at.x, at.y - 4.5);
-                            c.cairo_line_to(cr, at.x + 4.5, at.y);
-                            c.cairo_line_to(cr, at.x, at.y + 4.5);
-                            c.cairo_line_to(cr, at.x - 4.5, at.y);
-                            c.cairo_close_path(cr);
-                            c.cairo_fill(cr);
-                        },
-                    }
+                    guides_ui.drawSpot(cr, if (pin.kind == .home) .home else .work, at.x, at.y, 0.72);
+                },
+                .guide => {
+                    // Its guide's own symbol, in white on its guide's colour.
+                    const which = pin.symbol % self.badges.len;
+                    const layout = self.badges[which] orelse made: {
+                        const fresh = c.gtk_widget_create_pango_layout(self.area, null) orelse continue;
+                        var markup: [96]u8 = undefined;
+                        const text = std.fmt.bufPrintSentinel(&markup, "<span size=\"8500\" weight=\"bold\">{s}</span>", .{guides_mod.symbols[which]}, 0) catch continue;
+                        c.pango_layout_set_markup(fresh, text.ptr, -1);
+                        self.badges[which] = fresh;
+                        break :made fresh;
+                    };
+                    var w: c_int = 0;
+                    var h: c_int = 0;
+                    c.pango_layout_get_pixel_size(layout, &w, &h);
+                    c.gtk_snapshot_save(snapshot);
+                    c.gtk_snapshot_translate(snapshot, &c.graphene_point_t{ .x = at.x - @as(f32, @floatFromInt(w)) / 2, .y = at.y - @as(f32, @floatFromInt(h)) / 2 });
+                    c.gtk_snapshot_append_layout(snapshot, layout, &pin_white);
+                    c.gtk_snapshot_restore(snapshot);
                 },
                 .open => {
                     const inner: c.graphene_rect_t = .{ .origin = .{ .x = at.x - 3.5, .y = at.y - 3.5 }, .size = .{ .width = 7, .height = 7 } };

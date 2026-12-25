@@ -525,6 +525,11 @@ pub const Shell = struct {
             ui.report(self.prefs_dialog.open());
             return 1;
         }
+        // Ctrl+Z on the Guides tab puts back what was last taken out of a guide.
+        // A text box that has the keyboard has taken the key for its own typing before it gets here.
+        if (ctrl and keyval == c.GDK_KEY_z and (self.app.list_mode.getUntracked() catch .in_view) == .guides) {
+            if (self.app.guides.undo() catch false) return 1;
+        }
         if (ctrl and keyval == c.GDK_KEY_q) {
             c.gtk_window_close(@ptrCast(self.window));
             return 1;

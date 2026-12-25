@@ -491,6 +491,9 @@ pub const Trips = struct {
             trips.ticket = null;
             try ticket.abort();
         }
+        // The answer that stands is for a question nobody asks any more: its
+        // line is let go of now, not held until the next trip abroad.
+        try trips.service.clear();
         if (try trips.asked.getUntracked() != null) try trips.asked.set(null);
     }
 
@@ -1162,6 +1165,31 @@ test "a trip that leaves the bundled map is the routing service's, whole, and sa
     var guard = try trips.plan.read();
     defer guard.deinit();
     try t.expectEqual(0, guard.value.*.?.ok.primary.line.len);
+}
+
+test "an answer from the routing service is let go of when the trip no longer asks for it" {
+    var rig: Rig = undefined;
+    try rig.startFar();
+    defer rig.stop();
+    const trips = &rig.trips;
+    const far_end = try trips.addSpot(louvre, "Louvre Museum", .end);
+    _ = try trips.addSpot(eiffel, "Eiffel Tower", .start);
+    _ = try rig.legs();
+    {
+        var guard = try (try trips.service.value()).readUntracked();
+        defer guard.deinit();
+        try t.expect(guard.value.* != null);
+    }
+    try t.expect(try trips.service.publishedId() != null);
+    // One visit left: nothing to ask, and the line that was drawn is not kept.
+    try trips.removeStop(far_end);
+    _ = try trips.legs.get();
+    try rig.host.settle();
+    var guard = try (try trips.service.value()).readUntracked();
+    defer guard.deinit();
+    try t.expect(guard.value.* == null);
+    try t.expectEqual(null, try trips.service.publishedId());
+    try t.expect(!try trips.service.pending());
 }
 
 test "changing how you travel calls the slower answers back: drive, walk, drive shows only the last" {

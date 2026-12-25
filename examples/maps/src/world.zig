@@ -264,6 +264,9 @@ pub const Pin = struct {
     kind: Kind,
     /// Which result or which kept place.
     index: u8 = 0,
+    /// For a guide's place: the symbol and colour of the first guide it is in.
+    symbol: u8 = 0,
+    tint: u8 = 0,
 
     /// A kept place wears one mark: Home or Work before the star, the star before a guide's badge.
     pub const Kind = enum { result, saved, open, guide, home, work };
@@ -618,7 +621,12 @@ pub const World = struct {
                 const kind = try world.app.guides.markOf(entry) orelse continue;
                 const place = current(entry, &rows);
                 const at = map.fromLatLon(.{ .lat = place.lat, .lon = place.lon });
-                pins.items[pins.len] = .{ .x = at.x, .y = at.y, .kind = kind, .index = @intCast(i) };
+                var mark: Pin = .{ .x = at.x, .y = at.y, .kind = kind, .index = @intCast(i) };
+                if (kind == .guide) if (try world.app.guides.lookOf(.{ .kind = .save, .id = entry.id })) |look| {
+                    mark.symbol = look.symbol;
+                    mark.tint = look.colour;
+                };
+                pins.items[pins.len] = mark;
                 pins.len += 1;
             }
         }
@@ -1043,6 +1051,22 @@ pub const World = struct {
             _ = try book.saved.orderedRemove(i);
             return world.book.patch(book);
         }
+    }
+
+    /// Puts back a kept place that `release` let go, under the number it had.
+    /// If the same place has been kept again since, that one is used. The
+    /// number it is kept under now, or null when there is no room.
+    pub fn putBack(world: *World, was: Saved) !?u32 {
+        if (try world.keptAs(was.place.id())) |id| return id;
+        var book = try world.book.getUntracked();
+        if (book.saved.len == max_saved) return null;
+        for (book.saved.slice()) |entry| if (entry.id == was.id) return null;
+        var entry = was;
+        entry.starred = false;
+        book.next_id = @max(book.next_id, was.id + 1);
+        try book.saved.append(entry);
+        try world.book.patch(book);
+        return entry.id;
     }
 
     /// A kept place by its number.
