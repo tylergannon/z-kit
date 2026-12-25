@@ -64,6 +64,59 @@ test "Photon finds Tokyo across the Pacific and exposes its extent" {
     try testing.expect(tokyo.extent.?.north > tokyo.position.lat);
 }
 
+test "Photon category fixtures contain local Paris bakeries and Tokyo cafés" {
+    const SearchFixture = struct {
+        json: []const u8,
+        city: []const u8,
+        key: []const u8,
+        value: []const u8,
+        bbox: services.Bounds,
+    };
+    const fixtures = [_]SearchFixture{
+        .{
+            .json = @embedFile("photon_paris_bakeries"),
+            .city = "Paris",
+            .key = "shop",
+            .value = "bakery",
+            .bbox = .{ .west = 2.29, .south = 48.83, .east = 2.42, .north = 48.9 },
+        },
+        .{
+            .json = @embedFile("photon_tokyo_cafes"),
+            .city = "Tokyo",
+            .key = "amenity",
+            .value = "cafe",
+            .bbox = .{ .west = 139.71, .south = 35.64, .east = 139.81, .north = 35.72 },
+        },
+    };
+    for (fixtures) |fixture| {
+        var result = try geocode.parseResponse(a, fixture.json, null);
+        defer result.deinit();
+        try testing.expect(result.places.len >= 6);
+        for (result.places) |place| {
+            try testing.expect(fixture.bbox.contains(place.position));
+            try testing.expectEqualStrings(fixture.city, place.city);
+            try testing.expectEqualStrings(fixture.key, place.osm_key);
+            try testing.expectEqualStrings(fixture.value, place.osm_value);
+        }
+    }
+}
+
+test "bounded searches keep coordinate lookup local and obey offline mode" {
+    var client = services.Client.init(a, testing.io, .{ .offline_only = true });
+    defer client.deinit();
+    const options: geocode.SearchOptions = .{ .bbox = .{ .west = 2.29, .south = 48.83, .east = 2.42, .north = 48.9 } };
+    var paris_hit = try geocode.searchWithOptions(&client, "48.85, 2.35", options, null);
+    defer paris_hit.deinit();
+    try testing.expectEqual(@as(usize, 1), paris_hit.places.len);
+    var tokyo_miss = try geocode.searchWithOptions(&client, "35.68, 139.76", options, null);
+    defer tokyo_miss.deinit();
+    try testing.expectEqual(@as(usize, 0), tokyo_miss.places.len);
+    try testing.expectError(error.Offline, geocode.searchWithOptions(&client, "boulangerie", options, null));
+    try testing.expectError(error.InvalidInput, geocode.searchWithOptions(&client, "bakery", .{
+        .bbox = .{ .west = 2.29, .south = 48.9, .east = 2.42, .north = 48.83 },
+    }, null));
+}
+
 test "Photon merges Shibuya entrances and the same-name bus stop" {
     var result = try geocode.parseResponse(a, @embedFile("photon_shibuya"), "Shibuya Station");
     defer result.deinit();
