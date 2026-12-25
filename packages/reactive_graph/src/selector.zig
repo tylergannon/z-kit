@@ -1,4 +1,4 @@
-//! Equality selector. A synchronous first render seeds the current key.
+//! Owns per-key subscriptions for equality selection. The first render seeds the current key.
 //! Only the previous and new key can have changed membership.
 const std = @import("std");
 const Owner = @import("owner.zig").Owner;
@@ -10,14 +10,43 @@ pub fn Selector(comptime Key: type) type {
     return struct {
         const Self = @This();
         const State = struct {
+            const min_sweep_size = 16;
+
             current: ?Key = null,
-            keys: std.AutoHashMapUnmanaged(Key, ArcTrigger) = .empty,
+            keys: std.array_hash_map.Auto(Key, ArcTrigger) = .empty,
             allocator: std.mem.Allocator,
+            next_sweep_at: usize = min_sweep_size,
+
+            fn removeAt(s: *@This(), index: usize) void {
+                const trigger = s.keys.values()[index];
+                s.keys.swapRemoveAt(index);
+                trigger.deinit();
+            }
+
+            fn liveTrigger(s: *@This(), key: Key) ?ArcTrigger {
+                const index = s.keys.getIndex(key) orelse return null;
+                const trigger = s.keys.values()[index];
+                if (trigger.hasLiveSubscribers()) return trigger;
+                s.removeAt(index);
+                return null;
+            }
+
+            fn prune(s: *@This()) void {
+                // Walk backwards so a swapped-in entry has already been checked.
+                var index = s.keys.count();
+                while (index > 0) {
+                    index -= 1;
+                    if (!s.keys.values()[index].hasLiveSubscribers()) s.removeAt(index);
+                }
+                // Charge each automatic sweep to the new registrations since the
+                // last one. Stable live keys need no scan on selection changes.
+                s.next_sweep_at = @max(min_sweep_size, s.keys.count() *| 2);
+            }
 
             fn clear(s: *@This()) void {
-                var it = s.keys.valueIterator();
-                while (it.next()) |trigger| trigger.deinit();
+                for (s.keys.values()) |trigger| trigger.deinit();
                 s.keys.clearRetainingCapacity();
+                s.next_sweep_at = min_sweep_size;
             }
 
             fn drop(s: *@This()) void {
@@ -49,9 +78,9 @@ pub fn Selector(comptime Key: type) type {
                     {
                         defer rt.batch_depth -= 1;
                         if (prev) |old| {
-                            if (s.keys.get(old)) |trigger| try trigger.notify();
+                            if (s.liveTrigger(old)) |trigger| try trigger.notify();
                         }
-                        if (s.keys.get(next)) |trigger| try trigger.notify();
+                        if (s.liveTrigger(next)) |trigger| try trigger.notify();
                     }
                     rt.flushImmediate();
                     try rt.checkImmediate();
@@ -63,21 +92,32 @@ pub fn Selector(comptime Key: type) type {
 
         pub fn selected(self: Self, key: Key) !bool {
             const s = self.item.get() orelse return error.Disposed;
-            if (s.keys.get(key)) |trigger| {
+            const rt = self.owner.rt;
+            if (!rt.isTracking()) {
+                rt.stats.unobserved_reads += 1;
+                _ = s.liveTrigger(key);
+            } else if (s.keys.get(key)) |trigger| {
                 try trigger.track();
             } else {
+                if (s.keys.count() >= s.next_sweep_at) s.prune();
                 try s.keys.ensureUnusedCapacity(s.allocator, 1);
-                const trigger = try ArcTrigger.new(self.owner.rt);
+                const trigger = try ArcTrigger.new(rt);
                 errdefer trigger.deinit();
                 try trigger.track();
-                s.keys.putAssumeCapacity(key, trigger);
+                s.keys.putAssumeCapacityNoClobber(key, trigger);
             }
             return std.meta.eql(s.current.?, key);
         }
 
         pub fn remove(self: Self, key: Key) void {
             const s = self.item.get() orelse return;
-            if (s.keys.fetchRemove(key)) |entry| entry.value.deinit();
+            if (s.keys.getIndex(key)) |index| s.removeAt(index);
+        }
+
+        /// Releases triggers whose keys have no live subscribers. This scans
+        /// registered keys without allocating or changing the current selection.
+        pub fn prune(self: Self) void {
+            if (self.item.get()) |s| s.prune();
         }
 
         pub fn clear(self: Self) void {
