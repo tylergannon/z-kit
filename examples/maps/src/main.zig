@@ -6,6 +6,7 @@ const mapdata = @import("mapdata.zig");
 const state = @import("state.zig");
 const route = @import("route.zig");
 const wt = @import("world_tiles");
+const ws = @import("world_services");
 const carto = @import("carto.zig");
 const worldview = @import("worldview.zig");
 const Bridge = @import("bridge.zig").Bridge;
@@ -68,6 +69,17 @@ fn startAt(map: *const mapdata.Map) ?@import("geo.zig").Camera {
     return .{ .x = at.x, .y = at.y, .zoom = map.world.zoomOf(level) };
 }
 
+/// Where place search and place details are asked. `ZKIT_MAPS_PHOTON_URL` and
+/// `ZKIT_MAPS_OVERPASS_URL` point them somewhere else, which is how tests and
+/// loops talk to a stand-in on this computer and never to the public services.
+/// A bad address is refused by the client; it does not fall back to the public one.
+fn serviceOptions(offline: bool) ws.Client.Options {
+    var options: ws.Client.Options = .{ .offline_only = offline };
+    if (c.g_getenv("ZKIT_MAPS_PHOTON_URL")) |url| options.photon_url = std.mem.span(url);
+    if (c.g_getenv("ZKIT_MAPS_OVERPASS_URL")) |url| options.overpass_url = std.mem.span(url);
+    return options;
+}
+
 /// How many background jobs run at once.
 const worker_limit = 8;
 
@@ -98,6 +110,10 @@ pub fn main() !void {
     // cache folder the app still runs, on the bundled map alone.
     var store: ?wt.store.Store = openStore(gpa, pool.io());
     defer if (store) |*open| open.deinit();
+    // Place search and details. Opened once the session says whether the app is
+    // offline; closed after the worker has joined every job that could be using it.
+    var services: ?ws.Client = null;
+    defer if (services) |*open| open.deinit();
     var rt = g.Runtime.init(gpa);
     defer rt.deinit();
     var bridge: Bridge = undefined;
@@ -116,6 +132,11 @@ pub fn main() !void {
     defer if (app_open) app.deinit();
     var session = Session.init(&app);
     const camera = try session.restore();
+    {
+        const offline = try app.prefs.offline_only.getUntracked();
+        services = .init(gpa, pool.io(), serviceOptions(offline));
+        app.world.attach(&services.?, offline, envNumber("ZKIT_MAPS_SERVICE_DELAY_MS"));
+    }
     var net: Net = undefined;
     if (store) |*open| {
         try net.start(&app, open);
@@ -182,5 +203,6 @@ test {
     _ = @import("regions.zig");
     _ = @import("route.zig");
     _ = @import("trail.zig");
+    _ = @import("world.zig");
     _ = g;
 }

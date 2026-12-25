@@ -64,6 +64,8 @@ pub const MapPane = struct {
     use_sprites: bool = true,
     /// Screen width on the left that a floating card covers; fly-to aims clear of it.
     covered_left: f32 = 0,
+    /// The star on a saved world place. Made on first use, dropped with the pane.
+    star: ?*c.PangoLayout = null,
     busy: g.Suspense = undefined,
     busy_pill: *c.GtkWidget,
     busy_spinner: *c.GtkWidget,
@@ -130,6 +132,8 @@ pub const MapPane = struct {
         self.busy = try g.Suspense.provide(owner);
         _ = try g.RenderEffect.new(owner, self, showBusy);
         _ = try g.RenderEffect.new(owner, self, repaint);
+        _ = try g.ImmediateEffect.new(owner, self, repaintLook);
+        _ = try g.RenderEffect.new(owner, self, repaintWorldPins);
         _ = try g.watch(owner, self, arrivals, onArrival, false);
         _ = try g.watch(owner, self, chosenLook, onChosen, true);
         _ = try g.RenderEffect.new(owner, self, showReadout);
@@ -152,6 +156,7 @@ pub const MapPane = struct {
         canvas.detach(self.area);
         self.world.deinit();
         self.sprites.deinit();
+        if (self.star) |layout| c.g_object_unref(layout);
         c.gtk_drawing_area_set_draw_func(@ptrCast(self.scale_area), null, null, null);
         c.g_object_unref(self.root);
         self.gpa.destroy(self);
@@ -304,6 +309,19 @@ pub const MapPane = struct {
         c.gtk_spinner_set_spinning(@ptrCast(self.busy_spinner), @intFromBool(pending));
     }
 
+    // The window publishes this at the start of the frame. Invalidate this
+    // view before the write returns, while GTK can still paint it this frame.
+    fn repaintLook(self: *MapPane) anyerror!void {
+        _ = try self.app.look_shown.get();
+        c.gtk_widget_queue_draw(self.area);
+    }
+
+    /// World places marked on the map changed: results came, a card opened, one was saved.
+    fn repaintWorldPins(self: *MapPane) anyerror!void {
+        _ = try self.app.world.pins.get();
+        c.gtk_widget_queue_draw(self.area);
+    }
+
     fn repaint(self: *MapPane) anyerror!void {
         _ = try self.state.camera.get();
         _ = try self.app.matching.get();
@@ -321,7 +339,6 @@ pub const MapPane = struct {
         try self.world.arrived.track();
         // The look chosen sets the workers going; the look on show is what is drawn.
         _ = try self.app.prefs.look.get();
-        _ = try self.app.look_shown.get();
         c.gtk_widget_queue_draw(self.area);
     }
 
@@ -455,7 +472,22 @@ pub const MapPane = struct {
         if (try self.app.active_pane.getUntracked() != self.state.index) return;
         const world = self.app.map.world;
         const at = world.fromLatLon(.{ .lat = to.lat, .lon = to.lon });
-        self.flyTo(.{ .x = at.x, .y = at.y, .zoom = world.zoomOf(to.level) });
+        const zoom = world.zoomOf(to.level);
+        // With a card open, arrive beside it when there is room, otherwise below it.
+        const size = try self.state.size.getUntracked();
+        var dx: f32 = 0;
+        var dy: f32 = 0;
+        if (self.covered_left > 0 and try self.cardOpen()) {
+            if (size.w > self.covered_left + 360) {
+                dx = self.covered_left / 2;
+            } else if (size.h > 420) dy = size.h / 2 - 120;
+        }
+        self.flyTo(.{ .x = at.x - dx / zoom, .y = at.y - dy / zoom, .zoom = zoom });
+    }
+
+    /// A card, Portland's or the world's, is over the left of the main map.
+    fn cardOpen(self: *MapPane) !bool {
+        return try self.app.selected.getUntracked() != null or try self.app.world.card.getUntracked() != null;
     }
 
     fn wantedArea(self: *MapPane) anyerror!?state.Area {
@@ -467,7 +499,7 @@ pub const MapPane = struct {
         const area = wanted orelse return;
         if (try self.app.active_pane.getUntracked() != self.state.index) return;
         const size = try self.state.size.getUntracked();
-        const card_open = try self.app.selected.getUntracked() != null;
+        const card_open = try self.cardOpen();
         // Beside the card whenever a usable strip is left there, even a narrow one:
         // a smaller trip in the clear beats a bigger one with a stop under the card.
         const covered: f32 = if (card_open and size.w > self.covered_left + 200) self.covered_left else 0;
@@ -715,6 +747,7 @@ pub const MapPane = struct {
         c.gtk_snapshot_restore(snapshot);
 
         self.snapshotPortland(snapshot, view, sharp);
+        self.snapshotWorldPins(snapshot, view);
         const marked = (self.app.show_compare.getUntracked() catch false) and (self.app.active_pane.getUntracked() catch 0) == self.state.index;
         if (marked) {
             const rgb = render.activeFrameColor(self.state.index);
@@ -726,6 +759,86 @@ pub const MapPane = struct {
                 c.gtk_snapshot_append_color(snapshot, &rgba, &edge);
             }
         }
+    }
+
+    const pin_red: c.GdkRGBA = .{ .red = 0.90, .green = 0.26, .blue = 0.27, .alpha = 1 };
+    const pin_gold: c.GdkRGBA = .{ .red = 0.96, .green = 0.62, .blue = 0.04, .alpha = 1 };
+    const pin_white: c.GdkRGBA = .{ .red = 1, .green = 1, .blue = 1, .alpha = 1 };
+    const pin_shade: c.GdkRGBA = .{ .red = 0, .green = 0, .blue = 0, .alpha = 0.35 };
+
+    fn pinRadius(kind: @import("world.zig").Pin.Kind) f32 {
+        return switch (kind) {
+            .result => 7,
+            .saved => 9,
+            .open => 11,
+        };
+    }
+
+    /// Where a world pin stands in this view: the copy of the planet nearest the middle.
+    fn pinOnScreen(self: *MapPane, view: pins.View, pin: @import("world.zig").Pin) Point {
+        const x = self.app.map.world.nearest(view.cam.x, pin.x);
+        return view.cam.spotToScreen(view.size, .{ .x = x, .y = pin.y });
+    }
+
+    /// Search results, saved world places and the open card's place: discs
+    /// drawn by the GPU, so they cost the same anywhere on the planet. A
+    /// result is a red dot, a saved place a gold one with a star, and the
+    /// open place is the large one with a white centre.
+    fn snapshotWorldPins(self: *MapPane, snapshot: *c.GtkSnapshot, view: pins.View) void {
+        const marks = self.app.world.pins.getUntracked() catch return;
+        for (marks.list()) |pin| {
+            const at = self.pinOnScreen(view, pin);
+            const r = pinRadius(pin.kind);
+            if (at.x < -r or at.y < -r or at.x > view.size.w + r or at.y > view.size.h + r) continue;
+            const ring: f32 = if (pin.kind == .open) 3 else 2;
+            const box: c.graphene_rect_t = .{ .origin = .{ .x = at.x - r, .y = at.y - r }, .size = .{ .width = 2 * r, .height = 2 * r } };
+            var disc: c.GskRoundedRect = undefined;
+            _ = c.gsk_rounded_rect_init_from_rect(&disc, &box, r);
+            c.gtk_snapshot_append_outset_shadow(snapshot, &disc, &pin_shade, 0, 1, 0.5, 3);
+            c.gtk_snapshot_push_rounded_clip(snapshot, &disc);
+            c.gtk_snapshot_append_color(snapshot, if (pin.kind == .saved) &pin_gold else &pin_red, &box);
+            c.gtk_snapshot_pop(snapshot);
+            c.gtk_snapshot_append_border(snapshot, &disc, &[4]f32{ ring, ring, ring, ring }, &[4]c.GdkRGBA{ pin_white, pin_white, pin_white, pin_white });
+            switch (pin.kind) {
+                .result => {},
+                .open => {
+                    const inner: c.graphene_rect_t = .{ .origin = .{ .x = at.x - 3.5, .y = at.y - 3.5 }, .size = .{ .width = 7, .height = 7 } };
+                    var dot: c.GskRoundedRect = undefined;
+                    _ = c.gsk_rounded_rect_init_from_rect(&dot, &inner, 3.5);
+                    c.gtk_snapshot_push_rounded_clip(snapshot, &dot);
+                    c.gtk_snapshot_append_color(snapshot, &pin_white, &inner);
+                    c.gtk_snapshot_pop(snapshot);
+                },
+                .saved => {
+                    const layout = self.star orelse made: {
+                        const fresh = c.gtk_widget_create_pango_layout(self.area, null) orelse continue;
+                        c.pango_layout_set_markup(fresh, "<span size=\"8500\" weight=\"bold\">\u{2605}</span>", -1);
+                        self.star = fresh;
+                        break :made fresh;
+                    };
+                    var w: c_int = 0;
+                    var h: c_int = 0;
+                    c.pango_layout_get_pixel_size(layout, &w, &h);
+                    c.gtk_snapshot_save(snapshot);
+                    c.gtk_snapshot_translate(snapshot, &c.graphene_point_t{ .x = at.x - @as(f32, @floatFromInt(w)) / 2, .y = at.y - @as(f32, @floatFromInt(h)) / 2 });
+                    c.gtk_snapshot_append_layout(snapshot, layout, &pin_white);
+                    c.gtk_snapshot_restore(snapshot);
+                },
+            }
+        }
+    }
+
+    /// The world pin under a point of the window, the topmost first.
+    fn worldPinAt(self: *MapPane, view: pins.View, at: Point) ?@import("world.zig").Pin {
+        const marks = self.app.world.pins.getUntracked() catch return null;
+        var i: usize = marks.len;
+        while (i != 0) {
+            i -= 1;
+            const pin = marks.items[i];
+            const on = self.pinOnScreen(view, pin);
+            if (std.math.hypot(on.x - at.x, on.y - at.y) <= pinRadius(pin.kind) + 5) return pin;
+        }
+        return null;
     }
 
     /// Close enough in for Portland's pins to stand as badges, or with the bundled
@@ -922,12 +1035,17 @@ pub const MapPane = struct {
             var y: f64 = 0;
             _ = c.gtk_gesture_drag_get_start_point(gesture, &x, &y);
             const view = self.scene() catch return;
+            // A world place's mark is on top of everything else on the map.
+            if (self.worldPinAt(view, .{ .x = @floatCast(x + dx), .y = @floatCast(y + dy) })) |pin| {
+                return ui.report(self.app.world.openPin(pin));
+            }
             const hit = if (state.Pane.pinsVisible(self.app.map.world, view.cam)) pins.Layout.compute(view).hit(.{ .x = @floatCast(x + dx), .y = @floatCast(y + dy) }) else null;
             const place = hit orelse {
                 // A click on the dashed line of the other route switches to it.
                 if (self.otherRouteAt(view.cam.toWorld(view.size, .{ .x = @floatCast(x + dx), .y = @floatCast(y + dy) }), 9 / view.cam.zoom)) |alternate| {
                     return ui.report(self.app.trips.chooseAlternate(alternate));
                 }
+                ui.report(self.app.world.close());
                 return ui.report(self.app.select(null));
             };
             // A pin whose card would open on top of it is brought out from under the card.

@@ -2,6 +2,7 @@
 //! cities. Pure lookups in a short built-in list, so they answer as you type
 //! and work with no network at all.
 const std = @import("std");
+const ws = @import("world_services");
 
 pub const LatLon = struct { lat: f64, lon: f64 };
 
@@ -108,45 +109,14 @@ fn fold(buf: []u8, text: []const u8) []const u8 {
     return buf[0..n];
 }
 
-/// "45.52, -122.68", "45.52 -122.68", "45.52N 122.68W", "48°51′N 2°21′E" style
-/// pairs. Latitude first. Null when the text is not two numbers in range.
+/// "45.52, -122.68", "45.52 -122.68", "45.52N 122.68W", "48°51'N 2°21'E":
+/// latitude first. Read by the one parser the search service also uses, so
+/// what jumps here is exactly what is never sent off as a text search. Null
+/// when the text is not a pair in range of the map.
 pub fn coordinates(text: []const u8) ?LatLon {
-    var values: [2]f64 = undefined;
-    var signs: [2]f64 = .{ 1, 1 };
-    var count: usize = 0;
-    var i: usize = 0;
-    while (i < text.len) {
-        const ch = text[i];
-        if (ch == ' ' or ch == ',' or ch == ';' or ch == '\t') {
-            i += 1;
-            continue;
-        }
-        if (count == 2) return null;
-        const begin = i;
-        if (ch == '-' or ch == '+') i += 1;
-        const digits = i;
-        while (i < text.len and (std.ascii.isDigit(text[i]) or text[i] == '.')) i += 1;
-        if (i == digits) return null;
-        values[count] = std.fmt.parseFloat(f64, text[begin..i]) catch return null;
-        // A degree sign, then maybe a letter for the hemisphere.
-        if (std.mem.startsWith(u8, text[i..], "\u{00B0}")) i += 2;
-        while (i < text.len and text[i] == ' ') i += 1;
-        if (i < text.len) switch (std.ascii.toUpper(text[i])) {
-            'N', 'E' => i += 1,
-            'S', 'W' => {
-                signs[count] = -1;
-                i += 1;
-            },
-            else => {},
-        };
-        if (i < text.len and std.ascii.isAlphabetic(text[i])) return null;
-        count += 1;
-    }
-    if (count != 2) return null;
-    const lat = values[0] * signs[0];
-    const lon = values[1] * signs[1];
-    if (@abs(lat) > 85.05 or @abs(lon) > 180) return null;
-    return .{ .lat = lat, .lon = lon };
+    const at = ws.geocode.parseCoordinates(text) orelse return null;
+    if (@abs(at.lat) > 85.05) return null;
+    return .{ .lat = at.lat, .lon = at.lon };
 }
 
 /// The jumps a typed text offers, best first. Titles point into `buf` or the built-in list.
@@ -187,6 +157,11 @@ test "coordinates are read in the ways people type them" {
     try t.expectEqual(null, coordinates("12"));
     try t.expectEqual(null, coordinates("95, 10"));
     try t.expectEqual(null, coordinates("1, 2, 3"));
+    // Degrees and minutes, with a typed apostrophe or a real prime.
+    try t.expectApproxEqAbs(@as(f64, 48.85), coordinates("48\u{00B0}51'N 2\u{00B0}21'E").?.lat, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 2.35), coordinates("48\u{00B0}51\u{2032}N 2\u{00B0}21\u{2032}E").?.lon, 1e-9);
+    try t.expectEqual(null, coordinates("san francisco"));
+    try t.expectEqual(null, coordinates("88, 10"));
 }
 
 test "cities are found by how their names start, accents or not" {

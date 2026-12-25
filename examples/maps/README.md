@@ -110,6 +110,43 @@ view shows at most 25 of the best-known places as named badges, and bare dots on
 about zoom level 17; searching or picking a category brings in every match. Where the
 pins stand, the app names the streets itself, so pins and street names never overlap.
 
+## Places around the world
+
+Type in the search box and, after a pause of about a third of a second, the
+text is looked up in [Photon](https://photon.komoot.io), with the middle of the
+map sent along so nearby places come first. Results are listed under the box
+with what each one is, where it is and how far away, and stand on the map as
+red dots. Up, Down and Enter work from the box without leaving it; Esc closes
+the open card first and clears the box second. The list always belongs to the
+text in the box: a question that has been overtaken is called back at once, and
+an answer is shown only for the question now standing. Moving the map leaves
+the list alone and offers **Search This Area**; **Show All on Map** fits every
+result into the part of the map no panel covers.
+
+Coordinates (`48.8566, 2.3522`, `48°51'N 2°21'E`) are read on this computer and
+never sent anywhere. With an empty box in focus the recent searches are listed;
+each can be removed, or all at once. Nothing found, too slow, asked to pause and
+out of reach each say so in a line under the box, with **Retry** where that helps.
+
+Choosing a result opens its card in the same frame from what the result
+already said: name, kind, where, address, coordinates. The six buttons (Save,
+Directions To, Directions From, Copy Coordinates, Copy Address, Website) are
+always in the same place. Hours, phone, cuisine, wheelchair access and the
+website are then asked of [Overpass](https://overpass-api.de) and arrive below
+the buttons, so nothing under the pointer moves; facts the place does not state
+are left out, and if they cannot be fetched the card says "More details
+unavailable" with Retry. Opening another card, or closing this one, calls the
+request back. Hours are shown as recorded; the card does not claim a place is
+open or closed now, because it does not know the place's time zone. Directions
+To and From open the Directions panel and say that routes outside Portland come
+in a later update.
+
+Saved world places (up to 48) are kept in the session file with everything
+that was known about them, are listed on the Saved tab, stand on the map as gold
+stars, and open with no network. With **Offline only** on, nothing here opens a
+connection: Portland search and coordinates go on working and the list says
+that searching the world needs a connection.
+
 ## Planning a trip
 
 The trip panel lists your visits in order. Each one can be moved up or down or removed,
@@ -157,6 +194,9 @@ These make background work slow enough to watch. All are milliseconds.
 | `ZKIT_MAPS_REGION_DELAY_MS` | Wait per part of a region pack (350 when unset) |
 | `ZKIT_MAPS_ROUTE_DELAY_MS` | Directions wait this long |
 | `ZKIT_MAPS_TILE_DELAY_MS` | Each map tile waits this long, which shows the stretched stand-in |
+| `ZKIT_MAPS_PHOTON_URL=<url>` | Place search is asked here instead of photon.komoot.io. Plain `http://127.0.0.1:…` works, so tests and loops talk to a stand-in on this computer |
+| `ZKIT_MAPS_OVERPASS_URL=<url>` | The same for place details, instead of overpass-api.de |
+| `ZKIT_MAPS_SERVICE_DELAY_MS` | Every place search and details request waits this long first, to try overlapping ones |
 
 ## Map data
 

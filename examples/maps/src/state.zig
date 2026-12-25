@@ -264,6 +264,8 @@ pub const App = struct {
 
     /// The trip being planned, its panel switch and its directions.
     trips: trip.Trips,
+    /// Places anywhere: world search, the card for one, the ones saved.
+    world: @import("world.zig").World = undefined,
 
     /// A search or a category chip is narrowing the map.
     focused: g.Memo(bool),
@@ -364,6 +366,7 @@ pub const App = struct {
         try app.trips.init(rt.allocator, owner, map, .{ .worker = worker, .box = box, .route_delay_ms = config.route_delay_ms });
         try app.trail.init(rt.allocator, owner, map, &app.trips);
         app.anchor = try .new(owner, app, computeAnchor);
+        try app.world.init(app, owner, worker);
     }
 
     /// Every published pane has reported the chosen look. A pane that closes
@@ -382,6 +385,7 @@ pub const App = struct {
     }
 
     pub fn deinit(app: *App) void {
+        app.world.deinit();
         app.gate.deinit();
         app.trips.deinit();
         app.owner.deinit();
@@ -584,7 +588,9 @@ pub const App = struct {
         }
     }
 
+    /// Only one card is open at a time: a Portland place closes a world place's card.
     pub fn select(app: *App, place: ?PlaceIndex) !void {
+        if (place != null) try app.world.close();
         if (try app.selected.getUntracked() != place) try app.selected.set(place);
     }
 

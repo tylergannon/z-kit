@@ -22,6 +22,7 @@ const Header = @import("header.zig").Header;
 const PrefsDialog = @import("prefs_dialog.zig").PrefsDialog;
 const RegionsPanel = @import("regions_panel.zig").RegionsPanel;
 const trip = @import("trip.zig");
+const world_ui = @import("world_ui.zig");
 const App = state.App;
 const Category = mapdata.Category;
 const PlaceIndex = mapdata.PlaceIndex;
@@ -49,6 +50,8 @@ pub const Shell = struct {
     regions: RegionsPanel = undefined,
     sidebar: Sidebar = undefined,
     details: Details = undefined,
+    /// The card for a place anywhere in the world. It stands where `details` does; only one is open.
+    world_card: world_ui.Card = undefined,
 
     pub fn create(gpa: std.mem.Allocator, app: *App, camera: geo.Camera) !*Shell {
         const self = try gpa.create(Shell);
@@ -91,6 +94,8 @@ pub const Shell = struct {
 
         self.details.build(self);
         c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.details.root);
+        self.world_card.build(app, self.window);
+        c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.world_card.root);
         self.main.covered_left = Details.width + 24;
 
         const keys = c.gtk_event_controller_key_new();
@@ -111,6 +116,7 @@ pub const Shell = struct {
         _ = try g.RenderEffect.new(owner, self, showTrip);
         try self.sidebar.watch();
         try self.details.watch();
+        try self.world_card.watch();
         try self.regions.build(owner, &app.regions);
         c.gtk_header_bar_pack_end(@ptrCast(self.header.bar), self.regions.button);
         _ = try g.RenderEffect.new(owner, self, showRegions);
@@ -134,6 +140,7 @@ pub const Shell = struct {
         const settings = c.gtk_settings_get_default();
         _ = c.g_signal_handlers_disconnect_matched(settings, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
         self.details.deinit();
+        self.world_card.deinit();
         if (self.trip) |panel| {
             c.gtk_box_remove(@ptrCast(self.body), panel.root);
             panel.destroy();
@@ -298,9 +305,6 @@ pub const Shell = struct {
         const due = self.app.look_due.getUntracked() catch return;
         const was = self.app.look_shown.getUntracked() catch return;
         if (!std.meta.eql(due, was)) ui.report(self.app.look_shown.set(due));
-        c.gtk_widget_queue_draw(self.main.area);
-        if (self.compare) |compare| c.gtk_widget_queue_draw(compare.area);
-        if (self.overview) |overview| c.gtk_widget_queue_draw(overview.area);
         self.readSystem();
         const dark = due.dark;
         if (dark) c.gtk_widget_add_css_class(self.window, "dark") else c.gtk_widget_remove_css_class(self.window, "dark");
@@ -375,6 +379,19 @@ pub const Shell = struct {
 
     extern "c" fn malloc_trim(pad: usize) c_int;
 
+    /// Closes the card on show, Portland's or the world's. False when none was open.
+    fn closeCard(self: *Shell) bool {
+        if ((self.app.selected.getUntracked() catch null) != null) {
+            ui.report(self.app.select(null));
+            return true;
+        }
+        if ((self.app.world.card.getUntracked() catch null) != null) {
+            ui.report(self.app.world.close());
+            return true;
+        }
+        return false;
+    }
+
     // ---- handlers ----
 
     fn onCloseCompare(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
@@ -397,10 +414,8 @@ pub const Shell = struct {
             return 1;
         }
         if (keyval == c.GDK_KEY_Escape) {
-            // First Esc closes the details card; with none open it clears the search.
-            if ((self.app.selected.getUntracked() catch null) != null) {
-                ui.report(self.app.select(null));
-            } else c.gtk_editable_set_text(@ptrCast(self.sidebar.search), "");
+            // First Esc closes the card that is open; with none open it clears the search.
+            if (!self.closeCard()) c.gtk_editable_set_text(@ptrCast(self.sidebar.search), "");
             return 1;
         }
         return 0;
@@ -412,6 +427,9 @@ pub const Shell = struct {
 const Sidebar = struct {
     const width = 312;
     app: *App,
+    shell: *Shell,
+    /// Places around the world that the search text names, and the recent searches.
+    world: world_ui.Panel = undefined,
     root: *c.GtkWidget,
     search: *c.GtkWidget,
     chips: [Category.count]Chip,
@@ -469,6 +487,7 @@ const Sidebar = struct {
         defer shell.gpa.free(by_name);
         self.* = .{
             .app = app,
+            .shell = shell,
             .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
             .search = ui.widget(c.gtk_search_entry_new()),
             .chips = undefined,
@@ -497,6 +516,16 @@ const Sidebar = struct {
         ui.connect(self.search, "search-changed", onSearch, self);
         ui.connect(self.search, "stop-search", onStopSearch, self);
         ui.connect(self.search, "activate", onSearchEnter, self);
+        // Arrow keys walk the rows under the box, and Esc closes a card before
+        // it clears the text. Seen here first, before the box acts on them.
+        const keys = c.gtk_event_controller_key_new();
+        c.gtk_event_controller_set_propagation_phase(keys, c.GTK_PHASE_CAPTURE);
+        ui.connect(keys, "key-pressed", onSearchKey, self);
+        c.gtk_widget_add_controller(self.search, keys);
+        const focus = c.gtk_event_controller_focus_new();
+        ui.connect(focus, "enter", onSearchFocus, self);
+        ui.connect(focus, "leave", onSearchBlur, self);
+        c.gtk_widget_add_controller(self.search, focus);
         ui.append(self.root, self.search);
         ui.addClass(self.jumps, "jump-row");
         for (&self.jump_rows, 0..) |*row, i| {
@@ -515,6 +544,8 @@ const Sidebar = struct {
         }
         c.gtk_widget_set_visible(self.jumps, 0);
         ui.append(self.root, self.jumps);
+        self.world.build(app, self.search);
+        ui.append(self.root, self.world.root);
 
         // Category chips, four to a line. Each shows the badge its pins wear on the map.
         const grid = ui.widget(c.gtk_grid_new());
@@ -698,6 +729,7 @@ const Sidebar = struct {
         _ = try g.RenderEffect.new(owner, self, showStreets);
         _ = try g.RenderEffect.new(owner, self, showJumps);
         _ = try g.watch(owner, self, filterOf, scrollToTop, false);
+        try self.world.watch();
     }
 
     fn placeOf(row: ?*c.GtkListBoxRow) usize {
@@ -781,8 +813,11 @@ const Sidebar = struct {
         const query = try app.query.get();
         const noun: []const u8 = if (n == 1) "place" else "places";
         const searching = mode != .saved and try app.searching.get();
+        // Saved places around the world are listed above, by the world panel.
+        const elsewhere = if (mode == .saved) try app.world.book.field(.saved).len() else 0;
+        const world_status = try app.world.status.get();
         if (mode == .saved) {
-            ui.setTextFmt(self.count, "{d} saved {s}", .{ n, noun });
+            if (elsewhere != 0) ui.setTextFmt(self.count, "{d} saved in Portland", .{n}) else ui.setTextFmt(self.count, "{d} saved {s}", .{ n, noun });
         } else if (query.len != 0) {
             const here = (try app.in_view.get()).count();
             // While the answer is on its way the old list stays, marked as such.
@@ -794,7 +829,13 @@ const Sidebar = struct {
             } else ui.setTextFmt(self.count, "{d} {s} on the map", .{ n, noun });
         }
         c.gtk_widget_set_visible(self.scroller, @intFromBool(n != 0));
-        c.gtk_widget_set_visible(self.empty, @intFromBool(n == 0));
+        // With places of the world listed above, an empty Portland list needs no page of its own.
+        // The same when the world panel is already saying how the search went.
+        const world_listed = elsewhere != 0 or switch (world_status) {
+            .ok, .waiting, .empty, .limited, .slow, .failed => true,
+            .idle, .coordinates, .offline => false,
+        };
+        c.gtk_widget_set_visible(self.empty, @intFromBool(n == 0 and !world_listed));
         c.gtk_widget_set_visible(self.count, @intFromBool(n != 0));
         c.gtk_widget_set_visible(self.sort_note, @intFromBool(n > 1));
         if (n != 0) return;
@@ -836,8 +877,8 @@ const Sidebar = struct {
                 ui.setText(self.empty_title, "Zoom in on Portland to list places");
                 ui.setText(self.empty_hint, "Places to browse and save are in downtown Portland. They are listed once their pins are on the map.");
             } else {
-                ui.setText(self.empty_title, "Places are listed for Portland");
-                ui.setText(self.empty_hint, "The map covers the whole world. Type a city or coordinates above to go there; places to browse and save are in downtown Portland for now.");
+                ui.setText(self.empty_title, "Search for a place anywhere");
+                ui.setText(self.empty_hint, "Type a name, an address or coordinates above. Browsing by category, opening hours and trips are for downtown Portland for now.");
             }
         }
     }
@@ -873,7 +914,10 @@ const Sidebar = struct {
     fn goJump(self: *Sidebar, index: usize) void {
         if (index >= self.jump_count) return;
         const hit = self.jump_hits[index];
-        ui.report(self.app.jumpTo(hit.at.lat, hit.at.lon, hit.level));
+        // Typed coordinates are a place: the map goes there and its card opens.
+        if (jump.coordinates(std.mem.trim(u8, (self.app.query.getUntracked() catch return).text(), " \t")) != null) {
+            ui.report(self.app.world.visit(.fromCoordinates(hit.at.lat, hit.at.lon)));
+        } else ui.report(self.app.jumpTo(hit.at.lat, hit.at.lon, hit.level));
         // The typed city has done its work; left there it would go on offering the same jump.
         c.gtk_editable_set_text(@ptrCast(self.search), "");
     }
@@ -882,9 +926,35 @@ const Sidebar = struct {
         of(data).goJump(@intFromPtr(c.g_object_get_data(@ptrCast(button), "zk-jump")) - 1);
     }
 
-    /// Enter in the search box takes the first city or the typed coordinates.
+    /// Enter in the search box: the highlighted row if there is one, else the
+    /// first city or the typed coordinates, else the world is asked at once.
     fn onSearchEnter(_: ?*c.GtkSearchEntry, data: ?*anyopaque) callconv(.c) void {
-        of(data).goJump(0);
+        const self = of(data);
+        if (self.world.activate()) return;
+        if (self.jump_count != 0) return self.goJump(0);
+        ui.report(self.app.world.ask());
+    }
+
+    fn onSearchKey(_: ?*c.GtkEventControllerKey, keyval: c.guint, _: c.guint, _: c.GdkModifierType, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = of(data);
+        const w = &self.app.world;
+        switch (keyval) {
+            c.GDK_KEY_Down, c.GDK_KEY_Up => {
+                if ((w.listing.getUntracked() catch .none) == .none) return 0;
+                ui.report(w.step(if (keyval == c.GDK_KEY_Down) 1 else -1));
+                return 1;
+            },
+            c.GDK_KEY_Escape => return @intFromBool(self.shell.closeCard()),
+            else => return 0,
+        }
+    }
+
+    fn onSearchFocus(_: ?*c.GtkEventControllerFocus, data: ?*anyopaque) callconv(.c) void {
+        ui.report(of(data).app.world.focused.set(true));
+    }
+
+    fn onSearchBlur(_: ?*c.GtkEventControllerFocus, data: ?*anyopaque) callconv(.c) void {
+        ui.report(of(data).app.world.focused.set(false));
     }
 
     fn onStreet(button: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
@@ -979,6 +1049,7 @@ const Sidebar = struct {
     fn onSearch(entry: ?*c.GtkSearchEntry, data: ?*anyopaque) callconv(.c) void {
         const text = c.gtk_editable_get_text(@ptrCast(entry));
         ui.report(of(data).app.query.set(.from(std.mem.span(text))));
+        ui.report(of(data).app.world.typed(std.mem.span(text)));
     }
 
     fn onStopSearch(entry: ?*c.GtkSearchEntry, _: ?*anyopaque) callconv(.c) void {
@@ -1497,6 +1568,7 @@ const Overview = struct {
             c.g_object_unref(self.root);
         }
         _ = try g.RenderEffect.new(owner, self, repaint);
+        _ = try g.ImmediateEffect.new(owner, self, repaintLook);
         return self;
     }
 
@@ -1515,9 +1587,15 @@ const Overview = struct {
         return @ptrCast(@alignCast(data.?));
     }
 
+    // The window publishes this at the start of the frame. Invalidate this
+    // view before the write returns, while GTK can still paint it this frame.
+    fn repaintLook(self: *Overview) anyerror!void {
+        _ = try self.app.look_shown.get();
+        c.gtk_widget_queue_draw(self.area);
+    }
+
     fn repaint(self: *Overview) anyerror!void {
         _ = try self.app.active_pane.get();
-        _ = try self.app.look_shown.get();
         for (self.app.panes) |slot| if (try slot.get()) |pane| {
             _ = try pane.viewport.get();
         };

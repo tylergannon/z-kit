@@ -178,3 +178,30 @@ headerbar button.flat-tool { min-width: 34px; min-height: 30px; padding: 0 8px; 
 .jump-title { font-weight: 600; font-size: 14px; }
 .map-notice { margin-bottom: 26px; padding: 6px 8px 6px 14px; font-size: 12.5px; font-weight: 600; }
 .map-notice button { min-height: 24px; padding: 0 10px; border-radius: 8px; font-size: 12.5px; }
+
+/* Places around the world: the rows under the search box, and their card. */
+.world { margin: 0 6px 4px 6px; }
+.world button.world-row { border: none; box-shadow: none; background: none; padding: 6px 10px; border-radius: 9px; min-height: 0; }
+.world button.world-row:hover { background: alpha(var(--ink), 0.055); }
+/* The row the arrow keys are on. Solid, so it reads in light and in dark. */
+.world button.world-row.cursor { background: #0a84ff; color: white; }
+.world button.world-row.cursor .dim, .world button.world-row.cursor .row-dist { color: alpha(white, 0.88); }
+.world button.world-row:focus-visible { outline: 2px solid #0a84ff; outline-offset: -2px; }
+.world-status-row { margin: 2px 10px 6px 10px; }
+.world-status { font-size: 12.5px; color: alpha(var(--ink), 0.62); }
+.world-tools { margin: 2px 8px 6px 8px; }
+button.world-tool { min-height: 24px; padding: 0 10px; border-radius: 12px; font-size: 12px; font-weight: 600;
+  background: var(--paper); border: 1px solid alpha(var(--ink), 0.14); box-shadow: none; }
+button.world-tool:hover { background: alpha(var(--ink), 0.06); }
+.world-head { margin: 4px 10px 2px 10px; }
+.world .section { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.45); }
+.world button.world-remove { min-width: 22px; min-height: 22px; padding: 0; margin-right: 6px; border-radius: 11px; border: none;
+  box-shadow: none; background: none; font-size: 11px; color: alpha(var(--ink), 0.5); }
+.world button.world-remove:hover { background: alpha(var(--ink), 0.10); }
+.world-star { color: #f59f0a; font-size: 14px; }
+.world-card .world-actions { margin-top: 10px; }
+.world-card .world-actions + .world-actions { margin-top: 6px; }
+.world-card .world-actions button { padding: 4px 2px; font-size: 12px; min-height: 40px; }
+.world-card .world-note { font-size: 12.5px; color: alpha(var(--ink), 0.7); margin-top: 8px; }
+.world-card .world-more { font-size: 12.5px; color: alpha(var(--ink), 0.55); }
+.world-card .world-more-row { margin-top: 10px; }

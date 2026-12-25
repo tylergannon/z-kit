@@ -13,6 +13,8 @@ pub fn build(b: *std.Build) void {
     // Worldwide vector tiles: projection, decoding, fetching and the disk cache.
     const world_tiles_dep = b.dependency("world_tiles", .{ .target = target, .optimize = optimize });
     const world_tiles = world_tiles_dep.module("world_tiles");
+    // Place search and place details: Photon and Overpass, behind one polite client.
+    const world_services = b.dependency("world_services", .{ .target = target, .optimize = optimize }).module("world_services");
 
     const gtk = b.addTranslateC(.{
         .root_source_file = b.path("src/gtk.h"),
@@ -33,6 +35,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("reactive_stores", stores);
     exe_mod.addImport("maps_routing", routing);
     exe_mod.addImport("world_tiles", world_tiles);
+    exe_mod.addImport("world_services", world_services);
     exe_mod.addAnonymousImport("portland.zkmap", .{ .root_source_file = b.path("data/portland.zkmap") });
     // The whole planet as one OpenFreeMap tile (zoom 0), so there is ground to show before anything is fetched.
     exe_mod.addAnonymousImport("planet.pbf", .{ .root_source_file = b.path("data/planet.pbf") });

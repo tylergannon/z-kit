@@ -7,12 +7,14 @@ const c = @import("c");
 const g = @import("reactive_graph");
 const state = @import("state.zig");
 const mapdata = @import("mapdata.zig");
+const world = @import("world.zig");
 
 pub const Session = struct {
     app: *state.App,
     path: ?[*:0]u8,
     timer: c.guint = 0,
     writes: u32 = 0,
+    book_edits: u32 = 0,
     /// Saved places this map file does not contain, kept word for word so a
     /// smaller or older map never erases them from the session file.
     elsewhere: [1024]u8 = undefined,
@@ -92,7 +94,104 @@ pub const Session = struct {
             }
             try self.app.saved.set(set);
         }
+        try self.app.world.book.patch(readBook(file));
         return camera;
+    }
+
+    const book_group = "world";
+
+    fn fill(file: ?*c.GKeyFile, group_name: [*:0]const u8, key: [*:0]const u8, into: anytype) void {
+        const text = c.g_key_file_get_string(file, group_name, key, null);
+        if (text == null) return;
+        defer c.g_free(text);
+        into.set(std.mem.span(text));
+    }
+
+    /// Saved places around the world and the recent searches: one group for
+    /// the list, one group per place. Anything unreadable is skipped, not guessed.
+    fn readBook(file: ?*c.GKeyFile) world.Book {
+        var book: world.Book = .{};
+        var index: usize = 0;
+        while (index < world.max_recents) : (index += 1) {
+            var key: [24]u8 = undefined;
+            const name = std.fmt.bufPrintSentinel(&key, "recent{d}", .{index}, 0) catch break;
+            if (c.g_key_file_has_key(file, book_group, name.ptr, null) == 0) break;
+            var text: world.Text = .{};
+            fill(file, book_group, name.ptr, &text);
+            if (text.len != 0) book.recents.append(text) catch break;
+        }
+        index = 0;
+        while (index < world.max_saved) : (index += 1) {
+            var group_buf: [24]u8 = undefined;
+            const at = std.fmt.bufPrintSentinel(&group_buf, "world.place.{d}", .{index}, 0) catch break;
+            if (c.g_key_file_has_group(file, at.ptr) == 0) break;
+            var place: world.Place = .{
+                .lat = c.g_key_file_get_double(file, at.ptr, "lat", null),
+                .lon = c.g_key_file_get_double(file, at.ptr, "lon", null),
+                .level = @floatCast(c.g_key_file_get_double(file, at.ptr, "level", null)),
+            };
+            if (!std.math.isFinite(place.lat + place.lon) or @abs(place.lat) > 90 or @abs(place.lon) > 180) continue;
+            if (!std.math.isFinite(place.level) or place.level < 2 or place.level > 19) place.level = 16;
+            const osm = c.g_key_file_get_string(file, at.ptr, "osm", null);
+            if (osm != null) {
+                defer c.g_free(osm);
+                const text = std.mem.span(osm);
+                const kind: ?world.OsmType = if (text.len < 2) null else switch (text[0]) {
+                    'n' => .node,
+                    'w' => .way,
+                    'r' => .relation,
+                    else => null,
+                };
+                if (kind) |osm_type| if (std.fmt.parseInt(u64, text[1..], 10)) |id| {
+                    place.osm = .{ .type = osm_type, .id = id };
+                } else |_| {};
+            }
+            fill(file, at.ptr, "name", &place.name);
+            fill(file, at.ptr, "kind", &place.kind);
+            fill(file, at.ptr, "where", &place.where);
+            fill(file, at.ptr, "address", &place.address);
+            if (place.name.len == 0) continue;
+            var entry: world.Saved = .{ .id = place.id(), .place = place };
+            inline for (comptime std.meta.fieldNames(world.Facts)) |name| fill(file, at.ptr, "fact." ++ name, &@field(entry.facts, name));
+            const twice = for (book.saved.slice()) |other| {
+                if (other.id == entry.id) break true;
+            } else false;
+            if (!twice) book.saved.append(entry) catch break;
+        }
+        return book;
+    }
+
+    fn put(file: ?*c.GKeyFile, group_name: [*:0]const u8, key: [*:0]const u8, text: []const u8) void {
+        var buf: [256]u8 = undefined;
+        if (text.len == 0 or text.len >= buf.len) return;
+        @memcpy(buf[0..text.len], text);
+        buf[text.len] = 0;
+        c.g_key_file_set_string(file, group_name, key, &buf);
+    }
+
+    fn writeBook(file: ?*c.GKeyFile, book: *const world.Book) void {
+        for (book.recents.slice(), 0..) |text, index| {
+            var key: [24]u8 = undefined;
+            const name = std.fmt.bufPrintSentinel(&key, "recent{d}", .{index}, 0) catch break;
+            put(file, book_group, name.ptr, text.text());
+        }
+        for (book.saved.slice(), 0..) |*entry, index| {
+            var group_buf: [24]u8 = undefined;
+            const at = std.fmt.bufPrintSentinel(&group_buf, "world.place.{d}", .{index}, 0) catch break;
+            const place = &entry.place;
+            c.g_key_file_set_double(file, at.ptr, "lat", place.lat);
+            c.g_key_file_set_double(file, at.ptr, "lon", place.lon);
+            c.g_key_file_set_double(file, at.ptr, "level", place.level);
+            if (place.osm) |osm| {
+                var buf: [32]u8 = undefined;
+                put(file, at.ptr, "osm", std.fmt.bufPrint(&buf, "{c}{d}", .{ @tagName(osm.type)[0], osm.id }) catch "");
+            }
+            put(file, at.ptr, "name", place.name.text());
+            put(file, at.ptr, "kind", place.kind.text());
+            put(file, at.ptr, "where", place.where.text());
+            put(file, at.ptr, "address", place.address.text());
+            inline for (comptime std.meta.fieldNames(world.Facts)) |name| put(file, at.ptr, "fact." ++ name, @field(entry.facts, name).text());
+        }
     }
 
     /// A named choice from the file, if it is there and still one this app knows.
@@ -140,6 +239,20 @@ pub const Session = struct {
     pub fn watch(self: *Session) !void {
         if (self.path == null) return;
         _ = try g.watch(self.app.owner, self, snapshot, changed, false);
+        _ = try g.watch(self.app.owner, self, bookEdits, bookChanged, false);
+    }
+
+    /// The book is big and changes seldom, so it is watched apart from the
+    /// camera: a pan does not copy it, and only its changes are counted.
+    fn bookEdits(self: *Session) anyerror!u32 {
+        var guard = try self.app.world.book.read();
+        defer guard.deinit();
+        self.book_edits +%= 1;
+        return self.book_edits;
+    }
+
+    fn bookChanged(self: *Session, _: u32, _: ?u32) anyerror!void {
+        if (self.timer == 0) self.timer = c.g_timeout_add(400, onTimer, self);
     }
 
     fn snapshot(self: *Session) anyerror!Snapshot {
@@ -211,6 +324,11 @@ pub const Session = struct {
         len += self.elsewhere_len;
         buf[len] = 0;
         c.g_key_file_set_string(file, group, "saved", &buf);
+        {
+            var guard = app.world.book.readUntracked() catch return;
+            defer guard.deinit();
+            writeBook(file, guard.value);
+        }
 
         const dir = c.g_path_get_dirname(path);
         defer c.g_free(dir);

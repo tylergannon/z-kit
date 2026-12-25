@@ -1,0 +1,1486 @@
+//! Places anywhere in the world: searching for them, the card for one of
+//! them, and the ones the user saved.
+//!
+//! Everything a widget shows is derived here from a few inputs: the text in
+//! the search box, the question last sent, the card that is open, and the
+//! book of saved places and recent searches. The network is only ever touched
+//! on a worker, through `world_services`, with the worker's own cancel flag;
+//! a question that has been overtaken is called back at once so it gives up
+//! its place in the queue.
+//!
+//! An answer is shown only for the question it answers. Search answers carry
+//! the serial of their question, details carry the place they are about, and
+//! both are checked against what is on screen now, so a late reply can never
+//! fill a cleared box, a different card or a closed one.
+const std = @import("std");
+const c = @import("c");
+const g = @import("reactive_graph");
+const s = @import("reactive_stores");
+const ws = @import("world_services");
+const state = @import("state.zig");
+const jump = @import("jump.zig");
+
+/// Text kept by value, cut at a whole character if it is too long.
+pub fn Str(comptime capacity: usize) type {
+    return struct {
+        bytes: [capacity]u8 = @splat(0),
+        len: u16 = 0,
+
+        const Self = @This();
+
+        pub fn from(raw: []const u8) Self {
+            var out: Self = .{};
+            out.set(raw);
+            return out;
+        }
+
+        pub fn set(self: *Self, raw: []const u8) void {
+            var n = @min(raw.len, capacity);
+            // Never half a character.
+            while (n != 0 and n < raw.len and (raw[n] & 0xC0) == 0x80) n -= 1;
+            @memcpy(self.bytes[0..n], raw[0..n]);
+            @memset(self.bytes[n..], 0);
+            self.len = @intCast(n);
+        }
+
+        pub fn text(self: *const Self) []const u8 {
+            return self.bytes[0..self.len];
+        }
+
+        /// The text with a zero after it, for C.
+        pub fn z(self: *const Self, buf: *[capacity + 1]u8) [*:0]const u8 {
+            @memcpy(buf[0..self.len], self.text());
+            buf[self.len] = 0;
+            return @ptrCast(buf);
+        }
+
+        pub fn eql(a: *const Self, b: *const Self) bool {
+            return std.mem.eql(u8, a.text(), b.text());
+        }
+    };
+}
+
+pub const Text = Str(120);
+pub const OsmType = ws.OsmRef.Type;
+
+pub const Place = struct {
+    lat: f64 = 0,
+    lon: f64 = 0,
+    osm: ?ws.OsmRef = null,
+    name: Str(160) = .{},
+    /// What kind of thing it is, in plain words: "Café", "Station", "City".
+    kind: Str(48) = .{},
+    /// Where it is, widest last: "Minato, Tokyo, Japan".
+    where: Str(120) = .{},
+    address: Str(160) = .{},
+    /// The zoom level that shows it well.
+    level: f32 = 16,
+
+    /// One number per place, for telling two apart and for keeping a saved one.
+    pub fn id(p: *const Place) u64 {
+        if (p.osm) |ref| return (@as(u64, @backingInt(ref.type)) + 1) << 60 | (ref.id & ((1 << 60) - 1));
+        // No OSM object behind it (typed coordinates): the spot itself, to about a metre.
+        const lat: i64 = @intFromFloat(@round(p.lat * 1e5));
+        const lon: i64 = @intFromFloat(@round(p.lon * 1e5));
+        return @as(u64, @bitCast(lat * 40_000_000 + lon)) & ((1 << 60) - 1);
+    }
+
+    pub fn fromCoordinates(lat: f64, lon: f64) Place {
+        var p: Place = .{ .lat = lat, .lon = lon, .level = 15 };
+        var buf: [48]u8 = undefined;
+        p.name.set(std.fmt.bufPrint(&buf, "{d:.5}, {d:.5}", .{ lat, lon }) catch "");
+        p.kind.set("Coordinates");
+        return p;
+    }
+};
+
+/// What a place's own record adds to its card. An empty field is a fact not known.
+pub const Facts = struct {
+    hours: Str(200) = .{},
+    phone: Str(48) = .{},
+    website: Str(200) = .{},
+    cuisine: Str(80) = .{},
+    wheelchair: Str(40) = .{},
+    address: Str(160) = .{},
+
+    pub fn any(f: *const Facts) bool {
+        return f.hours.len + f.phone.len + f.website.len + f.cuisine.len + f.wheelchair.len + f.address.len != 0;
+    }
+};
+
+pub const max_results = 10;
+pub const max_saved = 48;
+pub const max_recents = 8;
+
+pub const Found = struct {
+    /// The question this answers.
+    serial: u32 = 0,
+    items: [max_results]Place = undefined,
+    len: u8 = 0,
+
+    pub fn list(f: *const Found) []const Place {
+        return f.items[0..f.len];
+    }
+};
+
+pub const Saved = struct {
+    id: u64,
+    place: Place,
+    facts: Facts = .{},
+};
+
+/// What is kept between runs.
+pub const Book = struct {
+    saved: s.Vec(Saved, max_saved) = .{},
+    recents: s.Vec(Text, max_recents) = .{},
+
+    pub const store_options = .{ .saved = .{ .key = .id } };
+};
+
+/// The question last sent to the search service.
+pub const Asked = struct {
+    text: Text,
+    serial: u32,
+    /// The middle of the map when it was sent, and how much ground the map showed.
+    at: ws.LatLon,
+    level: f32,
+};
+
+pub const Status = enum {
+    /// Nothing typed.
+    idle,
+    /// The text is coordinates: no search is needed for those.
+    coordinates,
+    /// Typed, and the answer is not here yet.
+    waiting,
+    ok,
+    /// Answered: nothing by that name.
+    empty,
+    /// The Offline Only switch is on.
+    offline,
+    /// The service asked for a pause.
+    limited,
+    /// No answer in time.
+    slow,
+    failed,
+};
+
+pub const FactsState = union(enum) {
+    /// Nothing to fetch, or nothing more to say.
+    none,
+    loading,
+    ready: Facts,
+    unavailable,
+};
+
+pub const Card = struct {
+    place: Place,
+    /// Counts cards opened, so the same place opened twice is two visits.
+    visit: u32,
+};
+
+pub const SearchInput = struct {
+    backend: Backend,
+    text: Text,
+    serial: u32,
+    bias: ?ws.LatLon,
+};
+
+pub const DetailsInput = struct {
+    backend: Backend,
+    osm: ws.OsmRef,
+};
+
+pub const Details = struct {
+    osm: ws.OsmRef,
+    found: bool,
+    facts: Facts,
+};
+
+/// Who answers. In the app it is `world_services`; a test puts its own two
+/// functions here and needs no network.
+pub const Backend = struct {
+    client: ?*ws.Client = null,
+    /// Added before every call, to watch overlapping ones. `ZKIT_MAPS_SERVICE_DELAY_MS`.
+    delay_ms: u32 = 0,
+    find: *const fn (g.Control, *const SearchInput) anyerror!Found = findByService,
+    look: *const fn (g.Control, *const DetailsInput) anyerror!Details = lookByService,
+};
+
+/// A mark on the map for a world place.
+pub const Pin = struct {
+    /// Where, in the map's own units.
+    x: f64,
+    y: f64,
+    kind: Kind,
+    /// Which result or which saved place.
+    index: u8 = 0,
+
+    pub const Kind = enum { result, saved, open };
+};
+
+pub const Pins = struct {
+    items: [max_results + max_saved + 1]Pin = undefined,
+    len: u8 = 0,
+
+    pub fn list(p: *const Pins) []const Pin {
+        return p.items[0..p.len];
+    }
+};
+
+/// Which list the arrow keys walk.
+pub const Listing = enum { none, results, recents };
+
+/// What a card button last said, under the buttons.
+pub const Note = enum { none, copied_coordinates, copied_address, directions, book_full };
+
+const SearchAction = g.Action(SearchInput, Found);
+const DetailsAction = g.Action(DetailsInput, Details);
+
+/// Typing pauses this long before a question is sent, so a word typed
+/// quickly is one or two questions, not one per letter.
+pub const typing_pause_ms = 300;
+
+pub const World = struct {
+    app: *state.App,
+    /// Null when the app runs with nothing to ask (a failed start).
+    backend: ?Backend = null,
+
+    text: g.RwSignal(Text),
+    asked: g.RwSignal(?Asked),
+    /// The row the arrow keys are on, if any.
+    cursor: g.RwSignal(?u8),
+    card: g.RwSignal(?Card),
+    /// The search box has the keyboard.
+    focused: g.RwSignal(bool),
+    note: g.RwSignal(Note),
+    book: s.Store(Book),
+
+    search: SearchAction,
+    search_ticket: ?SearchAction.Ticket = null,
+    details: DetailsAction,
+    details_ticket: ?DetailsAction.Ticket = null,
+    serial: u32 = 0,
+    visits: u32 = 0,
+    /// The pause after typing. Removed in `deinit`.
+    timer: c.guint = 0,
+    /// Carries the Offline Only switch to the client, one call at a time.
+    offline_busy: bool = false,
+    offline_told: bool = false,
+
+    status: g.Memo(Status) = undefined,
+    listing: g.Memo(Listing) = undefined,
+    /// Saved places, the results on show and the open card's place, in drawing order.
+    pins: g.Memo(Pins) = undefined,
+    rows: g.Memo(Found) = undefined,
+    /// The map has moved away from where the answer on show was asked for.
+    moved: g.Memo(bool) = undefined,
+    facts: g.Memo(FactsState) = undefined,
+    /// Whether the open card's place is in the book.
+    card_saved: g.Memo(bool) = undefined,
+
+    /// `world` must stay at this address.
+    pub fn init(world: *World, app: *state.App, owner: g.Owner, worker: *g.Worker) !void {
+        world.* = .{
+            .app = app,
+            .text = try .new(owner, .{}),
+            .asked = try .new(owner, null),
+            .cursor = try .new(owner, null),
+            .card = try .new(owner, null),
+            .focused = try .new(owner, false),
+            .note = try .new(owner, .none),
+            .book = try s.Store(Book).new(owner, .{}),
+            .search = try .new(owner, worker, find),
+            .details = try .new(owner, worker, lookUp),
+        };
+        world.status = try .new(owner, world, computeStatus);
+        world.rows = try .new(owner, world, computeRows);
+        world.listing = try .new(owner, world, computeListing);
+        world.pins = try .new(owner, world, computePins);
+        world.moved = try .new(owner, world, computeMoved);
+        world.facts = try .new(owner, world, computeFacts);
+        world.card_saved = try .new(owner, world, computeCardSaved);
+        _ = try g.watch(owner, world, offlineWanted, offlineChanged, true);
+        _ = try g.watch(owner, world, arrivedDetails, keepDetails, false);
+    }
+
+    pub fn deinit(world: *World) void {
+        if (world.timer != 0) _ = c.g_source_remove(world.timer);
+        world.timer = 0;
+    }
+
+    // ---- searching ----
+
+    /// The search box changed. Nothing is sent yet: typing pauses first.
+    pub fn typed(world: *World, raw: []const u8) !void {
+        const text: Text = .from(std.mem.trim(u8, raw, " \t"));
+        if (text.eql(&try world.text.getUntracked())) return;
+        try world.text.set(text);
+        if (try world.cursor.getUntracked() != null) try world.cursor.set(null);
+        world.rest();
+        try world.callBack();
+        if (try world.asked.getUntracked() != null) try world.asked.set(null);
+        if (!try world.searchable(text)) return;
+        world.timer = c.g_timeout_add(typing_pause_ms, onPause, world);
+    }
+
+    /// Whether this text is a question for the search service at all.
+    fn searchable(world: *World, text: Text) !bool {
+        if (text.len < 2 or jump.coordinates(text.text()) != null) return false;
+        return world.backend != null and !try world.app.prefs.offline_only.getUntracked();
+    }
+
+    fn rest(world: *World) void {
+        if (world.timer != 0) _ = c.g_source_remove(world.timer);
+        world.timer = 0;
+    }
+
+    /// Removed in `rest`, so the world is alive.
+    fn onPause(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const world: *World = @ptrCast(@alignCast(data.?));
+        world.timer = 0;
+        world.ask() catch |err| std.log.warn("world search could not start: {t}", .{err});
+        return 0;
+    }
+
+    /// Sends the text now in the box, for the map as it stands: Enter, Retry,
+    /// "Search this area", or the end of the typing pause.
+    pub fn ask(world: *World) !void {
+        world.rest();
+        const text = try world.text.getUntracked();
+        if (!try world.searchable(text)) return;
+        const backend = world.backend orelse return;
+        const here = world.view();
+        try world.callBack();
+        if (try world.cursor.getUntracked() != null) try world.cursor.set(null);
+        world.serial +%= 1;
+        try world.asked.set(.{ .text = text, .serial = world.serial, .at = here.at, .level = here.level });
+        world.search_ticket = world.search.dispatch(.{
+            .backend = backend,
+            .text = text,
+            .serial = world.serial,
+            .bias = here.at,
+        }) catch |err| switch (err) {
+            error.Disposed => return err,
+            // Could not start: the status says so, since nothing is pending for this question.
+            else => null,
+        };
+    }
+
+    /// Calls back the question in the air, if any: its worker stops and the
+    /// service's one place in the queue is free for the next.
+    fn callBack(world: *World) !void {
+        const ticket = world.search_ticket orelse return;
+        world.search_ticket = null;
+        try ticket.abort();
+    }
+
+    const View = struct { at: ws.LatLon, level: f32 };
+
+    /// The middle of the map the user last touched.
+    fn view(world: *World) View {
+        const app = world.app;
+        const fallback: View = .{ .at = .{ .lat = app.map.lat0, .lon = app.map.lon0 }, .level = 12 };
+        const active = app.active_pane.getUntracked() catch return fallback;
+        const pane = (app.panes[active].getUntracked() catch return fallback) orelse return fallback;
+        const cam = pane.camera.getUntracked() catch return fallback;
+        const at = app.map.world.latLon(.{ .x = cam.x, .y = cam.y });
+        return .{ .at = .{ .lat = std.math.clamp(at.lat, -85, 85), .lon = at.lon }, .level = @floatCast(app.map.world.level(cam.zoom)) };
+    }
+
+    fn computeStatus(world: *World) anyerror!Status {
+        const text = try world.text.get();
+        if (text.len == 0) return .idle;
+        if (jump.coordinates(text.text()) != null) return .coordinates;
+        if (text.len < 2) return .idle;
+        if (try world.app.prefs.offline_only.get()) return .offline;
+        if (world.backend == null) return .failed;
+        const asked = try world.asked.get() orelse return .waiting;
+        if (!asked.text.eql(&text)) return .waiting;
+        if (try world.search.pending()) return .waiting;
+        var guard = try (try world.search.value()).read();
+        defer guard.deinit();
+        const outcome = guard.value.* orelse return .failed;
+        return switch (outcome) {
+            .ok => |found| if (found.serial != asked.serial) .failed else if (found.len == 0) .empty else .ok,
+            .err => |err| switch (err) {
+                error.Offline => .offline,
+                error.RateLimited => .limited,
+                error.Timeout => .slow,
+                else => .failed,
+            },
+        };
+    }
+
+    fn computeRows(world: *World) anyerror!Found {
+        if (try world.status.get() != .ok) return .{};
+        var guard = try (try world.search.value()).read();
+        defer guard.deinit();
+        const outcome = guard.value.* orelse return .{};
+        return switch (outcome) {
+            .ok => |found| found,
+            .err => .{},
+        };
+    }
+
+    fn computeMoved(world: *World) anyerror!bool {
+        const status = try world.status.get();
+        if (status != .ok and status != .empty) return false;
+        const asked = try world.asked.get() orelse return false;
+        const app = world.app;
+        const pane = try app.panes[try app.active_pane.get()].get() orelse return false;
+        const cam = try pane.camera.get();
+        const size = try pane.size.get();
+        const then = app.map.world.fromLatLon(.{ .lat = asked.at.lat, .lon = asked.at.lon });
+        // A third of the view away, or a zoom level in or out, is somewhere else.
+        const far = @max(@abs(cam.x - then.x) * cam.zoom / @max(1, size.w), @abs(cam.y - then.y) * cam.zoom / @max(1, size.h));
+        return far > 0.33 or @abs(app.map.world.level(cam.zoom) - asked.level) > 1;
+    }
+
+    fn computeListing(world: *World) anyerror!Listing {
+        if (try world.status.get() == .ok) return .results;
+        if ((try world.text.get()).len != 0 or !try world.focused.get()) return .none;
+        return if ((try world.book.field(.recents).get()).len != 0) .recents else .none;
+    }
+
+    /// One mark per place: the open card's place is drawn once, as the open one.
+    fn computePins(world: *World) anyerror!Pins {
+        var pins: Pins = .{};
+        const map = world.app.map.world;
+        const card = try world.card.get();
+        const open_id: ?u64 = if (card) |open_card| open_card.place.id() else null;
+        const rows = try world.rows.get();
+        {
+            var guard = try world.book.field(.saved).read();
+            defer guard.deinit();
+            for (guard.value.slice(), 0..) |entry, i| {
+                if (entry.id == open_id) continue;
+                const at = map.fromLatLon(.{ .lat = entry.place.lat, .lon = entry.place.lon });
+                pins.items[pins.len] = .{ .x = at.x, .y = at.y, .kind = .saved, .index = @intCast(i) };
+                pins.len += 1;
+            }
+        }
+        // A saved place among the results keeps its saved look.
+        const saved_count = pins.len;
+        for (rows.list(), 0..) |row, i| {
+            if (row.id() == open_id) continue;
+            const kept = for (pins.items[0..saved_count]) |pin| {
+                if (sameSpot(map, pin, row)) break true;
+            } else false;
+            if (kept) continue;
+            const at = map.fromLatLon(.{ .lat = row.lat, .lon = row.lon });
+            pins.items[pins.len] = .{ .x = at.x, .y = at.y, .kind = .result, .index = @intCast(i) };
+            pins.len += 1;
+        }
+        if (card) |open_card| {
+            const at = map.fromLatLon(.{ .lat = open_card.place.lat, .lon = open_card.place.lon });
+            pins.items[pins.len] = .{ .x = at.x, .y = at.y, .kind = .open };
+            pins.len += 1;
+        }
+        return pins;
+    }
+
+    fn sameSpot(map: @import("geo.zig").World, pin: Pin, place: Place) bool {
+        const at = map.fromLatLon(.{ .lat = place.lat, .lon = place.lon });
+        return at.x == pin.x and at.y == pin.y;
+    }
+
+    /// Opens the place a pin stands for.
+    pub fn openPin(world: *World, pin: Pin) !void {
+        switch (pin.kind) {
+            .open => {},
+            .result => {
+                const rows = try world.rows.getUntracked();
+                if (pin.index < rows.len) try world.open(rows.items[pin.index]);
+            },
+            .saved => {
+                const book = try world.book.getUntracked();
+                if (pin.index < book.saved.len) try world.open(book.saved.slice()[pin.index].place);
+            },
+        }
+    }
+
+    /// Moves the keyboard's row. `by` is +1 or -1; past either end it leaves the list.
+    pub fn step(world: *World, by: i8) !void {
+        const count: i16 = switch (try world.listing.getUntracked()) {
+            .none => 0,
+            .results => (try world.rows.getUntracked()).len,
+            .recents => @intCast((try world.book.getUntracked()).recents.len),
+        };
+        if (count == 0) return;
+        const now: i16 = if (try world.cursor.getUntracked()) |at| at else -1;
+        const next = now + by;
+        try world.cursor.set(if (next < 0 or next >= count) null else @intCast(next));
+    }
+
+    // ---- the card ----
+
+    /// Opens the card for a place, at once, from what is already known. Only
+    /// one card is open at a time: the Portland card closes.
+    pub fn open(world: *World, place: Place) !void {
+        try world.dropDetails();
+        world.visits +%= 1;
+        try world.app.select(null);
+        if (try world.note.getUntracked() != .none) try world.note.set(.none);
+        try world.card.set(.{ .place = place, .visit = world.visits });
+        try world.fetchDetails();
+    }
+
+    pub fn close(world: *World) !void {
+        try world.dropDetails();
+        if (try world.card.getUntracked() != null) try world.card.set(null);
+    }
+
+    /// Opens a place's card and flies the map to it.
+    pub fn visit(world: *World, place: Place) !void {
+        try world.open(place);
+        try world.app.jumpTo(place.lat, place.lon, place.level);
+    }
+
+    /// Every result on the map at once, clear of the panels.
+    pub fn frameAll(world: *World) !void {
+        const rows = try world.rows.getUntracked();
+        if (rows.len == 0) return;
+        const app = world.app;
+        const first = app.map.world.fromLatLon(.{ .lat = rows.items[0].lat, .lon = rows.items[0].lon });
+        var x0 = first.x;
+        var x1 = first.x;
+        var y0 = first.y;
+        var y1 = first.y;
+        for (rows.list()[1..]) |place| {
+            var at = app.map.world.fromLatLon(.{ .lat = place.lat, .lon = place.lon });
+            // The short way round from the first one, so Fiji and Samoa are neighbours.
+            at.x = app.map.world.nearest(first.x, at.x);
+            x0 = @min(x0, at.x);
+            x1 = @max(x1, at.x);
+            y0 = @min(y0, at.y);
+            y1 = @max(y1, at.y);
+        }
+        const serial = if (try app.show_area.getUntracked()) |last| last.serial +% 1 else 0;
+        try app.show_area.set(.{ .rect = .{ .x0 = @floatCast(x0), .y0 = @floatCast(y0), .x1 = @floatCast(x1), .y1 = @floatCast(y1) }, .serial = serial });
+    }
+
+    /// Opens a row of the answer on show, flies there, and remembers the search.
+    pub fn choose(world: *World, index: usize) !void {
+        const rows = try world.rows.getUntracked();
+        if (index >= rows.len) return;
+        const place = rows.items[index];
+        try world.remember(try world.text.getUntracked());
+        try world.visit(place);
+    }
+
+    pub fn retryDetails(world: *World) !void {
+        try world.dropDetails();
+        try world.fetchDetails();
+    }
+
+    fn dropDetails(world: *World) !void {
+        const ticket = world.details_ticket orelse return;
+        world.details_ticket = null;
+        try ticket.abort();
+    }
+
+    fn fetchDetails(world: *World) !void {
+        const card = try world.card.getUntracked() orelse return;
+        const osm = card.place.osm orelse return;
+        const backend = world.backend orelse return;
+        if (try world.app.prefs.offline_only.getUntracked()) return;
+        // A saved place already has what was fetched for it: the service is not asked twice.
+        if (world.savedFacts(card.place.id())) |facts| if (facts.any()) return;
+        world.details_ticket = world.details.dispatch(.{ .backend = backend, .osm = osm }) catch |err| switch (err) {
+            error.Disposed => return err,
+            else => null,
+        };
+    }
+
+    fn savedFacts(world: *World, id: u64) ?Facts {
+        const book = world.book.getUntracked() catch return null;
+        for (book.saved.slice()) |entry| if (entry.id == id) return entry.facts;
+        return null;
+    }
+
+    fn computeFacts(world: *World) anyerror!FactsState {
+        const card = try world.card.get() orelse return .none;
+        const id = card.place.id();
+        const saved = try world.book.field(.saved).get();
+        for (saved.slice()) |entry| if (entry.id == id and entry.facts.any()) return .{ .ready = entry.facts };
+        const osm = card.place.osm orelse return .none;
+        if (world.backend == null or try world.app.prefs.offline_only.get()) return .none;
+        if (try world.details.pending()) return .loading;
+        var guard = try (try world.details.value()).read();
+        defer guard.deinit();
+        const outcome = guard.value.* orelse return .unavailable;
+        return switch (outcome) {
+            // Details for another place say nothing about this one.
+            .ok => |d| if (!d.osm.eql(osm)) .unavailable else if (d.found and d.facts.any()) .{ .ready = d.facts } else .none,
+            .err => .unavailable,
+        };
+    }
+
+    fn computeCardSaved(world: *World) anyerror!bool {
+        const card = try world.card.get() orelse return false;
+        const id = card.place.id();
+        const saved = try world.book.field(.saved).get();
+        for (saved.slice()) |entry| if (entry.id == id) return true;
+        return false;
+    }
+
+    fn arrivedDetails(world: *World) anyerror!usize {
+        return (try world.details.version()).get();
+    }
+
+    /// Details that arrived for a saved place are kept with it, so the card
+    /// opens with them offline and after a restart.
+    fn keepDetails(world: *World, _: usize, _: ?usize) anyerror!void {
+        var found: ?Details = null;
+        {
+            var guard = try (try world.details.value()).readUntracked();
+            defer guard.deinit();
+            if (guard.value.*) |outcome| switch (outcome) {
+                .ok => |d| found = d,
+                .err => {},
+            };
+        }
+        const d = found orelse return;
+        if (!d.found or !d.facts.any()) return;
+        const key = (Place{ .osm = d.osm }).id();
+        var book = try world.book.getUntracked();
+        for (book.saved.items()) |*entry| {
+            if (entry.id != key) continue;
+            entry.facts = d.facts;
+            return world.book.patch(book);
+        }
+    }
+
+    // ---- the book ----
+
+    /// Saves the open card's place, or takes it out again. False if the book is full.
+    pub fn toggleSaved(world: *World) !bool {
+        const card = try world.card.getUntracked() orelse return true;
+        const id = card.place.id();
+        var book = try world.book.getUntracked();
+        for (book.saved.slice(), 0..) |entry, i| {
+            if (entry.id != id) continue;
+            _ = try book.saved.orderedRemove(i);
+            try world.book.patch(book);
+            return true;
+        }
+        if (book.saved.len == max_saved) return false;
+        var entry: Saved = .{ .id = id, .place = card.place };
+        // What the card shows now goes with it.
+        switch (try world.facts.getUntracked()) {
+            .ready => |facts| entry.facts = facts,
+            else => {},
+        }
+        try book.saved.append(entry);
+        try world.book.patch(book);
+        return true;
+    }
+
+    pub fn unsave(world: *World, id: u64) !void {
+        var book = try world.book.getUntracked();
+        for (book.saved.slice(), 0..) |entry, i| {
+            if (entry.id != id) continue;
+            _ = try book.saved.orderedRemove(i);
+            return world.book.patch(book);
+        }
+    }
+
+    /// Puts a search at the top of the recent ones.
+    pub fn remember(world: *World, text: Text) !void {
+        if (text.len == 0) return;
+        var book = try world.book.getUntracked();
+        for (book.recents.slice(), 0..) |old, i| {
+            if (!std.ascii.eqlIgnoreCase(old.text(), text.text())) continue;
+            if (i == 0) return;
+            _ = try book.recents.orderedRemove(i);
+            break;
+        }
+        if (book.recents.len == max_recents) _ = try book.recents.orderedRemove(max_recents - 1);
+        try book.recents.insert(0, text);
+        try world.book.patch(book);
+    }
+
+    pub fn forget(world: *World, index: usize) !void {
+        var book = try world.book.getUntracked();
+        if (index >= book.recents.len) return;
+        _ = try book.recents.orderedRemove(index);
+        try world.book.patch(book);
+    }
+
+    pub fn forgetAll(world: *World) !void {
+        var book = try world.book.getUntracked();
+        if (book.recents.len == 0) return;
+        book.recents = .{};
+        try world.book.patch(book);
+    }
+
+    // ---- the Offline Only switch ----
+
+    fn offlineWanted(world: *World) anyerror!bool {
+        return world.app.prefs.offline_only.get();
+    }
+
+    /// Offline: whatever was asked is called back here and now, and nothing
+    /// new is sent (`searchable`, `fetchDetails`). The client is told on a
+    /// worker, because its switch waits for transfers to stop.
+    fn offlineChanged(world: *World, offline: bool, _: ?bool) anyerror!void {
+        if (offline) {
+            world.rest();
+            try world.callBack();
+            try world.dropDetails();
+        }
+        try world.tellClient();
+    }
+
+    const Told = struct { world: *World, offline: bool };
+
+    fn tellClient(world: *World) !void {
+        const client = (world.backend orelse return).client orelse return;
+        if (world.offline_busy) return;
+        const offline = try world.app.prefs.offline_only.getUntracked();
+        if (offline == world.offline_told) return;
+        const Order = struct { client: *ws.Client, offline: bool };
+        _ = try world.app.worker.submitScoped(world.app.owner, Order, void, .{ .client = client, .offline = offline }, Told{ .world = world, .offline = offline }, struct {
+            fn work(_: g.Control, order: *const Order) anyerror!void {
+                order.client.setOffline(order.offline);
+            }
+        }.work, struct {
+            fn land(told: Told, result: anyerror!void) anyerror!void {
+                told.world.offline_busy = false;
+                result catch return;
+                told.world.offline_told = told.offline;
+                // The switch may have moved again meanwhile.
+                try told.world.tellClient();
+            }
+        }.land);
+        world.offline_busy = true;
+    }
+
+    /// Call once the client exists, before the first frame. `offline` is how the client was opened.
+    pub fn attach(world: *World, client: *ws.Client, offline: bool, delay_ms: u32) void {
+        world.backend = .{ .client = client, .delay_ms = delay_ms };
+        world.offline_told = offline;
+    }
+};
+
+fn wait(control: g.Control, ms: u32) !void {
+    var waited: u32 = 0;
+    while (waited < ms) : (waited += 10) {
+        try control.check();
+        try control.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try control.check();
+}
+
+/// On a worker.
+fn find(control: g.Control, in: *const SearchInput) anyerror!Found {
+    try wait(control, in.backend.delay_ms);
+    return in.backend.find(control, in);
+}
+
+/// On a worker.
+fn lookUp(control: g.Control, in: *const DetailsInput) anyerror!Details {
+    try wait(control, in.backend.delay_ms);
+    return in.backend.look(control, in);
+}
+
+fn findByService(control: g.Control, in: *const SearchInput) anyerror!Found {
+    const client = in.backend.client orelse return error.Unavailable;
+    var results = try ws.geocode.search(client, in.text.text(), in.bias, control.flag);
+    defer results.deinit();
+    var found: Found = .{ .serial = in.serial };
+    for (results.places) |from| {
+        if (found.len == max_results) break;
+        const place = placeOf(from);
+        if (place.name.len == 0) continue;
+        // The same thing twice (a station and its entrances) is one row.
+        const twin = for (found.list()) |other| {
+            if (std.ascii.eqlIgnoreCase(other.name.text(), place.name.text()) and metres(other.lat, other.lon, place.lat, place.lon) < 1500) break true;
+        } else false;
+        if (twin) continue;
+        found.items[found.len] = place;
+        found.len += 1;
+    }
+    return found;
+}
+
+fn lookByService(control: g.Control, in: *const DetailsInput) anyerror!Details {
+    const client = in.backend.client orelse return error.Unavailable;
+    var results = try ws.overpass.lookup(client, in.osm, control.flag);
+    defer results.deinit();
+    for (results.places) |from| {
+        if (!from.osm.eql(in.osm)) continue;
+        return .{ .osm = in.osm, .found = true, .facts = factsOf(from) };
+    }
+    return .{ .osm = in.osm, .found = false, .facts = .{} };
+}
+
+pub fn placeOf(from: ws.geocode.Place) Place {
+    var p: Place = .{ .lat = from.position.lat, .lon = from.position.lon, .osm = from.osm };
+    p.name.set(from.name);
+    if (std.mem.eql(u8, from.category, "coordinate")) {
+        p.kind.set("Coordinates");
+        p.level = 15;
+        return p;
+    }
+    var buf: [48]u8 = undefined;
+    p.kind.set(kindText(from.osm_key, from.osm_value, &buf));
+    // A street address when there is one. A city's "address" would only repeat where it is.
+    if (from.street.len != 0) p.address.set(from.formatted_address);
+    p.level = levelOf(from);
+
+    // Where: the parts that say more than the name does, narrowest first.
+    var where: [120]u8 = undefined;
+    var len: usize = 0;
+    var last: []const u8 = from.name;
+    for ([_][]const u8{ from.district, from.city, from.state, from.country }) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, last) or std.mem.eql(u8, part, from.name)) continue;
+        const sep: []const u8 = if (len == 0) "" else ", ";
+        if (len + sep.len + part.len > where.len) break;
+        @memcpy(where[len..][0..sep.len], sep);
+        len += sep.len;
+        @memcpy(where[len..][0..part.len], part);
+        len += part.len;
+        last = part;
+    }
+    p.where.set(where[0..len]);
+    return p;
+}
+
+fn levelOf(from: ws.geocode.Place) f32 {
+    if (from.extent) |box| {
+        const width = if (box.east >= box.west) box.east - box.west else 360 + box.east - box.west;
+        const span = @max(width, (box.north - box.south) * 1.6);
+        if (span > 0) return @floatCast(std.math.clamp(std.math.log2(360.0 / span) + 0.6, 3, 17));
+    }
+    if (std.mem.eql(u8, from.osm_key, "place")) {
+        inline for (.{ .{ "country", 4.5 }, .{ "state", 6 }, .{ "city", 10.5 }, .{ "town", 12 }, .{ "village", 13.5 }, .{ "suburb", 13.5 } }) |pair| {
+            if (std.mem.eql(u8, from.osm_value, pair[0])) return pair[1];
+        }
+        return 13;
+    }
+    return if (std.mem.eql(u8, from.osm_key, "highway")) 16 else 16.5;
+}
+
+const kinds = [_]struct { []const u8, []const u8, []const u8 }{
+    .{ "place", "country", "Country" },
+    .{ "place", "state", "State" },
+    .{ "place", "city", "City" },
+    .{ "place", "town", "Town" },
+    .{ "place", "village", "Village" },
+    .{ "place", "suburb", "Neighbourhood" },
+    .{ "place", "neighbourhood", "Neighbourhood" },
+    .{ "place", "island", "Island" },
+    .{ "boundary", "", "Region" },
+    .{ "highway", "bus_stop", "Bus stop" },
+    .{ "highway", "", "Street" },
+    .{ "railway", "station", "Station" },
+    .{ "railway", "halt", "Station" },
+    .{ "railway", "tram_stop", "Tram stop" },
+    .{ "railway", "subway_entrance", "Station entrance" },
+    .{ "public_transport", "", "Station" },
+    .{ "aeroway", "aerodrome", "Airport" },
+    .{ "amenity", "cafe", "Café" },
+    .{ "amenity", "fast_food", "Fast food" },
+    .{ "amenity", "fuel", "Petrol station" },
+    .{ "amenity", "place_of_worship", "Place of worship" },
+    .{ "amenity", "pub", "Pub" },
+    .{ "tourism", "attraction", "Attraction" },
+    .{ "tourism", "viewpoint", "Viewpoint" },
+    .{ "natural", "peak", "Mountain" },
+    .{ "natural", "water", "Lake" },
+    .{ "waterway", "", "River" },
+    .{ "leisure", "park", "Park" },
+    .{ "shop", "supermarket", "Supermarket" },
+    .{ "shop", "bakery", "Bakery" },
+    .{ "shop", "convenience", "Convenience shop" },
+    .{ "building", "", "Building" },
+};
+
+/// A kind of place in plain words, never a raw tag.
+pub fn kindText(key: []const u8, value: []const u8, buf: *[48]u8) []const u8 {
+    for (kinds) |row| {
+        if (std.mem.eql(u8, row[0], key) and (row[1].len == 0 or std.mem.eql(u8, row[1], value))) return row[2];
+    }
+    // "ice_cream" reads as "Ice cream". A bare "yes" says nothing: the key does.
+    const word = if (value.len == 0 or std.mem.eql(u8, value, "yes")) key else value;
+    if (word.len == 0) return "Place";
+    const n = @min(word.len, buf.len);
+    for (word[0..n], 0..) |ch, i| buf[i] = if (ch == '_') ' ' else if (i == 0) std.ascii.toUpper(ch) else ch;
+    return buf[0..n];
+}
+
+pub fn factsOf(from: ws.overpass.Place) Facts {
+    var facts: Facts = .{};
+    var buf: [240]u8 = undefined;
+    facts.hours.set(hoursText(from.opening_hours, &buf));
+    facts.phone.set(from.phone);
+    if (from.website.len != 0) {
+        const has_scheme = std.mem.startsWith(u8, from.website, "http://") or std.mem.startsWith(u8, from.website, "https://");
+        facts.website.set(if (has_scheme) from.website else std.fmt.bufPrint(&buf, "https://{s}", .{from.website}) catch from.website);
+    }
+    facts.cuisine.set(listText(from.cuisine, &buf));
+    facts.wheelchair.set(if (std.mem.eql(u8, from.wheelchair, "yes"))
+        "Wheelchair accessible"
+    else if (std.mem.eql(u8, from.wheelchair, "limited"))
+        "Partly wheelchair accessible"
+    else if (std.mem.eql(u8, from.wheelchair, "no"))
+        "Not wheelchair accessible"
+    else
+        "");
+    const a = from.address;
+    var len: usize = 0;
+    for ([_][]const u8{ a.housenumber, a.street, a.city, a.postcode, a.country }, 0..) |part, i| {
+        if (part.len == 0) continue;
+        // "12 Main Street", then the rest after commas.
+        const sep: []const u8 = if (len == 0) "" else if (i == 1 and a.housenumber.len != 0) " " else ", ";
+        if (len + sep.len + part.len > buf.len) break;
+        @memcpy(buf[len..][0..sep.len], sep);
+        len += sep.len;
+        @memcpy(buf[len..][0..part.len], part);
+        len += part.len;
+    }
+    facts.address.set(buf[0..len]);
+    return facts;
+}
+
+/// "coffee_shop;italian" as "Coffee shop, Italian".
+fn listText(raw: []const u8, buf: *[240]u8) []const u8 {
+    var len: usize = 0;
+    var parts = std.mem.tokenizeAny(u8, raw, ";,");
+    while (parts.next()) |untrimmed| {
+        const part = std.mem.trim(u8, untrimmed, " ");
+        if (part.len == 0) continue;
+        const sep: []const u8 = if (len == 0) "" else ", ";
+        if (len + sep.len + part.len > buf.len) break;
+        @memcpy(buf[len..][0..sep.len], sep);
+        len += sep.len;
+        for (part, 0..) |ch, i| buf[len + i] = if (ch == '_') ' ' else if (i == 0) std.ascii.toUpper(ch) else ch;
+        len += part.len;
+    }
+    return buf[0..len];
+}
+
+const day_names = [_]struct { []const u8, []const u8 }{
+    .{ "Mo", "Mon" }, .{ "Tu", "Tue" }, .{ "We", "Wed" }, .{ "Th", "Thu" }, .{ "Fr", "Fri" }, .{ "Sa", "Sat" }, .{ "Su", "Sun" }, .{ "PH", "Holidays" },
+};
+
+/// OpenStreetMap's opening hours, made a little easier to read. The times
+/// are the place's own; nothing here claims it is open or closed right now.
+pub fn hoursText(raw: []const u8, buf: *[240]u8) []const u8 {
+    const text = std.mem.trim(u8, raw, " ");
+    if (text.len == 0) return "";
+    if (std.mem.eql(u8, text, "24/7")) return "Open 24 hours";
+    var len: usize = 0;
+    var i: usize = 0;
+    next: while (i < text.len) {
+        const at_word = i == 0 or !std.ascii.isAlphabetic(text[i - 1]);
+        if (at_word and i + 2 <= text.len and (i + 2 == text.len or !std.ascii.isAlphabetic(text[i + 2]))) {
+            for (day_names) |pair| {
+                if (!std.mem.eql(u8, text[i..][0..2], pair[0])) continue;
+                if (len + pair[1].len > buf.len) return buf[0..len];
+                @memcpy(buf[len..][0..pair[1].len], pair[1]);
+                len += pair[1].len;
+                i += 2;
+                continue :next;
+            }
+        }
+        if (at_word and std.mem.startsWith(u8, text[i..], "off") and (i + 3 == text.len or !std.ascii.isAlphabetic(text[i + 3]))) {
+            if (len + 6 > buf.len) return buf[0..len];
+            @memcpy(buf[len..][0..6], "closed");
+            len += 6;
+            i += 3;
+            continue;
+        }
+        if (len == buf.len) break;
+        buf[len] = text[i];
+        len += 1;
+        i += 1;
+    }
+    return buf[0..len];
+}
+
+/// Metres between two spots on the globe.
+pub fn metres(lat1: f64, lon1: f64, lat2: f64, lon2: f64) f64 {
+    const rad = std.math.pi / 180.0;
+    const dlat = (lat2 - lat1) * rad;
+    const dlon = (lon2 - lon1) * rad;
+    const a = std.math.pow(f64, @sin(dlat / 2), 2) + @cos(lat1 * rad) * @cos(lat2 * rad) * std.math.pow(f64, @sin(dlon / 2), 2);
+    return 6_371_008.8 * 2 * std.math.atan2(@sqrt(a), @sqrt(1 - a));
+}
+
+const t = std.testing;
+
+test "text is cut at a whole character" {
+    const cut: Str(4) = .from("ab\u{6771}\u{4EAC}");
+    try t.expectEqualStrings("ab", cut.text());
+    const whole: Str(5) = .from("ab\u{6771}");
+    try t.expectEqualStrings("ab\u{6771}", whole.text());
+}
+
+test "a kind of place is plain words, never a raw tag" {
+    var buf: [48]u8 = undefined;
+    try t.expectEqualStrings("Café", kindText("amenity", "cafe", &buf));
+    try t.expectEqualStrings("Street", kindText("highway", "residential", &buf));
+    try t.expectEqualStrings("Ice cream", kindText("amenity", "ice_cream", &buf));
+    try t.expectEqualStrings("Building", kindText("building", "yes", &buf));
+    try t.expectEqualStrings("Place", kindText("", "", &buf));
+}
+
+test "opening hours read as days and times, and say nothing about now" {
+    var buf: [240]u8 = undefined;
+    try t.expectEqualStrings("Mon-Fri 08:00-18:00; Sat 09:00-14:00; Sun closed", hoursText("Mo-Fr 08:00-18:00; Sa 09:00-14:00; Su off", &buf));
+    try t.expectEqualStrings("Open 24 hours", hoursText("24/7", &buf));
+    try t.expectEqualStrings("", hoursText("", &buf));
+    // Words that merely contain a day's letters are left alone.
+    try t.expectEqualStrings("Mon sunset-sunrise", hoursText("Mo sunset-sunrise", &buf));
+}
+
+test "a search result becomes a row: name, kind, where, and one id per place" {
+    const tokyo = placeOf(.{
+        .position = .{ .lat = 35.68, .lon = 139.76 },
+        .osm = .{ .type = .relation, .id = 1543125 },
+        .name = "Tokyo",
+        .osm_key = "place",
+        .osm_value = "city",
+        .city = "Tokyo",
+        .country = "Japan",
+    });
+    try t.expectEqualStrings("City", tokyo.kind.text());
+    try t.expectEqualStrings("Japan", tokyo.where.text());
+    const petit = placeOf(.{
+        .position = .{ .lat = 48.85, .lon = 2.35 },
+        .osm = .{ .type = .node, .id = 1543125 },
+        .name = "Le Petit",
+        .osm_key = "amenity",
+        .osm_value = "cafe",
+        .district = "Marais",
+        .city = "Paris",
+        .state = "Île-de-France",
+        .country = "France",
+    });
+    try t.expectEqualStrings("Marais, Paris, Île-de-France, France", petit.where.text());
+    // The same number under another kind of OSM object is another place.
+    try t.expect(tokyo.id() != petit.id());
+    const spot: Place = .fromCoordinates(48.8566, 2.3522);
+    try t.expectEqualStrings("48.85660, 2.35220", spot.name.text());
+    try t.expect(spot.id() != (Place.fromCoordinates(48.8566, 2.3523)).id());
+    try t.expectEqual(spot.id(), (Place.fromCoordinates(48.8566, 2.3522)).id());
+}
+
+test "facts from a place's record: absent ones stay absent" {
+    const facts = factsOf(.{
+        .osm = .{ .type = .node, .id = 1 },
+        .opening_hours = "Mo-Su 07:00-19:00",
+        .website = "example.org/cafe",
+        .cuisine = "coffee_shop;italian",
+        .wheelchair = "limited",
+        .address = .{ .housenumber = "12", .street = "Rue de Rivoli", .city = "Paris" },
+    });
+    try t.expectEqualStrings("Mon-Sun 07:00-19:00", facts.hours.text());
+    try t.expectEqualStrings("https://example.org/cafe", facts.website.text());
+    try t.expectEqualStrings("Coffee shop, Italian", facts.cuisine.text());
+    try t.expectEqualStrings("Partly wheelchair accessible", facts.wheelchair.text());
+    try t.expectEqualStrings("12 Rue de Rivoli, Paris", facts.address.text());
+    try t.expectEqual(0, facts.phone.len);
+    try t.expect(!(factsOf(.{ .osm = .{ .type = .node, .id = 1 }, .wheelchair = "designated" })).any());
+}
+
+test "distance over the globe" {
+    // Portland to Tokyo is about 7,800 km.
+    try t.expectApproxEqAbs(7_800_000, metres(45.52, -122.68, 35.68, 139.76), 60_000);
+    // Across the date line on the equator: 0.2 degrees, not 359.8.
+    try t.expectApproxEqAbs(22_240, metres(0, 179.9, 0, -179.9), 50);
+}
+
+// ---- the race rules, with a stand-in for the services ----
+
+const testing = @import("testing.zig");
+const mapdata = @import("mapdata.zig");
+const route = @import("route.zig");
+
+/// Answers by script. A text or place whose turn is "held" waits until
+/// `release` is set (or it is called back), then gives its scripted answer.
+const Fake = struct {
+    var calls: std.atomic.Value(u32) = .init(0);
+    var canceled: std.atomic.Value(u32) = .init(0);
+    var release: std.atomic.Value(bool) = .init(false);
+    /// Which calls (counted from 0) are held, as bits.
+    var held: std.atomic.Value(u32) = .init(0);
+    /// Which calls fail with a timeout once let go, as bits.
+    var failing: std.atomic.Value(u32) = .init(0);
+
+    fn reset() void {
+        calls.store(0, .seq_cst);
+        canceled.store(0, .seq_cst);
+        release.store(false, .seq_cst);
+        held.store(0, .seq_cst);
+        failing.store(0, .seq_cst);
+    }
+
+    fn turn(control: g.Control) !u32 {
+        const n = calls.fetchAdd(1, .seq_cst);
+        const bit = @as(u32, 1) << @intCast(n);
+        if (held.load(.seq_cst) & bit != 0) {
+            while (!release.load(.seq_cst)) {
+                control.check() catch |err| {
+                    _ = canceled.fetchAdd(1, .seq_cst);
+                    return err;
+                };
+                try control.io.sleep(.fromMilliseconds(1), .awake);
+            }
+        }
+        if (failing.load(.seq_cst) & bit != 0) return error.Timeout;
+        return n;
+    }
+
+    /// One row, named after the text and the call that answered it.
+    fn answer(control: g.Control, in: *const SearchInput) anyerror!Found {
+        const n = try turn(control);
+        var found: Found = .{ .serial = in.serial };
+        if (std.mem.eql(u8, in.text.text(), "zzzz")) return found;
+        var buf: [160]u8 = undefined;
+        var place: Place = .{ .lat = 35.68, .lon = 139.76, .osm = .{ .type = .node, .id = 100 + in.text.len } };
+        place.name.set(std.fmt.bufPrint(&buf, "{s} #{d}", .{ in.text.text(), n }) catch unreachable);
+        found.items[0] = place;
+        found.len = 1;
+        return found;
+    }
+
+    fn look(control: g.Control, in: *const DetailsInput) anyerror!Details {
+        const n = try turn(control);
+        var facts: Facts = .{};
+        var buf: [48]u8 = undefined;
+        facts.phone.set(std.fmt.bufPrint(&buf, "place {d} call {d}", .{ in.osm.id, n }) catch unreachable);
+        return .{ .osm = in.osm, .found = true, .facts = facts };
+    }
+
+    const backend: Backend = .{ .find = answer, .look = look };
+};
+
+const Rig = struct {
+    map: mapdata.Map,
+    box: route.Box = .{},
+    host: testing.Host = undefined,
+    app: state.App = undefined,
+
+    /// `rig` must stay at this address.
+    fn start(rig: *Rig) !void {
+        Fake.reset();
+        rig.* = .{ .map = try mapdata.Map.load(t.allocator, mapdata.Map.embedded) };
+        rig.host.init();
+        try rig.app.init(&rig.host.rt, &rig.map, &rig.host.worker, &rig.box, .{});
+        rig.app.world.backend = Fake.backend;
+    }
+
+    fn stop(rig: *Rig) !void {
+        Fake.release.store(true, .seq_cst);
+        rig.app.deinit();
+        try t.expectEqual(0, rig.host.rt.stats.owners);
+        rig.host.deinit();
+        rig.box.deinit();
+        rig.map.deinit();
+    }
+
+    /// Types and sends at once, as Enter does.
+    fn enter(rig: *Rig, text: []const u8) !void {
+        try rig.app.world.typed(text);
+        try rig.app.world.ask();
+        try rig.host.turn();
+    }
+
+    /// Waits until this many calls have reached the stand-in service.
+    fn reached(rig: *Rig, calls: u32) !void {
+        for (0..5000) |_| {
+            if (Fake.calls.load(.seq_cst) >= calls) return;
+            try rig.host.turn();
+            rig.host.ms(1);
+        }
+        return error.Timeout;
+    }
+
+    fn firstRow(rig: *Rig) ![]const u8 {
+        const rows = try rig.app.world.rows.get();
+        try t.expect(rows.len != 0);
+        // Copied out by the caller before the next read.
+        const Keep = struct {
+            var name: Str(160) = .{};
+        };
+        Keep.name = rows.items[0].name;
+        return Keep.name.text();
+    }
+};
+
+fn cafe(id: u64) Place {
+    var place: Place = .{ .lat = 48.85, .lon = 2.35, .osm = .{ .type = .node, .id = id } };
+    place.name.set("Le Petit");
+    return place;
+}
+
+test "the list is for the text in the box, never for text since changed or cleared" {
+    var rig: Rig = undefined;
+    try rig.start();
+    const world = &rig.app.world;
+
+    // "par" is slow. "paris" is typed over it and answers first.
+    Fake.held.store(0b1, .seq_cst);
+    try rig.enter("par");
+    try rig.reached(1);
+    try t.expectEqual(.waiting, try world.status.get());
+    try rig.enter("paris");
+    try rig.host.settle();
+    try t.expectEqual(.ok, try world.status.get());
+    try t.expectEqualStrings("paris #1", try rig.firstRow());
+    // The slow one was called back, not left to run out its time.
+    try t.expectEqual(1, Fake.canceled.load(.seq_cst));
+
+    // A held search, then the box is cleared: it stays cleared when the answer could come.
+    Fake.held.store(0b100, .seq_cst);
+    try rig.enter("tokyo");
+    try rig.reached(3);
+    try world.typed("");
+    try t.expectEqual(.idle, try world.status.get());
+    // Clearing calls the question back there and then; it is not left to run out.
+    try rig.host.settle();
+    try t.expectEqual(2, Fake.canceled.load(.seq_cst));
+    Fake.release.store(true, .seq_cst);
+    try rig.host.settle();
+    try t.expectEqual(.idle, try world.status.get());
+    try t.expectEqual(0, (try world.rows.get()).len);
+    try t.expectEqual(null, try world.asked.get());
+    try t.expect(!try world.search.pending());
+    try rig.stop();
+}
+
+test "the same search twice: a late failure of the first never replaces the second's answer" {
+    var rig: Rig = undefined;
+    try rig.start();
+    const world = &rig.app.world;
+
+    // The first "tokyo" hangs and would fail. Retry sends it again and that one answers.
+    Fake.held.store(0b1, .seq_cst);
+    Fake.failing.store(0b1, .seq_cst);
+    try rig.enter("tokyo");
+    try rig.reached(1);
+    try world.ask();
+    try rig.host.settle();
+    try t.expectEqual(.ok, try world.status.get());
+    try t.expectEqualStrings("tokyo #1", try rig.firstRow());
+    Fake.release.store(true, .seq_cst);
+    try rig.host.settle();
+    try t.expectEqual(.ok, try world.status.get());
+    try t.expectEqualStrings("tokyo #1", try rig.firstRow());
+
+    // The other way round: the answer on show stays while a retry is out, then the failure is said.
+    Fake.reset();
+    Fake.failing.store(0b10, .seq_cst);
+    try rig.enter("osaka");
+    try rig.host.settle();
+    try t.expectEqual(.ok, try world.status.get());
+    try world.ask();
+    try rig.host.settle();
+    try t.expectEqual(.slow, try world.status.get());
+    try t.expectEqual(0, (try world.rows.get()).len);
+    // The text is still the user's.
+    try t.expectEqualStrings("osaka", (try world.text.get()).text());
+
+    // Nothing by that name is an answer, not a failure.
+    try rig.enter("zzzz");
+    try rig.host.settle();
+    try t.expectEqual(.empty, try world.status.get());
+    try rig.stop();
+}
+
+test "details belong to the card that asked: A, then B, then A again, and a card closed mid-load" {
+    var rig: Rig = undefined;
+    try rig.start();
+    const world = &rig.app.world;
+
+    // A's details hang. B opens and gets its own.
+    Fake.held.store(0b1, .seq_cst);
+    try world.open(cafe(1));
+    try rig.reached(1);
+    try t.expectEqual(.loading, std.meta.activeTag(try world.facts.get()));
+    try world.open(cafe(2));
+    try rig.host.settle();
+    try t.expectEqualStrings("place 2 call 1", (try world.facts.get()).ready.phone.text());
+    try t.expectEqual(1, Fake.canceled.load(.seq_cst));
+
+    // Back to A: the new visit's answer, not the first visit's.
+    try world.open(cafe(1));
+    try rig.host.settle();
+    Fake.release.store(true, .seq_cst);
+    try rig.host.settle();
+    try t.expectEqualStrings("place 1 call 2", (try world.facts.get()).ready.phone.text());
+
+    // Closed while loading: nothing is left running and the card stays closed.
+    Fake.reset();
+    Fake.held.store(0b1, .seq_cst);
+    try world.open(cafe(3));
+    try rig.reached(1);
+    try world.close();
+    try rig.host.settle();
+    try t.expectEqual(1, Fake.canceled.load(.seq_cst));
+    try t.expect(!try world.details.pending());
+    Fake.release.store(true, .seq_cst);
+    try rig.host.settle();
+    try t.expectEqual(null, try world.card.get());
+    try t.expectEqual(.none, std.meta.activeTag(try world.facts.get()));
+
+    // Details that could not be fetched: said, and Retry asks again.
+    Fake.reset();
+    Fake.failing.store(0b1, .seq_cst);
+    try world.open(cafe(4));
+    try rig.host.settle();
+    try t.expectEqual(.unavailable, std.meta.activeTag(try world.facts.get()));
+    try world.retryDetails();
+    try rig.host.settle();
+    try t.expectEqualStrings("place 4 call 1", (try world.facts.get()).ready.phone.text());
+
+    // A Portland place opens: the world card closes. And the other way round.
+    try rig.app.select(0);
+    try t.expectEqual(null, try world.card.get());
+    try world.open(cafe(5));
+    try t.expectEqual(null, try rig.app.selected.get());
+    try rig.host.settle();
+    try rig.stop();
+}
+
+test "a saved place keeps what was known and opens with it offline, asking nobody" {
+    var rig: Rig = undefined;
+    try rig.start();
+    const world = &rig.app.world;
+
+    // Saved before its details came: they are kept with it when they do.
+    Fake.held.store(0b1, .seq_cst);
+    try world.open(cafe(7));
+    try rig.reached(1);
+    try t.expect(try world.toggleSaved());
+    try t.expect(try world.card_saved.get());
+    Fake.release.store(true, .seq_cst);
+    try rig.host.settle();
+    try t.expectEqualStrings("place 7 call 0", (try world.book.getUntracked()).saved.slice()[0].facts.phone.text());
+
+    // Opened again, online: what was kept is shown and the service is not asked twice.
+    try world.close();
+    try world.open((try world.book.getUntracked()).saved.slice()[0].place);
+    try rig.host.settle();
+    try t.expectEqualStrings("place 7 call 0", (try world.facts.get()).ready.phone.text());
+    try t.expectEqual(1, Fake.calls.load(.seq_cst));
+
+    try world.close();
+    try rig.app.prefs.offline_only.set(true);
+    try rig.host.settle();
+    try world.open((try world.book.getUntracked()).saved.slice()[0].place);
+    try rig.host.settle();
+    try t.expectEqualStrings("place 7 call 0", (try world.facts.get()).ready.phone.text());
+    try t.expectEqual(1, Fake.calls.load(.seq_cst));
+    // A place never seen before, offline: its card opens with what the row said and asks nobody.
+    try world.open(cafe(8));
+    try rig.host.settle();
+    try t.expectEqual(.none, std.meta.activeTag(try world.facts.get()));
+    try t.expectEqual(1, Fake.calls.load(.seq_cst));
+    try world.open((try world.book.getUntracked()).saved.slice()[0].place);
+
+    // Offline: a world search is not sent, and the list says why. Coordinates need nobody.
+    try rig.enter("tokyo");
+    try rig.host.settle();
+    try t.expectEqual(.offline, try world.status.get());
+    try t.expectEqual(1, Fake.calls.load(.seq_cst));
+    try world.typed("48\u{00B0}51'N 2\u{00B0}21'E");
+    try t.expectEqual(.coordinates, try world.status.get());
+
+    // Taken out again.
+    try t.expect(try world.toggleSaved());
+    try t.expect(!try world.card_saved.get());
+    try t.expectEqual(0, (try world.book.getUntracked()).saved.len);
+    try rig.stop();
+}
+
+test "going offline calls back what was asked" {
+    var rig: Rig = undefined;
+    try rig.start();
+    const world = &rig.app.world;
+    Fake.held.store(0b11, .seq_cst);
+    try rig.enter("tokyo");
+    try world.open(cafe(9));
+    try rig.reached(2);
+    try rig.app.prefs.offline_only.set(true);
+    try rig.host.settle();
+    try t.expectEqual(2, Fake.canceled.load(.seq_cst));
+    try t.expectEqual(.offline, try world.status.get());
+    try t.expect(!try world.search.pending() and !try world.details.pending());
+    try rig.stop();
+}
+
+test "recent searches: newest first, no repeats, a fixed number, removable" {
+    var rig: Rig = undefined;
+    try rig.start();
+    const world = &rig.app.world;
+    for ([_][]const u8{ "tokyo", "paris", "Tokyo", "rome" }) |text| try world.remember(.from(text));
+    {
+        const book = try world.book.getUntracked();
+        try t.expectEqual(3, book.recents.len);
+        try t.expectEqualStrings("rome", book.recents.slice()[0].text());
+        try t.expectEqualStrings("Tokyo", book.recents.slice()[1].text());
+        try t.expectEqualStrings("paris", book.recents.slice()[2].text());
+    }
+    for (0..max_recents + 3) |i| {
+        var buf: [16]u8 = undefined;
+        try world.remember(.from(std.fmt.bufPrint(&buf, "place {d}", .{i}) catch unreachable));
+    }
+    try t.expectEqual(max_recents, (try world.book.getUntracked()).recents.len);
+    try world.forget(0);
+    try t.expectEqual(max_recents - 1, (try world.book.getUntracked()).recents.len);
+
+    // The arrow keys walk the recent ones while the empty box has the keyboard.
+    try t.expectEqual(.none, try world.listing.get());
+    try world.focused.set(true);
+    try t.expectEqual(.recents, try world.listing.get());
+    try world.step(1);
+    try world.step(1);
+    try t.expectEqual(1, try world.cursor.get());
+    try world.step(-1);
+    try world.step(-1);
+    try t.expectEqual(null, try world.cursor.get());
+    try world.forgetAll();
+    try t.expectEqual(.none, try world.listing.get());
+    try rig.stop();
+}
+
+test "moving the map leaves the rows alone and offers to search there" {
+    var rig: Rig = undefined;
+    try rig.start();
+    const world = &rig.app.world;
+    var pane: state.Pane = undefined;
+    try pane.init(&rig.app, 0, state.App.home);
+    try pane.resize(.{ .w = 1200, .h = 800 });
+    try rig.app.panes[0].set(&pane);
+
+    try rig.enter("cafe");
+    try rig.host.settle();
+    try t.expectEqualStrings("cafe #0", try rig.firstRow());
+    try world.step(1);
+    try t.expect(!try world.moved.get());
+
+    // A long way east: same rows, same keyboard row, and the offer.
+    var cam = try pane.camera.getUntracked();
+    cam.x += 900 / cam.zoom;
+    try pane.moveTo(cam);
+    try rig.host.settle();
+    try t.expect(try world.moved.get());
+    try t.expectEqualStrings("cafe #0", try rig.firstRow());
+    try t.expectEqual(0, try world.cursor.get());
+    try t.expectEqual(1, Fake.calls.load(.seq_cst));
+
+    // Taken up: asked again from the new view, and the offer goes.
+    try world.ask();
+    try rig.host.settle();
+    try t.expectEqualStrings("cafe #1", try rig.firstRow());
+    try t.expect(!try world.moved.get());
+
+    try rig.app.panes[0].set(null);
+    pane.deinit();
+    try rig.stop();
+}
