@@ -3,18 +3,18 @@ create 0 column
 create 1 field
 place 1 in 0 after -
 create 2 button
-create 3 label "Add"
+create 3 text "Add"
 place 3 in 2 after -
 place 2 in 0 after 1
 mount 0
 commit
-value 1 "Buy milk"
+attr 1 value "Buy milk"
 commit
 create 4 row
 create 5 field
-value 5 "Buy milk"
+attr 5 value "Buy milk"
 place 5 in 4 after -
 place 4 in 0 after 2
-value 1 ""
+attr 1 value ""
 commit
-value 5 "Buy oat milk"
+attr 5 value "Buy oat milk"

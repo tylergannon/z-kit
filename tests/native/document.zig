@@ -52,6 +52,13 @@ fn send(doc: *Document, node: Node, data: ui.events.Data) !void {
     try doc.dispatch(try doc.inputFor(node, data));
 }
 
+/// What a host sends when the user has changed the widget itself.
+fn sendNative(doc: *Document, node: Node, data: ui.events.Data) !void {
+    var input = try doc.inputFor(node, data);
+    input.source = @backingInt(ui.sdk.InputSource.native);
+    try doc.dispatch(input);
+}
+
 test "Commit: literal first interaction through the recording consumer" {
     var record = Record.init(allocator);
     defer record.deinit();
@@ -173,6 +180,8 @@ const Mutate = struct {
     fn unexpected(_: ?*anyopaque, _: *Document, _: ui.Event) !void {
         return error.UnexpectedListener;
     }
+
+    fn quiet(_: ?*anyopaque, _: *Document, _: ui.Event) !void {}
 
     fn otherInput(context: ?*anyopaque, _: *Document, event: ui.Event) !void {
         const self: *Mutate = @ptrCast(@alignCast(context.?));
@@ -362,6 +371,10 @@ test "Failure: individual allocation failures preserve the tree and every pendin
                 copied += 1;
             }
             const live = doc.storage().live;
+            // Use up what the batch arena holds in hand, so growing it has to ask for more.
+            fault.fail_index = fault.alloc_index;
+            fault.resize_fail_index = fault.resize_index;
+            while (doc.batch.arena.allocator().alloc(u8, 1)) |_| {} else |err| try equal(error.OutOfMemory, err);
             fault.fail_index = fault.alloc_index + fail_offset;
             fault.resize_fail_index = fault.resize_index;
             const result: anyerror!void = switch (action) {
@@ -705,4 +718,358 @@ test "Events: bubbling path, stopPropagation, keydown modifiers, and target-only
     try send(&doc, field, .focus);
     try send(&doc, field, .blur);
     try strings("FF", trace.entries[0..trace.len]);
+}
+
+fn traced(record: *Record, from: usize) []const u8 {
+    return record.trace.written()[from..];
+}
+
+test "Labels: text nodes are joined into the one native label through every change" {
+    var record = Record.init(allocator);
+    defer record.deinit();
+    var doc = Document.init(allocator);
+    defer doc.deinit();
+    try doc.bind(record.consumer());
+    const root = try doc.createElement(.column);
+    const label = try doc.createElement(.label);
+    const count = try doc.createText("3");
+    const words = try doc.createText(" left");
+    try doc.insert(label, try doc.createComment("anchor"), null);
+    try doc.insert(label, count, null);
+    try doc.insert(label, words, null);
+    try doc.insert(root, label, null);
+    try doc.mount(root);
+    try doc.commit();
+    try expect(std.mem.indexOf(u8, record.trace.written(), "text 1 \"3 left\"\n") != null);
+    var from = record.trace.written().len;
+    try doc.setText(count, "2");
+    try doc.insert(label, words, count);
+    try doc.remove(count);
+    try doc.insert(root, words, null);
+    try doc.commit();
+    try strings(
+        \\commit
+        \\text 2 "2"
+        \\text 1 "2 left"
+        \\place 3 in 1 after -
+        \\text 1 " left2"
+        \\remove 2
+        \\attachment 2 2
+        \\text 1 " left"
+        \\place 3 in 0 after 1
+        \\text 1 ""
+        \\
+    , traced(&record, from));
+    try doc.insert(label, count, null);
+    try doc.commit();
+    from = record.trace.written().len;
+    try doc.destroyTree(count);
+    try doc.commit();
+    try strings("commit\ndestroy 2\ntext 1 \"\"\n", traced(&record, from));
+    try fails(error.InvalidChild, doc.insert(label, try doc.createElement(.button), null));
+}
+
+test "Attributes: each belongs to certain elements, and unset differs from zero" {
+    var record = Record.init(allocator);
+    defer record.deinit();
+    var doc = Document.init(allocator);
+    defer doc.deinit();
+    try doc.bind(record.consumer());
+    const box = try doc.createElement(.row);
+    const label = try doc.createElement(.label);
+    const surface = try doc.createElement(.surface);
+    try doc.setAttribute(box, .gap, 0);
+    try doc.setAttribute(box, .gap, 0);
+    try doc.removeAttribute(box, .gap);
+    try doc.setAttribute(box, .class, "card");
+    try doc.setAttribute(label, .@"align", .center);
+    try doc.setAttribute(label, .wrap, .word_char);
+    try doc.setAttribute(label, .ellipsize, .end);
+    try doc.setAttribute(surface, .surface_kind, "chart");
+    try doc.commit();
+    try strings(
+        \\commit
+        \\create 0 row
+        \\create 1 label
+        \\create 2 surface
+        \\attr 0 gap 0
+        \\attr 0 gap unset
+        \\attr 0 class "card"
+        \\attr 1 align 2
+        \\attr 1 wrap 2
+        \\attr 1 ellipsize 3
+        \\attr 2 surface_kind "chart"
+        \\
+    , record.trace.written());
+    try fails(error.InvalidAttribute, doc.setAttribute(label, .gap, 1));
+    try fails(error.InvalidAttribute, doc.setAttribute(box, .wrap, .word));
+    try fails(error.InvalidAttribute, doc.setAttribute(box, .focusable, true));
+    try fails(error.InvalidNumber, doc.setAttribute(box, .min_width, std.math.maxInt(u32)));
+    try fails(error.InvalidParent, doc.insert(surface, label, null));
+}
+
+test "Composition: child limits, and a popover that takes no place among its siblings" {
+    var record = Record.init(allocator);
+    defer record.deinit();
+    var doc = Document.init(allocator);
+    defer doc.deinit();
+    try doc.bind(record.consumer());
+    const split = try doc.createElement(.split);
+    for (0..2) |_| try doc.insert(split, try doc.createElement(.column), null);
+    try fails(error.ChildLimit, doc.insert(split, try doc.createElement(.column), null));
+    const button = try doc.createElement(.button);
+    const popover = try doc.createElement(.popover);
+    try fails(error.InvalidRoot, doc.mount(popover));
+    try fails(error.InvalidChild, doc.insert(split, popover, null));
+    try doc.insert(button, popover, null);
+    try doc.commit();
+    const from = record.trace.written().len;
+    try doc.insert(button, try doc.createText("More"), null);
+    try doc.commit();
+    try strings("commit\ncreate 6 text \"More\"\nplace 6 in 4 after -\n", traced(&record, from));
+    try fails(error.ChildLimit, doc.insert(button, try doc.createElement(.icon), null));
+}
+
+test "Commands: happen in batch order, on mounted elements that can answer" {
+    var record = Record.init(allocator);
+    defer record.deinit();
+    var doc = Document.init(allocator);
+    defer doc.deinit();
+    try doc.bind(record.consumer());
+    const root = try doc.createElement(.column);
+    try doc.mount(root);
+    try doc.commit();
+    const from = record.trace.written().len;
+    const field = try doc.createElement(.field);
+    try fails(error.DetachedNode, doc.perform(field, .focus));
+    try doc.insert(root, field, null);
+    try doc.perform(field, .focus);
+    try doc.perform(field, .select_all);
+    try fails(error.InvalidCommand, doc.perform(field, .invalidate));
+    try fails(error.InvalidCommand, doc.perform(root, .focus));
+    try doc.commit();
+    try strings("commit\ncreate 1 field\nplace 1 in 0 after -\nperform 1 focus\nperform 1 select_all\n", traced(&record, from));
+}
+
+const Refuse = struct {
+    seen: usize = 0,
+
+    /// Puts back what the user changed, as a rejecting or normalizing binding does.
+    fn onInput(context: ?*anyopaque, doc: *Document, event: ui.Event) !void {
+        const self: *Refuse = @ptrCast(@alignCast(context.?));
+        self.seen += 1;
+        switch (event.data) {
+            .edit => {
+                try strings("new", (try doc.getAttribute(event.target, .value)).?);
+                try doc.setAttribute(event.target, .value, "old");
+            },
+            .toggle => {
+                try equal(@as(?bool, false), try doc.getAttribute(event.target, .checked));
+                try doc.setAttribute(event.target, .checked, true);
+            },
+            else => return error.UnexpectedEvent,
+        }
+    }
+};
+
+test "Input: what the user did is recorded first, so putting it back reaches the host" {
+    var record = Record.init(allocator);
+    defer record.deinit();
+    var doc = Document.init(allocator);
+    defer doc.deinit();
+    try doc.bind(record.consumer());
+    const root = try doc.createElement(.column);
+    const field = try doc.createElement(.field);
+    const check = try doc.createElement(.checkbox);
+    try doc.insert(root, field, null);
+    try doc.insert(root, check, null);
+    try doc.setAttribute(field, .value, "old");
+    try doc.setAttribute(check, .checked, true);
+    try doc.mount(root);
+    var refuse: Refuse = .{};
+    const on_edit = try doc.addEventListener(field, .edit, Refuse.onInput, &refuse, null);
+    _ = try doc.addEventListener(check, .toggle, Refuse.onInput, &refuse, null);
+    try doc.commit();
+    const from = record.trace.written().len;
+    try sendNative(&doc, field, .{ .edit = "new" });
+    try sendNative(&doc, check, .{ .toggle = false });
+    try equal(2, refuse.seen);
+    try strings("commit\nattr 1 value \"old\"\ncommit\nattr 2 checked 1\n", traced(&record, from));
+    // Simulated input stands for the user's act too, so the widget is changed first.
+    const simulated = record.trace.written().len;
+    try send(&doc, check, .{ .toggle = false });
+    try strings("commit\nattr 2 checked 0\nattr 2 checked 1\n", traced(&record, simulated));
+    // With no listener the document still knows what the widget holds.
+    try doc.removeEventListener(on_edit);
+    try sendNative(&doc, field, .{ .edit = "typed" });
+    try strings("typed", (try doc.getAttribute(field, .value)).?);
+    // A write not yet sent will replace what the user typed, so it is what the document keeps.
+    try doc.setAttribute(field, .value, "written");
+    try sendNative(&doc, field, .{ .edit = "typed again" });
+    try strings("written", (try doc.getAttribute(field, .value)).?);
+}
+
+test "Input: a disabled target hears that it lost the focus and nothing else" {
+    var state: Mutate = .{};
+    var doc = Document.init(allocator);
+    defer doc.deinit();
+    const root = try doc.createElement(.column);
+    const field = try doc.createElement(.field);
+    try doc.insert(root, field, null);
+    try doc.mount(root);
+    _ = try doc.addEventListener(field, .keydown, Mutate.unexpected, null, null);
+    _ = try doc.addEventListener(field, .focus, Mutate.unexpected, null, null);
+    const note = struct {
+        fn blur(context: ?*anyopaque, _: *Document, _: ui.Event) !void {
+            const self: *Mutate = @ptrCast(@alignCast(context.?));
+            self.log('b');
+        }
+    };
+    _ = try doc.addEventListener(field, .blur, note.blur, &state, null);
+    try doc.setAttribute(root, .disabled, true);
+    try send(&doc, field, .{ .keydown = .{ .key = .enter } });
+    try send(&doc, field, .focus);
+    try send(&doc, field, .blur);
+    try strings("b", state.calls[0..state.count]);
+}
+
+const Hooked = struct {
+    record: *Record,
+    text: Node = undefined,
+    settled: usize = 0,
+    reported: ?anyerror = null,
+    settle_error: bool = false,
+
+    fn settle(context: ?*anyopaque, doc: *Document) !void {
+        const self: *Hooked = @ptrCast(@alignCast(context.?));
+        self.settled += 1;
+        try fails(error.Busy, doc.commit());
+        try doc.commitPending(); // Leaves it to the event being delivered.
+        if (self.settle_error) return error.EffectFailed;
+        try doc.setText(self.text, "after");
+    }
+
+    fn report(context: ?*anyopaque, err: anyerror) void {
+        const self: *Hooked = @ptrCast(@alignCast(context.?));
+        self.reported = err;
+    }
+
+    fn broken(_: ?*anyopaque, _: *Document, _: ui.Event) !void {
+        return error.HandlerFailed;
+    }
+};
+
+test "Hooks: effects join the event's batch, and a reported error does not end the document" {
+    var record = Record.init(allocator);
+    defer record.deinit();
+    var doc = Document.init(allocator);
+    defer doc.deinit();
+    try doc.bind(record.consumer());
+    var hooked: Hooked = .{ .record = &record };
+    const root = try doc.createElement(.column);
+    const button = try doc.createElement(.button);
+    hooked.text = try doc.createText("before");
+    try doc.insert(root, button, null);
+    try doc.insert(root, hooked.text, null);
+    try doc.mount(root);
+    _ = try doc.addEventListener(button, .click, Hooked.broken, null, null);
+    _ = try doc.addEventListener(root, .click, Mutate.quiet, null, null);
+    try doc.commitPending();
+    try doc.commitPending();
+    try equal(1, record.calls);
+    doc.hooks = .{ .context = &hooked, .settle = Hooked.settle, .report = Hooked.report };
+    const from = record.trace.written().len;
+    try send(&doc, button, .click);
+    try equal(@as(?anyerror, error.HandlerFailed), hooked.reported);
+    try strings("commit\ntext 2 \"after\"\n", traced(&record, from));
+    hooked.settle_error = true;
+    try send(&doc, button, .click);
+    try equal(@as(?anyerror, error.EffectFailed), hooked.reported);
+    try equal(2, hooked.settled);
+    // The host's refusal is final whatever the hooks say.
+    record.reject_after = 0;
+    try doc.setText(hooked.text, "refused");
+    try fails(error.HostRejectedBatch, doc.commitPending());
+    try equal(@as(?anyerror, error.HostRejectedBatch), doc.failure);
+    try fails(error.DocumentStopped, doc.commitPending());
+}
+
+const Count = struct {
+    cleaned: usize = 0,
+    calls: usize = 0,
+    doc: *Document,
+    own: ?ui.Listener = null,
+
+    fn cleanup(context: ?*anyopaque) void {
+        const self: *Count = @ptrCast(@alignCast(context.?));
+        self.cleaned += 1;
+        // A cleanup may give back its own token without harm.
+        if (self.own) |token| self.doc.removeEventListener(token) catch unreachable;
+    }
+
+    fn call(context: ?*anyopaque, _: *Document, _: ui.Event) !void {
+        const self: *Count = @ptrCast(@alignCast(context.?));
+        self.calls += 1;
+    }
+};
+
+test "Listeners: a spent token is harmless, and removal needs no memory or running document" {
+    var fault: std.testing.FailingAllocator = .init(allocator, .{});
+    var doc = Document.init(fault.allocator());
+    defer doc.deinit();
+    const root = try doc.createElement(.column);
+    const button = try doc.createElement(.button);
+    try doc.insert(root, button, null);
+    try doc.mount(root);
+    try doc.commit();
+    var count: Count = .{ .doc = &doc };
+    const first = try doc.addEventListener(button, .click, Count.call, &count, Count.cleanup);
+    count.own = first;
+    const middle = try doc.addEventListener(button, .click, Count.call, &count, null);
+    _ = try doc.addEventListener(button, .click, Count.call, &count, null);
+    fault.fail_index = fault.alloc_index;
+    try doc.removeEventListener(first);
+    try doc.removeEventListener(first);
+    try equal(1, count.cleaned);
+    try doc.removeEventListener(middle);
+    fault.fail_index = std.math.maxInt(usize);
+    // Takes the place the first two left; the old tokens must not reach it.
+    const reused = try doc.addEventListener(button, .click, Count.call, &count, Count.cleanup);
+    try expect(reused.index == middle.index or reused.index == first.index);
+    try doc.removeEventListener(first);
+    try doc.removeEventListener(middle);
+    try send(&doc, button, .click);
+    try equal(2, count.calls);
+    // A teardown that cannot report its failure stops the document and keeps the reason.
+    fault.fail_index = fault.alloc_index;
+    fault.resize_fail_index = fault.resize_index;
+    doc.discardTree(root);
+    try equal(@as(?anyerror, error.OutOfMemory), doc.failure);
+    fault.fail_index = std.math.maxInt(usize);
+    doc.discardTree(root);
+    try fails(error.DocumentStopped, doc.commit());
+    try doc.removeEventListener(reused);
+    try equal(2, count.cleaned);
+}
+
+test "Listeners: rows clean up their own as they go, and the storage is used again" {
+    var doc = Document.init(allocator);
+    defer doc.deinit();
+    const root = try doc.createElement(.column);
+    try doc.mount(root);
+    var count: Count = .{ .doc = &doc };
+    var rows: [300]Node = undefined;
+    for (&rows) |*row| {
+        row.* = try doc.createElement(.row);
+        for (0..4) |_| _ = try doc.addEventListener(row.*, .click, Count.call, &count, Count.cleanup);
+        try doc.insert(root, row.*, null);
+    }
+    const capacity = doc.storage().listener_capacity;
+    var i = rows.len;
+    while (i > 0) : (i -= 1) {
+        try doc.destroyTree(rows[i - 1]);
+        try equal((rows.len - i + 1) * 4, count.cleaned);
+    }
+    for (0..rows.len * 4) |_| _ = try doc.addEventListener(root, .click, Count.call, &count, null);
+    try equal(capacity, doc.storage().listener_capacity);
 }
