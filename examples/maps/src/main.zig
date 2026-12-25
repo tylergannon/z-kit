@@ -57,8 +57,10 @@ pub fn main() !void {
     const loop = c.g_main_loop_new(null, 0);
     defer c.g_main_loop_unref(loop);
     _ = c.g_signal_connect_data(shell.window, "close-request", @ptrCast(&onCloseRequest), loop, null, 0);
+    // Keys go to the map first, so + and the arrows work straight away. Named before the
+    // window shows, so no text box is focused, and its text selected, even for a moment.
+    c.gtk_window_set_focus(@ptrCast(shell.window), shell.main.area);
     c.gtk_window_present(@ptrCast(shell.window));
-    // Keys go to the map first, so + and the arrows work straight away.
     _ = c.gtk_widget_grab_focus(shell.main.area);
     c.g_main_loop_run(loop);
 

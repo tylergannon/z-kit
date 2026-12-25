@@ -253,7 +253,8 @@ pub const TripPanel = struct {
 
     /// Reads a trip file and folds it into the open trip in place.
     pub fn mergeFrom(self: *TripPanel, path: [*:0]const u8) void {
-        const revision = trip_file.load(path) catch |err| return self.say(problem(err));
+        // "No saved trip yet" is about this trip's own file; a chosen file that is missing could not be read.
+        const revision = trip_file.load(path) catch |err| return self.say(if (err == error.NoFile) .unreadable else problem(err));
         const outcome = self.trips.merge(revision) catch |err| {
             // A patch can report an error after it has already changed the trip.
             ui.report(err);
@@ -285,6 +286,8 @@ const DocView = struct {
     insp_head: *c.GtkWidget,
     insp_title: *c.GtkWidget,
     insp_gone: *c.GtkWidget,
+    /// The place of the visit the inspector last showed, kept for the "removed" message.
+    insp_place: ?mapdata.PlaceIndex = null,
     insp_form: *c.GtkWidget,
     note: *c.GtkWidget,
     arrive: *c.GtkWidget,
@@ -662,6 +665,12 @@ const DocView = struct {
         const stop = present orelse {
             self.dropEditor();
             ui.setText(self.insp_head, "VISIT REMOVED");
+            // The same place can still be in the list as a different visit; say so.
+            const seq = try self.trips.sequence.get();
+            const again = if (self.insp_place) |place| std.mem.indexOfScalar(?mapdata.PlaceIndex, seq.place[0..seq.len], place) != null else false;
+            if (again) {
+                ui.setTextFmt(self.insp_gone, "This visit was removed. The trip still has another visit to {s}; choose it in the list to edit that one.", .{self.trips.map.places[self.insp_place.?].name});
+            } else ui.setText(self.insp_gone, "This visit is no longer in the trip. It will show again here if a merge brings it back.");
             c.gtk_widget_set_visible(self.insp_title, 0);
             return;
         };
@@ -677,7 +686,8 @@ const DocView = struct {
             };
         }
         ui.setTextFmt(self.insp_head, "VISIT {d} OF {d}", .{ at + 1, count });
-        if (self.trips.map.find(stop.place)) |index| ui.setText(self.insp_title, self.trips.map.places[index].name) else ui.setText(self.insp_title, "A place not on this map");
+        self.insp_place = self.trips.map.find(stop.place);
+        if (self.insp_place) |index| ui.setText(self.insp_title, self.trips.map.places[index].name) else ui.setText(self.insp_title, "A place not on this map");
         // Same id is not enough: a visit removed and restored before this effect
         // ran is a new stay in the trip, and the old editor's binding has expired.
         if (self.editor) |editor| if (editor.id == id) {
