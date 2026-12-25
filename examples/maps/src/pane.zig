@@ -794,11 +794,11 @@ pub const MapPane = struct {
         if (frames == 0) return;
         const took = spread(self.frame_micros[0..frames]);
         const gap = spread(self.gap_micros[0..@min(self.gaps, stat_samples)]);
-        std.debug.print("{s}: {d} frames; building one took {d:.2} ms typically, {d:.2} at the 99th percentile, {d:.2} at worst; while moving, frames came {d:.1} ms apart typically, {d:.1} at the 99th percentile, {d:.1} at worst, {d} of 100 ms or more; {d} world pictures drawn by workers ({d} MiB held), {d} orders called back, {d} frames showed a stand-in somewhere, {d} name textures ({d} KiB)\n", .{
+        std.debug.print("{s}: {d} frames; building one took {d:.2} ms typically, {d:.2} at the 99th percentile, {d:.2} at worst; while moving, frames came {d:.1} ms apart typically, {d:.1} at the 99th percentile, {d:.1} at worst, {d} of 100 ms or more; {d} world pictures drawn by workers ({d} MiB held), {d} orders called back ({d} of them answered after being replaced), {d} frames showed a stand-in somewhere, {d} name textures ({d} KiB)\n", .{
             name,                             self.world.frames,       took[0],                                  took[1],                took[2],
             gap[0],                           gap[1],                  gap[2],                                   self.stalls,
             self.world.rendered,    self.world.held >> 20,
-            self.world.canceled,              self.world.soft_frames,  self.world.names.made,                    self.world.names.sprite_bytes >> 10,
+            self.world.canceled,              self.world.retired,      self.world.soft_frames,  self.world.names.made,                    self.world.names.sprite_bytes >> 10,
         });
     }
 

@@ -342,6 +342,10 @@ pub const Layer = struct {
     frame: u32 = 0,
     flying: [max_flying]?Flight = @splat(null),
     flying_count: usize = 0,
+    /// Orders sent to workers so far; the last one's number.
+    ordered: u64 = 0,
+    /// Callbacks from orders that had already been called back and replaced.
+    retired: u64 = 0,
     /// Pictures that could not be had, and when to try again.
     misses: [max_misses]?Miss = @splat(null),
     /// Bumped whenever the set of pictures changes, so names are placed afresh.
@@ -373,7 +377,9 @@ pub const Layer = struct {
         names: carto.Labels,
         used: u32,
     };
-    const Flight = struct { key: Key, token: g.CancelToken };
+    /// `serial` names this one submission: the same picture can be ordered,
+    /// called back and ordered again before the first order's callback arrives.
+    const Flight = struct { key: Key, token: g.CancelToken, serial: u64 };
     const Miss = struct { key: Key, again: i64, tries: u8, offline: bool };
 
     /// `layer` must stay at this address until `deinit`. `owner` is the view's.
@@ -667,8 +673,10 @@ pub const Layer = struct {
             const free = for (&layer.flying) |*slot| {
                 if (slot.* == null) break slot;
             } else return;
-            const token = worker.submitScoped(layer.owner, Order, Drawn, .{ .hub = hub, .key = key }, Landing{ .layer = layer, .key = key }, work, Landing.land) catch return;
-            free.* = .{ .key = key, .token = token };
+            const serial = layer.ordered + 1;
+            const token = worker.submitScoped(layer.owner, Order, Drawn, .{ .hub = hub, .key = key }, Landing{ .layer = layer, .key = key, .serial = serial }, work, Landing.land) catch return;
+            layer.ordered = serial;
+            free.* = .{ .key = key, .token = token, .serial = serial };
             layer.flying_count += 1;
         }
     }
@@ -676,17 +684,25 @@ pub const Layer = struct {
     const Landing = struct {
         layer: *Layer,
         key: Key,
+        serial: u64,
 
-        /// Runs on the UI thread, once per order that was not called back, while the view is alive.
+        /// Runs on the UI thread, once per order, while the view is alive. An
+        /// order that was called back still lands here, with `error.Canceled`,
+        /// and by then the same picture may have been ordered again: only the
+        /// submission this callback belongs to is taken off the list.
         fn land(l: Landing, result: anyerror!Drawn) anyerror!void {
             const layer = l.layer;
-            for (&layer.flying) |*slot| if (slot.*) |flight| {
-                if (flight.key.eql(l.key)) {
-                    slot.* = null;
-                    layer.flying_count -= 1;
-                    break;
-                }
+            const mine = for (&layer.flying) |*slot| {
+                if (slot.*) |flight| if (flight.serial == l.serial) break slot;
+            } else null;
+            const slot = mine orelse {
+                // Called back earlier and its place given away: nothing of it is wanted.
+                layer.retired += 1;
+                var late = result catch return;
+                return late.deinit();
             };
+            slot.* = null;
+            layer.flying_count -= 1;
             var drawn = result catch |err| {
                 layer.miss(l.key, err);
                 // Something else may be waiting for the place in the air this one held.
@@ -1387,6 +1403,75 @@ test "with nowhere to fetch from, a view says it is offline, asks once, and leav
         owner.deinit();
         layer.deinit();
     }
+    try host.settle();
+    try t.expectEqual(0, host.rt.stats.owners);
+}
+
+test "an order called back and placed again is tracked once, whatever the first one does later" {
+    var hub: Hub = .{};
+    defer hub.deinit();
+    var host: Host = undefined;
+    host.init();
+    defer host.deinit();
+    // Every order takes a while, so the first ones are still running when they are called back.
+    hub.open(&host.worker, null, .en, 60);
+    const size: geo.Size = .{ .w = 640, .h = 480 };
+    const here: Camera = .{ .x = 0, .y = 0, .zoom = portland.zoomOf(14) };
+    const away: Camera = .{ .x = 900_000, .y = 0, .zoom = here.zoom };
+    const owner = try g.Owner.new(&host.rt);
+    var layer: Layer = undefined;
+    try layer.init(t.allocator, owner, &hub, portland);
+
+    // Here, away, and back here before anything has returned.
+    layer.paint(null, here, size, 1, .{}, null);
+    const first = layer.flying;
+    const first_count = layer.flying_count;
+    try t.expect(first_count > 1);
+    layer.paint(null, away, size, 1, .{}, null);
+    const called_back = layer.canceled;
+    try t.expect(called_back > 0);
+    layer.paint(null, here, size, 1, .{}, null);
+    const second = layer.flying;
+    const second_count = layer.flying_count;
+    const ordered = layer.ordered;
+
+    // One picture ordered both times, under two different numbers.
+    const pair = for (first) |a| {
+        const old = a orelse continue;
+        if (old.key.rank == base_rank) continue;
+        const again = for (second) |b| {
+            if (b) |new| if (new.key.eql(old.key) and new.serial != old.serial) break new;
+        } else continue;
+        break .{ old, again };
+    } else return error.TestUnexpectedResult;
+
+    // The first order's cancellation arrives while the second is still out.
+    try Layer.Landing.land(.{ .layer = &layer, .key = pair[0].key, .serial = pair[0].serial }, error.Canceled);
+    try t.expectEqual(second_count, layer.flying_count);
+    try t.expectEqual(1, layer.retired);
+    const still = for (layer.flying) |slot| {
+        if (slot) |f| if (f.serial == pair[1].serial) break true;
+    } else false;
+    try t.expect(still);
+    // Nothing is ordered a third time: the second order still holds its place.
+    layer.paint(null, here, size, 1, .{}, null);
+    var same: usize = 0;
+    for (layer.flying) |slot| if (slot) |f| {
+        if (f.key.eql(pair[0].key)) same += 1;
+    };
+    try t.expectEqual(1, same);
+    try t.expectEqual(ordered, layer.ordered);
+
+    // Leaving again calls the second order back like any other.
+    layer.paint(null, away, size, 1, .{}, null);
+    try t.expect(layer.canceled > called_back);
+    for (layer.flying) |slot| if (slot) |f| try t.expect(!f.key.eql(pair[0].key));
+
+    // Everything comes home: each real callback matches its own submission or is retired.
+    try host.settle();
+    try t.expectEqual(0, layer.flying_count);
+    owner.deinit();
+    layer.deinit();
     try host.settle();
     try t.expectEqual(0, host.rt.stats.owners);
 }
