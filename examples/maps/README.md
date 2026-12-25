@@ -1,7 +1,7 @@
 # Maps
 
 An offline map of downtown Portland, Oregon for GTK 4, written in Zig. It exists to
-prove the `reactive_graph` package with a real desktop app.
+prove the `reactive_graph` and `reactive_stores` packages with a real desktop app.
 
 ```sh
 cd examples/maps
@@ -23,6 +23,8 @@ Needs Zig 0.17.1 and GTK 4 development files (`pkg-config gtk4`).
 | Category chips (Coffee, Food, Bars, …) | Show only those categories. Several chips combine, and combine with the search. |
 | **Saved** | List the places you saved from a details card |
 | **Copy Address**, **Copy Coordinates** | Put that text on the clipboard |
+| **Add to Trip** on a details card | Add a visit to that place at the end of the trip. Adding again makes a second visit. |
+| **Trip** | Show or hide the trip panel |
 | **Coordinates**, **Overview**, **Compare** | Show or hide the readout, the overview map, a second map |
 | Esc | Close the details card; with none open, clear the search |
 | Ctrl+Q | Quit |
@@ -42,6 +44,28 @@ Pins are coloured by category and saved places are always magenta with a star. Z
 out, only the best-known places are drawn; zooming in, searching or picking a category
 brings in the rest.
 
+## Planning a trip
+
+The trip panel lists your visits in order. Each one can be moved up or down or removed,
+and clicking one opens it in the inspector at the bottom, where you can write a note and
+set a time to arrive by. The inspector stays on that visit while you reorder the trip.
+
+Walk, Cycle and Drive each have one option of their own. Directions between visits follow
+real streets and are drawn on the map, dotted when on foot; the panel shows the distance and
+time for each leg and for the whole trip. Directions come from
+[`packages/maps_routing`](../../packages/maps_routing), whose street data is a separate
+OpenStreetMap extract of the same area. Times are estimates from typical speeds, not live traffic.
+
+| Button | What it does |
+| --- | --- |
+| **Save** | Writes the trip to `trip.zktrip` beside the session file. It opens again next time. |
+| **Reopen** | Drops unsaved changes and loads the saved trip. |
+| **Merge…** | Folds another copy of the trip (a `.zktrip` file) into the open one. Visits are matched by their id: the copy's order, notes, times, name and travel mode win, visits missing from the copy are removed, and new ones are added. The panel and an open inspector stay where they are. |
+| **New** | Starts an empty trip. |
+
+`ZKIT_MAPS_TRIP=<path>` moves the trip file and `ZKIT_MAPS_TRIP=none` turns saving off.
+A trip holds up to 24 visits. The file is plain text, one `stop=` line per visit.
+
 ## Map data
 
 `data/portland.zkmap` is a small binary extract of OpenStreetMap, © OpenStreetMap
@@ -57,6 +81,9 @@ the query and what was changed. Place details are copied from OSM tags; nothing 
 | `src/shell.zig` | Window, sidebar, details card, overview, comparison pane |
 | `src/render.zig`, `src/pins.zig` | Cairo and Pango drawing; pin layout and hit-testing |
 | `src/bridge.zig` | Runs the reactive executor from a GLib main-loop source |
+| `src/trip.zig` | The trip as a `reactive_stores` Store, its directions, the trip file format. No GTK. |
+| `src/trip_panel.zig`, `src/trip_file.zig` | Trip panel and inspector; reading and writing the trip file |
+| `src/hours.zig`, `src/clock.zig` | Opening hours, and the Portland clock they are checked against |
 | `src/persist.zig` | Autosave |
 | `src/mapdata.zig`, `tools/` | Fixture reader and the script that builds the fixture |
 
@@ -64,3 +91,7 @@ The rule the code follows: a GTK event handler only writes signals. Each view up
 itself from its own effects, and no view calls into another.
 
 All reactive state comes from [`packages/reactive_graph`](../../packages/reactive_graph).
+The trip is one [`packages/reactive_stores`](../../packages/reactive_stores) Store in its own
+Owner. **New** and **Reopen** make a fresh Owner and Store and dispose the old ones;
+**Merge…** patches the open Store in place. The inspector's note and time fields are bound
+to one visit with `attached()` and scoped to the inspector with `erase(owner)`.

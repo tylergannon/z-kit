@@ -6,6 +6,7 @@ const std = @import("std");
 const g = @import("reactive_graph");
 const geo = @import("geo.zig");
 const mapdata = @import("mapdata.zig");
+const trip = @import("trip.zig");
 const pins = @import("pins.zig");
 const Map = mapdata.Map;
 const hours = @import("hours.zig");
@@ -144,6 +145,9 @@ pub const App = struct {
     /// The place most recently asked to be brought into view. Each write is a new request.
     goto: g.RwSignal(?PlaceIndex),
 
+    /// The trip being planned, its panel switch and its directions.
+    trips: trip.Trips,
+
     /// A search or a category chip is narrowing the map.
     focused: g.Memo(bool),
     /// The place to highlight everywhere: the hovered row, else the pin under the pointer.
@@ -183,6 +187,7 @@ pub const App = struct {
             .active_pane = try .new(owner, 0),
             .panes = .{ try .new(owner, null), try .new(owner, null) },
             .goto = try .new(owner, null),
+            .trips = undefined,
             .hovered = undefined,
             .matching = undefined,
             .in_view = undefined,
@@ -193,9 +198,11 @@ pub const App = struct {
         app.matching = try .new(owner, app, computeMatching);
         app.in_view = try .new(owner, app, computeInView);
         app.listed = try .new(owner, app, computeListed);
+        try app.trips.init(rt.allocator, owner, map);
     }
 
     pub fn deinit(app: *App) void {
+        app.trips.deinit();
         app.owner.deinit();
     }
 
@@ -289,6 +296,13 @@ pub const App = struct {
         defer guard.deinit();
         guard.value.toggle(category);
         try guard.commit();
+    }
+
+    /// Adds a visit to the trip, opens the trip panel and points the inspector at it.
+    pub fn addToTrip(app: *App, place: PlaceIndex) !void {
+        const id = try app.trips.addStop(place);
+        try app.trips.setShown(true);
+        try app.trips.inspect(id);
     }
 
     pub fn setCategory(app: *App, category: Category, on: bool) !void {

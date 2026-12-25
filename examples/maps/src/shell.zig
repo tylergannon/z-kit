@@ -10,7 +10,9 @@ const render = @import("render.zig");
 const state = @import("state.zig");
 const ui = @import("ui.zig");
 const MapPane = @import("pane.zig").MapPane;
+const TripPanel = @import("trip_panel.zig").TripPanel;
 const hours = @import("hours.zig");
+const trip = @import("trip.zig");
 const App = state.App;
 const Category = mapdata.Category;
 const PlaceIndex = mapdata.PlaceIndex;
@@ -24,6 +26,9 @@ pub const Shell = struct {
     main: *MapPane,
     compare: ?*MapPane = null,
     overview: ?*Overview = null,
+    trip: ?*TripPanel = null,
+    body: *c.GtkWidget,
+    trip_switch: *c.GtkWidget,
     sidebar: Sidebar = undefined,
     details: Details = undefined,
     readout_switch: *c.GtkWidget,
@@ -40,6 +45,8 @@ pub const Shell = struct {
             .window = ui.widget(c.gtk_window_new()),
             .paned = ui.widget(c.gtk_paned_new(c.GTK_ORIENTATION_HORIZONTAL)),
             .main = undefined,
+            .body = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0),
+            .trip_switch = ui.widget(c.gtk_toggle_button_new_with_label("Trip")),
             .readout_switch = ui.widget(c.gtk_toggle_button_new_with_label("Coordinates")),
             .overview_switch = ui.widget(c.gtk_toggle_button_new_with_label("Overview")),
             .compare_switch = ui.widget(c.gtk_toggle_button_new_with_label("Compare")),
@@ -55,6 +62,8 @@ pub const Shell = struct {
         c.gtk_widget_set_tooltip_text(self.readout_switch, "Show or hide the coordinate readout");
         c.gtk_widget_set_tooltip_text(self.overview_switch, "Show or hide the overview map");
         c.gtk_widget_set_tooltip_text(self.compare_switch, "Open a second map beside this one");
+        c.gtk_widget_set_tooltip_text(self.trip_switch, "Plan a trip: visits in order, with directions");
+        c.gtk_header_bar_pack_end(@ptrCast(header), self.trip_switch);
         c.gtk_header_bar_pack_end(@ptrCast(header), self.compare_switch);
         c.gtk_header_bar_pack_end(@ptrCast(header), self.overview_switch);
         c.gtk_header_bar_pack_end(@ptrCast(header), self.readout_switch);
@@ -62,8 +71,9 @@ pub const Shell = struct {
         ui.connect(self.readout_switch, "toggled", onSwitch, &app.show_readout);
         ui.connect(self.overview_switch, "toggled", onSwitch, &app.show_overview);
         ui.connect(self.compare_switch, "toggled", onSwitch, &app.show_compare);
+        ui.connect(self.trip_switch, "toggled", onSwitch, &app.trips.show);
 
-        const body = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0);
+        const body = self.body;
         c.gtk_window_set_child(window, body);
         try self.sidebar.build(self);
         errdefer self.sidebar.deinit(gpa);
@@ -91,6 +101,7 @@ pub const Shell = struct {
         _ = try g.RenderEffect.new(owner, self, showSwitches);
         _ = try g.RenderEffect.new(owner, self, showOverview);
         _ = try g.RenderEffect.new(owner, self, showCompare);
+        _ = try g.RenderEffect.new(owner, self, showTrip);
         try self.sidebar.watch();
         try self.details.watch();
         return self;
@@ -105,6 +116,11 @@ pub const Shell = struct {
             });
         }
         self.details.deinit();
+        if (self.trip) |panel| {
+            c.gtk_box_remove(@ptrCast(self.body), panel.root);
+            panel.destroy();
+        }
+        self.trip = null;
         if (self.overview) |overview| overview.destroy(self);
         self.overview = null;
         if (self.compare) |compare| {
@@ -145,6 +161,22 @@ pub const Shell = struct {
         c.gtk_toggle_button_set_active(@ptrCast(self.readout_switch), @intFromBool(try self.app.show_readout.get()));
         c.gtk_toggle_button_set_active(@ptrCast(self.overview_switch), @intFromBool(try self.app.show_overview.get()));
         c.gtk_toggle_button_set_active(@ptrCast(self.compare_switch), @intFromBool(try self.app.show_compare.get()));
+        c.gtk_toggle_button_set_active(@ptrCast(self.trip_switch), @intFromBool(try self.app.trips.show.get()));
+    }
+
+    /// Mounts the trip panel while its switch is on. The trip itself lives in
+    /// the app state, so closing the panel loses nothing.
+    fn showTrip(self: *Shell) anyerror!void {
+        const wanted = try self.app.trips.show.get();
+        if (wanted and self.trip == null) {
+            const panel = try TripPanel.create(self.gpa, self.app, self.window);
+            self.trip = panel;
+            ui.append(self.body, panel.root);
+        } else if (!wanted) if (self.trip) |panel| {
+            self.trip = null;
+            c.gtk_box_remove(@ptrCast(self.body), panel.root);
+            panel.destroy();
+        };
     }
 
     /// Mounts the overview while its switch is on; closing it disposes its whole scope.
@@ -615,6 +647,7 @@ const Details = struct {
     save: *c.GtkWidget,
     copy_address: *c.GtkWidget,
     copy_coords: *c.GtkWidget,
+    add_to_trip: *c.GtkWidget,
     notice_timer: c.guint = 0,
 
     fn build(self: *Details, shell: *Shell) void {
@@ -638,6 +671,7 @@ const Details = struct {
             .save = ui.widget(c.gtk_button_new_with_label("Save")),
             .copy_address = ui.widget(c.gtk_button_new_with_label("Copy Address")),
             .copy_coords = ui.widget(c.gtk_button_new_with_label("Copy Coordinates")),
+            .add_to_trip = ui.widget(c.gtk_button_new_with_label("Add to Trip")),
         };
         const root = self.root;
         ui.addClass(root, "card");
@@ -699,6 +733,10 @@ const Details = struct {
         ui.append(actions, reveal);
         ui.append(root, actions);
 
+        ui.addClass(self.add_to_trip, "add-to-trip");
+        ui.connect(self.add_to_trip, "clicked", onAddToTrip, self);
+        ui.append(root, self.add_to_trip);
+
         const copies = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
         ui.addClass(copies, "actions");
         ui.addClass(copies, "copies");
@@ -723,6 +761,21 @@ const Details = struct {
         _ = try g.RenderEffect.new(self.app.owner, self, show);
         _ = try g.RenderEffect.new(self.app.owner, self, showHours);
         _ = try g.RenderEffect.new(self.app.owner, self, showNotice);
+        _ = try g.RenderEffect.new(self.app.owner, self, showTripButton);
+    }
+
+    /// Says whether this place is already a visit, and stops at a full trip.
+    fn showTripButton(self: *Details) anyerror!void {
+        const index = try self.app.selected.get() orelse return;
+        const seq = try self.app.trips.sequence.get();
+        var visits: usize = 0;
+        for (seq.place[0..seq.len]) |place| {
+            if (place == index) visits += 1;
+        }
+        const full = seq.len == trip.max_stops;
+        c.gtk_widget_set_sensitive(self.add_to_trip, @intFromBool(!full));
+        c.gtk_button_set_label(@ptrCast(self.add_to_trip), if (full) "Trip Is Full" else if (visits == 0) "+ Add to Trip" else "+ Add Another Visit");
+        c.gtk_widget_set_tooltip_text(self.add_to_trip, if (full) "A trip holds 24 visits" else if (visits == 0) "Add a visit to this place at the end of the trip" else "This place is already in the trip. Add one more visit to it.");
     }
 
     fn of(data: ?*anyopaque) *Details {
@@ -850,6 +903,11 @@ const Details = struct {
     fn onShow(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
         const app = of(data).app;
         if (app.selected.getUntracked() catch null) |place| ui.report(app.showOnMap(place));
+    }
+
+    fn onAddToTrip(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const app = of(data).app;
+        if (app.selected.getUntracked() catch null) |place| ui.report(app.addToTrip(place));
     }
 
     fn onCopyAddress(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {

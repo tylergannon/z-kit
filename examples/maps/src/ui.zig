@@ -6,36 +6,46 @@ pub fn widget(p: anytype) *c.GtkWidget {
     return @ptrCast(@alignCast(p));
 }
 
+/// A handler as GTK wants it, whether it was passed as a function or as a pointer to one.
+fn callback(handler: anytype) c.GCallback {
+    return if (@typeInfo(@TypeOf(handler)) == .pointer) @ptrCast(handler) else @ptrCast(&handler);
+}
+
 /// Connects a C-ABI handler. GTK drops the connection when `instance` is finalized.
 pub fn connect(instance: anytype, signal: [*:0]const u8, handler: anytype, data: ?*anyopaque) void {
-    _ = c.g_signal_connect_data(@ptrCast(instance), signal, @ptrCast(&handler), data, null, 0);
+    _ = c.g_signal_connect_data(@ptrCast(instance), signal, callback(handler), data, null, 0);
 }
 
 /// Signal connections whose callback data dies before the widgets might.
 /// GTK can keep a closed view's widgets alive for a moment (pointer focus, a
 /// pending frame), so the view disconnects everything before freeing itself.
-pub const Connections = struct {
-    items: [24]Item = undefined,
-    len: usize = 0,
+pub const Connections = ConnectionsOf(24);
 
-    const Item = struct { instance: *c.GObject, id: c.gulong };
+pub fn ConnectionsOf(comptime capacity: usize) type {
+    return struct {
+        items: [capacity]Item = undefined,
+        len: usize = 0,
 
-    pub fn connect(self: *Connections, instance: anytype, signal: [*:0]const u8, handler: anytype, data: ?*anyopaque) void {
-        if (self.len == self.items.len) @panic("ui.Connections is full; raise its capacity");
-        const object: *c.GObject = @ptrCast(@alignCast(instance));
-        const id = c.g_signal_connect_data(object, signal, @ptrCast(&handler), data, null, 0);
-        self.items[self.len] = .{ .instance = @ptrCast(@alignCast(c.g_object_ref(object))), .id = id };
-        self.len += 1;
-    }
+        const Self = @This();
+        const Item = struct { instance: *c.GObject, id: c.gulong };
 
-    pub fn disconnectAll(self: *Connections) void {
-        for (self.items[0..self.len]) |item| {
-            c.g_signal_handler_disconnect(item.instance, item.id);
-            c.g_object_unref(item.instance);
+        pub fn connect(self: *Self, instance: anytype, signal: [*:0]const u8, handler: anytype, data: ?*anyopaque) void {
+            if (self.len == self.items.len) @panic("ui.Connections is full; raise its capacity");
+            const object: *c.GObject = @ptrCast(@alignCast(instance));
+            const id = c.g_signal_connect_data(object, signal, callback(handler), data, null, 0);
+            self.items[self.len] = .{ .instance = @ptrCast(@alignCast(c.g_object_ref(object))), .id = id };
+            self.len += 1;
         }
-        self.len = 0;
-    }
-};
+
+        pub fn disconnectAll(self: *Self) void {
+            for (self.items[0..self.len]) |item| {
+                c.g_signal_handler_disconnect(item.instance, item.id);
+                c.g_object_unref(item.instance);
+            }
+            self.len = 0;
+        }
+    };
+}
 
 pub fn addClass(w: *c.GtkWidget, name: [*:0]const u8) void {
     c.gtk_widget_add_css_class(w, name);

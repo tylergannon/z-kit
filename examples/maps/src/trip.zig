@@ -1,0 +1,663 @@
+//! The trip being planned: an ordered list of visits, how you travel, and the
+//! directions between visits. No GTK here.
+//!
+//! The trip is a `reactive_stores` Store in its own Owner. Starting or reopening a
+//! trip makes a fresh Owner and Store and disposes the old ones, which also frees
+//! everything the old store remembered per visit. Merging a revision patches the
+//! open store in place, so open editors and the Owner survive.
+const std = @import("std");
+const g = @import("reactive_graph");
+const s = @import("reactive_stores");
+const routing = @import("maps_routing");
+const geo = @import("geo.zig");
+const mapdata = @import("mapdata.zig");
+const Map = mapdata.Map;
+const PlaceKey = mapdata.PlaceKey;
+const PlaceIndex = mapdata.PlaceIndex;
+
+pub const max_stops = 24;
+pub const Note = s.Vec(u8, 72);
+pub const Name = s.Vec(u8, 40);
+pub const VisitId = u32;
+
+/// When you want to be there: minutes after midnight, Portland time.
+pub const Arrival = struct {
+    minute: u16,
+
+    pub const step = 15;
+
+    pub fn shifted(arrival: Arrival, by: i32) Arrival {
+        return .{ .minute = @intCast(@mod(@as(i32, arrival.minute) + by, 24 * 60)) };
+    }
+
+    /// "7:30 PM"
+    pub fn write(arrival: Arrival, buf: []u8) []const u8 {
+        const hour = arrival.minute / 60;
+        const shown: u16 = if (hour % 12 == 0) 12 else hour % 12;
+        return std.mem.print(buf, "{d}:{d:0>2} {s}", .{ shown, arrival.minute % 60, if (hour < 12) "AM" else "PM" }) catch "";
+    }
+};
+
+/// One visit. Two visits to the same place are two stops with different ids;
+/// an id is given once and never reused or changed.
+pub const Stop = struct {
+    id: VisitId,
+    place: PlaceKey,
+    arrival: ?Arrival = null,
+    note: Note = text(Note, ""),
+};
+
+pub const Mode = union(enum) {
+    walking: struct { quiet_streets: bool = false },
+    cycling: struct { prefer_greenways: bool = true },
+    driving: struct { avoid_highways: bool = false },
+
+    pub const Tag = std.meta.Tag(Mode);
+
+    pub fn options(mode: Mode) routing.Options {
+        return switch (mode) {
+            .walking => |o| .{ .mode = .walking, .avoid_major = o.quiet_streets },
+            .cycling => |o| .{ .mode = .cycling, .prefer_greenways = o.prefer_greenways },
+            .driving => |o| .{ .mode = .driving, .avoid_major = o.avoid_highways },
+        };
+    }
+
+    pub fn fresh(tag: Tag) Mode {
+        return switch (tag) {
+            .walking => .{ .walking = .{} },
+            .cycling => .{ .cycling = .{} },
+            .driving => .{ .driving = .{} },
+        };
+    }
+};
+
+pub const Trip = struct {
+    name: Name = text(Name, ""),
+    mode: Mode = .{ .walking = .{} },
+    stops: s.Vec(Stop, max_stops) = .{},
+    /// The id the next added visit gets.
+    next_id: VisitId = 1,
+
+    pub const store_options = .{
+        .stops = .{ .key = .id },
+        // A merged revision may come from an older copy. Never step the counter
+        // back, or a later visit could reuse an id that an editor still follows.
+        .next_id = .{ .patch = keepHighest },
+    };
+
+    fn keepHighest(mine: *VisitId, incoming: VisitId) void {
+        mine.* = @max(mine.*, incoming);
+    }
+};
+
+/// A fixed text field with every byte set, so two equal texts are equal bytes.
+/// Cuts at a whole character and turns line breaks into spaces.
+pub fn text(comptime V: type, raw: []const u8) V {
+    var out: V = .{ .buffer = @splat(0), .len = 0 };
+    var n = @min(raw.len, out.buffer.len);
+    while (n > 0 and n < raw.len and (raw[n] & 0xC0) == 0x80) n -= 1;
+    for (raw[0..n], out.buffer[0..n]) |ch, *slot| slot.* = if (ch < 0x20) ' ' else ch;
+    out.len = n;
+    return out;
+}
+
+/// One open trip: its Owner and its Store. Everything that follows this trip
+/// (rows, editors) is created under `owner` and dies with it.
+pub const Doc = struct {
+    owner: g.Owner,
+    store: s.Store(Trip),
+
+    pub fn stops(doc: *const Doc) s.Subfield(s.Store(Trip), .stops) {
+        return doc.store.field(.stops);
+    }
+};
+
+/// Who is visited, in order. Notes and arrival times are not part of this, so
+/// editing them never redraws the route.
+pub const Sequence = struct {
+    len: u8 = 0,
+    id: [max_stops]VisitId = @splat(0),
+    place: [max_stops]?PlaceIndex = @splat(null),
+
+    pub fn indexOf(seq: *const Sequence, id: VisitId) ?usize {
+        return std.mem.indexOfScalar(VisitId, seq.id[0..seq.len], id);
+    }
+};
+
+pub const Leg = struct {
+    state: State = .none,
+    metres: f32 = 0,
+    seconds: f32 = 0,
+    /// This leg's polyline inside `Trips.line`.
+    first: u32 = 0,
+    count: u32 = 0,
+
+    pub const State = enum { none, routed, no_route, unknown_place };
+};
+
+/// Directions between consecutive visits. `leg[i]` goes from visit i to visit i+1.
+pub const Legs = struct {
+    /// Changes whenever the directions were worked out again.
+    generation: u32 = 0,
+    seq: Sequence = .{},
+    mode: routing.Mode = .walking,
+    leg: [max_stops - 1]Leg = @splat(.{}),
+
+    pub const Total = struct { metres: f32 = 0, seconds: f32 = 0, routed: u8 = 0, missing: u8 = 0 };
+
+    pub fn total(legs: *const Legs) Total {
+        var sum: Total = .{};
+        if (legs.seq.len < 2) return sum;
+        for (legs.leg[0 .. legs.seq.len - 1]) |leg| {
+            if (leg.state == .routed) {
+                sum.metres += leg.metres;
+                sum.seconds += leg.seconds;
+                sum.routed += 1;
+            } else sum.missing += 1;
+        }
+        return sum;
+    }
+};
+
+/// What the last file action did, for one line of feedback.
+pub const Notice = union(enum) {
+    none,
+    saved,
+    reopened,
+    merged: struct { kept: u8, added: u8, removed: u8 },
+    no_file,
+    unreadable,
+    not_a_trip,
+    failed,
+};
+
+pub const Trips = struct {
+    gpa: std.mem.Allocator,
+    map: *const Map,
+    parent: g.Owner,
+    graph: ?routing.Graph = null,
+    graph_tried: bool = false,
+    /// Route polylines in map metres, indexed by `Leg.first` and `Leg.count`.
+    /// Written only by the `legs` memo; read it after reading that memo.
+    line: std.ArrayList(geo.Point) = .empty,
+    generation: u32 = 0,
+
+    current: g.RwSignal(?*Doc),
+    /// Whether the trip panel is open.
+    show: g.RwSignal(bool),
+    /// The visit the inspector follows. It stays set while that visit is away.
+    inspected: g.RwSignal(?VisitId),
+    notice: g.RwSignal(Notice),
+
+    sequence: g.Memo(Sequence),
+    options: g.Memo(routing.Options),
+    legs: g.Memo(Legs),
+
+    /// `trips` must stay at this address: memos keep a pointer to it.
+    pub fn init(trips: *Trips, gpa: std.mem.Allocator, owner: g.Owner, map: *const Map) !void {
+        trips.* = .{
+            .gpa = gpa,
+            .map = map,
+            .parent = owner,
+            .current = try .new(owner, null),
+            .show = try .new(owner, false),
+            .inspected = try .new(owner, null),
+            .notice = try .new(owner, .none),
+            .sequence = undefined,
+            .options = undefined,
+            .legs = undefined,
+        };
+        trips.sequence = try .new(owner, trips, computeSequence);
+        trips.options = try .new(owner, trips, computeOptions);
+        trips.legs = try .new(owner, trips, computeLegs);
+        try trips.open(.{});
+    }
+
+    /// Call before the parent owner is disposed.
+    pub fn deinit(trips: *Trips) void {
+        if (trips.current.getUntracked() catch null) |doc| {
+            doc.owner.deinit();
+            trips.gpa.destroy(doc);
+        }
+        if (trips.graph) |*graph| graph.deinit();
+        trips.line.deinit(trips.gpa);
+    }
+
+    pub fn active(trips: *Trips) !*Doc {
+        return try trips.current.getUntracked() orelse error.NoTrip;
+    }
+
+    // ---- derived ----
+
+    fn computeSequence(trips: *Trips) anyerror!Sequence {
+        var seq: Sequence = .{};
+        const open_doc = try trips.current.get() orelse return seq;
+        const stops = open_doc.stops();
+        // Membership wakes this on add, remove and reorder, and on nothing else.
+        try stops.trackMembership();
+        var guard = try stops.readUntracked();
+        defer guard.deinit();
+        for (guard.value.slice(), 0..) |stop, i| {
+            seq.id[i] = stop.id;
+            seq.place[i] = trips.map.find(stop.place);
+        }
+        seq.len = @intCast(guard.value.len);
+        return seq;
+    }
+
+    fn computeOptions(trips: *Trips) anyerror!routing.Options {
+        const open_doc = try trips.current.get() orelse return .{};
+        return (try open_doc.store.field(.mode).get()).options();
+    }
+
+    fn computeLegs(trips: *Trips) anyerror!Legs {
+        const seq = try trips.sequence.get();
+        const options = try trips.options.get();
+        trips.generation +%= 1;
+        var legs: Legs = .{ .generation = trips.generation, .seq = seq, .mode = options.mode };
+        trips.line.clearRetainingCapacity();
+        if (seq.len < 2) return legs;
+        if (!trips.graph_tried) {
+            trips.graph_tried = true;
+            trips.graph = routing.Graph.portland(trips.gpa) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => null,
+            };
+        }
+        for (legs.leg[0 .. seq.len - 1], 0..) |*leg, i| {
+            const from = seq.place[i] orelse {
+                leg.state = .unknown_place;
+                continue;
+            };
+            const to = seq.place[i + 1] orelse {
+                leg.state = .unknown_place;
+                continue;
+            };
+            leg.* = try trips.route(from, to, options);
+        }
+        return legs;
+    }
+
+    fn route(trips: *Trips, from: PlaceIndex, to: PlaceIndex, options: routing.Options) !Leg {
+        const map = trips.map;
+        const a = map.places[from].at;
+        const b = map.places[to].at;
+        var leg: Leg = .{ .first = @intCast(trips.line.items.len) };
+        if (from == to) {
+            leg.state = .routed;
+            return leg;
+        }
+        const graph = if (trips.graph) |*loaded| loaded else {
+            leg.state = .no_route;
+            return leg;
+        };
+        const start = map.latLon(a);
+        const end = map.latLon(b);
+        var found = graph.routeLatLon(trips.gpa, .{ .lat = start.lat, .lon = start.lon }, .{ .lat = end.lat, .lon = end.lon }, options) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                leg.state = .no_route;
+                return leg;
+            },
+        };
+        defer found.deinit();
+        // The line starts and ends at the two doors, joined to the street network between.
+        try trips.line.ensureUnusedCapacity(trips.gpa, found.points.len + 2);
+        trips.line.appendAssumeCapacity(a);
+        for (found.points) |p| {
+            const at = found.projection.latLon(p);
+            trips.line.appendAssumeCapacity(map.fromLatLon(.{ .lat = at.lat, .lon = at.lon }));
+        }
+        trips.line.appendAssumeCapacity(b);
+        leg.count = @intCast(trips.line.items.len - leg.first);
+        leg.state = .routed;
+        leg.metres = @floatCast(found.distance_m);
+        leg.seconds = @floatCast(found.eta_s);
+        return leg;
+    }
+
+    // ---- inputs: what event handlers may call ----
+
+    /// Starts over with `trip` in a fresh Owner and Store. The old trip's Owner is
+    /// disposed, which closes whatever was following it.
+    pub fn open(trips: *Trips, trip: Trip) !void {
+        const fresh = try trips.gpa.create(Doc);
+        errdefer trips.gpa.destroy(fresh);
+        const owner = try trips.parent.child();
+        errdefer owner.deinit();
+        fresh.* = .{ .owner = owner, .store = try .new(owner, trip) };
+        const old = try trips.current.getUntracked();
+        try trips.current.set(fresh);
+        if (try trips.inspected.getUntracked() != null) try trips.inspected.set(null);
+        if (old) |gone| {
+            gone.owner.deinit();
+            trips.gpa.destroy(gone);
+        }
+    }
+
+    /// Folds a revision into the open trip without replacing it: visits are matched
+    /// by id, so an editor on a visit that is still there keeps working.
+    pub fn merge(trips: *Trips, revision: Trip) !Notice {
+        const open_doc = try trips.active();
+        const before = try open_doc.store.getUntracked();
+        var count: @FieldType(Notice, "merged") = .{ .kept = 0, .added = 0, .removed = 0 };
+        for (revision.stops.slice()) |stop| {
+            if (find(&before, stop.id) != null) count.kept += 1 else count.added += 1;
+        }
+        count.removed = @intCast(before.stops.len - count.kept);
+        try open_doc.store.patch(revision);
+        return .{ .merged = count };
+    }
+
+    pub fn addStop(trips: *Trips, place: PlaceIndex) !VisitId {
+        const open_doc = try trips.active();
+        var next = try open_doc.store.getUntracked();
+        const id = next.next_id;
+        try next.stops.append(.{ .id = id, .place = trips.map.places[place].key });
+        next.next_id += 1;
+        try open_doc.store.patch(next);
+        return id;
+    }
+
+    pub fn removeStop(trips: *Trips, id: VisitId) !void {
+        const open_doc = try trips.active();
+        var next = try open_doc.store.getUntracked();
+        _ = try next.stops.orderedRemove(find(&next, id) orelse return);
+        try open_doc.store.patch(next);
+    }
+
+    /// Moves a visit one place earlier (`by` = -1) or later (+1).
+    pub fn moveStop(trips: *Trips, id: VisitId, by: i8) !void {
+        const open_doc = try trips.active();
+        var next = try open_doc.store.getUntracked();
+        const at = find(&next, id) orelse return;
+        const to = @as(isize, @intCast(at)) + by;
+        if (to < 0 or to >= next.stops.len) return;
+        std.mem.swap(Stop, &next.stops.items()[at], &next.stops.items()[@intCast(to)]);
+        try open_doc.store.patch(next);
+    }
+
+    pub fn setMode(trips: *Trips, tag: Mode.Tag) !void {
+        const mode = (try trips.active()).store.field(.mode);
+        if (std.meta.activeTag(try mode.getUntracked()) != tag) try mode.set(.fresh(tag));
+    }
+
+    pub fn setName(trips: *Trips, name: []const u8) !void {
+        const field = (try trips.active()).store.field(.name);
+        const next = text(Name, name);
+        if (!std.meta.eql(try field.getUntracked(), next)) try field.set(next);
+    }
+
+    pub fn inspect(trips: *Trips, id: ?VisitId) !void {
+        if (try trips.inspected.getUntracked() != id) try trips.inspected.set(id);
+    }
+
+    pub fn setShown(trips: *Trips, on: bool) !void {
+        if (try trips.show.getUntracked() != on) try trips.show.set(on);
+    }
+};
+
+fn find(trip: *const Trip, id: VisitId) ?usize {
+    for (trip.stops.slice(), 0..) |stop, i| if (stop.id == id) return i;
+    return null;
+}
+
+// ---- the trip file ----
+//
+//   zkit-trip 1
+//   name=Friday night
+//   mode=walking 1
+//   next=4
+//   stop=1 w34198762 19:30 Meet at the Burnside door
+//   stop=3 n4580216789 -
+
+const file_magic = "zkit-trip 1";
+
+/// Writes `trip` as text. `buf` of `file_capacity` bytes is always enough.
+pub const file_capacity = 256 + max_stops * 160;
+
+pub fn writeFile(buf: []u8, trip: *const Trip) ![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    const option: u1 = switch (trip.mode) {
+        .walking => |o| @intFromBool(o.quiet_streets),
+        .cycling => |o| @intFromBool(o.prefer_greenways),
+        .driving => |o| @intFromBool(o.avoid_highways),
+    };
+    try w.print("{s}\nname={s}\nmode={t} {d}\nnext={d}\n", .{ file_magic, trip.name.slice(), std.meta.activeTag(trip.mode), option, trip.next_id });
+    for (trip.stops.slice()) |stop| {
+        var key: [24]u8 = undefined;
+        try w.print("stop={d} {s} ", .{ stop.id, try stop.place.write(&key) });
+        if (stop.arrival) |arrival| try w.print("{d}:{d:0>2}", .{ arrival.minute / 60, arrival.minute % 60 }) else try w.writeAll("-");
+        try w.print(" {s}\n", .{stop.note.slice()});
+    }
+    return w.buffered();
+}
+
+/// Reads a trip file. Anything malformed is `error.NotATrip`: a file is taken
+/// whole or not at all.
+pub fn parseFile(bytes: []const u8) error{NotATrip}!Trip {
+    var trip: Trip = .{};
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    if (!std.mem.eql(u8, std.mem.trimEnd(u8, lines.next() orelse "", "\r"), file_magic)) return error.NotATrip;
+    var highest: VisitId = 0;
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse return error.NotATrip;
+        const key = line[0..eq];
+        const value = line[eq + 1 ..];
+        if (std.mem.eql(u8, key, "name")) {
+            trip.name = text(Name, value);
+        } else if (std.mem.eql(u8, key, "mode")) {
+            var parts = std.mem.tokenizeScalar(u8, value, ' ');
+            const tag = std.meta.stringToEnum(Mode.Tag, parts.next() orelse return error.NotATrip) orelse return error.NotATrip;
+            const on = std.mem.eql(u8, parts.next() orelse "0", "1");
+            trip.mode = switch (tag) {
+                .walking => .{ .walking = .{ .quiet_streets = on } },
+                .cycling => .{ .cycling = .{ .prefer_greenways = on } },
+                .driving => .{ .driving = .{ .avoid_highways = on } },
+            };
+        } else if (std.mem.eql(u8, key, "next")) {
+            trip.next_id = std.fmt.parseInt(VisitId, value, 10) catch return error.NotATrip;
+        } else if (std.mem.eql(u8, key, "stop")) {
+            var parts = std.mem.splitScalar(u8, value, ' ');
+            const id = std.fmt.parseInt(VisitId, parts.next() orelse "", 10) catch return error.NotATrip;
+            const place = PlaceKey.parse(parts.next() orelse "") orelse return error.NotATrip;
+            const when = parts.next() orelse return error.NotATrip;
+            // Ids are identity: zero, or the same id twice, makes the file unusable.
+            if (id == 0 or find(&trip, id) != null) return error.NotATrip;
+            var stop: Stop = .{ .id = id, .place = place, .note = text(Note, parts.rest()) };
+            if (!std.mem.eql(u8, when, "-")) {
+                const colon = std.mem.indexOfScalar(u8, when, ':') orelse return error.NotATrip;
+                const hour = std.fmt.parseInt(u16, when[0..colon], 10) catch return error.NotATrip;
+                const minute = std.fmt.parseInt(u16, when[colon + 1 ..], 10) catch return error.NotATrip;
+                if (hour > 23 or minute > 59) return error.NotATrip;
+                stop.arrival = .{ .minute = hour * 60 + minute };
+            }
+            trip.stops.append(stop) catch return error.NotATrip;
+            highest = @max(highest, id);
+        }
+        // Unknown keys are skipped, so a newer file still opens.
+    }
+    if (highest == std.math.maxInt(VisitId)) return error.NotATrip;
+    trip.next_id = @max(trip.next_id, highest + 1);
+    return trip;
+}
+
+// ---- tests ----
+
+const t = std.testing;
+
+const Rig = struct {
+    map: Map,
+    rt: g.Runtime,
+    owner: g.Owner,
+    trips: Trips,
+
+    fn start(rig: *Rig) !void {
+        rig.map = try Map.load(t.allocator, Map.embedded);
+        rig.rt = g.Runtime.init(t.allocator);
+        rig.owner = try g.Owner.new(&rig.rt);
+        try rig.trips.init(t.allocator, rig.owner, &rig.map);
+    }
+
+    fn stop(rig: *Rig) void {
+        rig.trips.deinit();
+        rig.owner.deinit();
+        rig.rt.deinit();
+        rig.map.deinit();
+    }
+
+    fn named(rig: *Rig, name: []const u8) PlaceIndex {
+        for (rig.map.places, 0..) |place, i| if (std.mem.eql(u8, place.name, name)) return @intCast(i);
+        unreachable;
+    }
+};
+
+test "a trip stays small" {
+    // Stores copy values, so a visit and a whole trip must be cheap to copy.
+    try t.expect(@sizeOf(Stop) <= 128);
+    try t.expect(@sizeOf(Trip) <= 4096);
+}
+
+test "two visits to one place are two stops, and an editor follows its visit through a reorder" {
+    var rig: Rig = undefined;
+    try rig.start();
+    defer rig.stop();
+    const trips = &rig.trips;
+    const powells = rig.named("Powell's City of Books");
+    const first = try trips.addStop(powells);
+    const dinner = try trips.addStop(rig.named("Shake Shack"));
+    const again = try trips.addStop(powells);
+    try t.expect(first != again);
+
+    const doc = try trips.active();
+    const stops = doc.stops();
+    const editor_owner = try doc.owner.child();
+    const note = try (try stops.atKey(again).attached()).field(.note).erase(editor_owner);
+    try note.set(text(Note, "pick up the order"));
+
+    try trips.moveStop(again, -1);
+    try trips.moveStop(again, -1);
+    const seq = try trips.sequence.get();
+    try t.expectEqualSlices(VisitId, &.{ again, first, dinner }, seq.id[0..seq.len]);
+    try t.expectEqual(seq.place[0], seq.place[1]);
+    // The editor still writes the visit it was opened on, now in first position.
+    try note.set(text(Note, "pick up the order, then coffee"));
+    try t.expectEqualStrings("pick up the order, then coffee", (try stops.atIndex(0).field(.note).get()).slice());
+    try t.expectEqualStrings("", (try stops.atKey(first).field(.note).get()).slice());
+
+    // Removing the visit ends the editor; it does not jump to a neighbour.
+    try trips.removeStop(again);
+    try t.expectError(error.Absent, note.set(text(Note, "lost")));
+    try t.expectEqual(null, try stops.atKey(again).tryGet());
+    // A later visit never takes the old id.
+    try t.expect(try trips.addStop(powells) > again);
+    editor_owner.deinit();
+}
+
+test "the route follows order and travel mode, not notes" {
+    var rig: Rig = undefined;
+    try rig.start();
+    defer rig.stop();
+    const trips = &rig.trips;
+    const a = try trips.addStop(rig.named("Powell's City of Books"));
+    _ = try trips.addStop(rig.named("Shake Shack"));
+    _ = try trips.addStop(rig.named("Multnomah Whiskey Library"));
+
+    const walking = try trips.legs.get();
+    try t.expectEqual(3, walking.seq.len);
+    for (walking.leg[0..2]) |leg| {
+        try t.expectEqual(.routed, leg.state);
+        try t.expect(leg.metres > 20 and leg.metres < 2000 and leg.seconds > 10);
+        try t.expect(leg.count >= 2 and leg.first + leg.count <= trips.line.items.len);
+    }
+
+    // A note is not part of the route: the directions are not worked out again.
+    const stops = (try trips.active()).stops();
+    try stops.atKey(a).field(.note).set(text(Note, "browse the Pearl Room"));
+    try stops.atKey(a).field(.arrival).set(.{ .minute = 18 * 60 });
+    try t.expectEqual(walking.generation, (try trips.legs.get()).generation);
+
+    // The mode is: same streets, different pace.
+    const doc = try trips.active();
+    try t.expect(try doc.store.field(.mode).is(.walking));
+    try trips.setMode(.cycling);
+    try t.expect(try doc.store.field(.mode).is(.cycling));
+    const cycling = try trips.legs.get();
+    try t.expect(cycling.generation != walking.generation);
+    try t.expect(cycling.total().seconds < walking.total().seconds);
+    // An option of one mode cannot be set while another mode is chosen.
+    try t.expectError(error.Absent, doc.store.field(.mode).variantField(.driving, .avoid_highways).set(true));
+    try doc.store.field(.mode).variantField(.cycling, .prefer_greenways).set(false);
+    try t.expect(!(try trips.options.get()).prefer_greenways);
+
+    try trips.moveStop(a, 1);
+    try t.expect((try trips.legs.get()).generation != cycling.generation);
+}
+
+test "merging a revision keeps the trip, its owner and an open editor; reopening starts fresh" {
+    var rig: Rig = undefined;
+    try rig.start();
+    defer rig.stop();
+    const trips = &rig.trips;
+    const powells = rig.named("Powell's City of Books");
+    const books = try trips.addStop(powells);
+    const dinner = try trips.addStop(rig.named("Shake Shack"));
+    const doc = try trips.active();
+    const stops = doc.stops();
+    const editor_owner = try doc.owner.child();
+    const note = try (try stops.atKey(dinner).attached()).field(.note).erase(editor_owner);
+    try note.set(text(Note, "table for four"));
+
+    // Someone else's copy: reordered, books dropped, a bar added, dinner retimed.
+    var file_buf: [file_capacity]u8 = undefined;
+    var theirs = try doc.store.getUntracked();
+    _ = try theirs.stops.orderedRemove(0);
+    theirs.stops.items()[0].arrival = .{ .minute = 19 * 60 + 30 };
+    try theirs.stops.insert(0, .{ .id = 9, .place = rig.map.places[rig.named("Multnomah Whiskey Library")].key });
+    theirs.next_id = 2; // an older counter must not win
+    const revision = try parseFile(try writeFile(&file_buf, &theirs));
+
+    const outcome = try trips.merge(revision);
+    try t.expectEqual(Notice{ .merged = .{ .kept = 1, .added = 1, .removed = 1 } }, outcome);
+    try t.expectEqual(doc, try trips.active());
+    const seq = try trips.sequence.get();
+    try t.expectEqualSlices(VisitId, &.{ 9, dinner }, seq.id[0..seq.len]);
+    try t.expectEqual(null, try stops.atKey(books).tryGet());
+    // The open editor survived, sees the merged time, and still writes its visit.
+    try t.expectEqualStrings("table for four", (try note.get()).slice());
+    try t.expectEqual(19 * 60 + 30, (try stops.atKey(dinner).field(.arrival).get()).?.minute);
+    try note.set(text(Note, "table for five"));
+    try t.expectEqualStrings("table for five", (try stops.atIndex(1).field(.note).get()).slice());
+    try t.expect(try trips.addStop(powells) >= 10);
+
+    // Reopening is a new trip: new Owner, new Store, and the old editor is gone.
+    const nodes_before = rig.rt.stats.nodes;
+    try trips.open(revision);
+    try t.expect(try trips.active() != doc);
+    try t.expectError(error.Disposed, note.get());
+    try t.expectEqual(2, (try trips.sequence.get()).len);
+    try t.expect(rig.rt.stats.nodes <= nodes_before);
+}
+
+test "a trip file round-trips and a damaged one is refused whole" {
+    var trip: Trip = .{ .name = text(Name, "Friday night"), .mode = .{ .driving = .{ .avoid_highways = true } } };
+    try trip.stops.append(.{ .id = 4, .place = .{ .kind = .way, .id = 34198762 }, .arrival = .{ .minute = 19 * 60 + 5 }, .note = text(Note, "Burnside door = main door") });
+    try trip.stops.append(.{ .id = 2, .place = .{ .kind = .node, .id = 77 } });
+    trip.next_id = 5;
+    var buf: [file_capacity]u8 = undefined;
+    const written = try writeFile(&buf, &trip);
+    const back = try parseFile(written);
+    try t.expectEqualStrings("Friday night", back.name.slice());
+    try t.expectEqual(trip.mode, back.mode);
+    try t.expectEqual(5, back.next_id);
+    try t.expectEqual(2, back.stops.len);
+    try t.expectEqual(trip.stops.slice()[0], back.stops.slice()[0]);
+    try t.expectEqual(null, back.stops.slice()[1].arrival);
+
+    try t.expectError(error.NotATrip, parseFile("hello"));
+    try t.expectError(error.NotATrip, parseFile("zkit-trip 1\nstop=1 n5 - a\nstop=1 n6 - b\n"));
+    try t.expectError(error.NotATrip, parseFile("zkit-trip 1\nstop=1 n5 25:00 a\n"));
+    try t.expectEqual(8, (try parseFile("zkit-trip 1\nnext=3\nstop=7 n5 - \n")).next_id);
+}

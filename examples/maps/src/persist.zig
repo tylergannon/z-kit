@@ -57,6 +57,8 @@ pub const Session = struct {
             try self.app.show_readout.set(c.g_key_file_get_boolean(file, group, "readout", null) != 0);
         if (c.g_key_file_has_key(file, group, "overview", null) != 0)
             try self.app.show_overview.set(c.g_key_file_get_boolean(file, group, "overview", null) != 0);
+        if (c.g_key_file_has_key(file, group, "trip", null) != 0)
+            try self.app.trips.show.set(c.g_key_file_get_boolean(file, group, "trip", null) != 0);
         const saved = c.g_key_file_get_string(file, group, "saved", null);
         if (saved != null) {
             defer c.g_free(saved);
@@ -97,6 +99,7 @@ pub const Session = struct {
         saved: mapdata.PlaceSet,
         readout: bool,
         overview: bool,
+        trip: bool,
         camera: ?geo.Camera,
     };
 
@@ -112,6 +115,7 @@ pub const Session = struct {
             .saved = try app.saved.get(),
             .readout = try app.show_readout.get(),
             .overview = try app.show_overview.get(),
+            .trip = try app.trips.show.get(),
             .camera = if (try app.panes[0].get()) |pane| try pane.camera.get() else null,
         };
     }
@@ -141,6 +145,7 @@ pub const Session = struct {
         }
         c.g_key_file_set_boolean(file, group, "readout", @intFromBool(app.show_readout.getUntracked() catch true));
         c.g_key_file_set_boolean(file, group, "overview", @intFromBool(app.show_overview.getUntracked() catch true));
+        c.g_key_file_set_boolean(file, group, "trip", @intFromBool(app.trips.show.getUntracked() catch false));
         const saved = app.saved.getUntracked() catch return;
         var buf: [mapdata.max_places * 22 + 1025]u8 = undefined;
         var len: usize = 0;

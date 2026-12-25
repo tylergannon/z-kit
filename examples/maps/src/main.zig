@@ -8,6 +8,7 @@ const Bridge = @import("bridge.zig").Bridge;
 const Clock = @import("clock.zig").Clock;
 const Session = @import("persist.zig").Session;
 const Shell = @import("shell.zig").Shell;
+const trip_file = @import("trip_file.zig");
 
 fn onCloseRequest(_: ?*c.GtkWindow, data: ?*anyopaque) callconv(.c) c.gboolean {
     c.g_main_loop_quit(@ptrCast(data));
@@ -39,6 +40,14 @@ pub fn main() !void {
     defer if (app_open) app.deinit();
     var session = Session.init(&app);
     const camera = try session.restore();
+    // The saved trip, if there is one, is what you were planning last time.
+    if (trip_file.defaultPath()) |path| {
+        defer c.g_free(path);
+        if (trip_file.load(path)) |saved| try app.trips.open(saved) else |err| switch (err) {
+            error.NoFile => {},
+            else => std.log.warn("the saved trip was not opened: {t}", .{err}),
+        }
+    }
     var clock: Clock = undefined;
     try clock.start(&app);
 
@@ -76,5 +85,7 @@ test {
     _ = @import("state.zig");
     _ = @import("pins.zig");
     _ = @import("shell.zig");
+    _ = @import("trip.zig");
+    _ = @import("trip_panel.zig");
     _ = g;
 }

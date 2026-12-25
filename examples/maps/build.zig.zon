@@ -5,6 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .reactive_graph = .{ .path = "../../packages/reactive_graph" },
+        .reactive_stores = .{ .path = "../../packages/reactive_stores" },
+        .maps_routing = .{ .path = "../../packages/maps_routing" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "data", "tools", "README.md" },
 }

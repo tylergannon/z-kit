@@ -195,6 +195,8 @@ pub const MapPane = struct {
         _ = try self.app.selected.get();
         _ = try self.app.hovered.get();
         _ = try self.app.saved.get();
+        _ = try self.app.trips.legs.get();
+        _ = try self.app.trips.inspected.get();
         _ = try self.isMarked();
         c.gtk_widget_queue_draw(self.area);
     }
@@ -340,7 +342,14 @@ pub const MapPane = struct {
             self.draw_micros += c.g_get_monotonic_time() - began;
         }
         const view = self.scene() catch return;
-        render.drawMap(cr.?, self.fonts, view);
+        // Read the memo first: it is what fills the route line it describes.
+        const trips = &self.app.trips;
+        const legs = trips.legs.getUntracked() catch return;
+        render.drawMap(cr.?, self.fonts, view, .{
+            .legs = &legs,
+            .line = trips.line.items,
+            .inspected = trips.inspected.getUntracked() catch null,
+        });
         const marked = (self.app.show_compare.getUntracked() catch false) and (self.app.active_pane.getUntracked() catch 0) == self.state.index;
         if (marked) render.drawActiveFrame(cr.?, view.size, self.state.index);
     }
