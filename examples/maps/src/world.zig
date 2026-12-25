@@ -148,6 +148,9 @@ pub const Asked = struct {
     ticket: ?u64 = null,
     /// Asked for the part of the world on show only ("Search This Area").
     here: bool = false,
+    /// The part of the world it was asked for, when it was for a part: the area
+    /// on show, or the neighbourhood of the view for a kind of place ("bakery").
+    within: ?ws.Bounds = null,
 };
 
 pub const Status = enum {
@@ -290,6 +293,8 @@ pub const World = struct {
     rows: g.Memo(Found) = undefined,
     /// The map has moved away from where the answer on show was asked for.
     moved: g.Memo(bool) = undefined,
+    /// The map the user last touched shows somewhere far from the bundled Portland map.
+    away: g.Memo(bool) = undefined,
     facts: g.Memo(FactsState) = undefined,
     /// Whether the open card's place is in the book.
     card_saved: g.Memo(bool) = undefined,
@@ -315,9 +320,11 @@ pub const World = struct {
         world.listing = try .new(owner, world, computeListing);
         world.pins = try .new(owner, world, computePins);
         world.moved = try .new(owner, world, computeMoved);
+        world.away = try .new(owner, world, computeAway);
         world.facts = try .new(owner, world, computeFacts);
         world.card_saved = try .new(owner, world, computeCardSaved);
-        _ = try g.watch(owner, world, offlineWanted, offlineChanged, true);
+        // Immediate: the switch has stopped everything by the time setting it returns.
+        _ = try g.ImmediateEffect.new(owner, world, offlineChanged);
         _ = try g.watch(owner, world, arrivedDetails, keepDetails, false);
         _ = try g.watch(owner, world, cardOrphaned, closeOrphan, false);
     }
@@ -367,20 +374,46 @@ pub const World = struct {
     /// Sends the text now in the box, for the map as it stands: Enter, Retry,
     /// "Search this area", or the end of the typing pause.
     pub fn ask(world: *World) !void {
-        return world.send(false);
+        return world.send(.anywhere);
     }
 
     /// The same, for the part of the world the map shows now and nowhere else.
     pub fn askHere(world: *World) !void {
-        return world.send(true);
+        return world.send(.here);
     }
 
-    fn send(world: *World, here_only: bool) !void {
+    /// Retry: the question as it was asked, for the same part of the world,
+    /// wherever the map has gone since. A new text is a new question.
+    pub fn askAgain(world: *World) !void {
+        const asked = try world.asked.getUntracked() orelse return world.ask();
+        const text = try world.text.getUntracked();
+        return world.send(if (asked.text.eql(&text)) .{ .as_before = asked } else .anywhere);
+    }
+
+    const Area = union(enum) { anywhere, here, as_before: Asked };
+
+    fn send(world: *World, area: Area) !void {
         world.rest();
         const text = try world.text.getUntracked();
         if (!try world.searchable(text)) return;
         const backend = world.backend orelse return;
-        const here = world.view();
+        var here = world.view();
+        var here_only = area == .here and here.bounds != null;
+        var within: ?ws.Bounds = switch (area) {
+            .here => here.bounds,
+            // A kind of place means the ones around here, not one far away that has the word in its name.
+            .anywhere => if (ws.geocode.categoryTags(text.text()).len != 0) around(here) else null,
+            .as_before => |asked| asked.within,
+        };
+        if (area == .as_before) {
+            here.at = area.as_before.at;
+            here.level = area.as_before.level;
+            here_only = area.as_before.here;
+        }
+        if (within) |box| if (!box.valid()) {
+            within = null;
+            here_only = false;
+        };
         try world.callBack();
         if (try world.cursor.getUntracked() != null) try world.cursor.set(null);
         world.serial +%= 1;
@@ -390,7 +423,7 @@ pub const World = struct {
             .text = text,
             .serial = world.serial,
             .bias = here.at,
-            .within = if (here_only) here.bounds else null,
+            .within = within,
         }) catch |err| switch (err) {
             error.Disposed => return err,
             // Could not start: the status says so, since no dispatch carries this question.
@@ -402,7 +435,8 @@ pub const World = struct {
             .at = here.at,
             .level = here.level,
             .ticket = if (world.search_ticket) |ticket| ticket.id else null,
-            .here = here_only and here.bounds != null,
+            .here = here_only,
+            .within = within,
         });
     }
 
@@ -412,6 +446,23 @@ pub const World = struct {
         const ticket = world.search_ticket orelse return;
         world.search_ticket = null;
         try ticket.abort();
+    }
+
+    /// The view, widened to a neighbourhood when it shows only a few streets.
+    fn around(here: View) ?ws.Bounds {
+        const shown = here.bounds orelse return null;
+        const reach = 0.04;
+        const wide = reach / @max(0.2, @cos(std.math.degreesToRadians(here.at.lat)));
+        var box = shown;
+        box.south = @max(-85, @min(box.south, here.at.lat - reach));
+        box.north = @min(85, @max(box.north, here.at.lat + reach));
+        if (box.east >= box.west and box.east - box.west < 2 * wide) {
+            box.west = here.at.lon - wide;
+            box.east = here.at.lon + wide;
+            if (box.west < -180) box.west += 360;
+            if (box.east > 180) box.east -= 360;
+        }
+        return box;
     }
 
     const View = struct { at: ws.LatLon, level: f32, bounds: ?ws.Bounds = null };
@@ -485,6 +536,14 @@ pub const World = struct {
         // A third of the view away, or a zoom level in or out, is somewhere else.
         const far = @max(@abs(cam.x - then.x) * cam.zoom / @max(1, size.w), @abs(cam.y - then.y) * cam.zoom / @max(1, size.h));
         return far > 0.33 or @abs(app.map.world.level(cam.zoom) - asked.level) > 1;
+    }
+
+    fn computeAway(world: *World) anyerror!bool {
+        const app = world.app;
+        const pane = try app.panes[try app.active_pane.get()].get() orelse return false;
+        const cam = try pane.camera.get();
+        const at = app.map.world.latLon(.{ .x = cam.x, .y = cam.y });
+        return metres(at.lat, at.lon, app.map.lat0, app.map.lon0) > 60_000;
     }
 
     fn computeListing(world: *World) anyerror!Listing {
@@ -788,22 +847,16 @@ pub const World = struct {
 
     // ---- the Offline Only switch ----
 
-    fn offlineWanted(world: *World) anyerror!bool {
-        return world.app.prefs.offline_only.get();
-    }
-
     /// Offline: whatever was asked is called back here and now, and nothing
     /// new is sent (`searchable`, `fetchDetails`). The client is told on a
     /// worker, because its switch waits for transfers to stop.
-    fn offlineChanged(world: *World, offline: bool, _: ?bool) anyerror!void {
-        if (offline) try world.stopAsking();
+    fn offlineChanged(world: *World) anyerror!void {
+        if (try world.app.prefs.offline_only.get()) try world.stopAsking();
         try world.tellClient();
     }
 
-    /// Calls back everything asked of the services, here and now. The Offline
-    /// Only switch calls this in its own handler, before anything else runs;
-    /// the watch above repeats it for the switch being set any other way.
-    pub fn stopAsking(world: *World) !void {
+    /// Calls back everything asked of the services, here and now.
+    fn stopAsking(world: *World) !void {
         world.rest();
         try world.callBack();
         try world.dropDetails();
@@ -860,13 +913,36 @@ fn find(control: g.Control, in: *const SearchInput) anyerror!Found {
     // Asked for this part of the world only: what lies outside is not an answer.
     var kept: u8 = 0;
     for (found.list()) |place| {
-        const east_west = if (box.east >= box.west) place.lon >= box.west and place.lon <= box.east else place.lon >= box.west or place.lon <= box.east;
-        if (!east_west or place.lat < box.south or place.lat > box.north) continue;
+        if (!box.contains(.{ .lat = place.lat, .lon = place.lon })) continue;
         found.items[kept] = place;
         kept += 1;
     }
     found.len = kept;
+    // Nearest the middle of the map first.
+    if (in.bias) |from| std.mem.sort(Place, found.items[0..kept], from, nearer);
     return found;
+}
+
+/// The first `count` comma-separated parts of a "district, city, region, country" line.
+pub fn nearestParts(where: []const u8, count: usize) []const u8 {
+    var seen: usize = 0;
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, where, at, ", ")) |comma| : (at = comma + 2) {
+        seen += 1;
+        if (seen == count) return where[0..comma];
+    }
+    return where;
+}
+
+test "a row names the nearest parts of where a place is" {
+    try t.expectEqualStrings("Le Marais, Paris", nearestParts("Le Marais, Paris, Île-de-France, France", 2));
+    try t.expectEqualStrings("Illinois, United States", nearestParts("Illinois, United States", 2));
+    try t.expectEqualStrings("Japan", nearestParts("Japan", 2));
+    try t.expectEqualStrings("", nearestParts("", 2));
+}
+
+fn nearer(from: ws.LatLon, a: Place, b: Place) bool {
+    return metres(from.lat, from.lon, a.lat, a.lon) < metres(from.lat, from.lon, b.lat, b.lon);
 }
 
 /// On a worker.
@@ -877,7 +953,7 @@ fn lookUp(control: g.Control, in: *const DetailsInput) anyerror!Details {
 
 fn findByService(control: g.Control, in: *const SearchInput) anyerror!Found {
     const client = in.backend.client orelse return error.Unavailable;
-    var results = try ws.geocode.search(client, in.text.text(), in.bias, control.flag);
+    var results = try ws.geocode.searchWithOptions(client, in.text.text(), .{ .viewport_bias = in.bias, .bbox = in.within }, control.flag);
     defer results.deinit();
     var found: Found = .{ .serial = in.serial };
     for (results.places) |from| {
@@ -1504,6 +1580,12 @@ test "going offline calls back what was asked" {
     try world.open(cafe(9));
     try rig.reached(2);
     try rig.app.prefs.offline_only.set(true);
+    // By the time the switch is set, before anything else gets a turn.
+    try t.expect(world.search_ticket == null and world.details_ticket == null);
+    try t.expectEqual(null, try world.asked.getUntracked());
+    // Off and on again before anything runs still leaves nothing asked.
+    try rig.app.prefs.offline_only.set(false);
+    try rig.app.prefs.offline_only.set(true);
     try rig.host.settle();
     try t.expectEqual(2, Fake.canceled.load(.seq_cst));
     try t.expectEqual(.offline, try world.status.get());
@@ -1608,9 +1690,9 @@ test "moving the map leaves the rows alone and offers to search there" {
     const world = &rig.app.world;
     const pane = &rig.main;
 
-    try rig.enter("cafe");
+    try rig.enter("kiko");
     try rig.host.settle();
-    try t.expectEqualStrings("cafe #0", try rig.firstRow());
+    try t.expectEqualStrings("kiko #0", try rig.firstRow());
     try world.step(1);
     try t.expect(!try world.moved.get());
 
@@ -1620,14 +1702,14 @@ test "moving the map leaves the rows alone and offers to search there" {
     try pane.moveTo(cam);
     try rig.host.settle();
     try t.expect(try world.moved.get());
-    try t.expectEqualStrings("cafe #0", try rig.firstRow());
+    try t.expectEqualStrings("kiko #0", try rig.firstRow());
     try t.expectEqual(0, try world.cursor.get());
     try t.expectEqual(1, Fake.calls.load(.seq_cst));
 
     // Taken up: asked again from the new view, and the offer goes.
     try world.ask();
     try rig.host.settle();
-    try t.expectEqualStrings("cafe #1", try rig.firstRow());
+    try t.expectEqualStrings("kiko #1", try rig.firstRow());
     try t.expect(!try world.moved.get());
 
     try rig.stop();
@@ -1692,13 +1774,13 @@ test "marks on the map are one per place, told apart by which place it is" {
     try rig.start();
     const world = &rig.app.world;
 
-    // The result "cafe" is node 104 in Tokyo. Save a different place on the same spot.
+    // The result "kiko" is node 104 in Tokyo. Save a different place on the same spot.
     var other: Place = .{ .lat = 35.68, .lon = 139.76, .osm = .{ .type = .way, .id = 104 } };
     other.name.set("Upstairs");
     try world.open(other);
     try t.expect(try world.toggleSaved());
     try world.close();
-    try rig.enter("cafe");
+    try rig.enter("kiko");
     try rig.host.settle();
     try t.expectEqual(2, (try world.pins.get()).len);
 
@@ -1738,7 +1820,7 @@ test "Search This Area answers with places in the area and nothing else" {
     try rig.start();
     const world = &rig.app.world;
     // The stand-in's one answer is in Tokyo; the map shows Portland.
-    try rig.enter("cafe");
+    try rig.enter("kiko");
     try rig.host.settle();
     try t.expectEqual(.ok, try world.status.get());
     try world.askHere();
@@ -1753,5 +1835,47 @@ test "Search This Area answers with places in the area and nothing else" {
     try world.askHere();
     try rig.host.settle();
     try t.expectEqual(.ok, try world.status.get());
+    try rig.stop();
+}
+
+test "a kind of place is looked for around the view; Retry asks for the same area again" {
+    var rig: Rig = undefined;
+    try rig.start();
+    const world = &rig.app.world;
+    // The stand-in's one answer is in Tokyo; the map shows Portland.
+    try rig.enter("bakery");
+    try rig.host.settle();
+    try t.expectEqual(.empty, try world.status.get());
+    {
+        const asked = (try world.asked.get()).?;
+        try t.expect(!asked.here);
+        // A few streets on show: the neighbourhood is asked for, not just those streets.
+        const box = asked.within.?;
+        try t.expect(box.north - box.south >= 0.079);
+        try t.expect(box.contains(asked.at));
+    }
+    // A name is looked for everywhere.
+    try rig.enter("bakery lane");
+    try rig.host.settle();
+    try t.expectEqual(.ok, try world.status.get());
+    try t.expectEqual(null, (try world.asked.get()).?.within);
+
+    // Over Tokyo the same word finds it. The request fails; the map moves off; Retry
+    // asks for Tokyo again, where a fresh question would ask for Portland.
+    const home = try rig.main.camera.getUntracked();
+    const at = rig.map.world.fromLatLon(.{ .lat = 35.68, .lon = 139.76 });
+    try rig.main.moveTo(.{ .x = at.x, .y = at.y, .zoom = rig.map.world.zoomOf(12) });
+    Fake.reset();
+    Fake.failing.store(0b1, .seq_cst);
+    try rig.enter("bakery");
+    try rig.host.settle();
+    try t.expectEqual(.slow, try world.status.get());
+    try rig.main.moveTo(home);
+    try world.askAgain();
+    try rig.host.settle();
+    try t.expectEqual(.ok, try world.status.get());
+    try world.ask();
+    try rig.host.settle();
+    try t.expectEqual(.empty, try world.status.get());
     try rig.stop();
 }

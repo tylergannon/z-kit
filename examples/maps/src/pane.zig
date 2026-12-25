@@ -64,6 +64,8 @@ pub const MapPane = struct {
     use_sprites: bool = true,
     /// Screen width on the left that a floating card covers; fly-to aims clear of it.
     covered_left: f32 = 0,
+    /// How much of this map's left a place-of-the-world card covers when it is open here.
+    card_cover: f32 = 0,
     /// The star on a saved world place. Made on first use, dropped with the pane.
     star: ?*c.PangoLayout = null,
     busy: g.Suspense = undefined,
@@ -477,17 +479,21 @@ pub const MapPane = struct {
         const size = try self.state.size.getUntracked();
         var dx: f32 = 0;
         var dy: f32 = 0;
-        if (self.covered_left > 0 and try self.cardOpen()) {
-            if (size.w > self.covered_left + 360) {
-                dx = self.covered_left / 2;
+        const cover = try self.cardCover();
+        if (cover > 0) {
+            if (size.w > cover + 360) {
+                dx = cover / 2;
             } else if (size.h > 420) dy = size.h / 2 - 120;
         }
         self.flyTo(.{ .x = at.x - dx / zoom, .y = at.y - dy / zoom, .zoom = zoom });
     }
 
-    /// A card, Portland's or the world's, is over the left of the main map.
-    fn cardOpen(self: *MapPane) !bool {
-        return try self.app.selected.getUntracked() != null or try self.app.world.card.getUntracked() != null;
+    /// How much of the left of this map a card covers now: Portland's, which is
+    /// always over the main map, or the world's, which is over the map it was opened from.
+    fn cardCover(self: *MapPane) !f32 {
+        if (self.state.index == 0 and try self.app.selected.getUntracked() != null) return self.covered_left;
+        if (try self.app.world.card.getUntracked()) |card| if (card.pane == self.state.index) return self.card_cover;
+        return 0;
     }
 
     fn wantedArea(self: *MapPane) anyerror!?state.Area {
@@ -499,10 +505,10 @@ pub const MapPane = struct {
         const area = wanted orelse return;
         if (try self.app.active_pane.getUntracked() != self.state.index) return;
         const size = try self.state.size.getUntracked();
-        const card_open = try self.cardOpen();
+        const cover = try self.cardCover();
         // Beside the card whenever a usable strip is left there, even a narrow one:
         // a smaller trip in the clear beats a bigger one with a stop under the card.
-        const covered: f32 = if (card_open and size.w > self.covered_left + 200) self.covered_left else 0;
+        const covered: f32 = if (size.w > cover + 200) cover else 0;
         const room_w = @max(100, size.w - covered - 140);
         const room_h = @max(120, size.h - 200);
         const rect = area.rect;

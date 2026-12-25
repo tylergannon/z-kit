@@ -181,7 +181,9 @@ pub const Panel = struct {
         c.gtk_scrolled_window_set_child(@ptrCast(scroller), self.saved_list);
         ui.append(self.saved, scroller);
         c.gtk_widget_set_visible(self.saved, 0);
-        ui.append(self.root, self.saved);
+        // The sidebar places this under its Saved tab, where it belongs; it is not part of the search list.
+        ui.addClass(self.saved, "world");
+        c.gtk_widget_set_hexpand(self.saved, 0);
     }
 
     pub fn watch(self: *Panel) !void {
@@ -210,8 +212,8 @@ pub const Panel = struct {
         switch (status) {
             .idle, .coordinates, .ok => {},
             .waiting => ui.setText(self.status_text, "Searching the world\u{2026}"),
-            .empty => if (if (try w.asked.get()) |asked| asked.here else false)
-                ui.setTextFmt(self.status_text, "Nothing called \u{201C}{s}\u{201D} was found in this part of the map. Move or zoom out and search again.", .{text.text()})
+            .empty => if (if (try w.asked.get()) |asked| asked.within != null else false)
+                ui.setTextFmt(self.status_text, "Nothing for \u{201C}{s}\u{201D} was found in or near this part of the map. Move or zoom out and search again.", .{text.text()})
             else
                 ui.setTextFmt(self.status_text, "No place in the world found for \u{201C}{s}\u{201D}. Check the spelling, or add a city or country.", .{text.text()}),
             .offline => ui.setText(self.status_text, "Searching the world needs a connection, and Offline Only is on. Portland places and coordinates still work."),
@@ -224,7 +226,7 @@ pub const Panel = struct {
                 can_retry = true;
             },
             .unsent => {
-                ui.setTextFmt(self.status_text, "The world has not been searched for \u{201C}{s}\u{201D} yet. Press Enter or Retry.", .{text.text()});
+                ui.setTextFmt(self.status_text, "The world has not been searched for \u{201C}{s}\u{201D} yet. Press Retry to search.", .{text.text()});
                 can_retry = true;
             },
             .failed => {
@@ -252,7 +254,8 @@ pub const Panel = struct {
             c.gtk_widget_set_tooltip_text(row.button, place.name.z(&name_z));
             var buf: [200]u8 = undefined;
             const sep: []const u8 = if (place.kind.len != 0 and place.where.len != 0) " \u{00B7} " else "";
-            ui.setText(row.sub, std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ place.kind.text(), sep, place.where.text() }) catch "");
+            // The two nearest parts of where it is: the rest is on the card, and a row has no room for it.
+            ui.setText(row.sub, std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ place.kind.text(), sep, world.nearestParts(place.where.text(), 2) }) catch "");
             c.gtk_widget_set_visible(row.dist, @intFromBool(from != null));
             if (from) |at| ui.setText(row.dist, prefs.distanceText(&buf, world.metres(at.lat, at.lon, place.lat, place.lon), units));
         }
@@ -364,7 +367,7 @@ pub const Panel = struct {
     }
 
     fn onAsk(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        ui.report(of(data).app.world.ask());
+        ui.report(of(data).app.world.askAgain());
     }
 
     fn onAll(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
@@ -418,6 +421,7 @@ pub const Card = struct {
     more_retry: *c.GtkWidget,
     facts: [fact_count]Fact = undefined,
     note: *c.GtkWidget,
+    lacking: *c.GtkWidget,
     note_timer: c.guint = 0,
 
     const fact_names = [_][:0]const u8{ "HOURS", "PHONE", "FOOD", "ACCESS", "ADDRESS" };
@@ -442,6 +446,7 @@ pub const Card = struct {
             .more_text = ui.label("", "world-more"),
             .more_retry = ui.widget(c.gtk_button_new_with_label("Retry")),
             .note = ui.label("", "world-note"),
+            .lacking = ui.label("", "world-more"),
         };
         const root = self.root;
         ui.addClass(root, "card");
@@ -466,11 +471,14 @@ pub const Card = struct {
         ui.connect(close, "clicked", onClose, self);
         ui.append(head, close);
         ui.append(root, head);
-        wrapped(self.kind);
+        // One line, always there, so the buttons below sit at one height on every card.
+        // What it cuts short is whole in the address under the buttons.
+        c.gtk_label_set_ellipsize(@ptrCast(self.kind), c.PANGO_ELLIPSIZE_END);
+        c.gtk_label_set_max_width_chars(@ptrCast(self.kind), 20);
+        c.gtk_widget_set_hexpand(self.kind, 1);
         wrapped(self.address);
         c.gtk_label_set_selectable(@ptrCast(self.address), 1);
         ui.append(root, self.kind);
-        ui.append(root, self.address);
 
         // Two rows of three, always these six, always here.
         const first = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
@@ -514,6 +522,11 @@ pub const Card = struct {
         // What a button last said. Below the buttons, so it moves none of them.
         wrapped(self.note);
         ui.append(root, self.note);
+        // Why a button is grey, in words anyone can read without a pointer.
+        wrapped(self.lacking);
+        ui.append(root, self.lacking);
+        ui.addClass(self.address, "world-where");
+        ui.append(root, self.address);
 
         wrapped(self.more_text);
         ui.addClass(self.more, "world-more-row");
@@ -560,14 +573,19 @@ pub const Card = struct {
         ui.setText(self.title, place.name.text());
         var buf: [320]u8 = undefined;
         const sep: []const u8 = if (place.kind.len != 0 and place.where.len != 0) " \u{00B7} " else "";
-        ui.setText(self.kind, std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ place.kind.text(), sep, place.where.text() }) catch "");
-        c.gtk_widget_set_visible(self.kind, @intFromBool(place.kind.len + place.where.len != 0));
-        // An address when there is one, and always where it is. Typed
-        // coordinates are their own name, so they are not said twice.
-        if (place.address.len != 0)
-            ui.setTextFmt(self.address, "{s}\n{d:.5}, {d:.5}", .{ place.address.text(), place.lat, place.lon })
-        else
-            ui.setTextFmt(self.address, "{d:.5}, {d:.5}", .{ place.lat, place.lon });
+        const near = world.nearestParts(place.where.text(), 2);
+        const summary = std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ place.kind.text(), sep, near }) catch "";
+        ui.setText(self.kind, if (summary.len != 0) summary else "Place");
+        var tip: [321]u8 = undefined;
+        const tip_z: [:0]const u8 = std.fmt.bufPrintSentinel(&tip, "{s}", .{summary}, 0) catch "";
+        c.gtk_widget_set_tooltip_text(self.kind, tip_z.ptr);
+        // An address when there is one, where it is in full when the line above
+        // had to cut it, and always the coordinates. Typed coordinates are their
+        // own name, so they are not said twice. The numbers read latitude first
+        // whatever way the rest of the card's writing runs.
+        const whole: []const u8 = if (place.address.len != 0) place.address.text() else if (near.len != place.where.len) place.where.text() else "";
+        const gap: []const u8 = if (whole.len != 0) "\n" else "";
+        ui.setTextFmt(self.address, "{s}{s}\u{2066}{d:.5}, {d:.5}\u{2069}", .{ whole, gap, place.lat, place.lon });
         c.gtk_widget_set_visible(self.address, @intFromBool(place.osm != null or place.address.len != 0));
     }
 
@@ -607,6 +625,11 @@ pub const Card = struct {
         c.gtk_widget_set_sensitive(self.copy_address, @intFromBool(has_address));
         c.gtk_widget_set_tooltip_text(self.copy_address, if (has_address) "Copy the address to the clipboard" else "No address is recorded for this place");
         c.gtk_widget_set_sensitive(self.website, @intFromBool(known.website.len != 0));
+        // Said once the record has answered (or cannot): until then nobody knows.
+        const settled = facts != .loading;
+        const no_site = known.website.len == 0;
+        ui.setText(self.lacking, if (!has_address and no_site) "No address or website is recorded for this place." else if (!has_address) "No address is recorded for this place." else "No website is recorded for this place.");
+        c.gtk_widget_set_visible(self.lacking, @intFromBool(settled and (no_site or !has_address) and card.place.osm != null));
         var site_z: [201]u8 = undefined;
         c.gtk_widget_set_tooltip_text(self.website, if (known.website.len != 0) known.website.z(&site_z) else if (facts == .loading) "Looking for this place's website\u{2026}" else "No website is recorded for this place");
     }

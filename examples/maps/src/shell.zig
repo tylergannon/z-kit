@@ -97,6 +97,7 @@ pub const Shell = struct {
         self.world_card.build(app, self.window);
         c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.world_card.root);
         self.main.covered_left = Details.width + 24;
+        self.main.card_cover = world_ui.Card.width + 24;
 
         const keys = c.gtk_event_controller_key_new();
         ui.connect(keys, "key-pressed", onKey, self);
@@ -116,6 +117,7 @@ pub const Shell = struct {
         _ = try g.RenderEffect.new(owner, self, showTrip);
         try self.sidebar.watch();
         try self.details.watch();
+        _ = try g.RenderEffect.new(owner, self, placeWorldCard);
         try self.world_card.watch();
         try self.regions.build(owner, &app.regions);
         c.gtk_header_bar_pack_end(@ptrCast(self.header.bar), self.regions.button);
@@ -349,6 +351,7 @@ pub const Shell = struct {
             const from = try self.main.state.camera.getUntracked();
             const pane = try MapPane.create(self.gpa, self.app, 1, .{ .x = from.x, .y = from.y, .zoom = from.zoom * 0.5 }, &self.fonts);
             self.compare = pane;
+            pane.card_cover = world_ui.Card.width + 24;
             const title = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
             ui.addClass(title, "card");
             ui.addClass(title, "pane-title");
@@ -365,10 +368,42 @@ pub const Shell = struct {
             c.gtk_paned_set_position(@ptrCast(self.paned), @divTrunc(c.gtk_widget_get_width(self.paned), 2));
         } else if (!wanted) if (self.compare) |pane| {
             self.compare = null;
+            // The card goes home first: it is closing with this map, not being destroyed with it.
+            self.moveWorldCard(self.main.root);
             c.gtk_paned_set_end_child(@ptrCast(self.paned), null);
             pane.destroy();
             giveBack();
         };
+    }
+
+    /// The card for a place of the world sits over the map it was opened from,
+    /// so the click, the marker and the card read together.
+    fn placeWorldCard(self: *Shell) anyerror!void {
+        const card = try self.app.world.card.get() orelse {
+            // The keyboard was on one of the card's buttons: it goes to the map the
+            // card was over, not into the air, so the next key still means something.
+            const root = self.world_card.root;
+            const focus = c.gtk_window_get_focus(@ptrCast(self.window));
+            if (focus != null and c.gtk_widget_is_ancestor(focus, root) != 0) {
+                const over_compare = if (self.compare) |pane| c.gtk_widget_get_parent(root) == pane.root else false;
+                _ = c.gtk_widget_grab_focus(if (over_compare) self.compare.?.area else self.main.area);
+            }
+            return;
+        };
+        const compare = if (card.pane == 1) self.compare else null;
+        self.moveWorldCard(if (compare) |pane| pane.root else self.main.root);
+    }
+
+    fn moveWorldCard(self: *Shell, to: *c.GtkWidget) void {
+        const card = self.world_card.root;
+        const from = c.gtk_widget_get_parent(card);
+        if (from == to) return;
+        _ = c.g_object_ref(card);
+        if (from != null) c.gtk_overlay_remove_overlay(@ptrCast(from), card);
+        c.gtk_overlay_add_overlay(@ptrCast(to), card);
+        c.g_object_unref(card);
+        // Below the comparison map's own title, not on top of it.
+        if (to == self.main.root) c.gtk_widget_remove_css_class(card, "under-title") else c.gtk_widget_add_css_class(card, "under-title");
     }
 
     /// A closed map view frees tens of megabytes of pictures. The C allocator
@@ -592,6 +627,7 @@ const Sidebar = struct {
         ui.append(modes, self.in_view);
         ui.append(modes, self.saved);
         ui.append(self.root, modes);
+        ui.append(self.root, self.world.saved);
         ui.append(self.root, self.count);
         // Takes the sidebar's width and cuts a long name short; it never widens the sidebar.
         c.gtk_label_set_ellipsize(@ptrCast(self.sort_note), c.PANGO_ELLIPSIZE_END);
@@ -832,7 +868,8 @@ const Sidebar = struct {
         } else if (query.len != 0) {
             const here = (try app.in_view.get()).count();
             // While the answer is on its way the old list stays, marked as such.
-            if (searching) ui.setText(self.count, "Searching\u{2026}") else ui.setTextFmt(self.count, "{d} {s} \u{00B7} {d} on the map", .{ n, if (n == 1) "result" else "results", here });
+            // Portland's own places, listed while the map shows somewhere else, say where they are.
+            if (searching) ui.setText(self.count, "Searching\u{2026}") else if (try app.world.away.get()) ui.setTextFmt(self.count, "In downtown Portland \u{00B7} {d} {s}", .{ n, if (n == 1) "result" else "results" }) else ui.setTextFmt(self.count, "{d} {s} \u{00B7} {d} on the map", .{ n, if (n == 1) "result" else "results", here });
         } else {
             const here = (try app.in_view.get()).count();
             if (here > n) {
@@ -957,7 +994,13 @@ const Sidebar = struct {
                 ui.report(w.step(if (keyval == c.GDK_KEY_Down) 1 else -1));
                 return 1;
             },
-            c.GDK_KEY_Escape => return @intFromBool(self.shell.closeCard()),
+            c.GDK_KEY_Escape => {
+                // The same two steps wherever the keyboard is: the card, then the text.
+                if (self.shell.closeCard()) return 1;
+                if (std.mem.span(c.gtk_editable_get_text(@ptrCast(self.search))).len == 0) return 0;
+                c.gtk_editable_set_text(@ptrCast(self.search), "");
+                return 1;
+            },
             else => return 0,
         }
     }
