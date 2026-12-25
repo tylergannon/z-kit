@@ -2,9 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-pub const Error = Allocator.Error || error{
+pub const Error = Allocator.Error || Io.Cancelable || error{
     Offline,
-    Cancelled,
     Timeout,
     RateLimited,
     Unavailable,
@@ -14,16 +13,15 @@ pub const Error = Allocator.Error || error{
     NoRoute,
 };
 
-/// One-shot token. Keep it alive until the request returns.
+/// A borrowed flag must stay alive until the service call returns.
+pub const CancelFlag = std.atomic.Value(bool);
+
+/// Optional owner for callers that do not already have a cancellation flag.
 pub const Cancellation = struct {
-    cancelled: std.atomic.Value(bool) = .init(false),
+    flag: CancelFlag = .init(false),
 
     pub fn cancel(self: *Cancellation) void {
-        self.cancelled.store(true, .release);
-    }
-
-    pub fn isCancelled(self: *const Cancellation) bool {
-        return self.cancelled.load(.acquire);
+        self.flag.store(true, .release);
     }
 };
 
@@ -103,7 +101,7 @@ pub const Client = struct {
         self.* = undefined;
     }
 
-    /// Call from a single owner. Turning offline cancels and joins admitted
+    /// Serialize calls on a worker. Turning offline cancels and joins admitted
     /// network requests before returning. Subsequent requests cannot enter HTTP.
     pub fn setOffline(self: *Client, offline_only: bool) void {
         self.mutex.lockUncancelable(self.io);
@@ -133,20 +131,19 @@ pub const Client = struct {
         return Io.Clock.awake.now(self.io).toMilliseconds();
     }
 
-    fn checkLocked(self: *const Client, token: ?*const Cancellation) Error!void {
+    fn checkLocked(self: *const Client, token: ?*const CancelFlag) Error!void {
         if (self.offline_only) return error.Offline;
-        if (token) |cancel| if (cancel.isCancelled()) return error.Cancelled;
-        self.io.checkCancel() catch return error.Cancelled;
+        try self.checkCancellation(token);
     }
 
-    pub fn checkCancellation(self: *const Client, token: ?*const Cancellation) Error!void {
-        if (token) |cancel| if (cancel.isCancelled()) return error.Cancelled;
-        self.io.checkCancel() catch return error.Cancelled;
+    pub fn checkCancellation(self: *const Client, token: ?*const CancelFlag) Io.Cancelable!void {
+        if (token) |flag| if (flag.load(.acquire)) return error.Canceled;
+        try self.io.checkCancel();
     }
 
     /// Used by the service modules. Response bytes belong to the supplied
     /// request allocator. The client keeps its own size-capped cache copies.
-    pub fn get(self: *Client, allocator: Allocator, service: Service, url: []const u8, token: ?*const Cancellation) Error!Response {
+    pub fn get(self: *Client, allocator: Allocator, service: Service, url: []const u8, token: ?*const CancelFlag) Error!Response {
         return self.getWith(allocator, service, url, token, httpGet, self);
     }
 
@@ -155,7 +152,7 @@ pub const Client = struct {
         allocator: Allocator,
         service: Service,
         url: []const u8,
-        token: ?*const Cancellation,
+        token: ?*const CancelFlag,
         transport: Transport,
         context: *anyopaque,
     ) Error!Response {
@@ -163,8 +160,9 @@ pub const Client = struct {
             self.options.overpass_timeout_ms
         else
             self.options.timeout_ms);
-        self.mutex.lock(self.io) catch return error.Cancelled;
+        try self.mutex.lock(self.io);
         const state = &self.states[@backingInt(service)];
+        var waited_for_admission = false;
         {
             defer self.mutex.unlock(self.io);
             while (true) {
@@ -187,6 +185,7 @@ pub const Client = struct {
                     break;
                 }
                 const wake = if (state.busy) deadline else @min(deadline, state.next_ms);
+                waited_for_admission = true;
                 try self.waitLocked(wake, token);
             }
         }
@@ -202,7 +201,10 @@ pub const Client = struct {
         }
         const response = outcome catch |err| {
             try self.checkLocked(token);
-            if (err == error.Timeout or err == error.Unavailable)
+            // A queued caller gets only the time left in its request budget.
+            // A deadline reached with that shorter budget isn't a service failure.
+            if (err == error.Unavailable or err == error.InvalidResponse or
+                (err == error.Timeout and !waited_for_admission))
                 self.backoff(state, err, null);
             return err;
         };
@@ -227,14 +229,14 @@ pub const Client = struct {
         return response;
     }
 
-    fn waitLocked(self: *Client, until_ms: i64, token: ?*const Cancellation) Error!void {
+    fn waitLocked(self: *Client, until_ms: i64, token: ?*const CancelFlag) Io.Cancelable!void {
         const wake = if (token != null) @min(until_ms, self.nowMs() + 40) else until_ms;
         self.changed.waitTimeout(self.io, &self.mutex, .{ .deadline = .{
             .raw = .{ .nanoseconds = @as(i96, wake) * std.time.ns_per_ms },
             .clock = .awake,
         } }) catch |err| switch (err) {
             error.Timeout => {},
-            error.Canceled => return error.Cancelled,
+            error.Canceled => return error.Canceled,
         };
     }
 
@@ -282,7 +284,7 @@ pub const Client = struct {
         allocator: Allocator,
         url: []const u8,
         deadline_ms: i64,
-        token: ?*const Cancellation,
+        token: ?*const CancelFlag,
         transport: Transport,
         context: *anyopaque,
     ) Error!Response {
@@ -298,7 +300,7 @@ pub const Client = struct {
         select.concurrent(.interrupted, monitor, .{ self, deadline_ms, token }) catch return error.Unavailable;
         select.concurrent(.response, runTransport, .{ self, token, transport, context, allocator, url }) catch
             return error.Unavailable;
-        return switch (select.await() catch return error.Cancelled) {
+        return switch (try select.await()) {
             .response => |response| response,
             .interrupted => |reason| reason,
         };
@@ -306,22 +308,22 @@ pub const Client = struct {
 
     fn runTransport(
         self: *Client,
-        token: ?*const Cancellation,
+        token: ?*const CancelFlag,
         transport: Transport,
         context: *anyopaque,
         allocator: Allocator,
         url: []const u8,
     ) Error!Response {
         {
-            self.mutex.lock(self.io) catch return error.Cancelled;
+            try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
             try self.checkLocked(token);
         }
         return transport(context, allocator, url);
     }
 
-    fn monitor(self: *Client, deadline_ms: i64, token: ?*const Cancellation) Error {
-        self.mutex.lock(self.io) catch return error.Cancelled;
+    fn monitor(self: *Client, deadline_ms: i64, token: ?*const CancelFlag) Error {
+        self.mutex.lock(self.io) catch |err| return err;
         defer self.mutex.unlock(self.io);
         while (true) {
             self.checkLocked(token) catch |err| return err;
@@ -355,29 +357,63 @@ pub const Client = struct {
         // can close immediately instead of trying to drain a slow error page.
         const content_length = response.head.content_length;
         const encoding = response.head.content_encoding;
+        const transfer = response.head.transfer_encoding;
         var transfer_buffer: [64]u8 = undefined;
         const reader = response.reader(&transfer_buffer);
         if (result.status != 200 and result.status != 400) return result;
         if (encoding != .identity) return error.Unavailable;
+        if (transfer == .chunked and content_length != null) return error.InvalidResponse;
+        result.body = try readResponseBody(allocator, reader, content_length);
+        return result;
+    }
+
+    fn readResponseBody(allocator: Allocator, reader: *Io.Reader, content_length: ?u64) Error![]u8 {
         const limit = 4 * 1024 * 1024;
         if (content_length) |length| if (length > limit) return error.ResponseTooLarge;
-        result.body = reader.allocRemaining(allocator, .limited(limit)) catch |err| switch (err) {
-            error.ReadFailed => return networkError(response.bodyErr() orelse error.ReadFailed),
+        const body = reader.allocRemaining(allocator, .limited(limit)) catch |err| switch (err) {
+            error.ReadFailed => return error.Unavailable,
             error.StreamTooLong => return error.ResponseTooLarge,
             error.OutOfMemory => return error.OutOfMemory,
         };
-        return result;
+        errdefer allocator.free(body);
+        // The std HTTP reader can return EOF before Content-Length is satisfied.
+        if (content_length) |length| if (body.len != length) return error.InvalidResponse;
+        return body;
     }
 
     fn networkError(err: anyerror) Error {
         return switch (err) {
-            error.Canceled => error.Cancelled,
+            error.Canceled, error.OutOfMemory => |known| known,
             error.Timeout, error.ConnectionTimedOut => error.Timeout,
-            error.OutOfMemory => error.OutOfMemory,
             else => error.Unavailable,
         };
     }
 };
+
+test "an early EOF rejects a JSON body shorter than Content-Length" {
+    const testing = std.testing;
+    const json = "{\"features\":[]}";
+    for ([_]usize{ json.len, json.len + 100 }) |length| {
+        var source: Io.Reader = .fixed(json);
+        var http: std.http.Reader = .{
+            .in = &source,
+            .state = .received_head,
+            .interface = undefined,
+            .max_head_len = 4096,
+            .side = .response,
+        };
+        var buffer: [64]u8 = undefined;
+        const reader = http.bodyReader(&buffer, .none, length);
+        const result = Client.readResponseBody(testing.allocator, reader, length);
+        if (length == json.len) {
+            const body = try result;
+            defer testing.allocator.free(body);
+            try testing.expectEqualStrings(json, body);
+        } else {
+            try testing.expectError(error.InvalidResponse, result);
+        }
+    }
+}
 
 const FakeTransport = struct {
     calls: std.atomic.Value(usize) = .init(0),
@@ -385,6 +421,7 @@ const FakeTransport = struct {
     finished: Io.Event = .unset,
     block: bool = false,
     status: u16 = 200,
+    service: Service = .overpass,
 
     fn send(context: *anyopaque, allocator: Allocator, url: []const u8) Error!Response {
         const self: *FakeTransport = @ptrCast(@alignCast(context));
@@ -393,7 +430,7 @@ const FakeTransport = struct {
         defer self.finished.set(std.testing.io);
         if (self.block) {
             var blocked: Io.Event = .unset;
-            blocked.wait(std.testing.io) catch return error.Cancelled;
+            try blocked.wait(std.testing.io);
         }
         return .{
             .status = self.status,
@@ -402,8 +439,8 @@ const FakeTransport = struct {
         };
     }
 
-    fn request(client: *Client, fake: *FakeTransport, token: ?*const Cancellation) Error!Response {
-        return client.getWith(std.testing.allocator, .overpass, "fixture", token, send, fake);
+    fn request(client: *Client, fake: *FakeTransport, token: ?*const CancelFlag) Error!Response {
+        return client.getWith(std.testing.allocator, fake.service, "fixture", token, send, fake);
     }
 };
 
@@ -449,22 +486,63 @@ test "deadline cancels stalled transport and applies backoff" {
     try testing.expectEqual(before, fake.calls.load(.monotonic));
 }
 
-test "explicit cancellation joins the interrupted transport" {
+test "a queued caller's shorter deadline does not enter transport backoff" {
+    const testing = std.testing;
+    var client = Client.init(testing.allocator, testing.io, .{ .timeout_ms = 400 });
+    defer client.deinit();
+    var fake: FakeTransport = .{ .block = true, .service = .photon };
+    const state = &client.states[@backingInt(Service.photon)];
+    state.next_ms = client.nowMs() + 100;
+    try testing.expectError(error.Timeout, FakeTransport.request(&client, &fake, null));
+    try testing.expect(fake.finished.isSet());
+    try testing.expectEqual(@as(u4, 0), state.failures);
+    try testing.expect(state.retry_ms <= client.nowMs());
+}
+
+test "a borrowed worker flag cancels a request waiting for admission" {
     const testing = std.testing;
     var client = Client.init(testing.allocator, testing.io, .{});
     defer client.deinit();
-    var fake: FakeTransport = .{ .block = true };
-    var token: Cancellation = .{};
-    var task = try testing.io.concurrent(FakeTransport.request, .{ &client, &fake, &token });
+    var fake: FakeTransport = .{ .service = .photon };
+    var flag = std.atomic.Value(bool).init(false);
+    client.states[@backingInt(Service.photon)].next_ms = client.nowMs() + 8_000;
+    var task = try testing.io.concurrent(FakeTransport.request, .{ &client, &fake, &flag });
+    defer if (task.cancel(testing.io)) |reply| {
+        testing.allocator.free(reply.body);
+    } else |_| {};
+    // Wait until the worker parks on admission before changing its flag.
+    const wait_deadline = client.nowMs() + 2_000;
+    while (client.changed.state.load(.monotonic).waiters == 0) {
+        if (client.nowMs() >= wait_deadline) return error.WorkerNotWaiting;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const canceled_at = client.nowMs();
+    flag.store(true, .monotonic);
+    try testing.expectError(error.Canceled, task.await(testing.io));
+    try testing.expect(client.nowMs() - canceled_at < 2_000);
+    try testing.expectEqual(@as(usize, 0), fake.calls.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), client.active);
+}
+
+test "a borrowed worker flag cancels and joins an active transport" {
+    const testing = std.testing;
+    var client = Client.init(testing.allocator, testing.io, .{});
+    defer client.deinit();
+    var fake: FakeTransport = .{ .block = true, .service = .photon };
+    var flag = std.atomic.Value(bool).init(false);
+    var task = try testing.io.concurrent(FakeTransport.request, .{ &client, &fake, &flag });
     defer if (task.cancel(testing.io)) |reply| {
         testing.allocator.free(reply.body);
     } else |_| {};
     try fake.started.wait(testing.io);
-    token.cancel();
-    try testing.expectError(error.Cancelled, task.await(testing.io));
+    const canceled_at = client.nowMs();
+    flag.store(true, .monotonic);
+    try testing.expectError(error.Canceled, task.await(testing.io));
+    try testing.expect(client.nowMs() - canceled_at < 2_000);
     try testing.expect(fake.finished.isSet());
     try testing.expectEqual(@as(usize, 0), client.active);
-    try testing.expectError(error.Cancelled, FakeTransport.request(&client, &fake, &token));
+    try testing.expect(client.states[@backingInt(Service.photon)].retry_ms <= canceled_at);
+    try testing.expectError(error.Canceled, FakeTransport.request(&client, &fake, &flag));
     try testing.expectEqual(@as(usize, 1), fake.calls.load(.monotonic));
 }
 

@@ -66,7 +66,7 @@ fn parseComponent(text: []const u8, positive: u8, negative: u8) ?f64 {
     return if (last == negative) -value else value;
 }
 
-pub fn search(client: *net.Client, query: []const u8, viewport_bias: ?LatLon, cancel: ?*const net.Cancellation) net.Error!Results {
+pub fn search(client: *net.Client, query: []const u8, viewport_bias: ?LatLon, cancel: ?*const net.CancelFlag) net.Error!Results {
     try client.checkCancellation(cancel);
     if (coordinateComponents(query)) |point| {
         if (!point.valid()) return error.InvalidInput;
@@ -90,7 +90,8 @@ pub fn search(client: *net.Client, query: []const u8, viewport_bias: ?LatLon, ca
     return fetch(client, url.written(), text, cancel);
 }
 
-pub fn reverse(client: *net.Client, point: LatLon, cancel: ?*const net.Cancellation) net.Error!Results {
+pub fn reverse(client: *net.Client, point: LatLon, cancel: ?*const net.CancelFlag) net.Error!Results {
+    try client.checkCancellation(cancel);
     if (!point.valid()) return error.InvalidInput;
     var url: [192]u8 = undefined;
     const location = std.fmt.bufPrint(&url, "https://photon.komoot.io/reverse?lat={d:.6}&lon={d:.6}&limit=1&distance_sort=true&lang=en", .{
@@ -99,7 +100,7 @@ pub fn reverse(client: *net.Client, point: LatLon, cancel: ?*const net.Cancellat
     return fetch(client, location, null, cancel);
 }
 
-fn fetch(client: *net.Client, url: []const u8, query: ?[]const u8, cancel: ?*const net.Cancellation) net.Error!Results {
+fn fetch(client: *net.Client, url: []const u8, query: ?[]const u8, cancel: ?*const net.CancelFlag) net.Error!Results {
     const reply = try client.get(client.allocator, .photon, url, cancel);
     defer client.allocator.free(reply.body);
     var result = parseResponse(client.allocator, reply.body, query) catch |err| {

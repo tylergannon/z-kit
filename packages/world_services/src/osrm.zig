@@ -64,7 +64,8 @@ pub const Results = struct {
 
 pub const max_stops = 25;
 
-pub fn route(client: *net.Client, mode: Mode, stops: []const Stop, cancel: ?*const net.Cancellation) net.Error!Results {
+pub fn route(client: *net.Client, mode: Mode, stops: []const Stop, cancel: ?*const net.CancelFlag) net.Error!Results {
+    try client.checkCancellation(cancel);
     const url = try routeUrl(client.allocator, mode, stops);
     defer client.allocator.free(url);
     const reply = try client.get(client.allocator, .osrm, url, cancel);
