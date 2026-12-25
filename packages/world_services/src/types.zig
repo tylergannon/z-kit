@@ -39,6 +39,16 @@ pub const OsmRef = struct {
     }
 };
 
+/// The service appends its own path or query to this HTTP endpoint.
+pub fn validateEndpoint(url: []const u8) error{InvalidInput}!void {
+    for (url) |byte| {
+        if (std.ascii.isControl(byte) or byte == ' ') return error.InvalidInput;
+    }
+    const uri = std.Uri.parse(url) catch return error.InvalidInput;
+    if (uri.host == null or uri.query != null or uri.fragment != null) return error.InvalidInput;
+    if (!std.mem.eql(u8, uri.scheme, "https") and !std.mem.eql(u8, uri.scheme, "http")) return error.InvalidInput;
+}
+
 pub fn appendQueryValue(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
     try std.Uri.Component.percentEncode(writer, value, isUnreserved);
 }

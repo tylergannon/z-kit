@@ -75,6 +75,19 @@ const paris = [_]osrm.Stop{
     .{ .position = .{ .lat = 48.860611, .lon = 2.337644 }, .name = "Louvre Museum" },
 };
 
+test "malformed endpoint options fail before transport" {
+    var client = services.Client.init(a, testing.io, .{
+        .photon_url = "http://127.0.0.1:8000/photon?lang=en",
+        .overpass_url = "http://127.0.0.1:8000/interpreter#fragment",
+        .osrm_driving_url = "/route/v1/car",
+    });
+    defer client.deinit();
+    try testing.expectError(error.InvalidInput, geocode.search(&client, "Paris", null, null));
+    try testing.expectError(error.InvalidInput, geocode.reverse(&client, paris[0].position, null));
+    try testing.expectError(error.InvalidInput, overpass.lookup(&client, .{ .type = .way, .id = 5013364 }, null));
+    try testing.expectError(error.InvalidInput, osrm.route(&client, .driving, &paris, null));
+}
+
 test "public services accept the reactive worker's atomic cancellation flag" {
     var client = services.Client.init(a, testing.io, .{ .offline_only = true });
     defer client.deinit();
