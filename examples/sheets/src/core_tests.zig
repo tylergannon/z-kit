@@ -15,6 +15,7 @@ test {
     _ = @import("recalc/jobs.zig");
     _ = @import("recalc/tests.zig");
     _ = @import("io/csv.zig");
+    _ = @import("io/workbook.zig");
     _ = @import("io/tests.zig");
 }
 

@@ -1,7 +1,10 @@
-//! Proves the delimited-text wire format and safe import behavior.
+//! Proves that spreadsheet files, delimited text and saved workbooks, import safely and round-trip.
 const std = @import("std");
 const csv = @import("csv.zig");
+const workbook = @import("workbook.zig");
+const g = @import("reactive_graph");
 const t = @import("../types.zig");
+const Grid = @import("../model/grid.zig").Grid;
 
 const limits: t.WorkbookLimits = .{
     .max_cells = 128,
@@ -385,4 +388,647 @@ test "CSV locates the first column or output row outside the sheet" {
     var diagnostic: ?csv.Diagnostic = null;
     try std.testing.expectError(error.OutOfBounds, csv.decodeWithDiagnostics(arena.allocator(), lines, .{ .header = true }, large, &diagnostic));
     try std.testing.expectEqual(csv.Diagnostic{ .line = lines.len, .column = 1, .byte_offset = lines.len - 1 }, diagnostic.?);
+}
+
+// Workbook files
+
+const wide_limits: t.WorkbookLimits = .{
+    .max_cells = 128,
+    .max_cell_bytes = 1024,
+    .max_content_bytes = 8192,
+    .max_history_bytes = 0,
+    .max_import_bytes = 1 << 16,
+};
+
+/// A reactive graph and a view arena, enough to hold grids without an engine.
+const Session = struct {
+    rt: g.Runtime,
+    owner: g.Owner,
+    arena: std.heap.ArenaAllocator,
+
+    fn init(self: *Session, gpa: std.mem.Allocator) !void {
+        self.rt = .init(gpa);
+        errdefer self.rt.deinit();
+        self.owner = try .new(&self.rt);
+        self.arena = .init(gpa);
+    }
+
+    fn deinit(self: *Session) void {
+        self.arena.deinit();
+        self.owner.deinit();
+        std.testing.expectEqual(g.Stats{}, self.rt.stats) catch @panic("live reactive state after close");
+        self.rt.deinit();
+    }
+
+    fn decode(self: *Session, bytes: []const u8, budget: t.WorkbookLimits) !workbook.Opened {
+        return workbook.decode(self.arena.allocator(), bytes, self.owner, budget);
+    }
+
+    fn refuse(self: *Session, expected: anyerror, bytes: []const u8) !void {
+        try self.refuseUnder(expected, bytes, wide_limits);
+    }
+
+    fn refuseUnder(self: *Session, expected: anyerror, bytes: []const u8, budget: t.WorkbookLimits) !void {
+        const owners = self.rt.stats.owners;
+        try std.testing.expectError(expected, self.decode(bytes, budget));
+        try std.testing.expectEqual(owners, self.rt.stats.owners);
+    }
+};
+
+fn cellAt(sheet: u32, row: u32, col: u16) t.Address {
+    return .{ .sheet = @fromBackingInt(sheet), .cell = .{ .row = row, .col = col } };
+}
+
+fn put(grid: *Grid, at: t.Address, content: t.CellContent, format: t.Format) !void {
+    try grid.apply(&.{.{ .address = at, .before = .{}, .after = .{ .content = content, .format = format } }});
+}
+
+fn literal(value: t.Value) t.CellContent {
+    return .{ .literal = value };
+}
+
+fn expectSameCell(expected: t.Cell, actual: t.Cell) !void {
+    try std.testing.expectEqualDeep(expected, actual);
+    // Equal floats can differ in bits, and a NaN never equals itself.
+    if (expected.content == .literal and expected.content.literal == .number) try std.testing.expectEqual(
+        @as(u64, @bitCast(expected.content.literal.number)),
+        @as(u64, @bitCast(actual.content.literal.number)),
+    );
+}
+
+fn expectSameGrid(expected: *const Grid, actual: *const Grid) !void {
+    try std.testing.expectEqual(expected.sheets().len, actual.sheets().len);
+    for (expected.sheets(), actual.sheets()) |a, b| {
+        try std.testing.expectEqual(a.id, b.id);
+        try std.testing.expectEqualStrings(a.name, b.name);
+        try std.testing.expectEqual(a.bounds, b.bounds);
+    }
+    try std.testing.expectEqual(expected.cellCount(), actual.cellCount());
+    try std.testing.expectEqual(expected.contentByteCount(), actual.contentByteCount());
+    for (expected.populatedAddresses()) |at| {
+        try expectSameCell(try expected.read(at), try actual.read(at));
+        try std.testing.expectEqualSlices(t.SheetId, expected.sheetBindings(at), actual.sheetBindings(at));
+    }
+}
+
+/// Encoding is deterministic, so equal bytes prove an equal workbook.
+fn expectRoundTrip(session: *Session, grid: *const Grid, view: workbook.View) !void {
+    const gpa = std.testing.allocator;
+    const bytes = try workbook.encode(gpa, grid, view);
+    defer gpa.free(bytes);
+    var opened = try session.decode(bytes, wide_limits);
+    defer opened.grid.deinit();
+    try expectSameGrid(grid, &opened.grid);
+    try std.testing.expectEqualDeep(view, opened.view);
+    const again = try workbook.encode(gpa, &opened.grid, opened.view);
+    defer gpa.free(again);
+    try std.testing.expectEqualSlices(u8, bytes, again);
+}
+
+const sample_view: workbook.View = .{ .active_sheet = @fromBackingInt(2), .sheets = &.{
+    .{
+        .sheet = .first,
+        .column_widths = &.{ .{ .index = 0, .size = 12 }, .{ .index = 16_383, .size = 1600 } },
+        .row_heights = &.{.{ .index = 999_999, .size = 65_535 }},
+        .frozen_rows = 1,
+        .frozen_cols = 2,
+        .selection = .{
+            .kind = .rows,
+            .anchor = .{ .row = 9, .col = 0 },
+            .cursor = .{ .row = 4, .col = 16_383 },
+            .active = .{ .row = 9, .col = 0 },
+        },
+        .scroll_x = 104,
+        .scroll_y = 25_999_000,
+    },
+    .{ .sheet = @fromBackingInt(3), .selection = .{ .kind = .all, .cursor = .{ .row = 999_999, .col = 16_383 } } },
+} };
+
+/// Every kind of content and format, on three sheets.
+fn fillSample(grid: *Grid) !void {
+    try grid.renameSheet(.first, "Données 表");
+    const second = try grid.addSheetNamed("Sheet1");
+    _ = try grid.addSheetNamed("it's");
+    try put(grid, cellAt(1, 999_999, 16_383), literal(.{ .number = 1.5 }), .{});
+    try put(grid, cellAt(1, 0, 1), literal(.{ .text = "" }), .{});
+    try put(grid, cellAt(1, 0, 0), literal(.{ .text = "naïve 🙂\r\n\t\x00終" }), .{ .style = .{ .wrap = true } });
+    try put(grid, cellAt(1, 1, 0), .{ .formula = "=SUM(Sheet1!A1:B2)+Absent!C3*'it''s'!A1" }, .{ .number = .percent });
+    try put(grid, cellAt(1, 2, 0), .{ .formula = "=1+(" }, .{});
+    try put(grid, cellAt(2, 0, 0), literal(.{ .boolean = true }), .{});
+    try put(grid, cellAt(2, 0, 1), literal(.{ .boolean = false }), .{});
+    try put(grid, cellAt(2, 1, 0), literal(.{ .date = .{ .year = 2024, .month = 2, .day = 29 } }), .{ .number = .date });
+    try put(grid, cellAt(2, 1, 1), literal(.{ .err = .{ .code = .na } }), .{});
+    try put(grid, cellAt(3, 5, 5), literal(.blank), .{ .style = .{ .fill_rgb = 0 } });
+    // The formula above keeps meaning the second sheet, under any name.
+    try grid.renameSheet(second, "Renamed");
+    _ = try grid.addSheetNamed("Sheet1");
+}
+
+/// Makes a damaged body pass the envelope checks.
+fn reseal(bytes: []u8) void {
+    std.mem.writeInt(u64, bytes[12..20], bytes.len - workbook.header_len, .little);
+    var crc: std.hash.Crc32 = .init();
+    crc.update(bytes[0..20]);
+    crc.update(bytes[24..]);
+    std.mem.writeInt(u32, bytes[20..24], crc.final(), .little);
+}
+
+test "a workbook keeps every sheet, cell, binding and view setting" {
+    var s: Session = undefined;
+    try s.init(std.testing.allocator);
+    defer s.deinit();
+    var grid = try Grid.init(s.owner, wide_limits);
+    defer grid.deinit();
+    try expectRoundTrip(&s, &grid, .{});
+    try fillSample(&grid);
+    try expectRoundTrip(&s, &grid, .{});
+    try expectRoundTrip(&s, &grid, sample_view);
+}
+
+test "a workbook keeps the exact bits of every number" {
+    var s: Session = undefined;
+    try s.init(std.testing.allocator);
+    defer s.deinit();
+    var grid = try Grid.init(s.owner, wide_limits);
+    defer grid.deinit();
+    const numbers = [_]f64{
+        0,                  -0.0,                       1e300,                   -1e300,                 0.1,
+        1.0000000000000002, std.math.floatTrueMin(f64), -std.math.floatMin(f64), std.math.floatMax(f64), 9007199254740991,
+        std.math.inf(f64),  -std.math.inf(f64),         0x0.fffffffffffffp-1022,
+    };
+    for (numbers, 0..) |number, i| try put(&grid, cellAt(1, @intCast(i), 0), literal(.{ .number = number }), .{});
+    try expectRoundTrip(&s, &grid, .{});
+
+    const nan: f64 = @bitCast(@as(u64, 0x7ff8_0000_dead_beef));
+    try put(&grid, cellAt(1, 0, 0), literal(.{ .number = nan }), .{});
+    const bytes = try workbook.encode(std.testing.allocator, &grid, .{});
+    defer std.testing.allocator.free(bytes);
+    var opened = try s.decode(bytes, wide_limits);
+    defer opened.grid.deinit();
+    const actual = (try opened.grid.read(cellAt(1, 0, 0))).content.literal.number;
+    try std.testing.expectEqual(@as(u64, @bitCast(nan)), @as(u64, @bitCast(actual)));
+}
+
+test "a workbook keeps each format field on its own and all of them together" {
+    var s: Session = undefined;
+    try s.init(std.testing.allocator);
+    defer s.deinit();
+    var grid = try Grid.init(s.owner, wide_limits);
+    defer grid.deinit();
+    var row: u32 = 0;
+    const formats = [_]t.Format{
+        .{ .decimals = 0 },
+        .{ .decimals = 255 },
+        .{ .currency = "EUR".* },
+        .{ .currency = "€".* },
+        .{ .style = .{ .bold = true } },
+        .{ .style = .{ .italic = true } },
+        .{ .style = .{ .underline = true } },
+        .{ .style = .{ .wrap = true } },
+        .{ .style = .{ .text_rgb = 0 } },
+        .{ .style = .{ .fill_rgb = 0xffffff } },
+        .{ .style = .{ .borders = .{ .top = true } } },
+        .{ .style = .{ .borders = .{ .right = true } } },
+        .{ .style = .{ .borders = .{ .bottom = true } } },
+        .{ .style = .{ .borders = .{ .left = true } } },
+        .{ .number = .currency, .decimals = 3, .currency = "JPY".*, .style = .{
+            .bold = true,
+            .italic = true,
+            .underline = true,
+            .text_rgb = 0x123456,
+            .fill_rgb = 0xabcdef,
+            .alignment = .right,
+            .wrap = true,
+            .borders = .{ .top = true, .right = true, .bottom = true, .left = true },
+        } },
+    };
+    for (formats) |format| {
+        try put(&grid, cellAt(1, row, 0), literal(.blank), format);
+        try put(&grid, cellAt(1, row, 1), literal(.{ .number = 1 }), format);
+        row += 1;
+    }
+    for (std.enums.values(t.NumberFormat)) |number| {
+        try put(&grid, cellAt(1, row, 0), literal(.{ .number = 2 }), .{ .number = number });
+        row += 1;
+    }
+    for (std.enums.values(@FieldType(t.Style, "alignment"))) |alignment| {
+        try put(&grid, cellAt(1, row, 0), .{ .formula = "=1" }, .{ .style = .{ .alignment = alignment } });
+        row += 1;
+    }
+    for (std.enums.values(t.ErrorCode)) |code| {
+        try put(&grid, cellAt(1, row, 0), literal(.{ .err = .{ .code = code } }), .{});
+        try put(&grid, cellAt(1, row, 1), literal(.{ .err = .{ .code = code, .origin = cellAt(7, 999_999, 16_383) } }), .{});
+        row += 1;
+    }
+    try expectRoundTrip(&s, &grid, .{});
+}
+
+test "a renamed sheet's formulas still point at it after reopening" {
+    var s: Session = undefined;
+    try s.init(std.testing.allocator);
+    defer s.deinit();
+    var grid = try Grid.init(s.owner, wide_limits);
+    defer grid.deinit();
+    const old = try grid.addSheetNamed("Old");
+    const missing: t.SheetId = @fromBackingInt(0);
+    const at = cellAt(1, 0, 0);
+    try put(&grid, at, .{ .formula = "=Old!A1+Absent!A1" }, .{});
+    try grid.renameSheet(old, "New");
+    _ = try grid.addSheetNamed("Old");
+    _ = try grid.addSheetNamed("Absent");
+    try std.testing.expectEqualSlices(t.SheetId, &.{ old, missing }, grid.sheetBindings(at));
+    const bytes = try workbook.encode(std.testing.allocator, &grid, .{});
+    defer std.testing.allocator.free(bytes);
+    var opened = try s.decode(bytes, wide_limits);
+    defer opened.grid.deinit();
+    try std.testing.expectEqualSlices(t.SheetId, &.{ old, missing }, opened.grid.sheetBindings(at));
+}
+
+test "a workbook larger than one load batch keeps its bindings and order" {
+    var s: Session = undefined;
+    try s.init(std.testing.allocator);
+    defer s.deinit();
+    var large = wide_limits;
+    large.max_cells = 2000;
+    large.max_content_bytes = 1 << 16;
+    var grid = try Grid.init(s.owner, large);
+    defer grid.deinit();
+    const old = try grid.addSheetNamed("Old");
+    // Entered backwards, so the saved order is not the entry order.
+    for (0..1000) |i| {
+        const row: u32 = @intCast(999 - i);
+        try put(&grid, cellAt(1, row, 1), .{ .formula = "=Old!A1" }, .{});
+        try put(&grid, cellAt(2, row, 0), literal(.{ .number = @floatFromInt(row) }), .{});
+    }
+    try grid.renameSheet(old, "New");
+    const bytes = try workbook.encode(std.testing.allocator, &grid, .{});
+    defer std.testing.allocator.free(bytes);
+    var opened = try s.decode(bytes, large);
+    defer opened.grid.deinit();
+    try expectSameGrid(&grid, &opened.grid);
+}
+
+test "version 1 workbook bytes never change" {
+    var s: Session = undefined;
+    try s.init(std.testing.allocator);
+    defer s.deinit();
+    var grid = try Grid.init(s.owner, wide_limits);
+    defer grid.deinit();
+    try put(&grid, cellAt(1, 1, 2), .{ .formula = "=Sheet1!A1" }, .{
+        .number = .currency,
+        .decimals = 2,
+        .currency = "EUR".*,
+        .style = .{ .bold = true, .fill_rgb = 0x010203, .alignment = .center, .borders = .{ .bottom = true } },
+    });
+    try put(&grid, cellAt(1, 0, 0), literal(.{ .number = 1 }), .{});
+    try put(&grid, cellAt(1, 0, 1), literal(.{ .err = .{ .code = .cycle, .origin = cellAt(1, 3, 4) } }), .{});
+    try put(&grid, cellAt(1, 0, 2), literal(.{ .date = .{ .year = 2024, .month = 2, .day = 29 } }), .{});
+    try put(&grid, cellAt(1, 0, 3), literal(.{ .text = "é" }), .{});
+    try put(&grid, cellAt(1, 0, 4), literal(.{ .boolean = true }), .{});
+    const view: workbook.View = .{ .sheets = &.{.{
+        .sheet = .first,
+        .column_widths = &.{.{ .index = 3, .size = 200 }},
+        .frozen_rows = 1,
+        .selection = .{ .kind = .columns, .cursor = .{ .row = 999_999, .col = 0 } },
+        .scroll_y = 26,
+    }} };
+    const body = "\x01\x00\x00\x00" ++ "\x01\x00\x00\x00" ++ // active sheet, sheet count
+        "\x01\x00\x00\x00" ++ "\x06\x00\x00\x00Sheet1" ++ "\x01" ++ // ID, name, has a view
+        "\x01\x00\x00\x00" ++ "\x03\x00\x00\x00\xc8\x00" ++ "\x00\x00\x00\x00" ++ // widths, heights
+        "\x01\x00\x00\x00" ++ "\x00\x00" ++ // frozen
+        "\x02" ++ "\x00\x00\x00\x00\x00\x00" ++ "\x3f\x42\x0f\x00\x00\x00" ++ "\x00\x00\x00\x00\x00\x00" ++ // selection
+        "\x00\x00\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x00\x00\x00\x3a\x40" ++ // scroll
+        "\x06\x00\x00\x00\x00\x00\x00\x00" ++ // cell count
+        "\x00\x00\x00\x00\x00\x00" ++ "\x01" ++ "\x00\x00\x00\x00\x00\x00\xf0\x3f" ++
+        "\x00\x00\x00\x00\x01\x00" ++ "\x05" ++ "\x06\x01" ++ "\x01\x00\x00\x00" ++ "\x03\x00\x00\x00\x04\x00" ++
+        "\x00\x00\x00\x00\x02\x00" ++ "\x04" ++ "\xe8\x07\x00\x00\x02\x1d" ++
+        "\x00\x00\x00\x00\x03\x00" ++ "\x02" ++ "\x02\x00\x00\x00é" ++
+        "\x00\x00\x00\x00\x04\x00" ++ "\x03" ++ "\x01" ++
+        "\x01\x00\x00\x00\x02\x00" ++ "\x86" ++ "\x03\x02\x04\xb1" ++ "\x02EUR\x03\x02\x01" ++
+        "\x0a\x00\x00\x00=Sheet1!A1" ++ "\x01\x00\x00\x00" ++ "\x01\x00\x00\x00";
+    var expected = (workbook.magic ++ "\x01\x00\x00\x00" ++ @as([12]u8, @splat(0)) ++ body).*;
+    reseal(&expected);
+    const bytes = try workbook.encode(std.testing.allocator, &grid, view);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualSlices(u8, &expected, bytes);
+}
+
+test "a damaged workbook file is refused at every byte" {
+    var s: Session = undefined;
+    try s.init(std.testing.allocator);
+    defer s.deinit();
+    var grid = try Grid.init(s.owner, wide_limits);
+    defer grid.deinit();
+    try fillSample(&grid);
+    const bytes = try workbook.encode(std.testing.allocator, &grid, sample_view);
+    defer std.testing.allocator.free(bytes);
+
+    for (0..bytes.len) |len| try s.refuse(error.Truncated, bytes[0..len]);
+    for (0..bytes.len) |i| {
+        bytes[i] ^= 0x10;
+        defer bytes[i] ^= 0x10;
+        // A changed length can claim more or less than the file holds.
+        const failure = if (s.decode(bytes, wide_limits)) |_| return error.TestUnexpectedResult else |err| err;
+        const expected: anyerror = switch (i) {
+            0...7 => error.NotWorkbook,
+            8...11 => error.UnsupportedVersion,
+            12...19 => if (failure == error.Truncated) failure else error.ChecksumMismatch,
+            else => error.ChecksumMismatch,
+        };
+        try std.testing.expectEqual(expected, failure);
+    }
+    const longer = try std.mem.concat(std.testing.allocator, u8, &.{ bytes, "x" });
+    defer std.testing.allocator.free(longer);
+    try s.refuse(error.ChecksumMismatch, longer);
+    reseal(longer);
+    try s.refuse(error.Malformed, longer);
+
+    std.mem.writeInt(u32, bytes[8..12], 2, .little);
+    reseal(bytes);
+    try s.refuse(error.UnsupportedVersion, bytes);
+    try s.refuse(error.UnsupportedVersion, bytes[0..12]);
+    try s.refuse(error.NotWorkbook, "a,b,c\r\n1,2,3\r\n");
+}
+
+test "a workbook body with a valid checksum but impossible contents never crashes or leaks" {
+    var s: Session = undefined;
+    try s.init(std.testing.allocator);
+    defer s.deinit();
+    var grid = try Grid.init(s.owner, wide_limits);
+    defer grid.deinit();
+    try fillSample(&grid);
+    const bytes = try workbook.encode(std.testing.allocator, &grid, sample_view);
+    defer std.testing.allocator.free(bytes);
+    var refused: usize = 0;
+    for (workbook.header_len..bytes.len) |i| {
+        const saved = bytes[i];
+        for ([_]u8{ 0, 1, 0x7f, 0x80, 0xff, saved +% 1, saved -% 1 }) |byte| {
+            bytes[i] = byte;
+            reseal(bytes);
+            if (s.decode(bytes, wide_limits)) |opened| {
+                var changed = opened;
+                defer changed.grid.deinit();
+                // Whatever it accepts is a workbook it writes back unchanged.
+                const again = try workbook.encode(std.testing.allocator, &changed.grid, changed.view);
+                defer std.testing.allocator.free(again);
+                try std.testing.expectEqualSlices(u8, bytes, again);
+            } else |_| refused += 1;
+        }
+        bytes[i] = saved;
+    }
+    try std.testing.expect(refused > 1000);
+    for (workbook.header_len..bytes.len) |len| {
+        const short = try std.testing.allocator.dupe(u8, bytes[0..len]);
+        defer std.testing.allocator.free(short);
+        reseal(short);
+        try s.refuse(error.Malformed, short);
+    }
+}
+
+test "workbook limits hold on load, at the exact boundary" {
+    var s: Session = undefined;
+    try s.init(std.testing.allocator);
+    defer s.deinit();
+    var grid = try Grid.init(s.owner, wide_limits);
+    defer grid.deinit();
+    _ = try grid.addSheet();
+    try put(&grid, cellAt(1, 0, 0), literal(.{ .text = "12345" }), .{});
+    try put(&grid, cellAt(2, 0, 0), .{ .formula = "=1+2" }, .{});
+    try put(&grid, cellAt(2, 1, 0), literal(.{ .boolean = true }), .{});
+    const bytes = try workbook.encode(std.testing.allocator, &grid, .{});
+    defer std.testing.allocator.free(bytes);
+    const exact: t.WorkbookLimits = .{
+        .max_cells = 3,
+        .max_cell_bytes = 5,
+        .max_content_bytes = 9,
+        .max_history_bytes = 0,
+        .max_import_bytes = bytes.len,
+    };
+    var opened = try s.decode(bytes, exact);
+    opened.grid.deinit();
+    inline for (.{
+        .{ "max_cells", error.CellLimit },         .{ "max_cell_bytes", error.CellLimit },
+        .{ "max_content_bytes", error.CellLimit }, .{ "max_import_bytes", error.ImportLimit },
+    }) |case| {
+        var small = exact;
+        @field(small, case[0]) -= 1;
+        try s.refuseUnder(case[1], bytes, small);
+    }
+
+    // The last cell's record is the final 8 bytes: row, column, tag, value.
+    const last = bytes.len - 8;
+    std.mem.writeInt(u32, bytes[last..][0..4], t.WorkbookLimits.rows, .little);
+    reseal(bytes);
+    try s.refuse(error.OutOfBounds, bytes);
+    std.mem.writeInt(u32, bytes[last..][0..4], t.WorkbookLimits.rows - 1, .little);
+    std.mem.writeInt(u16, bytes[last + 4 ..][0..2], t.WorkbookLimits.columns, .little);
+    reseal(bytes);
+    try s.refuse(error.OutOfBounds, bytes);
+    // The same address twice.
+    std.mem.writeInt(u48, bytes[last..][0..6], 0, .little);
+    reseal(bytes);
+    try s.refuse(error.Malformed, bytes);
+}
+
+test "a workbook with unusable sheet names, IDs or count is refused" {
+    var s: Session = undefined;
+    try s.init(std.testing.allocator);
+    defer s.deinit();
+    var grid = try Grid.init(s.owner, wide_limits);
+    defer grid.deinit();
+    _ = try grid.addSheet();
+    const bytes = try workbook.encode(std.testing.allocator, &grid, .{});
+    defer std.testing.allocator.free(bytes);
+    const count = bytes[workbook.header_len + 4 ..][0..4];
+    const id = bytes[workbook.header_len + 8 ..][0..4];
+    const name = bytes[workbook.header_len + 16 ..][0..6];
+    try std.testing.expectEqualStrings("Sheet1", name);
+    name.* = "sHEET2".*;
+    reseal(bytes);
+    try s.refuse(error.DuplicateSheetName, bytes);
+    name.* = "      ".*;
+    reseal(bytes);
+    try s.refuse(error.InvalidSheetName, bytes);
+    name.* = "Sheet1".*;
+    std.mem.writeInt(u32, id, 2, .little);
+    reseal(bytes);
+    try s.refuse(error.Malformed, bytes);
+    std.mem.writeInt(u32, count, workbook.max_sheets + 1, .little);
+    reseal(bytes);
+    try s.refuse(error.SheetLimit, bytes);
+}
+
+test "saving refuses a workbook that could not be opened again" {
+    var s: Session = undefined;
+    try s.init(std.testing.allocator);
+    defer s.deinit();
+    const gpa = std.testing.allocator;
+    var small = wide_limits;
+    small.max_import_bytes = 64;
+    var grid = try Grid.init(s.owner, small);
+    defer grid.deinit();
+    const at = cellAt(1, 0, 0);
+    try put(&grid, at, literal(.{ .text = &@as([64]u8, @splat('a')) }), .{});
+    try std.testing.expectError(error.ImportLimit, workbook.encode(gpa, &grid, .{}));
+    try put(&grid, at, literal(.{ .text = "\xff" }), .{});
+    try std.testing.expectError(error.InvalidUtf8, workbook.encode(gpa, &grid, .{}));
+    try put(&grid, at, literal(.{ .date = .{ .year = 2023, .month = 2, .day = 29 } }), .{});
+    try std.testing.expectError(error.InvalidDate, workbook.encode(gpa, &grid, .{}));
+    try put(&grid, at, literal(.blank), .{});
+
+    const second: t.SheetId = @fromBackingInt(2);
+    const outside: t.CellCoord = .{ .row = 1, .col = 0 };
+    const refused = [_]workbook.View{
+        .{ .active_sheet = second },
+        .{ .active_sheet = @fromBackingInt(0) },
+        .{ .sheets = &.{.{ .sheet = second }} },
+        .{ .sheets = &.{ .{ .sheet = .first }, .{ .sheet = .first } } },
+        .{ .sheets = &.{.{ .sheet = .first, .frozen_rows = t.WorkbookLimits.rows }} },
+        .{ .sheets = &.{.{ .sheet = .first, .frozen_cols = t.WorkbookLimits.columns }} },
+        .{ .sheets = &.{.{ .sheet = .first, .column_widths = &.{.{ .index = 0, .size = 0 }} }} },
+        .{ .sheets = &.{.{ .sheet = .first, .column_widths = &.{.{ .index = t.WorkbookLimits.columns, .size = 9 }} }} },
+        .{ .sheets = &.{.{ .sheet = .first, .row_heights = &.{ .{ .index = 4, .size = 9 }, .{ .index = 4, .size = 9 } } }} },
+        .{ .sheets = &.{.{ .sheet = .first, .selection = .{ .active = outside } }} },
+        .{ .sheets = &.{.{ .sheet = .first, .scroll_x = -1 }} },
+        .{ .sheets = &.{.{ .sheet = .first, .scroll_y = std.math.nan(f64) }} },
+    };
+    for (refused) |view| try std.testing.expectError(error.InvalidView, workbook.encode(gpa, &grid, view));
+}
+
+/// The real file system, except that one operation fails.
+const FailingIo = struct {
+    vtable: std.Io.VTable,
+
+    const Step = enum { write, sync, rename };
+
+    fn init(self: *FailingIo, step: Step) std.Io {
+        self.vtable = std.testing.io.vtable.*;
+        switch (step) {
+            .write => self.vtable.operate = struct {
+                fn fail(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+                    if (operation == .file_write_streaming) return .{ .file_write_streaming = error.NoSpaceLeft };
+                    return std.testing.io.vtable.operate(userdata, operation);
+                }
+            }.fail,
+            .sync => self.vtable.fileSync = struct {
+                fn fail(_: ?*anyopaque, _: std.Io.File) std.Io.File.SyncError!void {
+                    return error.InputOutput;
+                }
+            }.fail,
+            .rename => self.vtable.dirRename = struct {
+                fn fail(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir, _: []const u8) std.Io.Dir.RenameError!void {
+                    return error.AccessDenied;
+                }
+            }.fail,
+        }
+        return .{ .userdata = std.testing.io.userdata, .vtable = &self.vtable };
+    }
+};
+
+fn expectOnlyFile(dir: std.Io.Dir, name: []const u8, contents: []const u8) !void {
+    const io = std.testing.io;
+    const found = try dir.readFileAlloc(io, name, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(found);
+    try std.testing.expectEqualStrings(contents, found);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| try std.testing.expectEqualStrings(name, entry.name);
+}
+
+test "a failed save leaves the previous file whole and no temporary file" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try workbook.saveFileAtomic(io, tmp.dir, "book.zksheet", "first version");
+    try workbook.saveFileAtomic(io, tmp.dir, "book.zksheet", "second");
+    try expectOnlyFile(tmp.dir, "book.zksheet", "second");
+
+    for ([_]FailingIo.Step{ .write, .sync, .rename }, [_]anyerror{ error.NoSpaceLeft, error.InputOutput, error.AccessDenied }) |step, expected| {
+        var failing: FailingIo = undefined;
+        const broken = failing.init(step);
+        try std.testing.expectError(expected, workbook.saveFileAtomic(broken, tmp.dir, "book.zksheet", "third"));
+        try expectOnlyFile(tmp.dir, "book.zksheet", "second");
+        try std.testing.expectError(expected, workbook.saveFileAtomic(broken, tmp.dir, "new.zksheet", "third"));
+        try expectOnlyFile(tmp.dir, "book.zksheet", "second");
+    }
+    try std.testing.expectError(error.FileNotFound, workbook.saveFileAtomic(io, tmp.dir, "absent/book.zksheet", "x"));
+
+    try tmp.dir.createDir(io, "folder", .default_dir);
+    try std.testing.expectError(error.NotRegularFile, workbook.saveFileAtomic(io, tmp.dir, "folder", "x"));
+}
+
+test "saving through a link keeps the link and the file's permissions" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "real", .default_dir);
+    try workbook.saveFileAtomic(io, tmp.dir, "real/book.zksheet", "old");
+    try tmp.dir.setFilePermissions(io, "real/book.zksheet", .fromMode(0o600), .{});
+    try tmp.dir.symLink(io, "real/book.zksheet", "link.zksheet", .{});
+    try workbook.saveFileAtomic(io, tmp.dir, "link.zksheet", "new");
+    try std.testing.expectEqual(.sym_link, (try tmp.dir.statFile(io, "link.zksheet", .{ .follow_symlinks = false })).kind);
+    const real = try tmp.dir.statFile(io, "real/book.zksheet", .{});
+    try std.testing.expectEqual(0o600, real.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(3, real.size);
+}
+
+test "saving does not replace a read-only file" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try workbook.saveFileAtomic(io, tmp.dir, "book.zksheet", "kept");
+    try tmp.dir.setFilePermissions(io, "book.zksheet", .fromMode(0o444), .{});
+    // The superuser may write to any file.
+    if (tmp.dir.access(io, "book.zksheet", .{ .write = true })) |_| return error.SkipZigTest else |_| {}
+    try std.testing.expectError(error.AccessDenied, workbook.saveFileAtomic(io, tmp.dir, "book.zksheet", "lost"));
+    try expectOnlyFile(tmp.dir, "book.zksheet", "kept");
+}
+
+test "a workbook saves to disk and reopens, and a refused file leaves the open one alone" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var s: Session = undefined;
+    try s.init(std.testing.allocator);
+    defer s.deinit();
+    var grid = try Grid.init(s.owner, wide_limits);
+    defer grid.deinit();
+    try fillSample(&grid);
+    const before = try workbook.encode(std.testing.allocator, &grid, sample_view);
+    defer std.testing.allocator.free(before);
+    try workbook.save(io, tmp.dir, "book.zksheet", &grid, sample_view);
+    var exact = wide_limits;
+    exact.max_import_bytes = before.len;
+    var opened = try workbook.load(s.arena.allocator(), io, tmp.dir, "book.zksheet", s.owner, exact);
+    defer opened.grid.deinit();
+    try expectSameGrid(&grid, &opened.grid);
+    try std.testing.expectEqualDeep(sample_view, opened.view);
+    exact.max_import_bytes -= 1;
+    try std.testing.expectError(error.ImportLimit, workbook.load(s.arena.allocator(), io, tmp.dir, "book.zksheet", s.owner, exact));
+
+    try workbook.saveFileAtomic(io, tmp.dir, "bad.zksheet", before[0 .. before.len - 1]);
+    try std.testing.expectError(error.Truncated, workbook.load(s.arena.allocator(), io, tmp.dir, "bad.zksheet", s.owner, wide_limits));
+    try std.testing.expectError(error.FileNotFound, workbook.load(s.arena.allocator(), io, tmp.dir, "none.zksheet", s.owner, wide_limits));
+    const after = try workbook.encode(std.testing.allocator, &grid, sample_view);
+    defer std.testing.allocator.free(after);
+    try std.testing.expectEqualSlices(u8, before, after);
+}
+
+fn workbookAllocationCase(gpa: std.mem.Allocator) !void {
+    var s: Session = undefined;
+    try s.init(gpa);
+    defer s.deinit();
+    var grid = try Grid.init(s.owner, wide_limits);
+    defer grid.deinit();
+    try fillSample(&grid);
+    const bytes = try workbook.encode(gpa, &grid, sample_view);
+    defer gpa.free(bytes);
+    var opened = try s.decode(bytes, wide_limits);
+    defer opened.grid.deinit();
+    try expectSameGrid(&grid, &opened.grid);
+}
+
+test "saving and loading release everything at every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, workbookAllocationCase, .{});
 }
