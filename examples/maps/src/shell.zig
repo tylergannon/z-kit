@@ -12,6 +12,8 @@ const ui = @import("ui.zig");
 const MapPane = @import("pane.zig").MapPane;
 const TripPanel = @import("trip_panel.zig").TripPanel;
 const hours = @import("hours.zig");
+const search = @import("search.zig");
+const RegionsPanel = @import("regions_panel.zig").RegionsPanel;
 const trip = @import("trip.zig");
 const App = state.App;
 const Category = mapdata.Category;
@@ -29,6 +31,8 @@ pub const Shell = struct {
     trip: ?*TripPanel = null,
     body: *c.GtkWidget,
     trip_switch: *c.GtkWidget,
+    header: *c.GtkWidget = undefined,
+    regions: RegionsPanel = undefined,
     sidebar: Sidebar = undefined,
     details: Details = undefined,
     readout_switch: *c.GtkWidget,
@@ -68,6 +72,7 @@ pub const Shell = struct {
         c.gtk_header_bar_pack_end(@ptrCast(header), self.overview_switch);
         c.gtk_header_bar_pack_end(@ptrCast(header), self.readout_switch);
         c.gtk_window_set_titlebar(window, header);
+        self.header = header;
         ui.connect(self.readout_switch, "toggled", onSwitch, &app.show_readout);
         ui.connect(self.overview_switch, "toggled", onSwitch, &app.show_overview);
         ui.connect(self.compare_switch, "toggled", onSwitch, &app.show_compare);
@@ -104,6 +109,8 @@ pub const Shell = struct {
         _ = try g.RenderEffect.new(owner, self, showTrip);
         try self.sidebar.watch();
         try self.details.watch();
+        try self.regions.build(owner, &app.regions);
+        c.gtk_header_bar_pack_end(@ptrCast(self.header), self.regions.button);
         return self;
     }
 
@@ -264,6 +271,10 @@ const Sidebar = struct {
     saved: *c.GtkWidget,
     count: *c.GtkWidget,
     sort_note: *c.GtkWidget,
+    /// Streets the search found, above the places. Choosing one moves the map there.
+    streets: *c.GtkWidget,
+    street_rows: [search.max_streets]*c.GtkWidget = undefined,
+    street_at: [search.max_streets]geo.Point = undefined,
     list: *c.GtkWidget,
     scroller: *c.GtkWidget,
     empty: *c.GtkWidget,
@@ -307,6 +318,7 @@ const Sidebar = struct {
             .saved = ui.widget(c.gtk_toggle_button_new_with_label("Saved")),
             .count = ui.label("", "count"),
             .sort_note = ui.label("", "sort-note"),
+            .streets = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
             .list = ui.widget(c.gtk_list_box_new()),
             .scroller = ui.widget(c.gtk_scrolled_window_new()),
             .empty = ui.box(c.GTK_ORIENTATION_VERTICAL, 6),
@@ -374,6 +386,26 @@ const Sidebar = struct {
         c.gtk_widget_set_halign(self.sort_note, c.GTK_ALIGN_FILL);
         c.gtk_widget_set_tooltip_text(self.sort_note, "How the list is ordered. Distances are straight lines, not walking routes.");
         ui.append(self.root, self.sort_note);
+
+        ui.addClass(self.streets, "streets");
+        ui.append(self.streets, ui.label("STREETS", "section"));
+        for (&self.street_rows, 0..) |*slot, i| {
+            const button = ui.widget(c.gtk_button_new());
+            ui.addClass(button, "street");
+            const text = ui.label("", "row-name");
+            c.gtk_label_set_ellipsize(@ptrCast(text), c.PANGO_ELLIPSIZE_END);
+            c.gtk_label_set_max_width_chars(@ptrCast(text), 10);
+            c.gtk_label_set_xalign(@ptrCast(text), 0);
+            c.gtk_widget_set_halign(text, c.GTK_ALIGN_FILL);
+            c.gtk_button_set_child(@ptrCast(button), text);
+            c.gtk_widget_set_tooltip_text(button, "Show this street on the map");
+            c.g_object_set_data(@ptrCast(button), "zk-street", @ptrFromInt(i + 1));
+            ui.connect(button, "clicked", onStreet, self);
+            ui.append(self.streets, button);
+            slot.* = button;
+        }
+        c.gtk_widget_set_visible(self.streets, 0);
+        ui.append(self.root, self.streets);
 
         ui.addClass(self.list, "place-list");
         c.gtk_list_box_set_selection_mode(@ptrCast(self.list), c.GTK_SELECTION_SINGLE);
@@ -483,6 +515,7 @@ const Sidebar = struct {
         _ = try g.RenderEffect.new(owner, self, showHover);
         _ = try g.RenderEffect.new(owner, self, showOrder);
         _ = try g.RenderEffect.new(owner, self, showOpen);
+        _ = try g.RenderEffect.new(owner, self, showStreets);
         _ = try g.watch(owner, self, filterOf, scrollToTop, false);
     }
 
@@ -566,11 +599,13 @@ const Sidebar = struct {
         const mode = try app.list_mode.get();
         const query = try app.query.get();
         const noun: []const u8 = if (n == 1) "place" else "places";
+        const searching = mode != .saved and try app.searching.get();
         if (mode == .saved) {
             ui.setTextFmt(self.count, "{d} saved {s}", .{ n, noun });
         } else if (query.len != 0) {
             const here = (try app.in_view.get()).count();
-            ui.setTextFmt(self.count, "{d} {s} \u{00B7} {d} on the map", .{ n, if (n == 1) "result" else "results", here });
+            // While the answer is on its way the old list stays, marked as such.
+            if (searching) ui.setText(self.count, "Searching\u{2026}") else ui.setTextFmt(self.count, "{d} {s} \u{00B7} {d} on the map", .{ n, if (n == 1) "result" else "results", here });
         } else {
             const here = (try app.in_view.get()).count();
             if (here > n) {
@@ -582,7 +617,13 @@ const Sidebar = struct {
         c.gtk_widget_set_visible(self.count, @intFromBool(n != 0));
         c.gtk_widget_set_visible(self.sort_note, @intFromBool(n > 1));
         if (n != 0) return;
-        if ((try app.matching.get()).count() == 0) {
+        if (searching) {
+            ui.setText(self.empty_title, "Searching\u{2026}");
+            ui.setText(self.empty_hint, "");
+        } else if (mode != .saved and (try app.streets.get()).len != 0) {
+            ui.setTextFmt(self.empty_title, "No places match \u{201C}{s}\u{201D}", .{query.text()});
+            ui.setText(self.empty_hint, "Streets with that name are listed above.");
+        } else if ((try app.matching.get()).count() == 0) {
             if (query.len != 0) {
                 ui.setTextFmt(self.empty_title, "Nothing matches \u{201C}{s}\u{201D}", .{query.text()});
                 ui.setText(self.empty_hint, "Try a name, a street, or a word like \u{201C}pizza\u{201D} or \u{201C}outdoor\u{201D}.");
@@ -597,6 +638,25 @@ const Sidebar = struct {
             ui.setText(self.empty_title, "Nothing here in this part of the map");
             ui.setText(self.empty_hint, "Zoom out or move the map to see more.");
         }
+    }
+
+    fn showStreets(self: *Sidebar) anyerror!void {
+        const found = try self.app.streets.get();
+        // Streets are places to look at, not places to save: only the map tab lists them.
+        const shown = found.len != 0 and try self.app.list_mode.get() == .in_view;
+        c.gtk_widget_set_visible(self.streets, @intFromBool(shown));
+        for (self.street_rows, 0..) |button, i| {
+            c.gtk_widget_set_visible(button, @intFromBool(i < found.len));
+            if (i >= found.len) continue;
+            self.street_at[i] = found.items[i].at;
+            ui.setText(ui.widget(c.gtk_button_get_child(@ptrCast(button))), self.app.map.lines[found.items[i].line].name);
+        }
+    }
+
+    fn onStreet(button: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        const index = @intFromPtr(c.g_object_get_data(@ptrCast(button), "zk-street")) - 1;
+        ui.report(self.app.lookAt(self.street_at[index]));
     }
 
     fn showSelection(self: *Sidebar) anyerror!void {

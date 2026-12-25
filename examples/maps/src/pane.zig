@@ -82,6 +82,7 @@ pub const MapPane = struct {
         _ = try g.RenderEffect.new(owner, self, showScale);
         _ = try g.RenderEffect.new(owner, self, showCursor);
         _ = try g.watch(owner, self, wantedPlace, flyToPlace, false);
+        _ = try g.watch(owner, self, wantedSpot, flyToSpot, false);
         return self;
     }
 
@@ -267,6 +268,22 @@ pub const MapPane = struct {
             } else if (size.h > 420) dy = size.h / 2 - 120;
         }
         self.start(.{ .fly = .{ .x = target.x - dx / zoom, .y = target.y - dy / zoom, .zoom = zoom } });
+    }
+
+    fn wantedSpot(self: *MapPane) anyerror!?Point {
+        return self.app.look_at.get();
+    }
+
+    /// A street or a turn: centre it in the part of the map no card covers, close enough to read.
+    fn flyToSpot(self: *MapPane, wanted: ?Point, _: ??Point) anyerror!void {
+        const at = wanted orelse return;
+        if (try self.app.active_pane.getUntracked() != self.state.index) return;
+        const cam = try self.state.camera.getUntracked();
+        const size = try self.state.size.getUntracked();
+        const zoom = @max(cam.zoom, 1.9);
+        const card_open = try self.app.selected.getUntracked() != null;
+        const dx: f32 = if (card_open and self.covered_left > 0 and size.w > self.covered_left + 360) self.covered_left / 2 else 0;
+        self.start(.{ .fly = .{ .x = at.x - dx / zoom, .y = at.y, .zoom = zoom } });
     }
 
     // ---- animation ----

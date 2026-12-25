@@ -7,6 +7,9 @@ const g = @import("reactive_graph");
 const geo = @import("geo.zig");
 const mapdata = @import("mapdata.zig");
 const trip = @import("trip.zig");
+const search = @import("search.zig");
+const regions = @import("regions.zig");
+const testing = @import("testing.zig");
 const pins = @import("pins.zig");
 const Map = mapdata.Map;
 const hours = @import("hours.zig");
@@ -16,20 +19,22 @@ const Category = mapdata.Category;
 const CategorySet = mapdata.CategorySet;
 const Camera = geo.Camera;
 
-pub const Query = struct {
-    bytes: [64]u8 = @splat(0),
+pub const Query = search.Query;
+
+/// Test knobs read from the environment by `main`; all zero in normal use.
+pub const Config = struct {
+    search_delay: search.Delay = .{},
+    /// Wait per strip of a region pack, so its progress can be seen.
+    region_delay_ms: u32 = 0,
+};
+
+/// Streets the search found, small enough to copy into the views.
+pub const Streets = struct {
+    items: [search.max_streets]search.Street = @splat(.{ .line = 0, .at = .{ .x = 0, .y = 0 } }),
     len: u8 = 0,
 
-    pub fn from(raw: []const u8) Query {
-        var q: Query = .{};
-        const trimmed = std.mem.trim(u8, raw, " \t");
-        q.len = @intCast(@min(trimmed.len, q.bytes.len));
-        _ = std.ascii.lowerString(q.bytes[0..q.len], trimmed[0..q.len]);
-        return q;
-    }
-
-    pub fn text(q: *const Query) []const u8 {
-        return q.bytes[0..q.len];
+    pub fn slice(s: *const Streets) []const search.Street {
+        return s.items[0..s.len];
     }
 };
 
@@ -135,6 +140,14 @@ pub const Pane = struct {
 pub const App = struct {
     map: *const Map,
     owner: g.Owner,
+    worker: *g.Worker,
+    config: Config,
+
+    /// Finds places and streets on a worker thread. `query` is the input; a watch
+    /// dispatches it, and `matching`, `streets` and `searching` read what came back.
+    search: search.Action,
+    /// The dispatch for the text now in the box, kept so clearing the box can abort it.
+    search_ticket: ?search.Action.Ticket = null,
 
     query: g.RwSignal(Query),
     /// Category chips that are switched on. None on means every category.
@@ -157,6 +170,11 @@ pub const App = struct {
     panes: [pane_count]g.RwSignal(?*Pane),
     /// The place most recently asked to be brought into view. Each write is a new request.
     goto: g.RwSignal(?PlaceIndex),
+    /// A spot on the map (a street, a turn) asked to be brought into view. Each write is a new request.
+    look_at: g.RwSignal(?geo.Point),
+
+    /// Offline region packs.
+    regions: regions.Regions,
 
     /// The trip being planned, its panel switch and its directions.
     trips: trip.Trips,
@@ -167,8 +185,13 @@ pub const App = struct {
     hovered: g.Memo(?PlaceIndex),
     /// Where "nearest first" is measured from.
     anchor: g.Memo(?PlaceIndex),
-    /// Places matching the search text and the category chips.
+    /// Places matching the search text and the category chips. While a search
+    /// is still running this holds the previous answer.
     matching: g.Memo(PlaceSet),
+    /// Streets whose name matches the search text.
+    streets: g.Memo(Streets),
+    /// The answer on show is not yet the answer to what is typed.
+    searching: g.Memo(bool),
     /// Matching places inside the active pane's viewport.
     in_view: g.Memo(PlaceSet),
     /// What the sidebar lists: places in view while browsing (the best-known
@@ -181,12 +204,15 @@ pub const App = struct {
     pub const home: Camera = .{ .x = -330, .y = 60, .zoom = 1.25 };
 
     /// `app` must stay at this address: memos keep a pointer to it.
-    pub fn init(app: *App, rt: *g.Runtime, map: *const Map) !void {
+    pub fn init(app: *App, rt: *g.Runtime, map: *const Map, worker: *g.Worker, config: Config) !void {
         const owner = try g.Owner.new(rt);
         errdefer owner.deinit();
         app.* = .{
             .map = map,
             .owner = owner,
+            .worker = worker,
+            .config = config,
+            .search = try .new(owner, worker, search.find),
             .query = try .new(owner, .{}),
             .categories = try .new(owner, .empty),
             .now = try .new(owner, null),
@@ -202,7 +228,11 @@ pub const App = struct {
             .active_pane = try .new(owner, 0),
             .panes = .{ try .new(owner, null), try .new(owner, null) },
             .goto = try .new(owner, null),
+            .look_at = try .new(owner, null),
+            .streets = undefined,
+            .searching = undefined,
             .trips = undefined,
+            .regions = undefined,
             .hovered = undefined,
             .anchor = undefined,
             .matching = undefined,
@@ -212,8 +242,12 @@ pub const App = struct {
         app.focused = try .new(owner, app, computeFocused);
         app.hovered = try .new(owner, app, computeHovered);
         app.matching = try .new(owner, app, computeMatching);
+        app.streets = try .new(owner, app, computeStreets);
+        app.searching = try .new(owner, app, computeSearching);
+        _ = try g.watch(owner, app, queryOf, runSearch, true);
         app.in_view = try .new(owner, app, computeInView);
         app.listed = try .new(owner, app, computeListed);
+        try app.regions.init(owner, worker, map, config.region_delay_ms);
         try app.trips.init(rt.allocator, owner, map);
         app.anchor = try .new(owner, app, computeAnchor);
     }
@@ -250,17 +284,59 @@ pub const App = struct {
         return (try app.query.get()).len != 0 or (try app.categories.get()).count() != 0;
     }
 
+    fn queryOf(app: *App) anyerror!Query {
+        return app.query.get();
+    }
+
+    /// Sends each new search text to a worker. Older searches may still be running;
+    /// the Action lets only the newest one publish. Clearing the box aborts.
+    fn runSearch(app: *App, query: Query, _: ?Query) anyerror!void {
+        if (query.len == 0) {
+            const ticket = app.search_ticket orelse return;
+            app.search_ticket = null;
+            return ticket.abort();
+        }
+        app.search_ticket = try app.search.dispatch(.{ .map = app.map, .query = query, .delay_ms = app.config.search_delay.of(query) });
+    }
+
+    /// The newest published answer, copied out so no guard outlives this call.
+    fn found(app: *App) !?search.Results {
+        var guard = try (try app.search.value()).read();
+        defer guard.deinit();
+        const outcome = guard.value.* orelse return null;
+        return switch (outcome) {
+            .ok => |results| results,
+            .err => null,
+        };
+    }
+
     fn computeMatching(app: *App) anyerror!PlaceSet {
         const query = try app.query.get();
-        const categories = try app.categories.get();
         // Typed words look in every category; the chips only narrow browsing.
-        const any_category = categories.count() == 0 or query.len != 0;
+        if (query.len != 0) return if (try app.found()) |results| results.places else .empty;
+        const categories = try app.categories.get();
+        const any_category = categories.count() == 0;
         var set: PlaceSet = .empty;
         for (app.map.places, 0..) |place, i| {
-            if (!any_category and !categories.contains(place.category)) continue;
-            if (matches(place, query.text())) set.set(i);
+            if (any_category or categories.contains(place.category)) set.set(i);
         }
         return set;
+    }
+
+    fn computeStreets(app: *App) anyerror!Streets {
+        var streets: Streets = .{};
+        if ((try app.query.get()).len == 0) return streets;
+        const results = try app.found() orelse return streets;
+        for (results.streetList(), 0..) |street, i| streets.items[i] = street;
+        streets.len = results.street_count;
+        return streets;
+    }
+
+    fn computeSearching(app: *App) anyerror!bool {
+        const query = try app.query.get();
+        if (query.len == 0) return false;
+        const results = try app.found() orelse return true;
+        return !std.mem.eql(u8, results.query.text(), query.text());
     }
 
     fn computeInView(app: *App) anyerror!PlaceSet {
@@ -317,6 +393,11 @@ pub const App = struct {
     }
 
     /// Selects a place and asks the active pane to bring it into view.
+    /// Asks the active pane to bring a spot on the map into view.
+    pub fn lookAt(app: *App, at: geo.Point) !void {
+        try app.look_at.set(at);
+    }
+
     pub fn showOnMap(app: *App, place: PlaceIndex) !void {
         try app.select(place);
         try app.goto.set(place);
@@ -354,25 +435,18 @@ pub const App = struct {
 
 pub const Notice = enum { none, address, coordinates };
 
-fn matches(place: mapdata.Place, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    inline for (.{ "name", "branch", "kind", "detail", "street" }) |field| {
-        if (std.ascii.findIgnoreCase(@field(place, field), needle) != null) return true;
-    }
-    if (std.ascii.findIgnoreCase(place.category.label(), needle) != null) return true;
-    if (place.outdoor and std.ascii.findIgnoreCase("outdoor seating patio", needle) != null) return true;
-    if (place.wifi and std.ascii.findIgnoreCase("wi-fi wifi internet", needle) != null) return true;
-    return false;
-}
+const matches = search.matches;
 
 test "the sidebar follows the active pane and survives that pane closing" {
     const gpa = std.testing.allocator;
     var map = try Map.load(gpa, Map.embedded);
     defer map.deinit();
-    var rt = g.Runtime.init(gpa);
-    defer rt.deinit();
+    var host: testing.Host = undefined;
+    host.init();
+    defer host.deinit();
+    const rt = &host.rt;
     var app: App = undefined;
-    try app.init(&rt, &map);
+    try app.init(rt, &map, &host.worker, .{});
     defer app.deinit();
 
     var main: Pane = undefined;
@@ -392,6 +466,9 @@ test "the sidebar follows the active pane and survives that pane closing" {
     try std.testing.expectEqual(near, (try app.in_view.get()).count());
 
     try app.query.set(.from("  STUMPTOWN "));
+    try std.testing.expectEqual(0, (try app.matching.get()).count());
+    try host.settle();
+    try std.testing.expect(!try app.searching.get());
     const hits = try app.matching.get();
     try std.testing.expect(hits.count() >= 1 and hits.count() < 10);
 
@@ -420,4 +497,49 @@ test "the sidebar follows the active pane and survives that pane closing" {
     try app.hoverRow(3);
     try std.testing.expectEqual(3, try app.hovered.get());
     main.deinit();
+}
+
+test "overlapping searches: the newest text wins, and aborting it does not revive an older one" {
+    const gpa = std.testing.allocator;
+    var map = try Map.load(gpa, Map.embedded);
+    defer map.deinit();
+    var host: testing.Host = undefined;
+    host.init();
+    defer host.deinit();
+
+    // The older search finishes last. The newer one still stands.
+    {
+        var app: App = undefined;
+        try app.init(&host.rt, &map, &host.worker, .{ .search_delay = .{ .ms = 40, .only = .from("po") } });
+        defer app.deinit();
+        try app.query.set(.from("po"));
+        try host.turn();
+        try app.query.set(.from("powell"));
+        try host.turn();
+        try std.testing.expect(try app.searching.get());
+        try host.settle();
+        try std.testing.expect(!try app.searching.get());
+        try std.testing.expectEqualStrings("powell", (try app.found()).?.query.text());
+        const hits = try app.matching.get();
+        try std.testing.expect(hits.count() >= 1 and hits.count() < 10);
+        try std.testing.expect(!try app.search.pending());
+    }
+
+    // Two slow searches, then the box is cleared: the newer is aborted and the
+    // older one, still running, never publishes.
+    {
+        var app: App = undefined;
+        try app.init(&host.rt, &map, &host.worker, .{ .search_delay = .{ .ms = 30 } });
+        defer app.deinit();
+        try app.query.set(.from("po"));
+        try host.turn();
+        try app.query.set(.from("powell"));
+        try host.turn();
+        try app.query.set(.{});
+        try host.settle();
+        try std.testing.expectEqual(null, try app.found());
+        try std.testing.expect(!try app.search.pending());
+        try std.testing.expectEqual(map.places.len, (try app.matching.get()).count());
+    }
+    try std.testing.expectEqual(0, host.rt.stats.owners);
 }

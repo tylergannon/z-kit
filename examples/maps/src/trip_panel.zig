@@ -691,10 +691,11 @@ const DocView = struct {
         // Same id is not enough: a visit removed and restored before this effect
         // ran is a new stay in the trip, and the old editor's binding has expired.
         if (self.editor) |editor| if (editor.id == id) {
-            if (editor.note.getUntracked()) |_| return else |err| switch (err) {
-                error.Absent, error.Disposed => {},
+            const live = editor.note.isPresentUntracked() catch |err| switch (err) {
+                error.Disposed => false,
                 else => return err,
-            }
+            };
+            if (live) return;
         };
         self.dropEditor();
         try self.bindEditor(id);
