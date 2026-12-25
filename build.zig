@@ -195,6 +195,7 @@ pub fn build(b: *std.Build) void {
     maps_mod.addImport("world_tiles", world_tiles);
     maps_mod.addImport("world_services", world_services);
     maps_mod.addAnonymousImport("portland.zkmap", .{ .root_source_file = b.path("examples/maps/data/portland.zkmap") });
+    maps_mod.addAnonymousImport("planet.pbf", .{ .root_source_file = b.path("examples/maps/data/planet.pbf") });
     for ([_][]const u8{ "world", "tokyo", "paris", "portland" }) |name| {
         const file = b.fmt("{s}.pbf", .{name});
         maps_mod.addAnonymousImport(file, .{ .root_source_file = b.path(b.fmt("packages/world_tiles/testdata/{s}", .{file})) });
