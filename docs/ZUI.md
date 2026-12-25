@@ -42,9 +42,9 @@ cat zig-out/zui/tests/zui/props/reactive/input.map
 - `column`, `row`, `heading`, `scroll`, `button`, `field` and `checkbox`,
   plus `label`, `toggle`, `separator`, `spinner`, `icon`, `overlay`, `split`,
   `popover`, `header` and `surface`. Use self-closing tags, comments,
-  static text and simple braced Zig expressions. Indentation between
-  elements is ignored. The first
-  closing brace ends an expression in this initial parser.
+  static text and [braced Zig expressions](../tests/zui/syntax/braced-zig/input.zui).
+  The parser balances nested delimiters and skips braces in comments,
+  strings and character literals. Indentation between elements is ignored.
 - Use the names and types in [Document](../src/native/document.zig).
   Strings, booleans, decimal sizes and enum tags can be quoted. A bare
   boolean means true. For example, `<label selectable wrap="word_char">`
@@ -69,6 +69,9 @@ cat zig-out/zui/tests/zui/props/reactive/input.map
   `event.target` stays fixed, `event.currentTarget` follows the listener
   and `event.stopPropagation()` stops further ancestors. Copy any
   borrowed event payload needed after the call.
+  [Focus and blur](../tests/zui/bindings/field-focus/input.zui) use
+  `onfocus` and `onblur` on buttons, fields and checkboxes. They run
+  only on the target.
 
 The compiler reports unsupported features at their authored sites. The
 remaining language contract below guides the implementation lanes.
@@ -85,7 +88,7 @@ remaining language contract below guides the implementation lanes.
   `owner.useContext(T)` by exact Zig type. Instance fields, `props` and
   lexical row or snippet parameters are visible in markup. Free-name
   resolution must preserve member selectors, captures and shadowing.
-- `onfocus` and `onblur` are target-only. Deferred expressions such as
+- Deferred expressions such as
   `onclick={try remove(todo.id)}` execute at event time and capture the
   row's live handles. Never capture positions or pointers into movable
   storage.
@@ -128,6 +131,15 @@ For a custom hook context call `zui_rt.settle(&runtime)` in your own settle
 hook. Document flushes after the hook returns. Outside event dispatch,
 call `doc.commitPending()` after the executor turn.
 
+Callback props use `zui_rt.Callback(T)`, where `T` is the event payload
+type. Pass a value capture and a function to `.init(owner, capture, handler)`.
+The receiver calls `try callback.call(event)`. A `zui_rt.Snippet` uses
+the same initialization pattern with a function taking the capture and
+a `zui_rt.Mount`. Calling `try snippet.render(at)` mounts untracked under
+`at.owner`. Both handles expire when the authoring owner cleans up or
+closes. Calls then return `error.Disposed`. Capture handles by value and
+keep the Runtime alive for the entire period of use.
+
 ## Build and diagnostics
 
 `zig build zui` installs the native compiler. A build host runs it once
@@ -140,7 +152,9 @@ effects and handlers are separate top-level declarations.
 
 Both Maps builds discover `.zui` files recursively under `examples/maps/src`.
 A file `src/shell/SaveNotice.zui` is available as `@import("shell/SaveNotice.zui")`
-to the executable and tests. The standalone build depends on the portable
+to the executable, tests and other components. Components in `shell/`
+can also use `@import("SaveNotice.zui")`. Bare names select siblings first,
+then files at the source root. The standalone build depends on the portable
 `src` package so each graph owns its Maps build script exactly once.
 
 Front-end errors use `path.zui:line:column: error: message` followed by
@@ -169,6 +183,11 @@ with `input.zui` and exactly one expected outcome.
 | `expected.zig` | Byte comparison and compilation of the generated module. The default runner mounts with empty props. Supply `run.zig` with a Zig test importing `component` for custom props or behavior. Optional `expected.map` checks the sidecar. |
 | `error.txt` | Exact front-end stderr and exit status 1. |
 | `zig-error.txt` | A real failing Zig compilation with a reachable mount. Compare mapped error and note headers from the generated file. Foreign primary errors fail the case. |
+
+For compilation and mapped type-error cases, add child files beside
+`input.zui` or in subdirectories. The case directory acts as the source
+root. The test runner imports `component` for the entry point and can
+import children by their paths, for example `@import("Child.zui")`.
 
 `zig build test-zui` discovers cases in sorted order. A filter matches
 a substring of `<lane>/<case>` and must select at least one case.

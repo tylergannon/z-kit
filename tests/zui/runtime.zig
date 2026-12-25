@@ -320,6 +320,48 @@ test "bindings copy Vec and owned text, reject overflow, and avoid redundant mod
     try f.close();
 }
 
+fn callbackProbe(alloc: std.mem.Allocator) !void {
+    var f: Fixture = undefined;
+    try f.init(alloc);
+    defer f.deinit();
+    const author = try f.owner.child();
+    const Context = struct {
+        owner: g.Owner,
+        count: *usize,
+
+        fn add(self: @This(), value: z.Callback(usize).Payload) !void {
+            self.owner.cleanup();
+            self.count.* += value;
+        }
+
+        fn body(_: void, at: z.Mount) !void {
+            try eq(at.owner, g.Owner.current(at.owner.rt).?);
+            try at.insert(try at.doc.createText("received"));
+        }
+    };
+    var count: usize = 0;
+    const ctx = Context{ .owner = author, .count = &count };
+    const callback = try z.Callback(usize).init(author, ctx, Context.add);
+    const snippet = try z.Snippet.init(author, {}, Context.body);
+    try snippet.render(f.at());
+    try std.testing.expectEqualStrings("received", try f.doc.getText((try f.doc.getFirstChild(f.root)).?));
+    try callback.call(7);
+    try eq(7, count);
+    try assert(author.isActive());
+    const next = try z.Callback(usize).init(author, ctx, Context.add);
+    try std.testing.expectError(error.Disposed, callback.call(3));
+    try std.testing.expectError(error.Disposed, snippet.render(f.at()));
+    author.deinit();
+    try std.testing.expectError(error.Disposed, next.call(8));
+    try std.testing.expectError(error.Disposed, z.Snippet.init(author, {}, Context.body));
+    try eq(7, count);
+    try f.close();
+}
+
+test "callback and snippet props expire on cleanup even after slot reuse" {
+    try std.testing.checkAllAllocationFailures(a, callbackProbe, .{});
+}
+
 fn failureProbe(alloc: std.mem.Allocator) anyerror!void {
     var f: Fixture = undefined;
     try f.init(alloc);

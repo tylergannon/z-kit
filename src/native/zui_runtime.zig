@@ -120,6 +120,74 @@ pub const Mount = struct {
     }
 };
 
+/// A copyable callback prop. The creating Owner owns the capture. Its
+/// generation can expire even while the Owner survives a cleanup cycle.
+pub fn Callback(comptime T: type) type {
+    return struct {
+        pub const Payload = T;
+        const Self = @This();
+        const Entry = struct {
+            owner: g.Owner,
+            data: *anyopaque,
+            invoke: *const fn (*anyopaque, T) anyerror!void,
+            destroy: *const fn (std.mem.Allocator, *anyopaque) void,
+
+            fn drop(entry: *Entry) void {
+                entry.destroy(entry.owner.rt.allocator, entry.data);
+            }
+        };
+        entry: g.ArenaItem(Entry),
+
+        pub fn init(owner: g.Owner, context: anytype, comptime callback: fn (@TypeOf(context), T) anyerror!void) !Self {
+            if (!owner.isActive()) return error.Disposed;
+            const Context = @TypeOf(context);
+            const Box = struct {
+                fn invoke(raw: *anyopaque, event: T) anyerror!void {
+                    // The callback may close its own Owner. Pass a value snapshot.
+                    const ctx: *const Context = @ptrCast(@alignCast(raw));
+                    const snapshot = ctx.*;
+                    return callback(snapshot, event);
+                }
+
+                fn destroy(allocator: std.mem.Allocator, raw: *anyopaque) void {
+                    const ctx: *Context = @ptrCast(@alignCast(raw));
+                    allocator.destroy(ctx);
+                }
+            };
+            const ctx = try owner.rt.allocator.create(Context);
+            errdefer owner.rt.allocator.destroy(ctx);
+            ctx.* = context;
+            return .{ .entry = try g.ArenaItem(Entry).newWithDrop(owner, .{
+                .owner = owner,
+                .data = ctx,
+                .invoke = Box.invoke,
+                .destroy = Box.destroy,
+            }, Entry.drop) };
+        }
+
+        pub fn call(self: Self, event: T) !void {
+            const entry = self.entry.get() orelse return error.Disposed;
+            if (!entry.owner.isActive()) return error.Disposed;
+            return entry.invoke(entry.data, event);
+        }
+    };
+}
+
+/// The author owns the captured handles. Each invocation mounts untracked
+/// under the receiving component's Owner, just like a block body.
+pub const Snippet = struct {
+    callback: Callback(Mount),
+
+    pub fn init(owner: g.Owner, context: anytype, comptime body: fn (@TypeOf(context), Mount) anyerror!void) !Snippet {
+        return .{ .callback = try Callback(Mount).init(owner, context, body) };
+    }
+
+    pub fn render(self: Snippet, at: Mount) !void {
+        if (!at.owner.isActive()) return error.Disposed;
+        try mountUntracked(at, self.callback, Callback(Mount).call);
+    }
+};
+
 fn mountUntracked(at: Mount, context: anytype, comptime mount: anytype) !void {
     const rt = at.owner.rt;
     const observer = rt.observer;
