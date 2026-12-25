@@ -658,6 +658,12 @@ test "a long chain evaluates and runaway nesting is refused" {
     for (0..50_000) |_| chain = s.bin(.add, chain, s.lit(num(1)));
     try s.expectExpr(num(50_000), chain);
 
+    const one = s.lit(num(1));
+    var right_nested = one;
+    for (0..256) |_| right_nested = s.bin(.add, one, right_nested);
+    try s.expectExpr(num(257), right_nested);
+    try testing.expectError(error.FormulaTooDeep, s.eval(s.bin(.add, one, right_nested)));
+
     var nested = s.lit(num(1));
     for (0..200) |_| nested = s.fun(.SUM, &.{nested});
     try s.expectExpr(num(1), nested);
