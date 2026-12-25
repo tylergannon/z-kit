@@ -1,0 +1,3 @@
+tests/zui/syntax/style/input.zui:1:9: error: inline styles are unsupported, use class
+<column style:color="blue" />
+        ^

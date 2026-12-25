@@ -1,0 +1,9 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+pub const Props = struct {
+    title: g.ReadSignal([]const u8),
+    locked: g.ReadSignal(bool),
+};
+</script>
+<heading>{try props.title.get()}</heading>
+<field disabled={try props.locked.get()} />

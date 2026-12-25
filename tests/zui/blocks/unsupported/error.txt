@@ -1,0 +1,3 @@
+tests/zui/blocks/unsupported/input.zui:1:1: error: template block is not supported yet
+{#if ready}<column />{/if}
+^
