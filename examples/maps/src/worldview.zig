@@ -434,6 +434,11 @@ pub const Layer = struct {
     }
 
     /// The device picture side for this display: 256 window pixels, in whole device pixels.
+    /// Three quarters of a picture's full side, in whole sixteens, never under 192.
+    fn softerSide(full: u16) u16 {
+        return @min(full, @max(192, (full * 3 / 4 + 8) / 16 * 16));
+    }
+
     fn deviceSide(sharp: f64) u16 {
         return @intFromFloat(std.math.clamp(@round(edge * sharp), 64, 1024));
     }
@@ -448,16 +453,34 @@ pub const Layer = struct {
         layer.frame +%= 1;
         layer.frames += 1;
         const sight: Sight = .of(layer.world, cam, size, sharp);
-        var device = deviceSide(sharp);
+        const full = deviceSide(sharp);
+        const softer = softerSide(full);
+        var device = full;
         var rank = sight.rank();
         var range = sight.range(rank);
-        // A window too big for sharp pictures gets softer ones rather than going over:
-        // first a coarser step, then pictures at one device pixel per window unit.
-        if (range.count() * tileBytes(device) > budget * 3 / 4 and rank > base_rank + 1) {
-            rank -= 1;
-            range = sight.range(rank);
+        // Most of the budget may go to the window; the rest is for stand-ins and the ring.
+        const room = budget * 3 / 4;
+        const count = range.count();
+        if (layer.device == softer and softer < full and count * tileBytes(softer) <= room and count * (tileBytes(full) + tileBytes(softer)) > budget) {
+            // Already softer, and sharp pictures would not yet fit beside these while
+            // they take over: stay, rather than go over the budget or flip back and forth.
+            device = softer;
+        } else if (count * tileBytes(full) <= room) {
+            device = full;
+        } else if (softer < full and count * tileBytes(softer) <= room) {
+            // A big sharp window, in the half of a zoom step where pictures are shown
+            // smaller than they were drawn: pictures three quarters the size still
+            // land about one to one on the screen, and cost little more than half.
+            device = softer;
+        } else {
+            // A window too big even for those gets a coarser step, then pictures at
+            // one device pixel per window unit, rather than going over.
+            if (rank > base_rank + 1) {
+                rank -= 1;
+                range = sight.range(rank);
+            }
+            if (range.count() * tileBytes(device) > room) device = edge;
         }
-        if (range.count() * tileBytes(device) > budget * 3 / 4) device = edge;
         const code = lookCode(look);
         if (code != layer.look or device != layer.device) layer.generation += 1;
         layer.look = code;
@@ -865,6 +888,7 @@ const Names = struct {
     offered: std.ArrayList(Offer) = .empty,
     placed: std.ArrayList(Placed) = .empty,
     sprites: std.AutoHashMapUnmanaged(SpriteKey, Sprite) = .empty,
+    sizes: std.AutoHashMapUnmanaged(SpriteKey, ?Sprite) = .empty,
     sprite_bytes: usize = 0,
     round: u32 = 0,
     /// For measuring and drawing text.
@@ -920,6 +944,7 @@ const Names = struct {
         var it = names.sprites.valueIterator();
         while (it.next()) |held| c.g_object_unref(held.texture);
         names.sprites.deinit(names.gpa);
+        names.sizes.deinit(names.gpa);
         names.offered.deinit(names.gpa);
         names.placed.deinit(names.gpa);
         if (names.layout) |layout| c.g_object_unref(layout);
@@ -995,7 +1020,12 @@ const Names = struct {
             const label = o.label;
             if (label.kind == .poi and pois >= max_pois) continue;
             if (taken_len == taken.len) break;
-            const pic = names.spriteOf(label, look, code, sight.sharp, sharp_code) orelse continue;
+            // Every name's box covers its own spot, so a spot already covered can never fit.
+            const covered = for (taken[0..taken_len]) |b| {
+                if (o.x > b.x0 and o.x < b.x1 and o.y > b.y0 and o.y < b.y1) break true;
+            } else false;
+            if (covered) continue;
+            const pic = names.sizeOf(label, look, code, sight.sharp, sharp_code) orelse continue;
             const w = pic.w / @as(f32, @floatCast(sight.sharp));
             const h = pic.h / @as(f32, @floatCast(sight.sharp));
             const dy = pic.dy / @as(f32, @floatCast(sight.sharp));
@@ -1025,13 +1055,21 @@ const Names = struct {
                 if (std.math.hypot(px - o.x, py - o.y) < apart) break true;
             } else false;
             if (repeated) continue;
+            // Only a name that will be shown is worth drawing. One still waiting for its
+            // turn keeps its place, so a lesser name does not flash up there meanwhile.
+            const art = names.spriteOf(label, look, code, sight.sharp, sharp_code) orelse {
+                taken[taken_len] = box;
+                taken_len += 1;
+                if (label.kind == .poi) pois += 1;
+                continue;
+            };
             taken[taken_len] = box;
             taken_len += 1;
             if (label.kind == .poi) pois += 1;
             names.placed.append(names.gpa, .{
                 .u = sight.u0 + @as(f64, o.x) / sight.span,
                 .v = sight.v0 + @as(f64, o.y) / sight.span,
-                .texture = pic.texture,
+                .texture = art.texture,
                 .w = pic.w,
                 .h = pic.h,
                 .dy = pic.dy,
@@ -1099,6 +1137,16 @@ const Names = struct {
         return made;
     }
 
+    /// How big a name's picture will be, measured once. Null when it cannot be drawn.
+    fn sizeOf(names: *Names, label: *const carto.Label, look: Look, code: u8, sharp: f64, sharp_code: u16) ?Sprite {
+        const key: SpriteKey = .{ .id = label.id, .look = 0, .sharp = sharp_code };
+        if (names.sizes.get(key)) |known| return known;
+        if (names.sizes.count() > 32768) names.sizes.clearRetainingCapacity();
+        const found = names.make(label, look, code, sharp, sharp_code, true);
+        names.sizes.put(names.gpa, key, found) catch {};
+        return found;
+    }
+
     /// The texture of one name in this look, drawn now if it is new. Null when
     /// it cannot be drawn: no memory, or no font on this computer has its letters.
     fn spriteOf(names: *Names, label: *const carto.Label, look: Look, code: u8, sharp: f64, sharp_code: u16) ?Sprite {
@@ -1112,6 +1160,11 @@ const Names = struct {
             return null;
         }
         names.fresh += 1;
+        return names.make(label, look, code, sharp, sharp_code, false);
+    }
+
+    fn make(names: *Names, label: *const carto.Label, look: Look, code: u8, sharp: f64, sharp_code: u16, only_size: bool) ?Sprite {
+        const key: SpriteKey = .{ .id = label.id, .look = code, .sharp = sharp_code };
         if (names.scratch == null) {
             names.scratch = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, 1, 1);
             const cr = c.cairo_create(names.scratch) orelse return null;
@@ -1171,6 +1224,7 @@ const Names = struct {
         const top = if (dotted) dot * 2 + 3 else 0;
         const h = @ceil((text_h + 2 * pad + top) * sharp);
         if (w < 1 or h < 1 or w > 2048 or h > 512) return null;
+        if (only_size) return .{ .texture = undefined, .w = @floatCast(w), .h = @floatCast(h), .dy = if (dotted) @floatCast(@round(h / 2 - (dot + 1.5) * sharp)) else 0, .bytes = 0, .used = 0 };
         const surface = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, @intFromFloat(w), @intFromFloat(h)) orelse return null;
         defer c.cairo_surface_destroy(surface);
         if (c.cairo_surface_status(surface) != c.CAIRO_STATUS_SUCCESS) return null;

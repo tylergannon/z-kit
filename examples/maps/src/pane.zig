@@ -82,6 +82,9 @@ pub const MapPane = struct {
     frame_micros: [stat_samples]u32 = undefined,
     gap_micros: [stat_samples]u32 = undefined,
     gaps: usize = 0,
+    /// Gaps of a tenth of a second or more while the map was moving.
+    stalls: usize = 0,
+    was_moving: bool = false,
     clocked_frames: usize = 0,
     last_frame: i64 = 0,
     const stat_samples = 8192;
@@ -760,10 +763,16 @@ pub const MapPane = struct {
         self.frame_micros[self.clocked_frames % stat_samples] = @intCast(@min(now - began, std.math.maxInt(u32)));
         self.clocked_frames += 1;
         self.draw_micros += now - began;
-        if (self.last_frame != 0 and began - self.last_frame < 100_000) {
-            self.gap_micros[self.gaps % stat_samples] = @intCast(began - self.last_frame);
+        // A gap counts when the map was moving at both of its ends, however long
+        // it was: a freeze is exactly what this is here to show.
+        const moving = self.anim != null or (self.state.dragging.getUntracked() catch false);
+        if (self.last_frame != 0 and moving and self.was_moving) {
+            const gap = began - self.last_frame;
+            self.gap_micros[self.gaps % stat_samples] = @intCast(@min(gap, std.math.maxInt(u32)));
             self.gaps += 1;
+            if (gap >= 100_000) self.stalls += 1;
         }
+        self.was_moving = moving;
         self.last_frame = began;
     }
 
@@ -785,9 +794,10 @@ pub const MapPane = struct {
         if (frames == 0) return;
         const took = spread(self.frame_micros[0..frames]);
         const gap = spread(self.gap_micros[0..@min(self.gaps, stat_samples)]);
-        std.debug.print("{s}: {d} frames; building one took {d:.2} ms typically, {d:.2} at the 99th percentile, {d:.2} at worst; while moving, frames came {d:.1} ms apart typically, {d:.1} at the 99th percentile, {d:.1} at worst; {d} world pictures drawn by workers ({d} MiB held), {d} orders called back, {d} frames showed a stand-in somewhere, {d} name textures ({d} KiB)\n", .{
+        std.debug.print("{s}: {d} frames; building one took {d:.2} ms typically, {d:.2} at the 99th percentile, {d:.2} at worst; while moving, frames came {d:.1} ms apart typically, {d:.1} at the 99th percentile, {d:.1} at worst, {d} of 100 ms or more; {d} world pictures drawn by workers ({d} MiB held), {d} orders called back, {d} frames showed a stand-in somewhere, {d} name textures ({d} KiB)\n", .{
             name,                             self.world.frames,       took[0],                                  took[1],                took[2],
-            gap[0],                           gap[1],                  gap[2],                                   self.world.rendered,    self.world.held >> 20,
+            gap[0],                           gap[1],                  gap[2],                                   self.stalls,
+            self.world.rendered,    self.world.held >> 20,
             self.world.canceled,              self.world.soft_frames,  self.world.names.made,                    self.world.names.sprite_bytes >> 10,
         });
     }
