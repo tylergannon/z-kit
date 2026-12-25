@@ -691,6 +691,129 @@ test "a write to an input the check already passed reaches memos and effects" {
     };
 }
 
+// The writer is new to the branch. It runs inside the reader's computation,
+// after the early read, but before the caller tracks the reader's return.
+fn checkRunningReader(gate_first: bool, equal: bool) !void {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const C = struct {
+        gate: g.RwSignal(bool),
+        early: g.RwSignal(i32),
+        gate_first: bool,
+        equal: bool,
+        derived: g.Memo(i32) = undefined,
+        writer: g.Memo(i32) = undefined,
+        reader: g.Memo(i32) = undefined,
+        top: g.Memo(i32) = undefined,
+        reader_runs: usize = 0,
+        writer_runs: usize = 0,
+        effect_runs: usize = 0,
+        shown: i32 = -1,
+
+        fn derive(c: *@This()) !i32 {
+            return @mod(try c.early.get(), 7);
+        }
+        fn write(c: *@This()) !i32 {
+            c.writer_runs += 1;
+            try c.early.set(7);
+            return 0;
+        }
+        fn read(c: *@This()) !i32 {
+            c.reader_runs += 1;
+            const enabled = try c.gate.get();
+            const value = if (c.equal) try c.derived.get() else try c.early.get();
+            return if (enabled) value + try c.writer.get() else value;
+        }
+        fn pull(c: *@This()) !i32 {
+            if (c.gate_first) _ = try c.gate.get();
+            return c.reader.get();
+        }
+        fn show(c: *@This()) !void {
+            c.effect_runs += 1;
+            c.shown = try c.top.get();
+        }
+    };
+    var c = C{
+        .gate = try .new(root, false),
+        .early = try .new(root, 0),
+        .gate_first = gate_first,
+        .equal = equal,
+    };
+    c.derived = try .new(root, &c, C.derive);
+    c.writer = try .new(root, &c, C.write);
+    c.reader = try .new(root, &c, C.read);
+    c.top = try .new(root, &c, C.pull);
+    _ = try g.RenderEffect.new(root, &c, C.show);
+    try t.expectEqual(0, c.shown);
+    try t.expectEqual(0, c.writer_runs);
+    try c.gate.set(true);
+    try rt.executor.runUntilIdle();
+    const after_idle = try c.top.get();
+    const direct = try c.reader.get();
+    const after_direct = try c.top.get();
+    const expected: i32 = if (equal) 0 else 7;
+    try t.expectEqual(expected, direct);
+    try t.expectEqual(expected, after_direct);
+    try t.expectEqual(expected, after_idle);
+    try t.expectEqual(expected, c.shown);
+    try t.expectEqual(1, c.writer_runs);
+    try t.expectEqual(@as(usize, if (equal) 2 else 3), c.reader_runs);
+    try t.expectEqual(@as(usize, if (equal) 1 else 2), c.effect_runs);
+    try expectSettled(&rt, [_]g.Memo(i32){ c.derived, c.writer, c.reader, c.top });
+}
+
+test "a running reader invalidated by a new branch settles before its caller finishes checking" {
+    try checkRunningReader(false, false);
+}
+
+test "a running reader settles when its caller reads the gate first" {
+    try checkRunningReader(true, false);
+}
+
+test "a running reader keeps the equality cutoff through a newly pulled writer" {
+    try checkRunningReader(false, true);
+    try checkRunningReader(true, true);
+}
+
+test "a nested writer that keeps both itself and its running reader due cannot trap a pull" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const C = struct {
+        early: g.RwSignal(i32),
+        writer: g.Memo(i32) = undefined,
+        writes: usize = 0,
+        feedback: bool = true,
+
+        fn write(c: *@This()) !i32 {
+            const value = try c.early.get();
+            if (c.feedback) {
+                c.writes += 1;
+                // Both inputs are pushed, allowing at most two retries.
+                try t.expect(c.writes <= 3);
+                try c.early.set(value + 1);
+            }
+            return 0;
+        }
+        fn read(c: *@This()) !i32 {
+            const value = try c.early.get();
+            return value + try c.writer.get();
+        }
+    };
+    var c = C{ .early = try .new(root, 0) };
+    c.writer = try .new(root, &c, C.write);
+    const reader = try g.Memo(i32).new(root, &c, C.read);
+    _ = try reader.get();
+    try t.expectEqual(3, c.writes);
+    try expectSettled(&rt, [_]g.Memo(i32){ c.writer, reader });
+    c.feedback = false;
+    try t.expectEqual(3, try reader.get());
+    try expectSettled(&rt, [_]g.Memo(i32){ c.writer, reader });
+}
+
 test "writes during a check that leave settled inputs alone cause no extra runs" {
     var rt = g.Runtime.init(t.allocator);
     defer rt.deinit();

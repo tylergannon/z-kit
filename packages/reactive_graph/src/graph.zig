@@ -112,7 +112,9 @@ pub const Node = struct {
     /// The runtime's push when a pull last brought this node up to date.
     settled_push: u64 = 0,
     source_marks: u64 = 0,
-    state: enum { dirty, check, clean } = .dirty,
+    // A running memo enters recheck when a nested computation invalidates
+    // an input it has already read. Its own writes only request a later pull.
+    state: enum { dirty, check, clean, recheck } = .dirty,
     running: bool = false,
     checking: bool = false,
     stopped: bool = false,
@@ -238,6 +240,14 @@ pub const Node = struct {
     ///   Reading the deep input first keeps such a chain iterative.
     pub fn refresh(handle: Observer) anyerror!void {
         if (!try handle.get().needsPull()) return;
+        // A nested pull can write through a read its caller already staged.
+        // Only memos record last_push here. Effects get a queued wake instead.
+        const rt = handle.get().rt;
+        const started = rt.push_id;
+        defer if (rt.observer) |observer| {
+            const reader = observer.get();
+            if (reader.last_push > started) reader.state = .recheck;
+        };
         handle.get().openPull(null);
         var current = handle;
         errdefer abandonPull(current);
@@ -259,7 +269,24 @@ pub const Node = struct {
                 continue;
             }
             n.checking = false;
-            if (n.state == .check) n.state = .clean else try recompute(current);
+            if (n.state == .check) {
+                n.state = .clean;
+            } else {
+                try recompute(current);
+                if (n.state == .recheck) {
+                    // The caller may still be checking, or running without
+                    // having tracked this return yet. Settle the committed
+                    // reads here, before either caller can cache the result.
+                    // Keep the frame's pass count so feedback stays bounded.
+                    n.state = .check;
+                    if (n.pull.passes < n.surveyInputs().pushed) {
+                        n.pull.passes += 1;
+                        n.pull.index = 0;
+                        n.checking = true;
+                        continue;
+                    }
+                }
+            }
             n.settled_push = n.rt.push_id;
             const parent = n.pull.parent;
             n.pull = .{};
