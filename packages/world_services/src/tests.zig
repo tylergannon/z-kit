@@ -28,6 +28,29 @@ test "coordinate searches stay local with the strict network gate enabled" {
     try testing.expectError(error.InvalidInput, overpass.nearby(&client, .{ .south = -90, .west = -180, .north = 90, .east = 180 }, null));
 }
 
+test "degrees and minutes parse locally using ASCII and Unicode prime marks" {
+    var client = services.Client.init(a, testing.io, .{ .offline_only = true });
+    defer client.deinit();
+    for ([_][]const u8{ "48°51'N 2°21'E", "48°51′N 2°21′E", " 48° 51′ n, 2° 21′ e " }) |text| {
+        const point = geocode.parseCoordinates(text).?;
+        try testing.expectApproxEqAbs(48.85, point.lat, 0.000001);
+        try testing.expectApproxEqAbs(2.35, point.lon, 0.000001);
+        var results = try geocode.search(&client, text, null, null);
+        defer results.deinit();
+        try testing.expectEqualStrings("coordinate", results.places[0].category);
+        try testing.expectEqual(point, results.places[0].position);
+    }
+    const south_west = geocode.parseCoordinates("0°30′S 2°21.6′W").?;
+    try testing.expectEqual(@as(f64, -0.5), south_west.lat);
+    try testing.expectApproxEqAbs(-2.36, south_west.lon, 0.000001);
+    try testing.expectEqual(services.LatLon{ .lat = -0.5, .lon = -2.35 }, geocode.parseCoordinates("-0°30′; -2°21′").?);
+    try testing.expectEqual(services.LatLon{ .lat = 45.52, .lon = -122.68 }, geocode.parseCoordinates("45.52 -122.68").?);
+    try testing.expectEqual(services.LatLon{ .lat = 45.52, .lon = -122.68 }, geocode.parseCoordinates("45.52N 122.68W").?);
+    for ([_][]const u8{ "48°60′N 2°21′E", "48.5°51'N 2°21'E", "48°51N 2°21′E", "90°1′N 2°21′E", "48°51′E 2°21′N", "48°′N 2°21′E" }) |text| {
+        try testing.expect(geocode.parseCoordinates(text) == null);
+    }
+}
+
 test "Photon finds Tokyo across the Pacific and exposes its extent" {
     var result = try geocode.parseResponse(a, @embedFile("photon_tokyo"), "Tokyo");
     defer result.deinit();
@@ -77,6 +100,7 @@ const paris = [_]osrm.Stop{
 
 test "malformed endpoint options fail before transport" {
     var client = services.Client.init(a, testing.io, .{
+        .offline_only = true,
         .photon_url = "http://127.0.0.1:8000/photon?lang=en",
         .overpass_url = "http://127.0.0.1:8000/interpreter#fragment",
         .osrm_driving_url = "/route/v1/car",
