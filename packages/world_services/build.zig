@@ -13,10 +13,10 @@ pub fn build(b: *std.Build) void {
     });
     fixtures.addImport("world_services", services);
     for ([_][]const u8{
-        "photon_tokyo",           "photon_shibuya",  "photon_austin_reverse",
-        "osrm_paris",             "osrm_paris_walk", "osrm_paris_cycle",
-        "osrm_paris_multistop",   "osrm_no_route",   "overpass_paris",
-        "overpass_austin_nearby",
+        "photon_tokyo",           "photon_shibuya",        "photon_austin_reverse",
+        "osrm_paris",             "osrm_paris_walk",       "osrm_paris_cycle",
+        "osrm_paris_multistop",   "osrm_no_route",         "overpass_paris",
+        "overpass_austin_nearby", "photon_paris_bakeries", "photon_tokyo_cafes",
     }) |fixture| {
         fixtures.addAnonymousImport(fixture, .{
             .root_source_file = b.path(b.fmt("testdata/{s}.json", .{fixture})),

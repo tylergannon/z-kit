@@ -16,6 +16,10 @@ Coordinates are latitude first. Both decimal degrees such as `48.8566, 2.3522` a
 | OSRM | Separate driving, walking, and cycling graphs. Pass ordered `osrm.Stop` values with optional display names. Estimates are without traffic. A stop snapped more than 1 km from the request yields `NoRoute`. The server may return one route even when alternatives were requested. |
 | Overpass | Fetch by OSM node, way, or relation ID, or search a named-POI viewport up to 0.15° on each side. Present additional details as optional and handle missing tags as absent. |
 
+Use `geocode.searchWithOptions` with `.bbox` for **Search This Area**. The client sends the bounds to Photon and checks every returned position against the original bounds. A bounding box that crosses the date line uses two requests under the same throttle. Leave `.bbox` unset for a global name search with viewport bias.
+
+Use `geocode.categoryTags(query)` to decide whether a category term should search the visible area. For a bounded search, words such as `boulangerie` and `coffee` select their OSM categories and find local places regardless of their names. Callers can supply explicit `.osm_tags` filters such as `&.{"shop:bakery"}`. An empty query with explicit tags searches by category alone. [Photon category filters](https://github.com/komoot/photon/blob/master/docs/categories.md)
+
 Default request deadlines are eight seconds for Photon and OSRM and twelve seconds for Overpass, including admission. The client allows one in-flight request per service and waits at least one second after completion before starting another request to that service, or two seconds for Overpass. All routing modes share the OSRM limit. Requests identify as `ZKitMaps/0.2`. Rate limits initiate a pause of at least 30 seconds and honor longer numeric `Retry-After` values. Transient failures back off without retrying a request automatically. The session cache retains up to 16 validated replies of at most 128 KiB each for two to ten minutes, according to the service. `Client.clearCache()` removes those replies.
 
 ## Service endpoints
