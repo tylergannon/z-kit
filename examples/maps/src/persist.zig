@@ -424,7 +424,7 @@ pub const Session = struct {
                         if (entry(key, "recent")) |index| return index < world.max_recents;
                         return std.mem.eql(u8, key, "place_next") or std.mem.eql(u8, key, "places");
                     },
-                    .pin => &.{ "id", "lat", "lon", "name", "note", "address" },
+                    .pin => &.{ "id", "lat", "lon", "name", "note", "address", "brought" },
                     .place => {
                         inline for (comptime std.meta.fieldNames(world.Facts)) |name| {
                             if (std.mem.eql(u8, key, "fact." ++ name)) return true;
@@ -567,6 +567,7 @@ pub const Session = struct {
             check.words(at.ptr, "name", &pin.name);
             check.words(at.ptr, "note", &pin.note);
             check.words(at.ptr, "address", &pin.address);
+            if (check.flag(at.ptr, "brought")) |brought| pin.brought = brought;
             // The same number twice names nobody.
             for (book.list.slice()) |other| {
                 if (pin.id != 0 and other.id == pin.id) {
@@ -605,6 +606,7 @@ pub const Session = struct {
             put(file, at.ptr, "name", pin.name.text());
             put(file, at.ptr, "note", pin.note.text());
             put(file, at.ptr, "address", pin.address.text());
+            if (pin.brought) c.g_key_file_set_boolean(file, at.ptr, "brought", 1);
         }
         // Said near the top of the file, so a file that lost its end is known for one.
         c.g_key_file_set_uint64(file, group, "pins", index);
@@ -1177,6 +1179,14 @@ test "drop three pins, take the first away, keep the other two: after a restart 
     try kit.remove(a);
     // One never kept at all spends a number too.
     const d = (try kit.drop(.{ .lat = 1, .lon = 1 })).?;
+    // One that came with a guide says so in the file, and only that one.
+    {
+        var book = try kit.pins.getUntracked();
+        for (book.list.items()) |*pin| {
+            if (pin.id == cc) pin.brought = true;
+        }
+        try kit.pins.patch(book);
+    }
 
     const file = c.g_key_file_new();
     defer c.g_key_file_free(file);
@@ -1198,6 +1208,8 @@ test "drop three pins, take the first away, keep the other two: after a restart 
     try t.expectEqualStrings("B", (try next.app.tools.pinById(b)).?.name.text());
     try t.expectEqualStrings("C", (try next.app.tools.pinById(cc)).?.name.text());
     try t.expectEqual(48.86, (try next.app.tools.pinById(b)).?.lat);
+    try t.expect(!(try next.app.tools.pinById(b)).?.brought);
+    try t.expect((try next.app.tools.pinById(cc)).?.brought);
     try t.expect(try next.app.tools.pinById(a) == null);
     try t.expect(try next.app.tools.pinById(d) == null);
     // A new pin is nobody that ever was.

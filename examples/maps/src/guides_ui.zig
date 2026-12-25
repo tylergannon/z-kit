@@ -1081,7 +1081,18 @@ pub const Panel = struct {
     }
 
     fn showDelete(self: *Panel) void {
-        c.gtk_button_set_label(@ptrCast(self.delete), if (self.confirming) "Delete: press again to delete this guide and its notes" else "Delete Guide\u{2026}");
+        var asked: [200]u8 = undefined;
+        var label: [*:0]const u8 = "Delete Guide\u{2026}";
+        if (self.confirming) {
+            // Said before it happens: what leaves with the guide and what stays.
+            const fate: guides.Fate = if (self.paged) |id| self.app.guides.fate(id) catch .{} else .{};
+            var n: usize = put(&asked, "Delete: press again to delete this guide and its notes.", .{});
+            if (fate.leave != 0) n += put(asked[n..], " {d} {s} with it.", .{ fate.leave, if (fate.leave == 1) "place goes" else "places go" });
+            if (fate.stay != 0) n += put(asked[n..], " {d} {s} because you saved or use {s}.", .{ fate.stay, if (fate.stay == 1) "stays" else "stay", if (fate.stay == 1) "it" else "them" });
+            asked[n] = 0;
+            label = @ptrCast(&asked);
+        }
+        c.gtk_button_set_label(@ptrCast(self.delete), label);
         if (c.gtk_button_get_child(@ptrCast(self.delete))) |text| {
             c.gtk_label_set_wrap(@ptrCast(text), 1);
             c.gtk_label_set_max_width_chars(@ptrCast(text), 10);

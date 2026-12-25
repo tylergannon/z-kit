@@ -168,6 +168,14 @@ clicked: its card opens at once with the name, what kind of place it is and its
 coordinates, and its details follow if the services know a place of that name
 at that spot.
 
+Deleting a guide never removes anything you starred, saved by hand, or use as
+Home, Work or in another guide. What leaves with it is what is here only for
+it: a place with no star, and a pin that came in with an imported guide and
+has not been saved, renamed, noted or moved since (its card says "Came with a
+guide · leaves with it unless saved"). The second press of Delete says both
+numbers first ("1 place goes with it. 2 stay because you saved or use them."),
+and Undo brings all of it back.
+
 ## The Transit style
 
 **Map Style ▸ Transit** brings forward the lines people ride and hushes the
