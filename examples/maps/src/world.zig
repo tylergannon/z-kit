@@ -298,7 +298,6 @@ pub const World = struct {
     /// The pause after typing. Removed in `deinit`.
     timer: c.guint = 0,
     /// Carries the Offline Only switch to the client, one call at a time.
-    offline_busy: bool = false,
     offline_told: bool = false,
 
     status: g.Memo(Status) = undefined,
@@ -1023,7 +1022,7 @@ pub const World = struct {
 
     fn tellClient(world: *World) !void {
         const client = (world.backend orelse return).client orelse return;
-        if (world.offline_busy) return;
+        if (try world.app.service_switching.getUntracked()) return;
         const offline = try world.app.prefs.offline_only.getUntracked();
         if (offline == world.offline_told) return;
         const Order = struct { client: *ws.Client, offline: bool };
@@ -1033,14 +1032,14 @@ pub const World = struct {
             }
         }.work, struct {
             fn land(told: Told, result: anyerror!void) anyerror!void {
-                told.world.offline_busy = false;
+                try told.world.app.service_switching.set(false);
                 result catch return;
                 told.world.offline_told = told.offline;
                 // The switch may have moved again meanwhile.
                 try told.world.tellClient();
             }
         }.land);
-        world.offline_busy = true;
+        try world.app.service_switching.set(true);
     }
 
     /// Call once the client exists, before the first frame. `offline` is how the client was opened.

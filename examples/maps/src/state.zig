@@ -177,6 +177,7 @@ pub const App = struct {
     map: *const Map,
     owner: g.Owner,
     worker: *g.Worker,
+    service_switching: g.RwSignal(bool),
     config: Config,
     /// What the user chose in Preferences.
     prefs: Prefs,
@@ -305,6 +306,7 @@ pub const App = struct {
             .map = map,
             .owner = owner,
             .worker = worker,
+            .service_switching = try .new(owner, false),
             .config = config,
             .prefs = undefined,
             .search = try .new(owner, worker, search.find),
@@ -365,7 +367,7 @@ pub const App = struct {
         app.in_view = try .new(owner, app, computeInView);
         app.listed = try .new(owner, app, computeListed);
         try app.regions.init(owner, worker, map, config.region_delay_ms);
-        try app.trips.init(rt.allocator, owner, map, .{ .worker = worker, .box = box, .route_delay_ms = config.route_delay_ms, .offline = app.prefs.offline_only });
+        try app.trips.init(rt.allocator, owner, map, .{ .worker = worker, .box = box, .route_delay_ms = config.route_delay_ms, .offline = app.prefs.offline_only, .service_switching = app.service_switching });
         _ = try g.watch(owner, app, routeLanded, frameRoute, false);
         try app.trail.init(rt.allocator, owner, map, &app.trips);
         app.anchor = try .new(owner, app, computeAnchor);

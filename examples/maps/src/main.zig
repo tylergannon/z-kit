@@ -150,11 +150,14 @@ pub fn main() !void {
     // The saved trip, if there is one, is what you were planning last time.
     if (trip_file.defaultPath()) |path| {
         defer c.g_free(path);
-        if (trip_file.load(path)) |saved| try app.trips.open(saved) else |err| switch (err) {
-            error.NoFile => {},
-            else => std.log.warn("the saved trip was not opened: {t}", .{err}),
-        }
+        // The draft beside it, when there is one, is that trip as it stood when the app last closed.
+        if (trip_file.open(path)) |found| {
+            app.trips.file_base = found.base;
+            if (found.trip) |saved| try app.trips.open(saved);
+        } else |err| std.log.warn("the saved trip was not opened: {t}", .{err});
     }
+    var draft = trip_file.Draft.init(&app.trips);
+    try draft.watch(app.owner);
     var clock: Clock = undefined;
     try clock.start(&app);
 
@@ -173,6 +176,7 @@ pub fn main() !void {
 
     // Teardown order: save, stop every effect, then widgets, then the state they pointed at.
     session.deinit();
+    draft.deinit();
     clock.deinit();
     shell.closeViews();
     app.deinit();
@@ -204,6 +208,7 @@ test {
     _ = @import("shell.zig");
     _ = @import("trip.zig");
     _ = @import("trip_panel.zig");
+    _ = @import("trip_file.zig");
     _ = @import("search.zig");
     _ = @import("regions.zig");
     _ = @import("route.zig");

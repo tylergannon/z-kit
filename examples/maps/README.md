@@ -206,7 +206,7 @@ It is a simulated GPS trail, not a real position. **Export…** writes it as a G
 
 | Button | What it does |
 | --- | --- |
-| **Save** | Writes the trip to `trip.zktrip` beside the session file. It opens again next time. |
+| **Save** | Writes the trip to `trip.zktrip` beside the session file. Between saves the trip as it stands (visits, way of travelling, the road chosen) is kept in a draft, `trip.zktrip.draft`, so closing the app loses nothing; **Reopen** goes back to what Save last wrote. If the trip file is changed by something else, it wins over the draft at the next start. |
 | **Reopen** | Drops unsaved changes and loads the saved trip. |
 | **Merge…** | Folds another copy of the trip (a `.zktrip` file) into the open one. Visits are matched by their id: the copy's order, notes, times, name and travel mode win, visits missing from the copy are removed, and new ones are added. The panel and an open inspector stay where they are. |
 | **New** | Starts an empty trip. A trip with visits in it asks for a second press first. |

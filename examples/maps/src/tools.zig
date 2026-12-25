@@ -455,8 +455,8 @@ pub const Tools = struct {
                         const pin = try tools.pinById(id) orelse return;
                         try app.directions(end, pin.lat, pin.lon, pin.title());
                     },
-                    // Bare ground is called what the services said stands there, when they have said.
-                    .ground, .point => try app.directions(end, at.lat, at.lon, if (try tools.foundAtMenu()) |found| found.name.text() else ""),
+                    // Bare ground is its own coordinates: the shop nearest to it is not where this visit is.
+                    .ground, .point => try app.directions(end, at.lat, at.lon, ""),
                 }
             },
             .drop_pin => _ = try tools.drop(at),

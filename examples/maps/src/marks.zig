@@ -358,9 +358,8 @@ pub const Marks = struct {
 
     // ---- a trip beyond the bundled map ----
 
-    /// The trip's line from the routing service, the way not taken under it, the
-    /// numbered visits and the turn chosen in the list. A trip that stays on the
-    /// bundled map is drawn with that map and not here.
+    /// The trip's line from the routing service and the way not taken under it.
+    /// A trip that stays on the bundled map is drawn with that map and not here.
     pub fn paintTrip(self: *Marks, snapshot: *c.GtkSnapshot, view: View, dark: bool) void {
         const trips = &self.app.trips;
         const seq = trips.sequence.getUntracked() catch return;
@@ -393,7 +392,15 @@ pub const Marks = struct {
                 .err => {},
             };
         }
-        if (trips.turn.getUntracked() catch null) |turn| switch (turn) {
+    }
+
+    /// The trip's numbered visits and the turn chosen in the list. Drawn after
+    /// every other mark, so a search result or its name never hides where the trip goes.
+    pub fn paintStops(self: *Marks, snapshot: *c.GtkSnapshot, view: View) void {
+        const trips = &self.app.trips;
+        const seq = trips.sequence.getUntracked() catch return;
+        if (!seq.far) return;
+        if (trips.turn.getUntracked() catch null) |turn| switch (turn.at) {
             // A turn on the bundled map is lit in the list; the map there is drawn by other hands.
             .local => {},
             .spot => |corner| self.turnRing(snapshot, view, corner),

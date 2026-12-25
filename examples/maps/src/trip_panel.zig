@@ -310,13 +310,18 @@ pub const TripPanel = struct {
         const path = self.file orelse return self.say(.failed);
         const doc = self.trips.active() catch return;
         const value = doc.store.getUntracked() catch |err| return ui.report(err);
-        if (trip_file.save(path, &value)) self.say(.saved) else |err| self.say(problem(err));
+        const base = trip_file.save(path, &value) catch |err| return self.say(problem(err));
+        // The draft now grows from the file just written.
+        self.trips.file_base = base;
+        trip_file.saveDraft(path, &value, base);
+        self.say(.saved);
     }
 
     fn onReopen(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         const path = self.file orelse return self.say(.no_file);
         const saved = trip_file.load(path) catch |err| return self.say(problem(err));
+        self.trips.file_base = trip_file.baseOf(path);
         self.trips.open(saved) catch |err| return ui.report(err);
         self.say(.reopened);
     }
@@ -435,7 +440,7 @@ const DocView = struct {
     step_at: [max_steps]Trips.Turn = undefined,
     step_signals: ui.ConnectionsOf(max_steps) = .{},
     /// The turn lit in the list.
-    lit: ?Trips.Turn = null,
+    lit: ?Trips.Lit = null,
 
     rows: [trip.max_stops]Row = undefined,
     rows_len: usize = 0,
@@ -945,7 +950,7 @@ const DocView = struct {
     fn addStep(self: *DocView, i: usize, icon: far.Icon, words: []const u8, metres: ?f32, units: prefs.Units, at: Trips.Turn) void {
         const button = ui.widget(c.gtk_button_new());
         ui.addClass(button, "step-row");
-        if (self.lit) |lit| if (std.meta.eql(lit, at)) ui.addClass(button, "lit");
+        if (self.lit) |lit| if (lit.row == i) ui.addClass(button, "lit");
         if (icon == .arrive) ui.addClass(button, "arrive");
         const line = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
         const glyph = ui.label(switch (icon) {
@@ -995,7 +1000,7 @@ const DocView = struct {
         const self = of(data);
         const index = @intFromPtr(c.g_object_get_data(@ptrCast(button), "zk-step")) - 1;
         // The turn is lit in the list and ringed on the map; the map comes to it.
-        ui.report(self.trips.showTurn(self.step_at[index]));
+        ui.report(self.trips.showTurn(.{ .row = @intCast(index), .at = self.step_at[index] }));
         ui.report(self.panel.app.lookAt(switch (self.step_at[index]) {
             .local => |at| at,
             .spot => |at| .{ .x = @floatCast(at.x), .y = @floatCast(at.y) },

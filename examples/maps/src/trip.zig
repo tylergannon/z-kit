@@ -90,17 +90,32 @@ pub const Trip = struct {
     stops: s.Vec(Stop, max_stops) = .{},
     /// The id the next added visit gets.
     next_id: VisitId = 1,
+    /// The way chosen for this trip, when one was.
+    way: Way = .{},
 
     pub const store_options = .{
         .stops = .{ .key = .id },
         // A merged revision may come from an older copy. Never step the counter
         // back, or a later visit could reuse an id that an editor still follows.
         .next_id = .{ .patch = keepHighest },
+        // A merged copy brings visits, not the reader's choice of road.
+        .way = .{ .patch = keepMine },
     };
+
+    fn keepMine(_: *Way, _: Way) void {}
 
     fn keepHighest(mine: *VisitId, incoming: VisitId) void {
         mine.* = @max(mine.*, incoming);
     }
+};
+
+/// Which of the ways offered was chosen: the road's own number (`Choice.id`),
+/// and the visits it was chosen for (`Sequence.visits`). A number, not a row:
+/// the same road stays chosen if it is listed elsewhere. With other visits, or
+/// in another trip, it is no choice at all.
+pub const Way = struct {
+    road: u64 = 0,
+    visits: u64 = 0,
 };
 
 /// A fixed text field with every byte set, so two equal texts are equal bytes.
@@ -135,6 +150,16 @@ pub const Sequence = struct {
     at: [max_stops]?Spot = @splat(null),
     /// A visit lies beyond the bundled map, so the directions come from the routing service.
     far: bool = false,
+
+    /// One number for where the visits are, in order. Not their notes, times or how one travels.
+    pub fn visits(seq: *const Sequence) u64 {
+        var hash = std.hash.Wyhash.init(seq.len);
+        for (seq.at[0..seq.len]) |maybe| {
+            const here: [2]i32 = if (maybe) |at| .{ @intFromFloat(@round(at.lat * 1e6)), @intFromFloat(@round(at.lon * 1e6)) } else .{ std.math.maxInt(i32), 0 };
+            hash.update(std.mem.asBytes(&here));
+        }
+        return hash.final();
+    }
 
     /// The places visited, as a set, so the map can keep their pins in sight.
     pub fn places(seq: *const Sequence) mapdata.PlaceSet {
@@ -235,9 +260,9 @@ pub const Trips = struct {
     inspected: g.RwSignal(?VisitId),
     notice: g.RwSignal(Notice),
 
-    /// The way chosen, by its own number (`Choice.id`), or 0 for whichever the
-    /// plan puts first. A number, not a row: the same road stays chosen if it is listed elsewhere.
-    chosen: g.RwSignal(u64),
+    /// The road chosen for the visits as they now are (`Trip.way`), or 0 for
+    /// whichever the plan puts first.
+    chosen: g.Memo(u64),
 
     sequence: g.Memo(Sequence),
     options: g.Memo(routing.Options),
@@ -254,6 +279,7 @@ pub const Trips = struct {
     backend: ?far.Backend = null,
     /// The Offline Only switch, when the app has one.
     offline: ?g.RwSignal(bool),
+    service_switching: ?g.RwSignal(bool),
     /// Directions from the routing service. The newest question calls the older ones back.
     service: far.Action,
     /// The question `service` was last asked, or null when there is none to ask.
@@ -263,13 +289,20 @@ pub const Trips = struct {
     again: g.RwSignal(u32),
     /// Set when the visits change here: the route that answers is brought into view once.
     frame_next: bool = false,
+    /// Names the trip file as it was last read or written here (0: none), so the
+    /// draft kept beside it can say which file it grew from.
+    file_base: u64 = 0,
     /// The turn last chosen in the list: lit there, and ringed on the map.
-    turn: g.RwSignal(?Turn),
+    turn: g.RwSignal(?Lit),
 
     pub const Names = [max_stops]Label;
 
     /// Where a turn is: on the bundled map, or anywhere on the planet.
     pub const Turn = union(enum) { local: geo.Point, spot: geo.World.Spot };
+
+    /// One turn of the directions on show: which row of the list it is, and where.
+    /// The row says which turn; two turns can share a place, as arriving and setting off again do.
+    pub const Lit = struct { row: u16, at: Turn };
 
     pub const Asked = struct {
         /// Null when the question could not be sent at all.
@@ -287,6 +320,7 @@ pub const Trips = struct {
         /// Test knob: makes every route take this much longer.
         route_delay_ms: u32 = 0,
         offline: ?g.RwSignal(bool) = null,
+        service_switching: ?g.RwSignal(bool) = null,
     };
 
     /// `trips` must stay at this address: memos keep a pointer to it.
@@ -298,7 +332,7 @@ pub const Trips = struct {
             .worker = setup.worker,
             .box = setup.box,
             .route_delay_ms = setup.route_delay_ms,
-            .chosen = try .new(owner, 0),
+            .chosen = undefined,
             .plan = undefined,
             .current = try .new(owner, null),
             .show = try .new(owner, false),
@@ -309,6 +343,7 @@ pub const Trips = struct {
             .legs = undefined,
             .names = undefined,
             .offline = setup.offline,
+            .service_switching = setup.service_switching,
             .service = try .new(owner, setup.worker, far.load),
             .asked = try .new(owner, null),
             .again = try .new(owner, 0),
@@ -317,9 +352,11 @@ pub const Trips = struct {
         trips.sequence = try .new(owner, trips, computeSequence);
         trips.options = try .new(owner, trips, computeOptions);
         try trips.open(.{});
+        trips.chosen = try .new(owner, trips, computeChosen);
         trips.names = try .new(owner, trips, computeNames);
         trips.plan = try .new(owner, setup.worker, trips, request, route.load);
         trips.legs = try .new(owner, trips, computeLegs);
+        _ = try g.ImmediateEffect.new(owner, trips, offlineChanged);
         _ = try g.watch(owner, trips, wanted, ask, true);
         _ = try g.watch(owner, trips, shownRoute, forgetTurn, false);
     }
@@ -387,6 +424,13 @@ pub const Trips = struct {
         return seq;
     }
 
+    fn computeChosen(trips: *Trips) anyerror!u64 {
+        const seq = try trips.sequence.get();
+        const open_doc = try trips.current.get() orelse return 0;
+        const way = try open_doc.store.field(.way).get();
+        return if (way.road != 0 and way.visits == seq.visits()) way.road else 0;
+    }
+
     fn computeNames(trips: *Trips) anyerror!Names {
         var names: Names = @splat(text(Label, ""));
         const seq = try trips.sequence.get();
@@ -418,11 +462,25 @@ pub const Trips = struct {
     /// What the routing service is to be asked. Tracked: any change asks again.
     fn wanted(trips: *Trips) anyerror!Wanted {
         const seq = try trips.sequence.get();
-        const offline = if (trips.offline) |signal| try signal.get() else false;
+        const offline = (if (trips.offline) |signal| try signal.get() else false) or
+            (if (trips.service_switching) |signal| try signal.get() else false);
         const again = try trips.again.get();
         // Only a trip that leaves the bundled map has a question. Any other is one and the same "nothing".
         if (!seq.far or seq.len < 2) return .{ .seq = .{}, .mode = .walking, .names = @splat(text(Label, "")), .offline = offline, .again = again };
         return .{ .seq = seq, .mode = (try trips.options.get()).mode, .names = try trips.names.get(), .offline = offline, .again = again };
+    }
+
+    // Worker.pump may start a queued request before the next deferred effect.
+    fn offlineChanged(trips: *Trips) anyerror!void {
+        if (trips.offline) |signal| if (try signal.get()) try trips.retire();
+    }
+
+    fn retire(trips: *Trips) !void {
+        if (trips.ticket) |ticket| {
+            trips.ticket = null;
+            try ticket.abort();
+        }
+        if (try trips.asked.getUntracked() != null) try trips.asked.set(null);
     }
 
     fn ask(trips: *Trips, want: Wanted, _: ?Wanted) anyerror!void {
@@ -432,11 +490,7 @@ pub const Trips = struct {
         const backend = trips.backend;
         if (!want.seq.far or want.offline or backend == null or !whole) {
             // Nothing to ask, or nobody to ask: whatever is on its way is called back. Offline, no socket opens.
-            if (trips.ticket) |ticket| {
-                trips.ticket = null;
-                try ticket.abort();
-            }
-            if (try trips.asked.getUntracked() != null) try trips.asked.set(null);
+            try trips.retire();
             return;
         }
         trips.requests +%= 1;
@@ -623,7 +677,9 @@ pub const Trips = struct {
     /// Adds a point anywhere on the planet as the trip's first or last visit.
     /// Nothing already in the trip is replaced. Asking for the point that is
     /// already at that end adds nothing.
-    pub fn addSpot(trips: *Trips, at: Spot, name: []const u8, end: End) !VisitId {
+    pub fn addSpot(trips: *Trips, where: Spot, name: []const u8, end: End) !VisitId {
+        // To the precision the trip file keeps (about 0.1 m), so the trip read back is this very trip, road chosen and all.
+        const at: Spot = .{ .lat = @round(where.lat * 1e6) / 1e6, .lon = @round(where.lon * 1e6) / 1e6 };
         const open_doc = try trips.active();
         var next = try open_doc.store.getUntracked();
         if (next.stops.len != 0) {
@@ -670,8 +726,8 @@ pub const Trips = struct {
     }
 
     /// Rings a turn on the map, or none.
-    pub fn showTurn(trips: *Trips, at: ?Turn) !void {
-        try trips.turn.set(at);
+    pub fn showTurn(trips: *Trips, lit: ?Lit) !void {
+        try trips.turn.set(lit);
     }
 
     pub fn removeStop(trips: *Trips, id: VisitId) !void {
@@ -696,7 +752,10 @@ pub const Trips = struct {
 
     pub fn setMode(trips: *Trips, tag: Mode.Tag) !void {
         const mode = (try trips.active()).store.field(.mode);
-        if (std.meta.activeTag(try mode.getUntracked()) != tag) try mode.set(.fresh(tag));
+        if (std.meta.activeTag(try mode.getUntracked()) == tag) return;
+        // Another way of travelling is another route: it is brought into view when it lands.
+        trips.frame_next = true;
+        try mode.set(.fresh(tag));
     }
 
     pub fn setName(trips: *Trips, name: []const u8) !void {
@@ -732,7 +791,9 @@ pub const Trips = struct {
                 };
             },
         }
-        if (try trips.chosen.getUntracked() != id) try trips.chosen.set(id);
+        const field = (try trips.active()).store.field(.way);
+        const next: Way = if (id == 0) .{} else .{ .road = id, .visits = (try trips.sequence.getUntracked()).visits() };
+        if (!std.meta.eql(try field.getUntracked(), next)) try field.set(next);
     }
 
     pub fn setShown(trips: *Trips, on: bool) !void {
@@ -775,6 +836,7 @@ pub fn writeFile(buf: []u8, trip: *const Trip) ![]const u8 {
         .driving => |o| @intFromBool(o.avoid_highways),
     };
     try w.print("{s}\nname={s}\nmode={t} {d}\nnext={d}\n", .{ file_magic, trip.name.slice(), std.meta.activeTag(trip.mode), option, trip.next_id });
+    if (trip.way.road != 0) try w.print("way={d} {d}\n", .{ trip.way.road, trip.way.visits });
     for (trip.stops.slice()) |stop| {
         var key: [24]u8 = undefined;
         if (stop.spot) try w.print("spot={d} {d:.6},{d:.6} ", .{ stop.id, stop.lat, stop.lon }) else try w.print("stop={d} {s} ", .{ stop.id, try stop.place.write(&key) });
@@ -808,6 +870,11 @@ pub fn parseFile(bytes: []const u8) error{NotATrip}!Trip {
                 .cycling => .{ .cycling = .{ .prefer_greenways = on } },
                 .driving => .{ .driving = .{ .avoid_highways = on } },
             };
+        } else if (std.mem.eql(u8, key, "way")) {
+            var parts = std.mem.tokenizeScalar(u8, value, ' ');
+            const road = std.fmt.parseInt(u64, parts.next() orelse "", 10) catch return error.NotATrip;
+            const visits = std.fmt.parseInt(u64, parts.next() orelse "", 10) catch return error.NotATrip;
+            trip.way = .{ .road = road, .visits = visits };
         } else if (std.mem.eql(u8, key, "next")) {
             trip.next_id = std.fmt.parseInt(VisitId, value, 10) catch return error.NotATrip;
         } else if (std.mem.eql(u8, key, "stop") or std.mem.eql(u8, key, "spot")) {
@@ -858,6 +925,8 @@ const Rig = struct {
     owner: g.Owner,
     trips: Trips,
     offline: g.RwSignal(bool),
+    /// The shared client is between online and offline.
+    switching: g.RwSignal(bool),
 
     fn start(rig: *Rig) !void {
         return rig.startWith(0);
@@ -885,8 +954,9 @@ const Rig = struct {
         rig.box = .{};
         rig.owner = try g.Owner.new(&rig.host.rt);
         rig.offline = try .new(rig.owner, false);
+        rig.switching = try .new(rig.owner, false);
         Service.reset();
-        try rig.trips.init(t.allocator, rig.owner, &rig.map, .{ .worker = &rig.host.worker, .box = &rig.box, .route_delay_ms = route_delay_ms, .offline = rig.offline });
+        try rig.trips.init(t.allocator, rig.owner, &rig.map, .{ .worker = &rig.host.worker, .box = &rig.box, .route_delay_ms = route_delay_ms, .offline = rig.offline, .service_switching = rig.switching });
     }
 
     fn stop(rig: *Rig) void {
@@ -1142,6 +1212,147 @@ test "Offline Only asks nobody and says so; the visits are kept and asked about 
     try rig.host.settle();
     try t.expectEqual(1, Service.canceled.load(.seq_cst));
     try t.expectEqual(far.Failure.offline, (try trips.legs.get()).failure);
+}
+
+test "Offline Only calls the question back at once, and nothing is asked until the client is back online" {
+    var rig: Rig = undefined;
+    try rig.startFar();
+    defer rig.stop();
+    const trips = &rig.trips;
+    Service.held.store(0b1, .seq_cst);
+    _ = try trips.addSpot(eiffel, "Eiffel Tower", .end);
+    _ = try trips.addSpot(louvre, "Louvre Museum", .end);
+    try rig.reached(1);
+    try t.expect(trips.ticket != null);
+    // The switch itself retires the question: no turn of the loop is needed, so a queued job cannot slip out first.
+    try rig.offline.set(true);
+    try t.expect(trips.ticket == null);
+    try t.expect(try trips.asked.getUntracked() == null);
+    try rig.host.settle();
+    try t.expect(!try trips.service.pending());
+    try t.expectEqual(1, Service.canceled.load(.seq_cst));
+    // Back on, while the client is still being told: nobody is asked, and no "offline" failure is left behind.
+    try rig.switching.set(true);
+    try rig.offline.set(false);
+    try rig.host.settle();
+    try t.expectEqual(1, Service.calls.load(.seq_cst));
+    try rig.switching.set(false);
+    const legs = try rig.legs();
+    try t.expectEqual(2, Service.calls.load(.seq_cst));
+    try t.expectEqual(far.Failure.none, legs.failure);
+    try t.expect(!legs.none and !legs.stale);
+}
+
+test "a choice of road belongs to its trip and its visits: a new trip, or other visits, has made none" {
+    var rig: Rig = undefined;
+    try rig.startFar();
+    defer rig.stop();
+    const trips = &rig.trips;
+    Service.fixed.store(true, .seq_cst);
+    try trips.setMode(.driving);
+    _ = try trips.addSpot(eiffel, "Eiffel Tower", .end);
+    _ = try trips.addSpot(louvre, "Louvre Museum", .end);
+    _ = try rig.legs();
+    try trips.chooseAlternate(true);
+    try t.expect((try rig.legs()).alternate);
+    // The file keeps the choice with the trip.
+    var buf: [file_capacity]u8 = undefined;
+    const kept = try parseFile(try writeFile(&buf, &try (try trips.active()).store.getUntracked()));
+    try t.expect(kept.way.road != 0);
+    // Another visit: other roads altogether. Nothing was chosen among them, and nothing is said to be missing.
+    const third = try trips.addSpot(.{ .lat = 48.8738, .lon = 2.2950 }, "Arc de Triomphe", .end);
+    var legs = try rig.legs();
+    try t.expect(!legs.alternate and !legs.choice_gone);
+    try t.expectEqual(0, try trips.chosen.get());
+    // The visits as they were: the choice is theirs still.
+    try trips.removeStop(third);
+    legs = try rig.legs();
+    try t.expect(legs.alternate and !legs.choice_gone);
+    // A new trip somewhere else has no choice to miss.
+    try trips.open(.{});
+    try trips.setMode(.walking);
+    _ = try trips.addSpot(.{ .lat = 35.6812, .lon = 139.7671 }, "Tokyo Station", .end);
+    _ = try trips.addSpot(.{ .lat = 35.6586, .lon = 139.7454 }, "Tokyo Tower", .end);
+    legs = try rig.legs();
+    try t.expect(!legs.none and !legs.choice_gone);
+    // The trip that was kept opens with its choice.
+    try trips.open(kept);
+    legs = try rig.legs();
+    try t.expect(legs.alternate and !legs.choice_gone);
+    // A merged copy brings visits, not somebody else's choice of road.
+    var theirs = kept;
+    theirs.way = .{ .road = 5, .visits = kept.way.visits };
+    _ = try trips.merge(theirs);
+    try t.expect((try rig.legs()).alternate);
+}
+
+test "another way of travelling is a new route to bring into view; a trip opened from a file is not" {
+    var rig: Rig = undefined;
+    try rig.startFar();
+    defer rig.stop();
+    const trips = &rig.trips;
+    try trips.open(try parseFile("zkit-trip 1\nmode=driving 0\nspot=1 48.858370,2.294481 - Eiffel Tower\t\nspot=2 48.860611,2.337644 - Louvre Museum\t\n"));
+    _ = try rig.legs();
+    try t.expect(!trips.frame_next);
+    try trips.setMode(.driving);
+    try t.expect(!trips.frame_next);
+    try trips.setMode(.walking);
+    try t.expect(trips.frame_next);
+}
+
+test "a point is kept as exactly as the trip file writes it, so the trip read back is the same trip" {
+    var rig: Rig = undefined;
+    try rig.start();
+    defer rig.stop();
+    const trips = &rig.trips;
+    _ = try trips.addSpot(.{ .lat = 45.5228493817, .lon = -122.6848834561 }, "", .end);
+    _ = try trips.addSpot(.{ .lat = 45.5214105049, .lon = -122.6801850313 }, "", .end);
+    const before = try (try trips.active()).store.getUntracked();
+    const visits = (try trips.sequence.get()).visits();
+    var buf: [file_capacity]u8 = undefined;
+    const back = try parseFile(try writeFile(&buf, &before));
+    for (before.stops.slice(), back.stops.slice()) |mine, read| {
+        try t.expectEqual(mine.lat, read.lat);
+        try t.expectEqual(mine.lon, read.lon);
+    }
+    try trips.open(back);
+    try t.expectEqual(visits, (try trips.sequence.get()).visits());
+}
+
+test "two roads that part between two junctions are two roads" {
+    const Fork = struct {
+        var swapped = std.atomic.Value(bool).init(false);
+        fn answer(ctl: g.Control, req: *const far.Request) anyerror!far.Plan {
+            var north: [47]far.LatLon = undefined;
+            for (&north, 0..) |*p, i| p.* = .{ .lat = 48.858, .lon = 2.29 + @as(f64, @floatFromInt(i)) * 0.001 };
+            var south = north;
+            north[21].lat += 0.001;
+            south[21].lat -= 0.001;
+            const legs1 = [_]far.ServiceLeg{.{ .distance_m = 3600, .duration_s = 490, .steps = &.{} }};
+            const legs2 = [_]far.ServiceLeg{.{ .distance_m = 3600, .duration_s = 570, .steps = &.{} }};
+            const a: far.ServiceRoute = .{ .distance_m = 3600, .duration_s = 490, .legs = &legs1, .geometry = &north };
+            const b: far.ServiceRoute = .{ .distance_m = 3600, .duration_s = 570, .legs = &legs2, .geometry = &south };
+            return far.planOf(ctl.gpa, req, if (swapped.load(.seq_cst)) &.{ b, a } else &.{ a, b }, &.{});
+        }
+    };
+    var rig: Rig = undefined;
+    try rig.start();
+    defer rig.stop();
+    Fork.swapped.store(false, .seq_cst);
+    const trips = &rig.trips;
+    try trips.attach(.{ .route = Fork.answer });
+    try trips.setMode(.driving);
+    _ = try trips.addSpot(.{ .lat = 48.858, .lon = 2.29 }, "Start", .start);
+    _ = try trips.addSpot(.{ .lat = 48.858, .lon = 2.336 }, "End", .end);
+    try t.expectEqual(490, (try rig.legs()).total().seconds);
+    try trips.chooseAlternate(true);
+    try t.expectEqual(570, (try rig.legs()).total().seconds);
+    try trips.chooseAlternate(false);
+    try t.expectEqual(490, (try rig.legs()).total().seconds);
+    try trips.chooseAlternate(true);
+    Fork.swapped.store(true, .seq_cst);
+    try trips.retry();
+    try t.expectEqual(570, (try rig.legs()).total().seconds);
 }
 
 test "no way between two visits is said plainly, keeps the visits, and does not spoil the next trip" {

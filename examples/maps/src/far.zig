@@ -240,7 +240,10 @@ fn choiceOf(gpa: std.mem.Allocator, world: geo.World, found: *const ws.osrm.Rout
     var out: Choice = .{ .metres = @floatCast(found.distance_m), .seconds = @floatCast(found.duration_s) };
     errdefer out.deinit(gpa);
     out.line = try gpa.alloc(Spot, found.geometry.len);
+    // Preserve the ordered polyline6, including a detour between nearby junctions.
+    var hash = std.hash.Wyhash.init(0);
     for (out.line, found.geometry, 0..) |*spot, at, i| {
+        hash.update(std.mem.asBytes(&[2]i32{ @intFromFloat(@round(at.lat * 1e6)), @intFromFloat(@round(at.lon * 1e6)) }));
         spot.* = world.fromLatLon(.{ .lat = at.lat, .lon = at.lon });
         if (i != 0) spot.x = world.nearest(out.line[i - 1].x, spot.x);
         if (i == 0) {
@@ -255,14 +258,6 @@ fn choiceOf(gpa: std.mem.Allocator, world: geo.World, found: *const ws.osrm.Rout
             out.y1 = @max(out.y1, spot.y);
         }
     }
-    // The road's own number: its length and where it runs, at points spread along it.
-    var hash = std.hash.Wyhash.init(0);
-    const samples = @min(out.line.len, 24);
-    for (0..samples) |n| {
-        const at = found.geometry[n * (found.geometry.len - 1) / @max(1, samples - 1)];
-        hash.update(std.mem.asBytes(&[2]i32{ @intFromFloat(@round(at.lat * 1e4)), @intFromFloat(@round(at.lon * 1e4)) }));
-    }
-    hash.update(std.mem.asBytes(&@as(i64, @intFromFloat(@round(found.distance_m / 10)))));
     out.id = hash.final() | 1;
     var count: usize = 0;
     for (found.legs) |leg| count += leg.steps.len;

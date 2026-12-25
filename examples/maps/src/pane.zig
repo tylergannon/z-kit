@@ -829,6 +829,7 @@ pub const MapPane = struct {
         self.marks.paintTrip(snapshot, mine, shown.dark);
         self.snapshotWorldPins(snapshot, view);
         self.marks.paint(snapshot, mine, shown.dark);
+        self.marks.paintStops(snapshot, mine);
         const marked = (self.app.show_compare.getUntracked() catch false) and (self.app.active_pane.getUntracked() catch 0) == self.state.index;
         if (marked) {
             const rgb = render.activeFrameColor(self.state.index);

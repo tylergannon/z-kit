@@ -196,12 +196,8 @@ const Builder = struct {
         errdefer out.deinit(b.gpa);
         out.line = try b.line.toOwnedSlice(b.gpa);
         var hash = std.hash.Wyhash.init(0);
-        const samples = @min(out.line.len, 24);
-        for (0..samples) |n| {
-            const at = out.line[n * (out.line.len - 1) / @max(1, samples - 1)];
-            hash.update(std.mem.asBytes(&[2]i32{ @intFromFloat(@round(at.x)), @intFromFloat(@round(at.y)) }));
-        }
-        hash.update(std.mem.asBytes(&@as(u64, out.line.len)));
+        // Every point in order: two roads that part for one block are two roads.
+        for (out.line) |at| hash.update(std.mem.asBytes(&[2]i32{ @intFromFloat(@round(at.x * 10)), @intFromFloat(@round(at.y * 10)) }));
         out.id = hash.final() | 1;
         out.steps = try b.steps.toOwnedSlice(b.gpa);
         out.track = try b.track.toOwnedSlice(b.gpa);
