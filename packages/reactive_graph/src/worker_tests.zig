@@ -44,6 +44,13 @@ pub const Host = struct {
         h.worker.pump();
         try h.rt.executor.drain();
     }
+    fn pumpOne(h: *Host) !void {
+        for (0..5000) |_| {
+            if (h.worker.hasWork()) return h.worker.pump();
+            h.ms(1);
+        }
+        return error.Timeout;
+    }
     pub fn ms(h: *Host, n: i64) void {
         h.worker.io.sleep(.fromMilliseconds(n), .awake) catch {};
     }
@@ -194,4 +201,105 @@ test "thread pool refusal delivers a deferred error without running work inline"
     try t.expect(!seen);
     try h.settle();
     try t.expect(seen);
+}
+
+const ScopedSink = struct {
+    token: g.CancelToken = undefined,
+    completed: usize = 0,
+    canceled: usize = 0,
+
+    fn done(s: *@This(), result: anyerror!Text) !void {
+        // The callback may cause a close, cancellation or another submit.
+        try t.expect(s.token.slot.get() == null);
+        s.token.cancel();
+        var value = result catch |err| {
+            if (err != error.Canceled) return err;
+            s.canceled += 1;
+            return;
+        };
+        defer value.deinit();
+        try t.expectEqualStrings("TILE", value.s);
+        s.completed += 1;
+    }
+
+    fn submit(s: *@This(), h: *Host, owner: g.Owner, gate: ?*Gate) !void {
+        var input = try q("tile", gate);
+        errdefer input.deinit();
+        s.token = try h.worker.submitScoped(owner, Q, Text, input, s, shout, done);
+    }
+};
+
+test "scoped cancellation expires before delivery and cannot target reused slots" {
+    var h: Host = undefined;
+    var s = ScopedSink{};
+    var gate = Gate.init(false);
+    try h.init(1, .unlimited);
+    defer h.deinit();
+    try s.submit(&h, h.root, &gate);
+    const stale = s.token;
+    s.token.cancel();
+    stale.cancel();
+    try h.settle();
+    try t.expectEqual(1, s.canceled);
+
+    const high_water = h.rt.arena.slots.items.len;
+    for (0..32) |_| {
+        try s.submit(&h, h.root, null);
+        stale.cancel();
+        try h.settle();
+        try t.expectEqual(high_water, h.rt.arena.slots.items.len);
+    }
+    try t.expectEqual(32, s.completed);
+    try t.expectEqual(1, s.canceled);
+    try s.submit(&h, h.root, null);
+    try h.pumpOne();
+    s.token.cancel();
+    s.token.cancel();
+    try h.settle();
+    try t.expectEqual(32, s.completed);
+    try t.expectEqual(2, s.canceled);
+    h.worker.deinit();
+    s.token.cancel();
+}
+
+test "scoped jobs cancel at owner cleanup and never call a retired context" {
+    var h: Host = undefined;
+    var s = ScopedSink{};
+    var gate = Gate.init(false);
+    try h.init(1, .unlimited);
+    defer h.deinit();
+    const view = try h.root.child();
+    try s.submit(&h, view, &gate);
+    const running = s.token;
+    try s.submit(&h, view, null);
+    const waiting = s.token;
+    view.cleanup();
+    try s.submit(&h, view, null);
+    running.cancel();
+    waiting.cancel();
+    try h.settle();
+    try t.expectEqual(1, s.completed);
+    try t.expectEqual(0, s.canceled);
+
+    try s.submit(&h, view, null);
+    try h.pumpOne();
+    // Drain a successful owned result from a cleanup hook, while the
+    // registration still exists but earlier cleanups may have freed ctx.
+    try view.onCleanup(&h, struct {
+        fn drain(host: *Host) void {
+            host.rt.executor.runUntilIdle() catch unreachable;
+        }
+    }.drain);
+    view.cleanup();
+    try t.expectEqual(0, h.worker.count);
+    try t.expectEqual(1, s.completed);
+    try t.expectEqual(0, s.canceled);
+
+    try s.submit(&h, view, &gate);
+    view.deinit();
+    try t.expectError(error.Disposed, s.submit(&h, view, null));
+    h.worker.deinit();
+    s.token.cancel();
+    try t.expectEqual(1, s.completed);
+    try t.expectEqual(0, s.canceled);
 }

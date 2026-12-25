@@ -331,6 +331,18 @@ fn allFailures(a: std.mem.Allocator) !void {
     const root = try g.Owner.new(&rt);
     defer root.deinit();
 
+    var input = Q{ .text = try Text.init(a, "tile") };
+    const token = worker.submitScoped(root, Q, Text, input, {}, shout, struct {
+        fn done(_: void, result: anyerror!Text) !void {
+            try t.expectError(error.ConcurrencyUnavailable, result);
+        }
+    }.done) catch |err| {
+        input.deinit();
+        return err;
+    };
+    try rt.executor.runUntilIdle();
+    token.cancel();
+
     const action = try Search.new(root, &worker, shout);
     _ = try action.dispatch(.{ .text = try Text.init(a, "hello") });
     const ticket = try action.begin(.{ .text = try Text.init(a, "manual") });
