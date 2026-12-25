@@ -617,6 +617,13 @@ pub const MapPane = struct {
     /// Stops whatever is moving the map. A hand on the map always wins.
     fn halt(self: *MapPane) void {
         self.anim = null;
+        self.rested();
+    }
+
+    /// A movement has ended. The wait until the next one is rest, and is not
+    /// counted as a gap between two frames of a moving map.
+    fn rested(self: *MapPane) void {
+        self.was_moving = false;
     }
 
     /// Animations are switched off, here or on the desktop.
@@ -663,6 +670,7 @@ pub const MapPane = struct {
         };
         if (!done) return 1;
         self.anim = null;
+        self.rested();
         self.tick = 0;
         return 0;
     }
@@ -1219,6 +1227,7 @@ pub const MapPane = struct {
     fn onDragEnd(gesture: ?*c.GtkGestureDrag, dx: f64, dy: f64, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         ui.report(self.state.dragging.set(false));
+        self.rested();
         const held = self.held;
         self.held = .map;
         if (self.marks.carried) |carried| {
