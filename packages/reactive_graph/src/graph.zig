@@ -79,10 +79,9 @@ const Pull = struct {
     /// changes when the node itself computes, so the index and the recorded
     /// version stay valid while inputs run arbitrary code.
     index: usize = 0,
-    /// The runtime's push when the frame opened, and when the current pass
-    /// over the inputs began. A later push means a computation wrote a signal.
+    /// The runtime's push when the frame opened. A later one means some
+    /// computation wrote a signal during this check.
     opened: u64 = 0,
-    push_id: u64 = 0,
     /// Completed passes. Those after the first settle only inputs that moved.
     passes: usize = 0,
     /// The node waiting on this one. Null where the pull began. Every other
@@ -281,7 +280,7 @@ pub const Node = struct {
 
     fn openPull(n: *Node, parent: ?Observer) void {
         n.checking = true;
-        n.pull = .{ .opened = n.rt.push_id, .push_id = n.rt.push_id, .parent = parent };
+        n.pull = .{ .opened = n.rt.push_id, .parent = parent };
     }
 
     /// The next input to settle, as a strong reference, or null once the
@@ -289,19 +288,22 @@ pub const Node = struct {
     ///
     /// A later input's computation may write to an earlier input or to its
     /// sources. The push finds this node already `.check` and leaves no mark
-    /// on it. So after a pass in which anything was written, another settles
-    /// the inputs that moved, in the same order, and inputs that come out
-    /// equal still spare this node a run.
+    /// on it. So once anything has been written, every pass ends with a
+    /// survey, and another pass settles the inputs that moved, in the same
+    /// order. Inputs that come out equal still spare this node a run. A pass
+    /// without a new push needs its survey too: a computation may pull an
+    /// input that its own write had left due, and change its version.
     ///
     /// Passes are bounded by the inputs pushed since the frame opened, plus
-    /// one. Unless inputs invalidate each other in a cycle, every pass
+    /// one. An input that expired may have been pushed first, so it counts.
+    /// Unless inputs invalidate each other in a cycle, every pass
     /// settles for good all moved inputs whose own invalidators are settled,
     /// which is at least one. Exceeding the bound therefore proves a cycle,
     /// and only then does the node run without a changed input.
     fn nextInput(n: *Node) ?Observer {
         while (n.state == .check) {
             if (n.pull.index == n.sources.count()) {
-                if (n.rt.push_id == n.pull.push_id) return null;
+                if (n.rt.push_id == n.pull.opened) return null;
                 n.pull.passes += 1;
                 const inputs = n.surveyInputs();
                 if (!inputs.moved) return null;
@@ -310,7 +312,6 @@ pub const Node = struct {
                     return null;
                 }
                 n.pull.index = 0;
-                n.pull.push_id = n.rt.push_id;
                 continue;
             }
             const e = n.sources.reads.items[n.pull.index];
@@ -327,7 +328,10 @@ pub const Node = struct {
         var pushed: usize = 0;
         var moved = false;
         for (n.sources.reads.items) |e| {
-            const source = e.source.upgrade() orelse continue;
+            const source = e.source.upgrade() orelse {
+                pushed += 1;
+                continue;
+            };
             defer source.deinit();
             const s = source.get();
             if (s.last_push > n.pull.opened) pushed += 1;

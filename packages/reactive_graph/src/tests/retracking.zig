@@ -157,7 +157,7 @@ fn expectSettled(rt: *const g.Runtime, memos: anytype) !void {
     for (memos) |memo| {
         const n = memo.ref.get().?.get();
         try t.expect(!n.checking and !n.running);
-        try t.expect(n.pull.parent == null and n.pull.index == 0 and n.pull.push_id == 0);
+        try t.expect(n.pull.parent == null and n.pull.index == 0);
         try t.expect(n.pull.opened == 0 and n.pull.passes == 0);
         try t.expectEqual(0, n.source_marks);
         try t.expectEqual(0, n.next.count());
@@ -913,4 +913,107 @@ test "a finite cascade of writes between inputs settles before any reader runs" 
         try expectSettled(&rt, c.memos[0..len]);
         try expectSettled(&rt, [_]g.Memo(u64){reader});
     };
+}
+
+test "a check sees an input that changed without a new push" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const C = struct {
+        signals: [3]g.RwSignal(i32) = undefined,
+        memos: [3]g.Memo(i32) = undefined,
+
+        // Its own write leaves it due, holding a value from before the write.
+        fn first(c: *@This()) anyerror!i32 {
+            const value = try c.signals[0].get();
+            if (value == 1) try c.signals[0].set(2);
+            return if (value == 2) 2 else 0;
+        }
+        // Brings the first memo up to date without writing anything.
+        fn second(c: *@This()) anyerror!i32 {
+            if (try c.signals[1].get() > 0) _ = try c.memos[0].getUntracked();
+            return 0;
+        }
+        fn third(c: *@This()) anyerror!i32 {
+            if (try c.signals[2].get() > 0) try c.signals[1].set(1);
+            return 0;
+        }
+        fn sum(c: *@This()) anyerror!i32 {
+            var total: i32 = 0;
+            for (c.memos) |memo| total += try memo.get();
+            return total;
+        }
+    };
+    var c = C{};
+    for (&c.signals) |*signal| signal.* = try .new(root, 0);
+    c.memos = .{
+        try .new(root, &c, C.first),
+        try .new(root, &c, C.second),
+        try .new(root, &c, C.third),
+    };
+    const reader = try g.Memo(i32).new(root, &c, C.sum);
+    try t.expectEqual(0, try reader.get());
+    try c.signals[0].set(1);
+    try c.signals[2].set(1);
+    try t.expectEqual(2, try reader.get());
+    try expectSettled(&rt, c.memos);
+    try expectSettled(&rt, [_]g.Memo(i32){reader});
+}
+
+test "an input that expires during a cascade still counts toward its passes" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const C = struct {
+        signals: [3]g.RwSignal(i32) = undefined,
+        memos: [3]g.Memo(i32) = undefined,
+        runs: usize = 0,
+
+        fn first(c: *@This()) anyerror!i32 {
+            return @rem(try c.signals[0].get(), 2);
+        }
+        fn second(c: *@This()) anyerror!i32 {
+            const value = try c.signals[1].get();
+            if (value > 0) {
+                try c.signals[0].set(value);
+                // Only the reader's frame keeps this memo alive now.
+                c.memos[1].deinit();
+            }
+            return 0;
+        }
+        fn third(c: *@This()) anyerror!i32 {
+            const value = try c.signals[2].get();
+            if (value > 0) try c.signals[1].set(value);
+            return 0;
+        }
+        fn sum(c: *@This()) anyerror!i32 {
+            c.runs += 1;
+            var total: i32 = 0;
+            for (c.memos) |memo| total += try memo.get();
+            return total;
+        }
+    };
+    var c = C{};
+    for (&c.signals) |*signal| signal.* = try .new(root, 0);
+    c.memos = .{
+        try .new(root, &c, C.first),
+        try .new(root, &c, C.second),
+        try .new(root, &c, C.third),
+    };
+    const reader = try g.Memo(i32).new(root, &c, C.sum);
+    try t.expectEqual(0, try reader.get());
+    const nodes = rt.stats.nodes;
+    try c.signals[2].set(2);
+    // Every remaining input is equal. A run would report the closed memo.
+    try t.expectEqual(0, try reader.get());
+    try t.expectEqual(1, c.runs);
+    try t.expect(c.memos[1].isDisposed());
+    try t.expectEqual(nodes - 1, rt.stats.nodes);
+    try expectSettled(&rt, [_]g.Memo(i32){ c.memos[0], c.memos[2], reader });
+    // The surviving inputs still reach the reader.
+    try c.signals[0].set(3);
+    try t.expectError(error.Disposed, reader.get());
+    try t.expectEqual(2, c.runs);
 }
