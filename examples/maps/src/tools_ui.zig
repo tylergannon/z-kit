@@ -365,14 +365,15 @@ pub const PinCard = struct {
             c.gtk_editable_set_text(@ptrCast(self.name), pin.name.z(&name_z));
             c.gtk_editable_set_text(@ptrCast(self.note), pin.note.z(&note_z));
         }
-        ui.setText(self.kind, if (pin.saved) "Saved pin" else "Temporary pin \u{00B7} not saved");
+        const saving = try self.app.saving.get();
+        ui.setText(self.kind, if (!pin.saved) "Temporary pin \u{00B7} not saved" else if (saving.locks()) "Kept for this window only" else "Saved pin");
         c.gtk_label_set_wrap(@ptrCast(self.kind), 1);
         c.gtk_label_set_max_width_chars(@ptrCast(self.kind), 10);
         c.gtk_widget_set_halign(self.kind, c.GTK_ALIGN_FILL);
         var buf: [64]u8 = undefined;
         c.gtk_label_set_text(@ptrCast(self.coords), coordinates(&buf, pin.lat, pin.lon, true).ptr);
-        c.gtk_button_set_label(@ptrCast(self.save), if (pin.saved) "\u{2605} Saved" else "\u{2606} Save");
-        c.gtk_widget_set_tooltip_text(self.save, if (pin.saved) "Stop keeping this pin between runs" else "Keep this pin on this computer");
+        c.gtk_button_set_label(@ptrCast(self.save), if (pin.saved) saving.savedLabel() else "\u{2606} Save");
+        c.gtk_widget_set_tooltip_text(self.save, if (!pin.saved) "Keep this pin on this computer" else if (saving.locks()) state.Saving.kept_here else "Stop keeping this pin between runs");
         if (pin.saved) c.gtk_widget_add_css_class(self.save, "saved") else c.gtk_widget_remove_css_class(self.save, "saved");
         c.gtk_button_set_label(@ptrCast(self.move), if (on.moving) "Cancel Move" else "Move");
         ui.setText(self.hint, if (on.moving) "Click the map where the pin should go." else "");

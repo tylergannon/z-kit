@@ -632,8 +632,9 @@ pub const Card = struct {
 
     fn showSaved(self: *Card) anyerror!void {
         const saved = try self.app.world.card_saved.get();
-        c.gtk_button_set_label(@ptrCast(self.save), if (saved) "\u{2605} Saved" else "\u{2606} Save");
-        c.gtk_widget_set_tooltip_text(self.save, if (saved) "Remove from your saved places" else "Keep this place in Saved, on this computer");
+        const saving = try self.app.saving.get();
+        c.gtk_button_set_label(@ptrCast(self.save), if (saved) saving.savedLabel() else "\u{2606} Save");
+        c.gtk_widget_set_tooltip_text(self.save, if (!saved) "Keep this place in Saved, on this computer" else if (saving.locks()) state.Saving.kept_here else "Remove from your saved places");
         if (saved) c.gtk_widget_add_css_class(self.save, "saved") else c.gtk_widget_remove_css_class(self.save, "saved");
     }
 
