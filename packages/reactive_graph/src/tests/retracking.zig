@@ -158,7 +158,7 @@ fn expectSettled(rt: *const g.Runtime, memos: anytype) !void {
         const n = memo.ref.get().?.get();
         try t.expect(!n.checking and !n.running);
         try t.expect(n.pull.parent == null and n.pull.index == 0);
-        try t.expect(n.pull.opened == 0 and n.pull.passes == 0);
+        try t.expect(n.pull.opened == 0 and n.pull.passes == 0 and n.pull.retries == 0);
         try t.expectEqual(0, n.source_marks);
         try t.expectEqual(0, n.next.count());
     }
@@ -775,6 +775,72 @@ test "a running reader settles when its caller reads the gate first" {
 test "a running reader keeps the equality cutoff through a newly pulled writer" {
     try checkRunningReader(false, true);
     try checkRunningReader(true, true);
+}
+
+test "a branch that drops a cascade gets fresh retries for its newly selected writers" {
+    const C = struct {
+        const Link = struct {
+            from: g.RwSignal(usize),
+            to: g.RwSignal(usize),
+
+            fn forward(link: Link) !usize {
+                if (try link.from.get() != 0) try link.to.set(1);
+                return 0;
+            }
+        };
+        const Writer = struct {
+            signal: g.RwSignal(usize),
+            value: usize,
+
+            fn write(w: Writer) !usize {
+                try w.signal.set(w.value);
+                return 0;
+            }
+        };
+        signals: [4]g.RwSignal(usize) = undefined,
+        links: [3]g.Memo(usize) = undefined,
+        early: g.RwSignal(usize),
+        writers: [5]g.Memo(usize) = undefined,
+        reader: g.Memo(usize) = undefined,
+        count: usize,
+
+        fn read(c: *@This()) !usize {
+            if (try c.signals[0].get() == 0) {
+                // The last link writes backwards through the earlier links,
+                // taking several check passes before the branch switches.
+                for (c.links) |link| _ = try link.get();
+                return 0;
+            }
+            const value = try c.early.get();
+            if (value < c.count) _ = try c.writers[value].get();
+            return value;
+        }
+        fn pull(c: *@This()) !usize {
+            return c.reader.get();
+        }
+    };
+    for ([_]usize{ 1, 5 }) |count| {
+        var rt = g.Runtime.init(t.allocator);
+        defer rt.deinit();
+        const root = try g.Owner.new(&rt);
+        defer root.deinit();
+        var c = C{ .early = try .new(root, 0), .count = count };
+        for (&c.signals) |*s| s.* = try .new(root, 0);
+        for (&c.links, 0..) |*link, i|
+            link.* = try .new(root, C.Link{ .from = c.signals[i + 1], .to = c.signals[i] }, C.Link.forward);
+        for (c.writers[0..count], 0..) |*writer, i|
+            writer.* = try .new(root, C.Writer{ .signal = c.early, .value = i + 1 }, C.Writer.write);
+        c.reader = try .new(root, &c, C.read);
+        const top = try g.Memo(usize).new(root, &c, C.pull);
+        try t.expectEqual(0, try top.get());
+        try c.signals[3].set(1);
+        try t.expectEqual(count, try top.get());
+        try rt.executor.runUntilIdle();
+        try t.expectEqual(count, try top.get());
+        try t.expectEqual(count, try c.reader.get());
+        try t.expectEqual(count, try top.get());
+        try expectSettled(&rt, [_]g.Memo(usize){ c.reader, top });
+    }
 }
 
 test "a nested writer that keeps both itself and its running reader due cannot trap a pull" {
