@@ -1,0 +1,8 @@
+.{
+    .fingerprint = 0x9d7556b416b935b3,
+    .name = .world_tiles,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src", "testdata", "README.md" },
+}
