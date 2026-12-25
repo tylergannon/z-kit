@@ -12,6 +12,9 @@ pub const Writer = struct {
     code: std.ArrayList(u8) = .empty,
     mappings: std.ArrayList(u8) = .empty,
     pos: src.Position = .{},
+    /// Generated type of zui_locals. Block emitters restore the enclosing
+    /// frame after walking a row or snippet body in either pass.
+    locals: ?[]const u8 = null,
 
     pub fn init(s: *src.Source) src.Error!Writer {
         var w: Writer = .{ .source = s };

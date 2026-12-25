@@ -114,10 +114,20 @@ fn effect(w: *Writer, pass: out.Pass, site: plan.Site, update: Update) src.Error
         .text, .parts => "text",
     };
     const first = w.pos;
+    const context = if (w.locals != null)
+        try std.fmt.allocPrint(w.source.arena, "zui_Effect_{s}_{s}", .{ name, site.name })
+    else
+        "zui_Effect";
     if (pass == .mount) {
-        try w.print("    _ = try zui_g.RenderEffect.new(zui_owner, zui_Effect{{ .state = zui_state, .doc = zui_doc, .node = zui_{s} }}, effect_{s}_{s});\n", .{ site.name, name, site.name });
+        try w.print("    _ = try zui_g.RenderEffect.new(zui_owner, {s}{{ .state = zui_state, .doc = zui_doc, .node = zui_{s}", .{ context, site.name });
+        if (w.locals != null) try w.write(", .locals = zui_locals");
+        try w.print(" }}, effect_{s}_{s});\n", .{ name, site.name });
     } else {
-        try w.print("fn effect_{s}_{s}(zui_ctx: zui_Effect) anyerror!void {{\n", .{ name, site.name });
+        if (w.locals) |frame| {
+            try w.print("const {s} = struct {{ state: zui_Slot, doc: *zui_ui.Document, node: zui_ui.Node, locals: {s} }};\n", .{ context, frame });
+        }
+        try w.print("fn effect_{s}_{s}(zui_ctx: {s}) anyerror!void {{\n", .{ name, site.name, context });
+        if (w.locals != null) try w.write("    const zui_locals = zui_ctx.locals;\n    _ = &zui_locals;\n");
         try w.write(
             \\    const zui_pin = (zui_ctx.state.get() orelse return).clone();
             \\    defer zui_pin.deinit();
