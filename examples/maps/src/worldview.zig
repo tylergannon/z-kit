@@ -492,12 +492,13 @@ pub const Layer = struct {
         }
         if (missing != 0) layer.soft_frames += 1;
 
-        // What to have the workers draw: this window, or where the animation ends.
+        // What to have the workers draw, most wanted first: this window (or where the
+        // animation ends), then a few far coarser pictures of the same ground so
+        // that zooming out shows a soft map at once rather than a flat colour,
+        // then the ring just outside the window, ready for the next slide.
         const now = c.g_get_monotonic_time();
-        var wanted = range;
-        // On the way, only the far-out pictures of the ground passing under are worth
-        // asking for: they are few, and the next flight will want them again.
-        var passing: ?Sight.Range = null;
+        var wanted: [5]?Sight.Range = @splat(null);
+        wanted[0] = range;
         if (ahead) |to| {
             const there: Sight = .of(layer.world, to, size, sharp);
             var r = there.rank();
@@ -506,16 +507,20 @@ pub const Layer = struct {
                 r -= 1;
                 to_range = there.range(r);
             }
-            wanted = to_range;
-            if (rank <= passing_rank and rank != r) passing = range;
+            wanted[0] = to_range;
+            // On the way, only the far-out pictures of the ground passing under are worth
+            // asking for: they are few, and the next flight will want them again.
+            if (rank <= passing_rank and rank != r) wanted[1] = range;
+        } else if (missing == 0) {
+            for ([_]u8{ 3, 6 }, 2..) |up, i| {
+                if (rank > base_rank + up) wanted[i] = sight.range(rank - up).grown(1);
+            }
+            wanted[4] = range.grown(1);
         }
-        layer.cancelUnwanted(wanted, passing, device, code);
-        layer.order(wanted, device, code, now, true);
-        if (passing) |under| layer.order(under, device, code, now, true);
+        layer.cancelUnwanted(&wanted, device, code);
         // The planet in four pictures, once, for good.
         layer.order(.{ .rank = base_rank, .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 }, device, code, now, true);
-        // With the window covered and nothing moving, get the ring just outside it ready for the next slide.
-        if (missing == 0 and ahead == null and layer.flying_count == 0) layer.order(range.grown(1), device, code, now, false);
+        for (wanted, 0..) |maybe, i| if (maybe) |want| layer.order(want, device, code, now, i < 4);
         layer.trim(budget);
         layer.note(now);
     }
@@ -575,14 +580,15 @@ pub const Layer = struct {
 
     /// Orders out for ground no longer wanted are called back: a fling across a
     /// continent leaves nothing queued behind it.
-    fn cancelUnwanted(layer: *Layer, wanted: Sight.Range, passing: ?Sight.Range, device: u16, code: u8) void {
-        const near = wanted.grown(1);
+    fn cancelUnwanted(layer: *Layer, wanted: []const ?Sight.Range, device: u16, code: u8) void {
         for (&layer.flying) |*slot| if (slot.*) |flight| {
             const key = flight.key;
             if (key.rank == base_rank) continue;
             if (key.look == code and key.device == device) {
-                if (near.has(key)) continue;
-                if (passing) |under| if (under.has(key)) continue;
+                const still = for (wanted) |maybe| {
+                    if (maybe) |want| if (want.grown(1).has(key)) break true;
+                } else false;
+                if (still) continue;
             }
             flight.token.cancel();
             slot.* = null;
@@ -599,6 +605,15 @@ pub const Layer = struct {
         if (range.count() == 0 or range.count() > 1024) return;
         const mid_x = @as(f64, @floatFromInt(range.x0 + range.x1)) / 2;
         const mid_y = @as(f64, @floatFromInt(range.y0 + range.y1)) / 2;
+        if (must and layer.flying_count >= max_flying) {
+            var ty = range.y0;
+            while (ty <= range.y1) : (ty += 1) {
+                var tx = range.x0;
+                while (tx <= range.x1) : (tx += 1) {
+                    if (layer.find(.{ .rank = range.rank, .x = range.column(tx), .y = @intCast(ty), .look = code, .device = device })) |have| have.used = layer.frame;
+                }
+            }
+        }
         while (layer.flying_count < max_flying) {
             // The nearest missing one not already asked for.
             var best: ?Key = null;
@@ -610,7 +625,12 @@ pub const Layer = struct {
                     const far = std.math.hypot(@as(f64, @floatFromInt(x)) - mid_x, @as(f64, @floatFromInt(y)) - mid_y);
                     if (far >= best_far) continue;
                     const key: Key = .{ .rank = range.rank, .x = range.column(x), .y = @intCast(y), .look = code, .device = device };
-                    if (layer.find(key) != null or layer.inFlight(key) or layer.missed(key, now)) continue;
+                    if (layer.find(key)) |have| {
+                        // Wanted and here: it stays, even if it is not on show this frame.
+                        if (must) have.used = layer.frame;
+                        continue;
+                    }
+                    if (layer.inFlight(key) or layer.missed(key, now)) continue;
                     best = key;
                     best_far = far;
                 }
@@ -782,7 +802,8 @@ pub const Layer = struct {
     /// Lays the names over the ground. Call after `paint`, in the same device-pixel space.
     /// `own_places` is ground (in world units) where the app shows places of its
     /// own, so the world's are left out there.
-    pub fn paintNames(layer: *Layer, snapshot: *c.GtkSnapshot, cam: Camera, size: geo.Size, sharp: f64, look: Look, moving: bool, own_places: ?geo.Rect) void {
+    /// Returns true when there are names still to draw: ask for another frame.
+    pub fn paintNames(layer: *Layer, snapshot: *c.GtkSnapshot, cam: Camera, size: geo.Size, sharp: f64, look: Look, moving: bool, own_places: ?geo.Rect) bool {
         const sight: Sight = .of(layer.world, cam, size, sharp);
         const now = c.g_get_monotonic_time();
         // The same ground as fractions of the planet, which is how names are kept.
@@ -796,6 +817,7 @@ pub const Layer = struct {
         layer.names.skip = skip;
         if (layer.names.stale(layer.generation, sight, lookCode(look), now, moving)) layer.place(sight, look, now);
         layer.names.draw(snapshot, sight);
+        return layer.names.unfinished;
     }
 
     /// Chooses which names to show: the most important first, none overlapping,
@@ -846,6 +868,9 @@ const Names = struct {
     layout: ?*c.PangoLayout = null,
     fonts: [font_count]?*c.PangoFontDescription = @splat(null),
 
+    /// The last placing ran out of its time for drawing new names; the rest come next frame.
+    unfinished: bool = false,
+    fresh: u32 = 0,
     /// Ground where places are someone else's to show.
     skip: ?[4]f64 = null,
 
@@ -860,6 +885,9 @@ const Names = struct {
 
     /// Most pixel memory the name textures may hold.
     pub const budget = 16 << 20;
+    /// Names drawn for the first time in one frame, at most: each costs a
+    /// fraction of a millisecond, and a frame has sixteen in all.
+    const fresh_per_frame = 10;
     const font_count = @typeInfo(Face).@"enum".field_names.len;
     const max_pois = 25;
 
@@ -906,7 +934,7 @@ const Names = struct {
     /// map is moving this is checked a few times a second, not every frame;
     /// between times the names ride along with the ground.
     fn stale(names: *Names, generation: u64, sight: Sight, look: u8, now: i64, moving: bool) bool {
-        if (names.generation == std.math.maxInt(u64)) return true;
+        if (names.generation == std.math.maxInt(u64) or names.unfinished) return true;
         const changed = names.generation != generation or names.look != look;
         const zoomed = @abs(@log2(sight.span / names.span)) > 0.04;
         const slid = @max(@abs(sight.u0 - names.u0), @abs(sight.v0 - names.v0)) * sight.span > 96;
@@ -924,6 +952,8 @@ const Names = struct {
         names.v0 = sight.v0;
         names.when = now;
         names.round +%= 1;
+        names.unfinished = false;
+        names.fresh = 0;
     }
 
     fn offer(names: *Names, label: *carto.Label, sight: Sight, natural: f64) void {
@@ -1073,6 +1103,11 @@ const Names = struct {
             found.used = names.round;
             return found.*;
         }
+        if (names.fresh >= fresh_per_frame) {
+            names.unfinished = true;
+            return null;
+        }
+        names.fresh += 1;
         if (names.scratch == null) {
             names.scratch = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, 1, 1);
             const cr = c.cairo_create(names.scratch) orelse return null;

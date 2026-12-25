@@ -614,7 +614,7 @@ pub const MapPane = struct {
         self.world.paint(snapshot, view.cam, view.size, sharp, look, ahead);
         // Where the app's own pins stand, they are the places; the world's would say them twice.
         const own_places: ?geo.Rect = if (state.Pane.pinsVisible(self.app.map.world, view.cam)) self.app.map.bounds else null;
-        self.world.paintNames(snapshot, view.cam, view.size, sharp, look, moving, own_places);
+        if (self.world.paintNames(snapshot, view.cam, view.size, sharp, look, moving, own_places)) c.gtk_widget_queue_draw(self.area);
         c.gtk_snapshot_restore(snapshot);
 
         self.snapshotPortland(snapshot, view, sharp);
