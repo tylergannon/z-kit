@@ -42,6 +42,10 @@ tiles, stretched, over a small picture of the whole map, so zooming shows a soft
 for a moment instead of stalling. One view holds at most 64 MiB of tiles.
 `ZKIT_MAPS_TILES=off` draws the base map afresh on every frame instead, for comparing speed.
 
+Street names, place names and pins are each drawn once into a small picture and stamped
+from then on, since outlined text is the costly part of a frame. One view holds at most
+24 MiB of them. `ZKIT_MAPS_SPRITES=off` draws them afresh on every frame.
+
 Searching, region packs, directions and tile drawing all run on background threads; the
 window never waits for them. Region packs are a stand-in: they are cut from the map that
 ships with the app, nothing is fetched, and each part waits a little so the progress shows.
@@ -124,6 +128,7 @@ the query and what was changed. Place details are copied from OSM tags; nothing 
 | `src/shell.zig` | Window, sidebar, details card, overview, comparison pane |
 | `src/render.zig`, `src/pins.zig` | Cairo and Pango drawing; pin layout and hit-testing |
 | `src/tiles.zig` | The base map as image tiles drawn by worker threads |
+| `src/sprites.zig` | Ready-drawn pictures of labels and pins, bounded in memory |
 | `src/bridge.zig` | Runs the reactive executor and delivers finished background work from a GLib main-loop source |
 | `src/search.zig` | Search for places and streets, as background work |
 | `src/regions.zig`, `src/regions_panel.zig` | Region packs and their popover |

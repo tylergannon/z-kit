@@ -6,6 +6,9 @@ const geo = @import("geo.zig");
 const mapdata = @import("mapdata.zig");
 const trip = @import("trip.zig");
 const pins = @import("pins.zig");
+const sprites_mod = @import("sprites.zig");
+pub const Sprites = sprites_mod.Sprites;
+const Sprite = sprites_mod.Sprite;
 const Point = geo.Point;
 const Rect = geo.Rect;
 const Camera = geo.Camera;
@@ -235,7 +238,7 @@ pub fn paintLand(cr: *c.cairo_t) void {
 }
 
 /// Draws one map view. With `base_done` the caller has already painted the base map.
-pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View, overlay: ?TripOverlay, base_done: bool) void {
+pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View, overlay: ?TripOverlay, base_done: bool, stamps: Stamps) void {
     const map = scene.map;
     const view: View = .{ .cam = scene.cam, .size = scene.size, .world = scene.cam.viewport(scene.size).grow(30 / scene.cam.zoom) };
 
@@ -249,6 +252,8 @@ pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View, overlay: ?
 
     const layout: *c.PangoLayout = c.pango_cairo_create_layout(cr).?;
     defer c.g_object_unref(layout);
+    var pen: Ink = .{ .layout = layout, .sprites = stamps.sprites, .scale = stamps.scale };
+    const ink = &pen;
 
     const pin_layout: pins.Layout = .compute(scene);
     var taken: Taken = .{};
@@ -265,20 +270,19 @@ pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View, overlay: ?
     // main street names, the other places, then side streets and parks.
     var pin_labels: [mapdata.max_places]?Rect = @splat(null);
     // Streets keep a share: side streets are named before the lesser-known places.
-    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, .strong);
-    drawRoadLabels(cr, layout, fonts, view, map, &taken, true);
-    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, .well_known);
-    drawRoadLabels(cr, layout, fonts, view, map, &taken, false);
-    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, .rest);
-    drawAreaLabels(cr, layout, fonts, view, map, &taken);
-    drawPins(cr, layout, fonts, scene, &pin_layout, &pin_labels);
+    placePinLabels(ink, fonts, scene, &pin_layout, &taken, &pin_labels, .strong);
+    drawRoadLabels(cr, ink, fonts, view, map, &taken, true);
+    placePinLabels(ink, fonts, scene, &pin_layout, &taken, &pin_labels, .well_known);
+    drawRoadLabels(cr, ink, fonts, view, map, &taken, false);
+    placePinLabels(ink, fonts, scene, &pin_layout, &taken, &pin_labels, .rest);
+    drawAreaLabels(cr, ink, fonts, view, map, &taken);
+    drawPins(cr, ink, fonts, scene, &pin_layout, &pin_labels);
     if (overlay) |planned| {
-        drawTripMarkers(cr, layout, fonts, view, map, planned);
+        drawTripMarkers(cr, ink, fonts, view, map, planned);
         drawTrail(cr, view, planned.trail);
     }
 }
 
-/// The simulated GPS trail: where "you" have been, and a blue dot where you are.
 /// Every piece of the chosen street, glowing, so it is plain which line was asked for.
 fn drawMarkedStreet(cr: *c.cairo_t, view: View, map: *const Map, index: u32) void {
     if (index >= map.lines.len) return;
@@ -302,6 +306,7 @@ fn drawMarkedStreet(cr: *c.cairo_t, view: View, map: *const Map, index: u32) voi
     c.cairo_stroke(cr);
 }
 
+/// The simulated GPS trail: where "you" have been, and a blue dot where you are.
 fn drawTrail(cr: *c.cairo_t, view: View, trail: []const Point) void {
     if (trail.len == 0) return;
     c.cairo_save(cr);
@@ -392,7 +397,7 @@ fn drawTripRoute(cr: *c.cairo_t, view: View, map: *const Map, planned: TripOverl
 }
 
 /// A numbered disc beside each visit's place. Two visits to one place sit side by side.
-fn drawTripMarkers(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, view: View, map: *const Map, planned: TripOverlay) void {
+fn drawTripMarkers(cr: *c.cairo_t, ink: *Ink, fonts: *const Fonts, view: View, map: *const Map, planned: TripOverlay) void {
     const seq = planned.seq;
     for (seq.place[0..seq.len], 0..) |maybe, i| {
         const place = maybe orelse continue;
@@ -417,10 +422,11 @@ fn drawTripMarkers(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, 
         color(cr, if (inspected) palette.accent else palette.route_marker, 1);
         c.cairo_fill(cr);
         var buf: [8]u8 = undefined;
-        const text = measure(layout, fonts.pin_small, std.mem.print(&buf, "{d}", .{i + 1}) catch "");
+        const text = measure(ink, fonts.pin_small, std.mem.print(&buf, "{d}", .{i + 1}) catch "");
         c.cairo_move_to(cr, x - text.w / 2, y - text.h / 2);
         c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
-        c.pango_cairo_show_layout(cr, layout);
+        ink.load();
+        c.pango_cairo_show_layout(cr, ink.layout);
         c.cairo_new_path(cr);
     }
 }
@@ -532,7 +538,44 @@ fn along(points: []const Point, distance: f32) Point {
 /// Text with a white rim so it reads over streets and buildings. The rim is the
 /// same text stamped in a ring around the spot: glyph stamps come from a cache,
 /// where outlining every letter as a path cost most of a frame.
-fn haloText(cr: *c.cairo_t, layout: *c.PangoLayout, x: f64, y: f64, rgb: Rgb, halo: f64) void {
+/// Ready-drawn label and pin pictures to stamp from, and how sharp the display
+/// is. With no `sprites` everything is drawn directly, as the tests and the
+/// comparison switch do.
+pub const Stamps = struct {
+    sprites: ?*Sprites = null,
+    scale: f64 = 1,
+};
+
+/// The text being measured and drawn. `measure` names it; the Pango layout is
+/// only loaded with it when something actually has to be drawn from scratch.
+const Ink = struct {
+    layout: *c.PangoLayout,
+    sprites: ?*Sprites,
+    scale: f64,
+    font: *const c.PangoFontDescription = undefined,
+    text: []const u8 = "",
+    hash: u64 = 0,
+    loaded: bool = false,
+
+    fn load(ink: *Ink) void {
+        if (ink.loaded) return;
+        c.pango_layout_set_font_description(ink.layout, ink.font);
+        c.pango_layout_set_text(ink.layout, ink.text.ptr, @intCast(ink.text.len));
+        ink.loaded = true;
+    }
+};
+
+/// Text in `rgb` with a white outline, its corner at x, y. Stamped from a picture
+/// when there is a set of them, drawn directly otherwise.
+fn haloText(cr: *c.cairo_t, ink: *Ink, x: f64, y: f64, rgb: Rgb, halo: f64) void {
+    if (ink.sprites) |sprites| {
+        if (textSprite(cr, ink, sprites, rgb, halo)) |sprite| return stamp(cr, sprite, ink.scale, x, y);
+    }
+    ink.load();
+    haloDirect(cr, ink.layout, x, y, rgb, halo);
+}
+
+fn haloDirect(cr: *c.cairo_t, layout: *c.PangoLayout, x: f64, y: f64, rgb: Rgb, halo: f64) void {
     const r = halo * 0.45;
     const d = r * 0.7071;
     const ring = [_][2]f64{ .{ r, 0 }, .{ -r, 0 }, .{ 0, r }, .{ 0, -r }, .{ d, d }, .{ -d, d }, .{ d, -d }, .{ -d, -d } };
@@ -548,16 +591,114 @@ fn haloText(cr: *c.cairo_t, layout: *c.PangoLayout, x: f64, y: f64, rgb: Rgb, ha
     c.cairo_new_path(cr);
 }
 
-fn measure(layout: *c.PangoLayout, font: *const c.PangoFontDescription, text: []const u8) geo.Size {
-    c.pango_layout_set_font_description(layout, font);
-    c.pango_layout_set_text(layout, text.ptr, @intCast(text.len));
-    var w: c_int = 0;
-    var h: c_int = 0;
-    c.pango_layout_get_pixel_size(layout, &w, &h);
-    return .{ .w = @floatFromInt(w), .h = @floatFromInt(h) };
+/// Puts a picture down with its anchor at x, y in the current drawing space,
+/// snapped to whole device pixels so it is copied, not resampled.
+fn stamp(cr: *c.cairo_t, sprite: Sprite, scale: f64, x: f64, y: f64) void {
+    var ax = x;
+    var ay = y;
+    c.cairo_user_to_device(cr, &ax, &ay);
+    c.cairo_save(cr);
+    defer c.cairo_restore(cr);
+    c.cairo_identity_matrix(cr);
+    c.cairo_scale(cr, 1 / scale, 1 / scale);
+    c.cairo_set_source_surface(cr, sprite.surface, @round(ax * scale) + @as(f64, @floatFromInt(sprite.dx)), @round(ay * scale) + @as(f64, @floatFromInt(sprite.dy)));
+    c.cairo_pattern_set_filter(c.cairo_get_source(cr), c.CAIRO_FILTER_NEAREST);
+    c.cairo_paint(cr);
 }
 
-fn drawRoadLabels(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, view: View, map: *const Map, taken: *Taken, arterial_pass: bool) void {
+fn packRgb(rgb: Rgb) u32 {
+    return @as(u32, @intFromFloat(@round(rgb.r * 255))) << 16 | @as(u32, @intFromFloat(@round(rgb.g * 255))) << 8 | @as(u32, @intFromFloat(@round(rgb.b * 255)));
+}
+
+fn scaleCode(scale: f64) u32 {
+    return @intFromFloat(@round(scale * 120));
+}
+
+/// A blank picture to draw into at device sharpness, or null when there is no memory.
+fn blankSprite(w: f64, h: f64) ?struct { *c.cairo_surface_t, *c.cairo_t } {
+    if (w < 1 or h < 1 or w > 4096 or h > 1024) return null;
+    const surface = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, @intFromFloat(w), @intFromFloat(h)) orelse return null;
+    if (c.cairo_surface_status(surface) != c.CAIRO_STATUS_SUCCESS) {
+        c.cairo_surface_destroy(surface);
+        return null;
+    }
+    const into = c.cairo_create(surface) orelse {
+        c.cairo_surface_destroy(surface);
+        return null;
+    };
+    c.cairo_set_line_join(into, c.CAIRO_LINE_JOIN_ROUND);
+    c.cairo_set_line_cap(into, c.CAIRO_LINE_CAP_ROUND);
+    return .{ surface, into };
+}
+
+/// The picture of the current text at the current rotation, drawn now if it is new.
+fn textSprite(cr: *c.cairo_t, ink: *Ink, sprites: *Sprites, rgb: Rgb, halo: f64) ?Sprite {
+    var m: c.cairo_matrix_t = undefined;
+    c.cairo_get_matrix(cr, &m);
+    const turn: i32 = @intFromFloat(@round(std.math.atan2(m.yx, m.xx) * 512));
+    const key: sprites_mod.Key = .{
+        .hash = ink.hash,
+        .len = @intCast(ink.text.len),
+        .font = @intFromPtr(ink.font),
+        .rgb = packRgb(rgb),
+        .halo = @intFromFloat(@round(halo * 10)),
+        .turn = turn,
+        .scale = scaleCode(ink.scale),
+    };
+    if (sprites.get(key)) |sprite| return sprite;
+    const size = measure(ink, ink.font, ink.text);
+    const angle = @as(f64, @floatFromInt(turn)) / 512;
+    const pad = halo + 2;
+    var x0: f64 = std.math.floatMax(f64);
+    var y0: f64 = std.math.floatMax(f64);
+    var x1: f64 = -std.math.floatMax(f64);
+    var y1: f64 = -std.math.floatMax(f64);
+    for ([_][2]f64{ .{ -pad, -pad }, .{ size.w + pad, -pad }, .{ -pad, size.h + pad }, .{ size.w + pad, size.h + pad } }) |corner| {
+        const rx = (corner[0] * @cos(angle) - corner[1] * @sin(angle)) * ink.scale;
+        const ry = (corner[0] * @sin(angle) + corner[1] * @cos(angle)) * ink.scale;
+        x0 = @min(x0, @floor(rx));
+        y0 = @min(y0, @floor(ry));
+        x1 = @max(x1, @ceil(rx));
+        y1 = @max(y1, @ceil(ry));
+    }
+    const surface, const into = blankSprite(x1 - x0, y1 - y0) orelse return null;
+    defer c.cairo_destroy(into);
+    // The same font rendering as the window's own surface, so a stamp matches direct text.
+    const options = c.cairo_font_options_create();
+    defer c.cairo_font_options_destroy(options);
+    c.cairo_surface_get_font_options(c.cairo_get_target(cr), options);
+    c.cairo_set_font_options(into, options);
+    c.cairo_translate(into, -x0, -y0);
+    c.cairo_scale(into, ink.scale, ink.scale);
+    c.cairo_rotate(into, angle);
+    ink.load();
+    c.pango_cairo_update_layout(into, ink.layout);
+    haloDirect(into, ink.layout, 0, 0, rgb, halo);
+    c.pango_cairo_update_layout(cr, ink.layout);
+    return sprites.put(key, .{ .surface = surface, .dx = @intFromFloat(x0), .dy = @intFromFloat(y0) });
+}
+
+/// Names the text to draw next and says how big it is. Sizes are remembered, so a
+/// name already seen costs no text layout at all.
+fn measure(ink: *Ink, font: *const c.PangoFontDescription, text: []const u8) geo.Size {
+    // By content, not by address: callers format different names into one buffer.
+    const hash = std.hash.Wyhash.hash(1, text);
+    if (ink.font != font or ink.hash != hash or ink.text.len != text.len) ink.loaded = false;
+    ink.font = font;
+    ink.text = text;
+    ink.hash = hash;
+    const key: Sprites.SizeKey = .{ .hash = ink.hash, .len = @intCast(text.len), .font = @intFromPtr(font) };
+    if (ink.sprites) |sprites| if (sprites.size(key)) |known| return known;
+    ink.load();
+    var w: c_int = 0;
+    var h: c_int = 0;
+    c.pango_layout_get_pixel_size(ink.layout, &w, &h);
+    const size: geo.Size = .{ .w = @floatFromInt(w), .h = @floatFromInt(h) };
+    if (ink.sprites) |sprites| sprites.putSize(key, size);
+    return size;
+}
+
+fn drawRoadLabels(cr: *c.cairo_t, ink: *Ink, fonts: *const Fonts, view: View, map: *const Map, taken: *Taken, arterial_pass: bool) void {
     const zoom = view.cam.zoom;
     if (zoom < 0.42) return;
     // Labels repeat at a spacing fixed in metres per zoom band, so they hold still while panning.
@@ -579,7 +720,7 @@ fn drawRoadLabels(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, v
         if (arterial != arterial_pass) continue;
         if (!arterial and zoom < 0.8) continue;
         const total = lengthOf(line.points);
-        const text = measure(layout, if (arterial) fonts.arterial else fonts.road, line.name);
+        const text = measure(ink, if (arterial) fonts.arterial else fonts.road, line.name);
         const half = (text.w / 2 + 6) / zoom;
         if (total < half * 2) continue;
 
@@ -619,13 +760,13 @@ fn drawRoadLabels(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, v
             c.cairo_save(cr);
             c.cairo_translate(cr, mid.x, mid.y);
             c.cairo_rotate(cr, angle);
-            haloText(cr, layout, -text.w / 2, -text.h / 2, if (arterial) palette.arterial_text else palette.road_text, 3.2);
+            haloText(cr, ink, -text.w / 2, -text.h / 2, if (arterial) palette.arterial_text else palette.road_text, 3.2);
             c.cairo_restore(cr);
         }
     }
 }
 
-fn drawAreaLabels(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, view: View, map: *const Map, taken: *Taken) void {
+fn drawAreaLabels(cr: *c.cairo_t, ink: *Ink, fonts: *const Fonts, view: View, map: *const Map, taken: *Taken) void {
     const zoom = view.cam.zoom;
     for (map.areas) |area| {
         if (area.name.len == 0 or !area.bounds.overlaps(view.world)) continue;
@@ -635,7 +776,7 @@ fn drawAreaLabels(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, v
             else => continue,
         };
         if (area.bounds.width() * zoom < 46 or area.bounds.height() * zoom < 22) continue;
-        const text = measure(layout, fonts.area, area.name);
+        const text = measure(ink, fonts.area, area.name);
         // Keep the name inside the part of the shape that is on screen.
         const visible: Rect = .{
             .x0 = @max(area.bounds.x0, view.world.x0),
@@ -649,7 +790,7 @@ fn drawAreaLabels(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, v
         if (box.x0 < 4 or box.y0 < 4 or box.x1 > view.size.w - 4 or box.y1 > view.size.h - 4) continue;
         if (!taken.free(box)) continue;
         taken.add(box);
-        haloText(cr, layout, at.x - text.w / 2, at.y - text.h / 2, rgb, 3);
+        haloText(cr, ink, at.x - text.w / 2, at.y - text.h / 2, rgb, 3);
     }
 }
 
@@ -666,7 +807,7 @@ fn isStrong(scene: pins.View, kind: pins.Kind, i: usize) bool {
 
 const LabelPass = enum { strong, well_known, rest };
 
-fn placePinLabels(layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, taken: *Taken, out: *[mapdata.max_places]?Rect, pass: LabelPass) void {
+fn placePinLabels(ink: *Ink, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, taken: *Taken, out: *[mapdata.max_places]?Rect, pass: LabelPass) void {
     const strong_pass = pass == .strong;
     const screen: Rect = .{ .x0 = 2, .y0 = 2, .x1 = scene.size.w - 2, .y1 = scene.size.h - 2 };
     // Better-known places ask for label room first, so zooming in adds names
@@ -679,7 +820,7 @@ fn placePinLabels(layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View,
         const strong = isStrong(scene, kind, i);
         if (strong != strong_pass or kind == .hidden or kind == .dot) continue;
         var buf: [200]u8 = undefined;
-        const text = measure(layout, pinFont(fonts, scene, kind), pinLabel(&buf, place, strong));
+        const text = measure(ink, pinFont(fonts, scene, kind), pinLabel(&buf, place, strong));
         const p = pin_layout.at[i];
         const candidates: [3]Point = if (kind == .balloon)
             .{ .{ .x = p.x - text.w / 2, .y = p.y + 5 }, .{ .x = p.x + pins.balloon_radius + 5, .y = p.y - pins.balloon_lift - text.h / 2 }, .{ .x = p.x - pins.balloon_radius - 5 - text.w, .y = p.y - pins.balloon_lift - text.h / 2 } }
@@ -706,29 +847,24 @@ fn pinFont(fonts: *const Fonts, scene: pins.View, kind: pins.Kind) *const c.Pang
     return if (scene.cam.zoom < 1.0) fonts.pin_small else fonts.pin;
 }
 
-fn drawPins(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, labels: *const [mapdata.max_places]?Rect) void {
+fn drawPins(cr: *c.cairo_t, ink: *Ink, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, labels: *const [mapdata.max_places]?Rect) void {
     // Dots, then badges, then the hovered badge, then the selected balloon on top.
     const hovered: usize = scene.hovered orelse std.math.maxInt(usize);
     for ([_]pins.Kind{ .dot, .badge, .balloon }) |pass| {
         for (0..scene.map.places.len) |i| {
             if (pin_layout.kind[i] != pass or i == hovered) continue;
-            drawPin(cr, layout, fonts, scene, pin_layout, labels, i);
+            drawPin(cr, ink, fonts, scene, pin_layout, labels, i);
         }
-        if (pass == .badge) if (scene.hovered) |h| if (pin_layout.kind[h] == .badge) drawPin(cr, layout, fonts, scene, pin_layout, labels, h);
+        if (pass == .badge) if (scene.hovered) |h| if (pin_layout.kind[h] == .badge) drawPin(cr, ink, fonts, scene, pin_layout, labels, h);
     }
-    if (scene.hovered) |h| if (pin_layout.kind[h] == .balloon) drawPin(cr, layout, fonts, scene, pin_layout, labels, h);
+    if (scene.hovered) |h| if (pin_layout.kind[h] == .balloon) drawPin(cr, ink, fonts, scene, pin_layout, labels, h);
 }
 
-fn drawPin(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, labels: *const [mapdata.max_places]?Rect, i: usize) void {
-    const p = pin_layout.at[i];
-    const place = scene.map.places[i];
-    const saved = scene.saved.isSet(i);
-    const hovered = scene.hovered != null and scene.hovered.? == i;
-    // Saved places keep one colour and a star whatever their category, so they
-    // read as "mine" at a glance.
-    const style: CategoryStyle = if (saved) .{ .fill = palette.saved, .text = palette.saved_text } else categoryStyle(place.category);
+/// A pin's shape with its point at `p`: a dot, a round badge or the selected balloon.
+fn pinShape(cr: *c.cairo_t, kind: pins.Kind, category: mapdata.Category, saved: bool, hovered: bool, p: Point) void {
+    const style: CategoryStyle = if (saved) .{ .fill = palette.saved, .text = palette.saved_text } else categoryStyle(category);
     const tau = 2 * std.math.pi;
-    switch (pin_layout.kind[i]) {
+    switch (kind) {
         .hidden => return,
         .dot => {
             c.cairo_arc(cr, p.x, p.y, pins.dot_radius, 0, tau);
@@ -749,7 +885,7 @@ fn drawPin(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, scene: p
             c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
             c.cairo_set_line_width(cr, 1.8);
             c.cairo_stroke(cr);
-            if (saved) drawStar(cr, p.x, p.y, 1) else drawGlyph(cr, place.category, p.x, p.y, 1);
+            if (saved) drawStar(cr, p.x, p.y, 1) else drawGlyph(cr, category, p.x, p.y, 1);
         },
         .balloon => {
             const cy = p.y - pins.balloon_lift;
@@ -775,14 +911,43 @@ fn drawPin(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, scene: p
             c.cairo_arc(cr, p.x, cy, r - 3.2, 0, tau);
             c.cairo_set_source_rgba(cr, 1, 1, 1, 0.22);
             c.cairo_fill(cr);
-            if (saved) drawStar(cr, p.x, cy, 1.45) else drawGlyph(cr, place.category, p.x, cy, 1.45);
+            if (saved) drawStar(cr, p.x, cy, 1.45) else drawGlyph(cr, category, p.x, cy, 1.45);
         },
     }
+}
+
+/// The picture of one pin shape. There are only a few dozen: kind, category, saved, hovered.
+fn pinSprite(sprites: *Sprites, scale: f64, kind: pins.Kind, category: mapdata.Category, saved: bool, hovered: bool) ?Sprite {
+    const code = @as(u64, @backingInt(kind)) | @as(u64, @backingInt(category)) << 4 | @as(u64, @intFromBool(saved)) << 12 | @as(u64, @intFromBool(hovered)) << 13;
+    const key: sprites_mod.Key = .{ .hash = code, .len = 0, .font = 0, .rgb = 0, .halo = 0, .turn = 0, .scale = scaleCode(scale) };
+    if (sprites.get(key)) |sprite| return sprite;
+    // Room for the widest shape (a hovered badge with its shadow) and the tallest (the balloon).
+    const half: f64 = @ceil(20 * scale);
+    const up: f64 = if (kind == .balloon) @ceil((pins.balloon_lift + pins.balloon_radius + 4) * scale) else half;
+    const surface, const into = blankSprite(half * 2, up + half) orelse return null;
+    defer c.cairo_destroy(into);
+    c.cairo_translate(into, half, up);
+    c.cairo_scale(into, scale, scale);
+    pinShape(into, kind, category, saved, hovered, .{ .x = 0, .y = 0 });
+    return sprites.put(key, .{ .surface = surface, .dx = -@as(i32, @intFromFloat(half)), .dy = -@as(i32, @intFromFloat(up)) });
+}
+
+fn drawPin(cr: *c.cairo_t, ink: *Ink, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, labels: *const [mapdata.max_places]?Rect, i: usize) void {
+    const p = pin_layout.at[i];
+    const place = scene.map.places[i];
+    const saved = scene.saved.isSet(i);
+    const hovered = scene.hovered != null and scene.hovered.? == i;
+    // Saved places keep one colour and a star whatever their category, so they
+    // read as "mine" at a glance.
+    const style: CategoryStyle = if (saved) .{ .fill = palette.saved, .text = palette.saved_text } else categoryStyle(place.category);
+    if (pin_layout.kind[i] == .hidden) return;
+    const stamped = if (ink.sprites) |sprites| pinSprite(sprites, ink.scale, pin_layout.kind[i], place.category, saved, hovered) else null;
+    if (stamped) |sprite| stamp(cr, sprite, ink.scale, p.x, p.y) else pinShape(cr, pin_layout.kind[i], place.category, saved, hovered, p);
     if (labels[i]) |box| {
         var buf: [200]u8 = undefined;
         const kind = pin_layout.kind[i];
-        _ = measure(layout, pinFont(fonts, scene, kind), pinLabel(&buf, place, isStrong(scene, kind, i)));
-        haloText(cr, layout, box.x0 + 3, box.y0 + 1, style.text, 3.4);
+        _ = measure(ink, pinFont(fonts, scene, kind), pinLabel(&buf, place, isStrong(scene, kind, i)));
+        haloText(cr, ink, box.x0 + 3, box.y0 + 1, style.text, 3.4);
     }
 }
 
@@ -1005,4 +1170,54 @@ pub fn drawActiveFrame(cr: *c.cairo_t, size: geo.Size, pane: u8) void {
     color(cr, if (pane == 0) palette.accent else palette.compare, 0.9);
     c.cairo_set_line_width(cr, 3);
     c.cairo_stroke(cr);
+}
+
+test "stamped labels and pins look the same as drawing them directly" {
+    const t = std.testing;
+    var map = try Map.load(t.allocator, Map.embedded);
+    defer map.deinit();
+    var fonts: Fonts = .init();
+    defer fonts.deinit();
+    var sprites: Sprites = .init(t.allocator);
+    defer sprites.deinit();
+    const w = 900;
+    const h = 600;
+    var shown: mapdata.PlaceSet = .empty;
+    for (0..map.places.len) |place| shown.set(place);
+    var saved: mapdata.PlaceSet = .empty;
+    saved.set(5);
+    const scene: pins.View = .{
+        .map = &map,
+        .cam = .{ .x = map.places[3].at.x, .y = map.places[3].at.y, .zoom = 2 },
+        .size = .{ .w = w, .h = h },
+        .shown = shown,
+        .selected = 3,
+        .hovered = 4,
+        .saved = saved,
+    };
+    var pictures: [3][]const u8 = undefined;
+    var surfaces: [3]*c.cairo_surface_t = undefined;
+    // Directly, then stamped while the pictures are being made, then stamped from the kept ones.
+    for (&pictures, &surfaces, 0..) |*bytes, *surface, pass| {
+        surface.* = c.cairo_image_surface_create(c.CAIRO_FORMAT_RGB24, w, h).?;
+        const cr = c.cairo_create(surface.*).?;
+        defer c.cairo_destroy(cr);
+        drawMap(cr, &fonts, scene, null, false, .{ .sprites = if (pass == 0) null else &sprites });
+        c.cairo_surface_flush(surface.*);
+        bytes.* = c.cairo_image_surface_get_data(surface.*)[0 .. w * h * 4];
+    }
+    defer for (surfaces) |surface| c.cairo_surface_destroy(surface);
+    try t.expect(sprites.made > 20);
+    const made = sprites.made;
+    try t.expectEqualSlices(u8, pictures[1], pictures[2]);
+    try t.expectEqual(made, sprites.made);
+    // Against direct drawing: the same marks, give or take soft edges landing on whole pixels.
+    var differ: usize = 0;
+    var i: usize = 0;
+    while (i < pictures[0].len) : (i += 4) {
+        var d: u32 = 0;
+        for (0..3) |k| d = @max(d, @abs(@as(i32, pictures[0][i + k]) - @as(i32, pictures[1][i + k])));
+        if (d > 48) differ += 1;
+    }
+    try t.expect(differ * 100 < w * h);
 }

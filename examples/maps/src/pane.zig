@@ -49,6 +49,9 @@ pub const MapPane = struct {
     /// The base map as cached tiles. Only the draw callback touches it.
     tiles: tiles.Cache = .{},
     tiles_open: bool = false,
+    /// Ready-drawn labels and pins. Only the draw callback touches them.
+    sprites: render.Sprites,
+    use_sprites: bool = true,
     use_tiles: bool = true,
     /// Screen width on the left that a floating card covers; fly-to aims clear of it.
     covered_left: f32 = 0,
@@ -73,7 +76,12 @@ pub const MapPane = struct {
             .scale_label = ui.label("", "scale-label"),
             .busy_pill = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 7),
             .busy_spinner = ui.widget(c.gtk_spinner_new()),
+            .sprites = .init(gpa),
         };
+        errdefer self.sprites.deinit();
+        // ZKIT_MAPS_SPRITES=off draws every label and pin afresh each frame, for comparing speed.
+        const sprites_wanted = c.g_getenv("ZKIT_MAPS_SPRITES");
+        self.use_sprites = sprites_wanted == null or !std.mem.eql(u8, std.mem.span(sprites_wanted), "off");
         _ = c.g_object_ref_sink(self.root);
         errdefer c.g_object_unref(self.root);
         const tiles_wanted = c.g_getenv("ZKIT_MAPS_TILES");
@@ -109,6 +117,7 @@ pub const MapPane = struct {
         self.state.deinit();
         self.signals.disconnectAll();
         if (self.tiles_open) self.tiles.deinit();
+        self.sprites.deinit();
         c.gtk_drawing_area_set_draw_func(@ptrCast(self.area), null, null, null);
         c.gtk_drawing_area_set_draw_func(@ptrCast(self.scale_area), null, null, null);
         c.g_object_unref(self.root);
@@ -452,7 +461,8 @@ pub const MapPane = struct {
             .fly => |to| to.zoom != view.cam.zoom,
             else => false,
         } else false;
-        const based = self.tiles_open and self.tiles.paint(cr.?, view.cam, view.size, self.displayScale(), zooming);
+        const scale = self.displayScale();
+        const based = self.tiles_open and self.tiles.paint(cr.?, view.cam, view.size, scale, zooming);
         render.drawMap(cr.?, self.fonts, view, .{
             .seq = &seq,
             .legs = &legs,
@@ -464,7 +474,7 @@ pub const MapPane = struct {
             .trail = self.app.trail.points.items,
             .street = self.app.marked_street.getUntracked() catch null,
             .inspected = trips.inspected.getUntracked() catch null,
-        }, based);
+        }, based, .{ .sprites = if (self.use_sprites) &self.sprites else null, .scale = scale });
         const marked = (self.app.show_compare.getUntracked() catch false) and (self.app.active_pane.getUntracked() catch 0) == self.state.index;
         if (marked) render.drawActiveFrame(cr.?, view.size, self.state.index);
     }
