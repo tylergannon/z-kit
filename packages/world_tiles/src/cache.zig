@@ -20,6 +20,7 @@ const Entry = struct {
 
 gpa: Allocator,
 io: Io,
+owner: Io.File,
 temporary: Io.Dir,
 protected: Io.Dir,
 index: std.AutoHashMapUnmanaged(Coord, *Entry) = .empty,
@@ -34,12 +35,24 @@ generation: u64 = 0,
 pub fn init(gpa: Allocator, io: Io, path: []const u8, cap: u64) !Cache {
     const root = try Io.Dir.cwd().createDirPathOpen(io, path, .{});
     defer root.close(io);
-    const temporary = try root.createDirPathOpen(io, "temporary", .{ .open_options = .{ .iterate = true, .follow_symlinks = false } });
-    const protected = root.createDirPathOpen(io, "protected", .{ .open_options = .{ .iterate = true, .follow_symlinks = false } }) catch |err| {
-        temporary.close(io);
-        return err;
+    // Even startup mutates the directory (LRU eviction and orphan cleanup).
+    // Keep a stable lock file across restarts. Unlinking it could allow two
+    // owners to lock distinct inodes under the same path.
+    var cache: Cache = blk: {
+        const owner = root.createFile(io, "owner.lock", .{
+            .truncate = false,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+        }) catch |err| switch (err) {
+            error.WouldBlock => return error.CacheInUse,
+            else => return err,
+        };
+        errdefer owner.close(io);
+        const temporary = try root.createDirPathOpen(io, "temporary", .{ .open_options = .{ .iterate = true, .follow_symlinks = false } });
+        errdefer temporary.close(io);
+        const protected = try root.createDirPathOpen(io, "protected", .{ .open_options = .{ .iterate = true, .follow_symlinks = false } });
+        break :blk .{ .gpa = gpa, .io = io, .owner = owner, .temporary = temporary, .protected = protected, .cap = cap };
     };
-    var cache = Cache{ .gpa = gpa, .io = io, .temporary = temporary, .protected = protected, .cap = cap };
     errdefer cache.deinit();
     try cache.scan(cache.temporary, false);
     try cache.scan(cache.protected, true);
@@ -53,6 +66,7 @@ pub fn deinit(c: *Cache) void {
     c.offline.deinit(c.gpa);
     c.temporary.close(c.io);
     c.protected.close(c.io);
+    c.owner.close(c.io);
     c.* = undefined;
 }
 
@@ -173,7 +187,12 @@ pub fn contains(c: *Cache, coord: Coord) bool {
     return c.index.contains(coord) or c.offline.contains(coord);
 }
 
-const OfflineEntry = struct { bytes: u64, revision: u64, version: u64 = 1 };
+const OfflineEntry = struct { bytes: u64, revision: u64, version: u64 = 1, damaged: bool = false };
+
+pub fn usable(c: *Cache, coord: Coord) bool {
+    const entry = c.offline.get(coord) orelse return false;
+    return !entry.damaged;
+}
 
 /// Version 1 denotes a standalone, manually protected tile. Region files
 /// include the operation ID so a replacement can be staged out of view.
@@ -252,6 +271,7 @@ pub fn removeProtected(c: *Cache, coord: Coord) !void {
 
 pub fn read(c: *Cache, coord: Coord) ![]u8 {
     const version = c.protectedVersion(coord);
+    if (version != 0 and !c.usable(coord)) return error.Offline;
     const entry = if (version == 0) c.index.get(coord) else null;
     if (entry == null and version == 0) return error.Offline;
     const dir = if (entry == null) c.protected else c.temporary;
