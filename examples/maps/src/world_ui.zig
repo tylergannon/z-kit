@@ -9,6 +9,8 @@ const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
 const state = @import("state.zig");
+const guides_ui = @import("guides_ui.zig");
+const guides_mod = @import("guides.zig");
 const ui = @import("ui.zig");
 const prefs = @import("prefs.zig");
 const world = @import("world.zig");
@@ -301,7 +303,9 @@ pub const Panel = struct {
         defer pins.deinit();
         var kept: usize = 0;
         for (pins.value.list.slice()) |*pin| kept += @intFromBool(pin.saved);
-        c.gtk_widget_set_visible(self.saved, @intFromBool(on and places.len + kept != 0));
+        // A place kept only for a guide, Home or Work is not one of the Saved.
+        for (places) |*entry| kept += @intFromBool(entry.starred);
+        c.gtk_widget_set_visible(self.saved, @intFromBool(on and kept != 0));
         if (!on) return;
         for (pins.value.list.slice()) |*pin| {
             if (!pin.saved) continue;
@@ -329,6 +333,7 @@ pub const Panel = struct {
             ui.append(self.saved_list, row);
         }
         for (places, 0..) |*entry, i| {
+            if (!entry.starred) continue;
             const row = button("world-row");
             const inside = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 9);
             const star = ui.label("\u{2605}", "world-star");
@@ -463,6 +468,13 @@ pub const Card = struct {
     note: *c.GtkWidget,
     lacking: *c.GtkWidget,
     note_timer: c.guint = 0,
+    keeper: guides_ui.Keeper = undefined,
+
+    fn subject(ctx: *anyopaque) anyerror!guides_mod.Subject {
+        const self: *Card = @ptrCast(@alignCast(ctx));
+        const card = try self.app.world.card.get() orelse return .none;
+        return .{ .place = card.place };
+    }
 
     const fact_names = [_][:0]const u8{ "HOURS", "PHONE", "FOOD", "ACCESS", "ADDRESS" };
     const fact_count = fact_names.len;
@@ -558,6 +570,8 @@ pub const Card = struct {
         ui.append(second, self.website);
         ui.append(root, first);
         ui.append(root, second);
+        self.keeper.build(app, self, subject);
+        ui.append(root, self.keeper.root);
 
         // What a button last said. Below the buttons, so it moves none of them.
         wrapped(self.note);
@@ -597,6 +611,7 @@ pub const Card = struct {
         _ = try g.RenderEffect.new(owner, self, showSaved);
         _ = try g.RenderEffect.new(owner, self, showFacts);
         _ = try g.RenderEffect.new(owner, self, showNote);
+        try self.keeper.watch(owner);
     }
 
     fn of(data: ?*anyopaque) *Card {
@@ -633,8 +648,13 @@ pub const Card = struct {
     fn showSaved(self: *Card) anyerror!void {
         const saved = try self.app.world.card_saved.get();
         const saving = try self.app.saving.get();
-        c.gtk_button_set_label(@ptrCast(self.save), if (saved) saving.savedLabel() else "\u{2606} Save");
-        c.gtk_widget_set_tooltip_text(self.save, if (!saved) "Keep this place in Saved, on this computer" else if (saving.locks()) state.Saving.kept_here else "Remove from your saved places");
+        const in_file = held: {
+            const card = try self.app.world.card.get() orelse break :held false;
+            const id = try self.app.world.keptAs(card.place.id()) orelse break :held false;
+            break :held id < (try self.app.in_file.get()).places;
+        };
+        c.gtk_button_set_label(@ptrCast(self.save), if (saved) saving.savedLabel(in_file) else "\u{2606} Save");
+        c.gtk_widget_set_tooltip_text(self.save, if (!saved) "Keep this place in Saved, on this computer" else saving.tip(in_file, "Remove from your saved places"));
         if (saved) c.gtk_widget_add_css_class(self.save, "saved") else c.gtk_widget_remove_css_class(self.save, "saved");
     }
 

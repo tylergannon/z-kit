@@ -1,0 +1,813 @@
+//! Guides, Home and Work: lists the user makes of places they keep, and the
+//! two places they go back to most.
+//!
+//! A guide does not hold places. It holds entries, and an entry points at
+//! something kept elsewhere by that thing's own number: a dropped pin
+//! (`tools.Pins`) or a kept place of the world (`world.Book`). So a pin renamed
+//! once reads the same on its card, on the map, under Saved, as Home and in
+//! every guide, while the note written beside it in one guide is that guide's
+//! alone. Home and Work point the same way.
+//!
+//! What is pointed at stays kept for as long as something points at it:
+//! taking the star off a place leaves it in its guides, and a pin in a guide
+//! stays a saved pin. A place nothing points at any more, and without a
+//! star, is let go.
+//!
+//! Every guide and every entry has a number given once and never again, and
+//! the store is keyed by them at both levels, so a row or an editor bound to
+//! one stays with it through any reordering and lets go when it is removed.
+const std = @import("std");
+const g = @import("reactive_graph");
+const s = @import("reactive_stores");
+const state = @import("state.zig");
+const world_mod = @import("world.zig");
+const tools_mod = @import("tools.zig");
+const App = state.App;
+
+pub const max_guides = 12;
+pub const max_entries = 32;
+
+pub const Name = world_mod.Str(80);
+pub const Note = world_mod.Str(200);
+
+/// What an entry, Home or Work points at.
+pub const Ref = struct {
+    kind: Kind,
+    /// That thing's own number, where it is kept.
+    id: u32,
+
+    pub const Kind = enum(u8) { pin, save };
+
+    pub fn eql(a: Ref, b: Ref) bool {
+        return a.kind == b.kind and a.id == b.id;
+    }
+};
+
+pub const Entry = struct {
+    id: u32,
+    ref: Ref,
+    /// What this guide says about the place. Another guide's note on the same place is another note.
+    note: Note = .{},
+};
+
+/// The little picture a guide is known by. Chosen for it when it is made.
+pub const symbols = [_][:0]const u8{ "\u{25C6}", "\u{25B2}", "\u{2665}", "\u{2726}", "\u{25A0}", "\u{2663}" };
+/// Colours that read on both the light and the dark sidebar and map.
+pub const colours = [_][:0]const u8{ "#0e9aa7", "#7a5cc8", "#d9480f", "#2f9e44", "#c2255c", "#5f6b7a" };
+
+pub const Guide = struct {
+    id: u32,
+    name: Name = .{},
+    symbol: u8 = 0,
+    colour: u8 = 0,
+    entries: s.Vec(Entry, max_entries) = .{},
+    /// The number the next entry gets.
+    next_entry: u32 = 1,
+
+    pub const store_options = .{ .entries = .{ .key = .id } };
+
+    pub fn has(guide: *const Guide, ref: Ref) ?u32 {
+        for (guide.entries.slice()) |entry| if (entry.ref.eql(ref)) return entry.id;
+        return null;
+    }
+};
+
+pub const Library = struct {
+    list: s.Vec(Guide, max_guides) = .{},
+    /// The number the next guide gets.
+    next_id: u32 = 1,
+    home: ?Ref = null,
+    work: ?Ref = null,
+
+    pub const store_options = .{ .list = .{ .key = .id } };
+
+    pub fn find(lib: *Library, id: u32) ?*Guide {
+        for (lib.list.items()) |*guide| if (guide.id == id) return guide;
+        return null;
+    }
+
+    pub fn uses(lib: *const Library, ref: Ref) Uses {
+        var out: Uses = .{};
+        if (lib.home) |home| out.home = home.eql(ref);
+        if (lib.work) |work| out.work = work.eql(ref);
+        for (lib.list.slice()) |*guide| out.guides += @intFromBool(guide.has(ref) != null);
+        return out;
+    }
+};
+
+/// What points at one kept thing.
+pub const Uses = struct {
+    home: bool = false,
+    work: bool = false,
+    guides: u8 = 0,
+
+    pub fn any(uses: Uses) bool {
+        return uses.home or uses.work or uses.guides != 0;
+    }
+
+    /// "Home and 2 guides", for saying what a removal would take with it.
+    pub fn words(uses: Uses, buf: []u8) []const u8 {
+        var parts: [3][]const u8 = undefined;
+        var n: usize = 0;
+        if (uses.home) {
+            parts[n] = "Home";
+            n += 1;
+        }
+        if (uses.work) {
+            parts[n] = "Work";
+            n += 1;
+        }
+        var count: [24]u8 = undefined;
+        if (uses.guides != 0) {
+            parts[n] = std.fmt.bufPrint(&count, "{d} {s}", .{ uses.guides, if (uses.guides == 1) "guide" else "guides" }) catch "guides";
+            n += 1;
+        }
+        return switch (n) {
+            0 => "",
+            1 => std.fmt.bufPrint(buf, "{s}", .{parts[0]}) catch "",
+            2 => std.fmt.bufPrint(buf, "{s} and {s}", .{ parts[0], parts[1] }) catch "",
+            else => std.fmt.bufPrint(buf, "{s}, {s} and {s}", .{ parts[0], parts[1], parts[2] }) catch "",
+        };
+    }
+};
+
+pub const Spot = enum {
+    home,
+    work,
+
+    pub fn word(spot: Spot) [:0]const u8 {
+        return if (spot == .home) "Home" else "Work";
+    }
+};
+
+/// The thing a card is about, for adding it to a guide or naming it Home.
+pub const Subject = union(enum) {
+    none,
+    pin: u32,
+    place: world_mod.Place,
+};
+
+/// What there is to show of a kept thing.
+pub const Shown = struct {
+    name: world_mod.Str(160) = .{},
+    /// What it is and where, on one line.
+    about: world_mod.Str(200) = .{},
+    lat: f64 = 0,
+    lon: f64 = 0,
+    level: f32 = 16,
+    pin: bool = false,
+};
+
+/// Every membership of one thing, as it was, so a removal can be taken back whole.
+pub const Stash = struct {
+    ref: Ref = .{ .kind = .pin, .id = 0 },
+    home: bool = false,
+    work: bool = false,
+    len: u8 = 0,
+    items: [max_guides]Was = undefined,
+
+    pub const Was = struct { guide: u32, index: u8, entry: Entry };
+
+    pub fn any(stash: *const Stash) bool {
+        return stash.home or stash.work or stash.len != 0;
+    }
+};
+
+pub const Notice = enum {
+    none,
+    /// No room for another guide.
+    guides_full,
+    /// This guide has no room for another place.
+    guide_full,
+    /// No room to keep another place or pin.
+    places_full,
+};
+
+pub const Guides = struct {
+    app: *App,
+    store: s.Store(Library) = undefined,
+    /// The guide on show in the sidebar.
+    open: g.RwSignal(?u32) = undefined,
+    notice: g.RwSignal(Notice) = undefined,
+    /// The guide just made, whose name is waiting to be typed. Cleared once the name box has taken the keyboard.
+    naming: g.RwSignal(?u32) = undefined,
+
+    pub fn init(self: *Guides, app: *App, owner: g.Owner) !void {
+        self.* = .{ .app = app };
+        self.store = try .new(owner, .{});
+        self.open = try .new(owner, null);
+        self.notice = try .new(owner, .none);
+        self.naming = try .new(owner, null);
+    }
+
+    fn say(self: *Guides, notice: Notice) !void {
+        if (try self.notice.getUntracked() != notice) try self.notice.set(notice);
+    }
+
+    // ---- guides ----
+
+    /// Makes a guide and opens it. Null when there is no room for one.
+    pub fn create(self: *Guides, name: []const u8) !?u32 {
+        var lib = try self.store.getUntracked();
+        if (lib.list.len == max_guides) {
+            try self.say(.guides_full);
+            return null;
+        }
+        const id = lib.next_id;
+        lib.next_id += 1;
+        var guide: Guide = .{ .id = id, .symbol = @intCast((id - 1) % symbols.len), .colour = @intCast((id - 1) % colours.len) };
+        if (name.len != 0) guide.name.set(name) else {
+            var buf: [32]u8 = undefined;
+            guide.name.set(if (id == 1) "My Guide" else std.fmt.bufPrint(&buf, "My Guide {d}", .{id}) catch "My Guide");
+        }
+        try lib.list.append(guide);
+        try self.store.patch(lib);
+        try self.say(.none);
+        return id;
+    }
+
+    pub fn rename(self: *Guides, id: u32, name: []const u8) !void {
+        const trimmed = std.mem.trim(u8, name, " \t");
+        if (trimmed.len == 0) return;
+        const field = self.store.field(.list).atKey(id).field(.name);
+        const now = try field.tryGet() orelse return;
+        var next: Name = .{};
+        next.set(trimmed);
+        if (!now.eql(&next)) try field.set(next);
+    }
+
+    /// Takes a guide away, with its notes. The places in it stay kept if they
+    /// have a star or something else points at them.
+    pub fn delete(self: *Guides, id: u32) !void {
+        var lib = try self.store.getUntracked();
+        for (lib.list.slice(), 0..) |guide, i| {
+            if (guide.id != id) continue;
+            _ = try lib.list.orderedRemove(i);
+            try self.app.rt.batch(.{ self, &lib, &guide, id }, struct {
+                fn run(ctx: anytype) !void {
+                    const guides, const next, const gone, const which = ctx;
+                    if (try guides.open.getUntracked() == which) try guides.open.set(null);
+                    try guides.store.patch(next.*);
+                    for (gone.entries.slice()) |entry| try guides.let(entry.ref);
+                }
+            }.run);
+            return;
+        }
+    }
+
+    /// Something stopped pointing at a kept thing. If nothing else does, a
+    /// place without a star goes. A pin stays: it is the user's own mark.
+    fn let(self: *Guides, ref: Ref) !void {
+        if (ref.kind == .save) try self.app.world.release(ref.id);
+    }
+
+    /// Makes a guide, puts the subject in it if there is one, and shows it in
+    /// the sidebar with its name ready to be typed over.
+    pub fn createWith(self: *Guides, subject: Subject) !void {
+        const id = try self.create("") orelse return;
+        if (subject != .none) _ = try self.add(id, subject);
+        if (try self.app.list_mode.getUntracked() != .guides) try self.app.list_mode.set(.guides);
+        if (!try self.app.show_sidebar.getUntracked()) try self.app.show_sidebar.set(true);
+        try self.open.set(id);
+        try self.naming.set(id);
+    }
+
+    // ---- what is pointed at ----
+
+    /// What the open card is about: the pin, the place of the world, or the
+    /// bundled map's place. Tracked.
+    pub fn openSubject(self: *Guides) !Subject {
+        const app = self.app;
+        if (try app.tools.card.get()) |card| return .{ .pin = card.id };
+        if (try app.world.card.get()) |card| return .{ .place = card.place };
+        if (try app.selected.get()) |index| return .{ .place = world_mod.World.fromBundled(app.map, index) };
+        return .none;
+    }
+
+    /// What a subject is called. Tracked.
+    pub fn nameOf(self: *Guides, subject: Subject) !world_mod.Str(160) {
+        var out: world_mod.Str(160) = .{};
+        switch (subject) {
+            .none => {},
+            .pin => |id| if (try self.shown(.{ .kind = .pin, .id = id })) |found| {
+                out = found.name;
+            },
+            .place => |place| out = place.name,
+        }
+        return out;
+    }
+
+    /// The kept thing a card's subject is, if it is kept.
+    pub fn refOf(self: *Guides, subject: Subject) !?Ref {
+        return switch (subject) {
+            .none => null,
+            .pin => |id| .{ .kind = .pin, .id = id },
+            .place => |place| if (try self.app.world.keptAs(place.id())) |id| .{ .kind = .save, .id = id } else null,
+        };
+    }
+
+    /// The same, keeping the subject if it is not kept yet: a pin becomes a
+    /// saved pin, a place is kept without a star. Null when there is no room.
+    fn keep(self: *Guides, subject: Subject) !?Ref {
+        switch (subject) {
+            .none => return null,
+            .pin => |id| {
+                const pin = try self.app.tools.pinById(id) orelse return null;
+                if (!pin.saved) try self.app.tools.setSaved(id, true);
+                return .{ .kind = .pin, .id = id };
+            },
+            .place => |place| {
+                const id = try self.app.world.keep(place) orelse {
+                    try self.say(.places_full);
+                    return null;
+                };
+                return .{ .kind = .save, .id = id };
+            },
+        }
+    }
+
+    /// Whether a guide, Home or Work points at this.
+    pub fn pointedAt(self: *Guides, ref: Ref) !bool {
+        var guard = try self.store.readUntracked();
+        defer guard.deinit();
+        return guard.value.uses(ref).any();
+    }
+
+    /// What points at this. Tracked: an effect that asks is told when it changes.
+    pub fn usesOf(self: *Guides, ref: Ref) !Uses {
+        var guard = try self.store.read();
+        defer guard.deinit();
+        return guard.value.uses(ref);
+    }
+
+    /// The mark a kept place of the world wears on the map, if it wears one.
+    pub fn markOf(self: *Guides, entry: *const world_mod.Saved) !?world_mod.Pin.Kind {
+        const uses = try self.usesOf(.{ .kind = .save, .id = entry.id });
+        if (uses.home) return .home;
+        if (uses.work) return .work;
+        if (entry.starred) return .saved;
+        // Inside the bundled map the place has its own badge already.
+        if (uses.guides != 0) return if (world_mod.World.bundled(self.app.map, &entry.place) == null) .guide else null;
+        return null;
+    }
+
+    /// What to show of a kept thing: its name where it is kept now. Null when it is gone.
+    pub fn shown(self: *Guides, ref: Ref) !?Shown {
+        var out: Shown = .{};
+        switch (ref.kind) {
+            .pin => {
+                var guard = try self.app.tools.pins.read();
+                defer guard.deinit();
+                for (guard.value.list.slice()) |*pin| {
+                    if (pin.id != ref.id) continue;
+                    out.name.set(pin.title());
+                    var buf: [200]u8 = undefined;
+                    const where: []const u8 = if (pin.address.len != 0) pin.address.text() else "";
+                    out.about.set(std.fmt.bufPrint(&buf, "Pin{s}{s}", .{ if (where.len != 0) " \u{00B7} " else "", where }) catch "Pin");
+                    out.lat = pin.lat;
+                    out.lon = pin.lon;
+                    out.pin = true;
+                    return out;
+                }
+                return null;
+            },
+            .save => {
+                const entry = try self.app.world.keptById(ref.id) orelse return null;
+                const place = &entry.place;
+                out.name = place.name;
+                var buf: [200]u8 = undefined;
+                const sep: []const u8 = if (place.kind.len != 0 and place.where.len != 0) " \u{00B7} " else "";
+                out.about.set(std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ place.kind.text(), sep, place.where.text() }) catch "");
+                out.lat = place.lat;
+                out.lon = place.lon;
+                out.level = place.level;
+                return out;
+            },
+        }
+    }
+
+    /// Shows a kept thing: the map goes there and its card opens.
+    pub fn go(self: *Guides, ref: Ref) !void {
+        const app = self.app;
+        switch (ref.kind) {
+            .pin => {
+                const pin = try app.tools.pinById(ref.id) orelse return;
+                try app.tools.openPin(ref.id);
+                try app.jumpTo(pin.lat, pin.lon, 16);
+            },
+            .save => {
+                const entry = try app.world.keptById(ref.id) orelse return;
+                // A place of the bundled map opens as itself, with its hours.
+                if (world_mod.World.bundled(app.map, &entry.place)) |index| {
+                    try app.select(index);
+                    try app.jumpTo(entry.place.lat, entry.place.lon, 17);
+                } else try app.world.visit(entry.place);
+            },
+        }
+    }
+
+    // ---- entries ----
+
+    /// Whether the subject is in a guide. Tracked.
+    pub fn inGuide(self: *Guides, guide: u32, subject: Subject) !bool {
+        const ref = try self.refOf(subject) orelse return false;
+        var guard = try self.store.read();
+        defer guard.deinit();
+        for (guard.value.list.slice()) |*one| if (one.id == guide) return one.has(ref) != null;
+        return false;
+    }
+
+    /// Adds the subject to the end of a guide. Adding what is there already adds nothing.
+    pub fn add(self: *Guides, guide_id: u32, subject: Subject) !bool {
+        {
+            var guard = try self.store.readUntracked();
+            defer guard.deinit();
+            const guide = for (guard.value.list.slice()) |*one| {
+                if (one.id == guide_id) break one;
+            } else return false;
+            if (try self.refOf(subject)) |ref| if (guide.has(ref) != null) return true;
+            if (guide.entries.len == max_entries) {
+                try self.say(.guide_full);
+                return false;
+            }
+        }
+        const ref = try self.keep(subject) orelse return false;
+        var lib = try self.store.getUntracked();
+        const guide = lib.find(guide_id) orelse return false;
+        try guide.entries.append(.{ .id = guide.next_entry, .ref = ref });
+        guide.next_entry += 1;
+        try self.store.patch(lib);
+        try self.say(.none);
+        return true;
+    }
+
+    /// Takes one entry out of one guide. Its note goes with it; the place stays wherever else it is.
+    pub fn remove(self: *Guides, guide_id: u32, entry_id: u32) !void {
+        var lib = try self.store.getUntracked();
+        const guide = lib.find(guide_id) orelse return;
+        for (guide.entries.slice(), 0..) |entry, i| {
+            if (entry.id != entry_id) continue;
+            _ = try guide.entries.orderedRemove(i);
+            try self.store.patch(lib);
+            try self.let(entry.ref);
+            if (try self.notice.getUntracked() == .guide_full) try self.say(.none);
+            return;
+        }
+    }
+
+    /// In if it was out, out if it was in.
+    pub fn toggle(self: *Guides, guide_id: u32, subject: Subject) !void {
+        if (try self.refOf(subject)) |ref| {
+            var found: ?u32 = null;
+            {
+                var guard = try self.store.readUntracked();
+                defer guard.deinit();
+                for (guard.value.list.slice()) |*one| if (one.id == guide_id) {
+                    found = one.has(ref);
+                };
+            }
+            if (found) |entry| return self.remove(guide_id, entry);
+        }
+        _ = try self.add(guide_id, subject);
+    }
+
+    pub fn setNote(self: *Guides, guide_id: u32, entry_id: u32, text: []const u8) !void {
+        const field = self.store.field(.list).atKey(guide_id).field(.entries).atKey(entry_id).field(.note);
+        const now = try field.tryGet() orelse return;
+        var next: Note = .{};
+        next.set(text);
+        if (!now.eql(&next)) try field.set(next);
+    }
+
+    // ---- Home and Work ----
+
+    /// What Home or Work points at. Tracked.
+    pub fn at(self: *Guides, spot: Spot) !?Ref {
+        return switch (spot) {
+            .home => try self.store.field(.home).get(),
+            .work => try self.store.field(.work).get(),
+        };
+    }
+
+    /// Whether the subject is Home, or Work. Tracked.
+    pub fn is(self: *Guides, spot: Spot, subject: Subject) !bool {
+        const now = try self.at(spot) orelse return false;
+        const ref = try self.refOf(subject) orelse return false;
+        return now.eql(ref);
+    }
+
+    /// Makes the subject Home, or Work. What was Home before is let go of.
+    pub fn set(self: *Guides, spot: Spot, subject: Subject) !bool {
+        const ref = try self.keep(subject) orelse return false;
+        const before = try self.swap(spot, ref);
+        if (before) |old| if (!old.eql(ref)) try self.let(old);
+        return true;
+    }
+
+    pub fn clear(self: *Guides, spot: Spot) !void {
+        if (try self.swap(spot, null)) |old| try self.let(old);
+    }
+
+    /// Writes Home or Work and says what it was.
+    fn swap(self: *Guides, spot: Spot, next: ?Ref) !?Ref {
+        switch (spot) {
+            inline else => |which| {
+                const field = self.store.field(if (which == .home) .home else .work);
+                const before = try field.getUntracked();
+                const same = if (before) |old| (if (next) |new| old.eql(new) else false) else next == null;
+                if (!same) try field.set(next);
+                return before;
+            },
+        }
+    }
+
+    // ---- a kept thing going away, and coming back ----
+
+    /// Takes a thing out of every guide and out of Home and Work, because the
+    /// thing itself is being removed. What is returned puts all of it back.
+    pub fn detach(self: *Guides, ref: Ref) !Stash {
+        var stash: Stash = .{ .ref = ref };
+        var lib = try self.store.getUntracked();
+        if (lib.home) |home| if (home.eql(ref)) {
+            stash.home = true;
+            lib.home = null;
+        };
+        if (lib.work) |work| if (work.eql(ref)) {
+            stash.work = true;
+            lib.work = null;
+        };
+        for (lib.list.items()) |*guide| {
+            for (guide.entries.slice(), 0..) |entry, i| {
+                if (!entry.ref.eql(ref)) continue;
+                stash.items[stash.len] = .{ .guide = guide.id, .index = @intCast(i), .entry = entry };
+                stash.len += 1;
+                _ = try guide.entries.orderedRemove(i);
+                break;
+            }
+        }
+        if (stash.any()) try self.store.patch(lib);
+        return stash;
+    }
+
+    /// Puts back what `detach` took, each entry where it stood with its note.
+    /// Home or Work is only put back if nothing was made Home or Work since,
+    /// and a guide deleted since stays deleted.
+    pub fn reattach(self: *Guides, stash: *const Stash) !void {
+        if (!stash.any()) return;
+        var lib = try self.store.getUntracked();
+        if (stash.home and lib.home == null) lib.home = stash.ref;
+        if (stash.work and lib.work == null) lib.work = stash.ref;
+        for (stash.items[0..stash.len]) |was| {
+            const guide = lib.find(was.guide) orelse continue;
+            if (guide.has(stash.ref) != null or guide.entries.len == max_entries) continue;
+            try guide.entries.insert(@min(was.index, guide.entries.len), was.entry);
+        }
+        try self.store.patch(lib);
+    }
+
+    /// What was read from the session file.
+    pub fn restore(self: *Guides, lib: Library) !void {
+        try self.store.set(lib);
+    }
+};
+
+const t = std.testing;
+
+fn spotAt(lat: f64, lon: f64, name: []const u8, osm: ?u64) world_mod.Place {
+    var place: world_mod.Place = .{ .lat = lat, .lon = lon };
+    if (osm) |id| place.osm = .{ .type = .node, .id = id };
+    place.name.set(name);
+    return place;
+}
+
+test "one pin in two guides: its name is one name everywhere, each guide's note is its own" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const kit = &r.app.tools;
+    const pin = (try kit.drop(.{ .lat = 48.86, .lon = 2.34 })).?;
+    try kit.rename(pin, "Bakery");
+    const paris = (try guides.create("Paris")).?;
+    const food = (try guides.create("Food")).?;
+    try t.expect(try guides.add(paris, .{ .pin = pin }));
+    try t.expect(try guides.add(food, .{ .pin = pin }));
+    // In a guide, so it is kept between runs.
+    try t.expect((try kit.pinById(pin)).?.saved);
+    // Adding it again adds nothing.
+    try t.expect(try guides.add(paris, .{ .pin = pin }));
+    var lib = try guides.store.getUntracked();
+    try t.expectEqual(1, lib.find(paris).?.entries.len);
+    const in_paris = lib.find(paris).?.entries.slice()[0].id;
+    const in_food = lib.find(food).?.entries.slice()[0].id;
+    try guides.setNote(paris, in_paris, "croissants before nine");
+    try guides.setNote(food, in_food, "closed on Mondays");
+
+    try kit.rename(pin, "Du Pain et des Id\u{00E9}es");
+    const ref: Ref = .{ .kind = .pin, .id = pin };
+    try t.expectEqualStrings("Du Pain et des Id\u{00E9}es", (try guides.shown(ref)).?.name.text());
+    lib = try guides.store.getUntracked();
+    try t.expectEqualStrings("croissants before nine", lib.find(paris).?.entries.slice()[0].note.text());
+    try t.expectEqualStrings("closed on Mondays", lib.find(food).?.entries.slice()[0].note.text());
+    try t.expectEqual(Uses{ .guides = 2 }, try guides.usesOf(ref));
+
+    // Out of one guide only.
+    try guides.remove(paris, in_paris);
+    lib = try guides.store.getUntracked();
+    try t.expectEqual(0, lib.find(paris).?.entries.len);
+    try t.expectEqualStrings("closed on Mondays", lib.find(food).?.entries.slice()[0].note.text());
+    try t.expect((try kit.pinById(pin)) != null);
+}
+
+test "a place in a guide stays kept without its star, and goes when nothing points at it" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const w = &r.app.world;
+    const tower = spotAt(48.858, 2.294, "Eiffel Tower", 5013364);
+    const guide = (try guides.create("")).?;
+    try t.expectEqualStrings("My Guide", (try guides.store.getUntracked()).list.slice()[0].name.text());
+
+    // Added without ever being saved: kept, with no star, and not listed under Saved.
+    try t.expect(try guides.add(guide, .{ .place = tower }));
+    var book = try w.book.getUntracked();
+    try t.expectEqual(1, book.saved.len);
+    try t.expect(!book.saved.slice()[0].starred);
+    const number = book.saved.slice()[0].id;
+    try w.open(tower);
+    try t.expect(!try w.card_saved.get());
+    try t.expect(try guides.inGuide(guide, .{ .place = tower }));
+
+    // Starred, then the star taken off again: still in the guide, same number.
+    try t.expect(try w.toggleSaved());
+    try t.expect(try w.card_saved.get());
+    try t.expect(try w.toggleSaved());
+    book = try w.book.getUntracked();
+    try t.expectEqual(1, book.saved.len);
+    try t.expectEqual(number, book.saved.slice()[0].id);
+    try t.expect(!book.saved.slice()[0].starred);
+    try t.expect(try guides.inGuide(guide, .{ .place = tower }));
+
+    // Home as well; then out of the guide: Home still holds it.
+    try t.expect(try guides.set(.home, .{ .place = tower }));
+    try guides.toggle(guide, .{ .place = tower });
+    try t.expectEqual(1, (try w.book.getUntracked()).saved.len);
+    try t.expect(try guides.is(.home, .{ .place = tower }));
+    // Home moves elsewhere: nothing points at the tower, and it has no star.
+    const pin = (try r.app.tools.drop(.{ .lat = 1, .lon = 2 })).?;
+    try t.expect(try guides.set(.home, .{ .pin = pin }));
+    try t.expectEqual(0, (try w.book.getUntracked()).saved.len);
+    try t.expect(!try guides.is(.home, .{ .place = tower }));
+    try t.expect((try r.app.tools.pinById(pin)).?.saved);
+
+    // A starred place is not let go when a guide lets go of it.
+    try w.open(tower);
+    try t.expect(try w.toggleSaved());
+    try guides.toggle(guide, .{ .place = tower });
+    try guides.toggle(guide, .{ .place = tower });
+    try t.expectEqual(1, (try w.book.getUntracked()).saved.len);
+    try guides.delete(guide);
+    try t.expectEqual(1, (try w.book.getUntracked()).saved.len);
+    try t.expectEqual(0, (try guides.store.getUntracked()).list.len);
+}
+
+test "a kept place wears one mark: Home or Work before the star, the star before a guide's badge" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const w = &r.app.world;
+    const tower = spotAt(48.858, 2.294, "Eiffel Tower", 5013364);
+    const louvre = spotAt(48.861, 2.336, "Louvre", 5013365);
+    const guide = (try guides.create("Paris")).?;
+    const kindOf = struct {
+        fn kindOf(world: *world_mod.World, n: usize) !world_mod.Pin.Kind {
+            const pins = try world.pins.get();
+            try t.expectEqual(n, pins.len);
+            return pins.items[0].kind;
+        }
+    }.kindOf;
+
+    try t.expect(try guides.add(guide, .{ .place = tower }));
+    try t.expectEqual(.guide, try kindOf(w, 1));
+    // A star as well: the star shows.
+    try w.open(tower);
+    try t.expect(try w.toggleSaved());
+    try w.close();
+    try t.expectEqual(.saved, try kindOf(w, 1));
+    // Work as well: Work shows. Then Home instead.
+    try t.expect(try guides.set(.work, .{ .place = tower }));
+    try t.expectEqual(.work, try kindOf(w, 1));
+    try guides.clear(.work);
+    try t.expect(try guides.set(.home, .{ .place = tower }));
+    try t.expectEqual(.home, try kindOf(w, 1));
+    // Another place as Work: two places, two marks, one each.
+    try t.expect(try guides.set(.work, .{ .place = louvre }));
+    const pins = try w.pins.get();
+    try t.expectEqual(2, pins.len);
+    try t.expectEqual(.home, pins.items[0].kind);
+    try t.expectEqual(.work, pins.items[1].kind);
+}
+
+test "a guide deleted lets go of its places, and its number is not given again" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const first = (try guides.create("One")).?;
+    const second = (try guides.create("Two")).?;
+    try t.expect(try guides.add(first, .{ .place = spotAt(10, 20, "A", 1) }));
+    try t.expect(try guides.add(first, .{ .place = spotAt(11, 20, "B", 2) }));
+    try t.expect(try guides.add(second, .{ .place = spotAt(11, 20, "B", 2) }));
+    try guides.open.set(first);
+    try guides.delete(first);
+    try t.expectEqual(null, try guides.open.getUntracked());
+    const book = try r.app.world.book.getUntracked();
+    try t.expectEqual(1, book.saved.len);
+    try t.expectEqualStrings("B", book.saved.slice()[0].place.name.text());
+    const third = (try guides.create("Three")).?;
+    try t.expect(third != first and third != second);
+}
+
+test "removing a pin takes it out of Home and its guides, and undo puts every one back where it was" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const kit = &r.app.tools;
+    const guide = (try guides.create("Trip")).?;
+    try t.expect(try guides.add(guide, .{ .place = spotAt(10, 20, "A", 1) }));
+    const pin = (try kit.drop(.{ .lat = 45, .lon = 10 })).?;
+    try t.expect(try guides.add(guide, .{ .pin = pin }));
+    try t.expect(try guides.add(guide, .{ .place = spotAt(11, 20, "C", 3) }));
+    try t.expect(try guides.set(.home, .{ .pin = pin }));
+    var lib = try guides.store.getUntracked();
+    try guides.setNote(guide, lib.find(guide).?.entries.slice()[1].id, "the blue door");
+
+    // A pin something points at cannot quietly stop being saved.
+    try kit.setSaved(pin, false);
+    try t.expect((try kit.pinById(pin)).?.saved);
+
+    try kit.remove(pin);
+    lib = try guides.store.getUntracked();
+    try t.expectEqual(2, lib.find(guide).?.entries.len);
+    try t.expectEqual(null, lib.home);
+
+    try kit.undo();
+    lib = try guides.store.getUntracked();
+    const entries = lib.find(guide).?.entries.slice();
+    try t.expectEqual(3, entries.len);
+    try t.expect(entries[1].ref.eql(.{ .kind = .pin, .id = pin }));
+    try t.expectEqualStrings("the blue door", entries[1].note.text());
+    try t.expect(lib.home.?.eql(.{ .kind = .pin, .id = pin }));
+
+    // Removed again, and Home given to another place meanwhile: undo leaves the newer Home alone.
+    try kit.remove(pin);
+    try t.expect(try guides.set(.home, .{ .place = spotAt(10, 20, "A", 1) }));
+    try kit.undo();
+    lib = try guides.store.getUntracked();
+    try t.expect(lib.home.?.kind == .save);
+    try t.expectEqual(3, lib.find(guide).?.entries.len);
+}
+
+test "an editor bound to one entry stays with it through a reorder and lets go when the entry is removed" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const guide = (try guides.create("Trip")).?;
+    try t.expect(try guides.add(guide, .{ .place = spotAt(10, 20, "A", 1) }));
+    try t.expect(try guides.add(guide, .{ .place = spotAt(11, 20, "B", 2) }));
+    const entries = guides.store.field(.list).atKey(guide).field(.entries);
+    const second = (try entries.getUntracked()).slice()[1].id;
+    const editor = try entries.atKey(second).attached();
+    var lib = try guides.store.getUntracked();
+    std.mem.reverse(Entry, lib.find(guide).?.entries.items());
+    try guides.store.patch(lib);
+    try editor.field(.note).set(Note.from("still B"));
+    lib = try guides.store.getUntracked();
+    try t.expectEqualStrings("still B", lib.find(guide).?.entries.slice()[0].note.text());
+    try guides.remove(guide, second);
+    try t.expectError(error.Absent, editor.field(.note).set(Note.from("nobody")));
+    // A note for an entry that is gone goes nowhere.
+    try guides.setNote(guide, second, "nobody");
+    lib = try guides.store.getUntracked();
+    try t.expectEqual(1, lib.find(guide).?.entries.len);
+}
+
+test "no room is said, and nothing is half added" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const guide = (try guides.create("Full")).?;
+    for (0..max_entries) |i| try t.expect(try guides.add(guide, .{ .place = spotAt(@floatFromInt(i), 20, "P", 100 + i) }));
+    try t.expect(!try guides.add(guide, .{ .place = spotAt(-5, 20, "One more", 999) }));
+    try t.expectEqual(.guide_full, try guides.notice.getUntracked());
+    // The place that did not fit was not kept for nothing.
+    try t.expectEqual(max_entries, (try r.app.world.book.getUntracked()).saved.len);
+    for (1..max_guides) |_| try t.expect(try guides.create("") != null);
+    try t.expectEqual(null, try guides.create("Thirteenth"));
+    try t.expectEqual(.guides_full, try guides.notice.getUntracked());
+}

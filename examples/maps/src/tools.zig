@@ -20,6 +20,7 @@ const mapdata = @import("mapdata.zig");
 const prefs = @import("prefs.zig");
 const trip = @import("trip.zig");
 const world_mod = @import("world.zig");
+const guides_mod = @import("guides.zig");
 
 const App = state.App;
 const Str = world_mod.Str;
@@ -101,6 +102,8 @@ pub const Command = enum {
     end_measure,
     copy_coordinates,
     center,
+    set_home,
+    set_work,
 };
 
 pub const Item = struct {
@@ -116,7 +119,7 @@ pub const Item = struct {
     }
 };
 
-pub const max_items = 12;
+pub const max_items = 14;
 const needs_connection = "Needs a connection. Offline Only is on.";
 
 /// The menu for what was clicked: the items that suit it, in order.
@@ -162,6 +165,11 @@ pub fn items(target: Target, offline: bool, measuring: bool, out: *[max_items]It
     out[n] = .{ .command = .copy_coordinates, .label = "Copy Coordinates", .group = 4 };
     out[n + 1] = .{ .command = .center, .label = "Center Map Here", .group = 4 };
     n += 2;
+    if (target != .point) {
+        out[n] = .{ .command = .set_home, .label = "Set as Home", .group = 5 };
+        out[n + 1] = .{ .command = .set_work, .label = "Set as Work", .group = 5 };
+        n += 2;
+    }
     return out[0..n];
 }
 
@@ -283,7 +291,7 @@ pub const Toast = struct {
     kind: Kind,
     serial: u32,
 
-    pub const Kind = enum { pin_removed, pin_restored, search_near, pins_full, points_full, copied };
+    pub const Kind = enum { pin_removed, pin_restored, search_near, pins_full, points_full, copied, pin_stays };
 };
 
 pub const PinCard = struct {
@@ -292,7 +300,13 @@ pub const PinCard = struct {
     pane: u8,
     /// The next click on the map puts the pin there.
     moving: bool = false,
+    /// Remove was pressed on a pin that is Home, Work or in a guide: the card
+    /// says what goes with it, and the next press removes it.
+    confirm: bool = false,
 };
+
+/// The pin last removed, and everything that pointed at it.
+pub const Removed = struct { pin: Dropped, stash: guides_mod.Stash };
 
 const PinAsked = struct { ticket: ?u64, id: u32, lat: f64, lon: f64 };
 const MenuAsked = struct {
@@ -312,7 +326,7 @@ pub const Tools = struct {
     toast: g.RwSignal(?Toast) = undefined,
     toasts: u32 = 0,
     /// The pin last removed, for Undo.
-    removed: g.RwSignal(?Dropped) = undefined,
+    removed: g.RwSignal(?Removed) = undefined,
 
     /// What is at the menu's point, and what is at a pin. Two questions, so a
     /// menu opened elsewhere does not call back the address a pin is waiting for.
@@ -443,7 +457,7 @@ pub const Tools = struct {
                 .ground, .point => {},
             },
             .remove_pin => switch (menu.target) {
-                .dropped => |id| try tools.remove(id),
+                .dropped => |id| try tools.askRemove(id),
                 else => {},
             },
             .remove_point => switch (menu.target) {
@@ -491,6 +505,16 @@ pub const Tools = struct {
             .center => {
                 const level = if (try app.panes[menu.pane].getUntracked()) |pane| app.map.world.level((try pane.camera.getUntracked()).zoom) else 15;
                 try app.jumpTo(at.lat, at.lon, @floatCast(level));
+            },
+            .set_home, .set_work => {
+                const subject: guides_mod.Subject = switch (menu.target) {
+                    .dropped => |id| .{ .pin = id },
+                    .place => |place| .{ .place = place },
+                    .portland => |place| .{ .place = world_mod.World.fromBundled(app.map, place) },
+                    // Bare ground is its own coordinates, as it is for a trip.
+                    .ground, .point => .{ .place = .fromCoordinates(at.lat, at.lon) },
+                };
+                _ = try app.guides.set(if (command == .set_home) .home else .work, subject);
             },
         }
         if (visit) |waiting| {
@@ -586,6 +610,8 @@ pub const Tools = struct {
     }
 
     pub fn setSaved(tools: *Tools, id: u32, saved: bool) !void {
+        // A pin that is Home, Work or in a guide is kept for them: it cannot quietly stop being saved.
+        if (!saved and try tools.app.guides.pointedAt(.{ .kind = .pin, .id = id })) return tools.tell(.pin_stays);
         _ = try tools.edit(id, saved, struct {
             fn change(on: bool, p: *Dropped) void {
                 p.saved = on;
@@ -617,24 +643,56 @@ pub const Tools = struct {
         try tools.card.set(card);
     }
 
+    /// Remove, as a button or a menu asks for it. A pin that is Home, Work or
+    /// in a guide is not taken out of them on one press: its card opens and
+    /// says what would go with it, and the second press removes it.
+    pub fn askRemove(tools: *Tools, id: u32) !void {
+        if (try tools.app.guides.pointedAt(.{ .kind = .pin, .id = id })) {
+            const card = try tools.card.getUntracked();
+            const confirmed = if (card) |open| open.id == id and open.confirm else false;
+            if (!confirmed) {
+                if (card == null or card.?.id != id) try tools.openPin(id);
+                var open = try tools.card.getUntracked() orelse return;
+                open.confirm = true;
+                open.moving = false;
+                return tools.card.set(open);
+            }
+        }
+        try tools.remove(id);
+    }
+
+    /// Takes a pin away, and with it its place in Home, Work and every guide.
     pub fn remove(tools: *Tools, id: u32) !void {
         var book = try tools.pins.getUntracked();
         const i = find(&book, id) orelse return;
         const gone = try book.list.orderedRemove(i);
         if (try tools.card.getUntracked()) |card| if (card.id == id) try tools.closeCard();
-        try tools.pins.patch(book);
-        try tools.removed.set(gone);
+        // One change to see: never a guide pointing at a pin that is not there.
+        try tools.app.rt.batch(.{ tools, &book, &gone }, struct {
+            fn run(ctx: anytype) !void {
+                const kit, const next, const pin = ctx;
+                const stash = try kit.app.guides.detach(.{ .kind = .pin, .id = pin.id });
+                try kit.pins.patch(next.*);
+                try kit.removed.set(.{ .pin = pin.*, .stash = stash });
+            }
+        }.run);
         try tools.tell(.pin_removed);
     }
 
-    /// Puts back the pin last removed, as it was.
+    /// Puts back the pin last removed, as it was, where it was in each guide.
     pub fn undo(tools: *Tools) !void {
         const back = try tools.removed.getUntracked() orelse return;
         var book = try tools.pins.getUntracked();
         if (book.list.len == max_pins) return tools.tell(.pins_full);
-        try book.list.append(back);
-        try tools.pins.patch(book);
-        try tools.removed.set(null);
+        try book.list.append(back.pin);
+        try tools.app.rt.batch(.{ tools, &book, &back }, struct {
+            fn run(ctx: anytype) !void {
+                const kit, const next, const was = ctx;
+                try kit.pins.patch(next.*);
+                try kit.app.guides.reattach(&was.stash);
+                try kit.removed.set(null);
+            }
+        }.run);
         try tools.tell(.pin_restored);
     }
 
@@ -1163,7 +1221,8 @@ test "saved while still only a point: the save goes over to the place, one entry
         try rig.host.settle();
     }
 
-    // The place was in the book already: the point's save joins it, it does not stand beside it.
+    // The place was in the book already: both stay as they are. Nothing the user
+    // kept is taken away or folded into another on its own.
     Fake.reset();
     Fake.held.store(0b1, .seq_cst);
     var known: Place = .{ .lat = at.lat, .lon = at.lon, .osm = .{ .type = .way, .id = 700 } };
@@ -1183,8 +1242,16 @@ test "saved while still only a point: the save goes over to the place, one entry
     try t.expectEqual(2, (try world.book.get()).saved.len);
     Fake.release.store(true, .seq_cst);
     try rig.host.settle();
-    try t.expectEqual(1, (try world.book.get()).saved.len);
+    try t.expectEqual(2, (try world.book.get()).saved.len);
     try t.expect(try world.card_saved.get());
+    // The point's own save is still the point, with the number it was given.
+    {
+        const book = try world.book.get();
+        try t.expect(book.saved.slice()[0].place.osm != null);
+        try t.expect(book.saved.slice()[1].place.osm == null);
+        try t.expect(book.saved.slice()[1].id > book.saved.slice()[0].id);
+        try world.unsave(book.saved.slice()[1].place.id());
+    }
     try world.close();
     try rig.host.settle();
 
@@ -1265,6 +1332,59 @@ test "What's Here is called back when the card it was for closes, gives way, or 
         try world.close();
         try rig.host.settle();
     }
+    try rig.stop();
+}
+
+test "the menu sets Home and Work from bare ground, a pin and a place, and a kept pin is not removed at one press" {
+    var buf: [max_items]Item = undefined;
+    for ([_]Target{ .ground, .{ .dropped = 1 }, .{ .portland = 0 } }) |target| {
+        const list = items(target, true, true, &buf);
+        try t.expectEqual(.set_home, list[list.len - 2].command);
+        try t.expectEqual(.set_work, list[list.len - 1].command);
+        try t.expect(list[list.len - 1].enabled());
+    }
+    for (items(.{ .point = 0 }, false, true, &buf)) |item| try t.expect(item.command != .set_home and item.command != .set_work);
+
+    var rig: Rig = undefined;
+    try rig.start();
+    const tools = &rig.app.tools;
+    const all = &rig.app.guides;
+    try rig.app.prefs.offline_only.set(true);
+    // Bare ground: Home is that very point, kept without a star.
+    try tools.openMenu(0, .{ .lat = 5, .lon = 6 }, 10, 10, .ground);
+    try tools.act(.set_home);
+    const home = (try all.at(.home)).?;
+    try t.expectEqual(.save, home.kind);
+    const there = (try all.shown(home)).?;
+    try t.expectEqual(5, there.lat);
+    try t.expectEqual(6, there.lon);
+    try t.expect(!(try rig.app.world.keptById(home.id)).?.starred);
+    try t.expectEqual(null, try tools.menu.getUntracked());
+
+    // A pin: Work is the pin itself, which is saved by it.
+    const pin = (try tools.drop(.{ .lat = 7, .lon = 8 })).?;
+    try tools.openMenu(0, .{ .lat = 7, .lon = 8 }, 10, 10, .{ .dropped = pin });
+    try tools.act(.set_work);
+    try t.expect((try all.at(.work)).?.eql(.{ .kind = .pin, .id = pin }));
+    try t.expect((try tools.pinById(pin)).?.saved);
+
+    // Removing it asks first, on its card, and only the second press removes.
+    try tools.openMenu(0, .{ .lat = 7, .lon = 8 }, 10, 10, .{ .dropped = pin });
+    try tools.act(.remove_pin);
+    try t.expect((try tools.pinById(pin)) != null);
+    try t.expect((try tools.card.getUntracked()).?.confirm);
+    try t.expect((try all.at(.work)) != null);
+    try tools.askRemove(pin);
+    try t.expectEqual(null, try tools.pinById(pin));
+    try t.expectEqual(null, try all.at(.work));
+    // Taken back: the pin and its place as Work together.
+    try tools.undo();
+    try t.expect((try all.at(.work)).?.eql(.{ .kind = .pin, .id = pin }));
+
+    // A pin nothing points at goes at one press.
+    const loose = (try tools.drop(.{ .lat = 1, .lon = 1 })).?;
+    try tools.askRemove(loose);
+    try t.expectEqual(null, try tools.pinById(loose));
     try rig.stop();
 }
 

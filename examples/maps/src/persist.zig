@@ -38,6 +38,7 @@ const state = @import("state.zig");
 const mapdata = @import("mapdata.zig");
 const world = @import("world.zig");
 const tools = @import("tools.zig");
+const guides = @import("guides.zig");
 
 pub const Session = struct {
     app: *state.App,
@@ -59,8 +60,11 @@ pub const Session = struct {
     const Mark = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 
     const group = "maps";
-    /// What `data=` says in a file this version wrote.
-    pub const data_version = 2;
+    /// What `data=` says in a file this version wrote. 2 was the first with
+    /// numbers; 3 adds guides, Home and Work, and places kept without a star.
+    /// A 2 is read as it is: it is a 3 with none of those in it.
+    pub const data_version = 3;
+    const oldest_understood = 2;
     pub const backup_suffix = ".pre-w4.bak";
     /// No number of a pin or a save is ever this large.
     const id_limit = 1 << 31;
@@ -114,6 +118,16 @@ pub const Session = struct {
         self.app.offline_forced = true;
     }
 
+    /// Remembers what the file holds now: all that is kept at this moment.
+    fn noteFile(self: *Session) void {
+        const app = self.app;
+        app.in_file.set(.{
+            .pins = app.tools.pins.field(.next_id).getUntracked() catch return,
+            .places = app.world.book.field(.next_id).getUntracked() catch return,
+            .saved = app.saved.getUntracked() catch return,
+        }) catch {};
+    }
+
     fn mark(bytes: []const u8) Mark {
         var out: Mark = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
@@ -147,8 +161,9 @@ pub const Session = struct {
         if (check.has(group, "data")) {
             const version = check.whole(group, "data") orelse return self.refuse(.damaged);
             if (version > data_version) return self.refuse(.newer);
-            if (version != data_version) return self.refuse(.damaged);
+            if (version < oldest_understood) return self.refuse(.damaged);
             check.current = true;
+            check.guided = version >= 3;
             // This version ends every line it writes: a last line without its end was cut short.
             if (text.len == 0 or text[text.len - 1] != '\n') check.bad = true;
         }
@@ -203,8 +218,16 @@ pub const Session = struct {
             }
             try self.app.saved.set(set);
         } else if (check.has(group, "saved")) check.bad = true;
-        try self.app.world.book.patch(bookFrom(&check));
-        try self.app.tools.restore(pinsFrom(&check));
+        {
+            const book = bookFrom(&check);
+            const pins = pinsFrom(&check);
+            const lib = guidesFrom(&check, &pins, &book);
+            try self.app.world.book.patch(book);
+            try self.app.tools.restore(pins);
+            try self.app.guides.restore(lib);
+        }
+        // What was read is what the file holds, whether or not this run goes on to write.
+        self.noteFile();
 
         if (check.bad) {
             self.lock(.damaged);
@@ -223,13 +246,17 @@ pub const Session = struct {
         file: ?*c.GKeyFile,
         /// The file says it is of this version, so it must be all this version writes and no more.
         current: bool = false,
+        /// The file is of the version that writes guides, so it says how many there are.
+        guided: bool = false,
         bad: bool = false,
         pin_groups: usize = 0,
         place_groups: usize = 0,
+        guide_groups: usize = 0,
 
         /// A check of a file already open, which says for itself which version wrote it.
         fn of(file: ?*c.GKeyFile) Check {
-            return .{ .file = file, .current = c.g_key_file_get_integer(file, group, "data", null) == data_version };
+            const version = c.g_key_file_get_integer(file, group, "data", null);
+            return .{ .file = file, .current = version >= oldest_understood and version <= data_version, .guided = version == data_version };
         }
 
         fn has(check: *const Check, at: [*:0]const u8, key: [*:0]const u8) bool {
@@ -330,6 +357,7 @@ pub const Session = struct {
             defer c.g_strfreev(names);
             var pins: std.bit_set.IntegerBitSet(tools.max_pins) = .empty;
             var places: std.bit_set.IntegerBitSet(world.max_saved) = .empty;
+            var lists: std.bit_set.IntegerBitSet(guides.max_guides) = .empty;
             for (names[0..count]) |raw| {
                 const name = std.mem.span(raw);
                 const kind: Kind = if (std.mem.eql(u8, name, group))
@@ -344,6 +372,12 @@ pub const Session = struct {
                     const index = entry(name, "world.place.") orelse std.math.maxInt(usize);
                     if (index < world.max_saved) places.set(index) else check.bad = true;
                     break :place .place;
+                } else if (std.mem.eql(u8, name, guides_group))
+                    .guides
+                else if (std.mem.startsWith(u8, name, "guide.")) guide: {
+                    const index = entry(name, "guide.") orelse std.math.maxInt(usize);
+                    if (index < guides.max_guides) lists.set(index) else check.bad = true;
+                    break :guide .guide;
                 } else .other;
                 if (!check.current) continue;
                 if (kind == .other) {
@@ -360,6 +394,10 @@ pub const Session = struct {
             }
             check.pin_groups = pins.count();
             check.place_groups = places.count();
+            check.guide_groups = lists.count();
+            if (lists.findLastSet()) |last| if (last + 1 != check.guide_groups) {
+                check.bad = true;
+            };
             // None left out: the highest is the count less one.
             if (pins.findLastSet()) |last| if (last + 1 != check.pin_groups) {
                 check.bad = true;
@@ -374,6 +412,8 @@ pub const Session = struct {
             book,
             pin,
             place,
+            guides,
+            guide,
             other,
 
             /// Whether this version writes such a key in such a group.
@@ -389,7 +429,23 @@ pub const Session = struct {
                         inline for (comptime std.meta.fieldNames(world.Facts)) |name| {
                             if (std.mem.eql(u8, key, "fact." ++ name)) return true;
                         }
-                        for ([_][]const u8{ "id", "lat", "lon", "level", "osm", "name", "kind", "where", "address" }) |name| {
+                        for ([_][]const u8{ "id", "lat", "lon", "level", "osm", "name", "kind", "where", "address", "star" }) |name| {
+                            if (std.mem.eql(u8, key, name)) return true;
+                        }
+                        return false;
+                    },
+                    .guides => &.{ "next", "count", "home", "work" },
+                    .guide => {
+                        // entry.<n>.id, entry.<n>.ref, entry.<n>.note
+                        if (std.mem.startsWith(u8, key, "entry.")) {
+                            const rest = key["entry.".len..];
+                            const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return false;
+                            const index = entry(rest[0..dot], "") orelse return false;
+                            if (index >= guides.max_entries) return false;
+                            const what = rest[dot + 1 ..];
+                            return std.mem.eql(u8, what, "id") or std.mem.eql(u8, what, "ref") or std.mem.eql(u8, what, "note");
+                        }
+                        for ([_][]const u8{ "id", "name", "symbol", "colour", "entry_next", "entries" }) |name| {
                             if (std.mem.eql(u8, key, name)) return true;
                         }
                         return false;
@@ -605,6 +661,8 @@ pub const Session = struct {
             check.words(at.ptr, "address", &place.address);
             var entry: world.Saved = .{ .id = 0, .place = place };
             if (check.current) entry.id = check.id(at.ptr, "id");
+            // Kept for a guide, Home or Work only. Not said, it has its star, as every save once had.
+            if (check.flag(at.ptr, "star")) |starred| entry.starred = starred;
             inline for (comptime std.meta.fieldNames(world.Facts)) |name| check.words(at.ptr, "fact." ++ name, &@field(entry.facts, name));
             // One place saved twice is not something any version writes.
             const twice = for (book.saved.slice()) |other| {
@@ -661,6 +719,7 @@ pub const Session = struct {
             c.g_key_file_set_double(file, at.ptr, "lat", place.lat);
             c.g_key_file_set_double(file, at.ptr, "lon", place.lon);
             c.g_key_file_set_double(file, at.ptr, "level", place.level);
+            if (!entry.starred) c.g_key_file_set_boolean(file, at.ptr, "star", 0);
             if (place.osm) |osm| {
                 var buf: [32]u8 = undefined;
                 put(file, at.ptr, "osm", std.fmt.bufPrint(&buf, "{c}{d}", .{ @tagName(osm.type)[0], osm.id }) catch "");
@@ -670,6 +729,163 @@ pub const Session = struct {
             put(file, at.ptr, "where", place.where.text());
             put(file, at.ptr, "address", place.address.text());
             inline for (comptime std.meta.fieldNames(world.Facts)) |name| put(file, at.ptr, "fact." ++ name, @field(entry.facts, name).text());
+        }
+    }
+
+    const guides_group = "guides";
+
+    /// "p3" is pin 3, "s5" is kept place 5.
+    fn refFrom(text: []const u8) ?guides.Ref {
+        if (text.len < 2) return null;
+        const kind: guides.Ref.Kind = switch (text[0]) {
+            'p' => .pin,
+            's' => .save,
+            else => return null,
+        };
+        for (text[1..]) |d| if (!std.ascii.isDigit(d)) return null;
+        const id = std.fmt.parseInt(u32, text[1..], 10) catch return null;
+        return if (id == 0 or id >= id_limit) null else .{ .kind = kind, .id = id };
+    }
+
+    fn refText(buf: []u8, ref: guides.Ref) [:0]const u8 {
+        return std.fmt.bufPrintSentinel(buf, "{c}{d}", .{ @as(u8, if (ref.kind == .pin) 'p' else 's'), ref.id }, 0) catch unreachable;
+    }
+
+    /// What a `ref=`, `home=` or `work=` points at, if it is there and points
+    /// at a pin or a place this very file holds. One that points at nothing
+    /// is not understood: writing would lose where it was meant to point.
+    fn refAt(check: *Check, at: [*:0]const u8, key: [*:0]const u8, pins: *const tools.Pins, book: *const world.Book) ?guides.Ref {
+        if (!check.has(at, key)) return null;
+        const raw = c.g_key_file_get_string(check.file, at, key, null);
+        if (raw != null) {
+            defer c.g_free(raw);
+            if (refFrom(std.mem.span(raw))) |ref| {
+                const found = switch (ref.kind) {
+                    .pin => for (pins.list.slice()) |pin| {
+                        if (pin.id == ref.id) break true;
+                    } else false,
+                    .save => for (book.saved.slice()) |save| {
+                        if (save.id == ref.id) break true;
+                    } else false,
+                };
+                if (found) return ref;
+            }
+        }
+        check.bad = true;
+        return null;
+    }
+
+    /// Guides, Home and Work: one group for the whole, one per guide with its
+    /// entries inside. An entry that cannot be taken whole is left out here
+    /// and the file is marked as not understood.
+    fn guidesFrom(check: *Check, pins: *const tools.Pins, book: *const world.Book) guides.Library {
+        const file = check.file;
+        var lib: guides.Library = .{};
+        lib.home = refAt(check, guides_group, "home", pins, book);
+        lib.work = refAt(check, guides_group, "work", pins, book);
+        var highest: u32 = 0;
+        var index: usize = 0;
+        while (index < guides.max_guides) : (index += 1) {
+            var group_buf: [24]u8 = undefined;
+            const at = std.fmt.bufPrintSentinel(&group_buf, "guide.{d}", .{index}, 0) catch break;
+            if (c.g_key_file_has_group(file, at.ptr) == 0) break;
+            var guide: guides.Guide = .{ .id = check.id(at.ptr, "id") };
+            for (lib.list.slice()) |other| {
+                if (guide.id != 0 and other.id == guide.id) guide.id = 0;
+            }
+            if (guide.id == 0) {
+                // Which guide this is cannot be known.
+                check.bad = true;
+                continue;
+            }
+            check.words(at.ptr, "name", &guide.name);
+            if (guide.name.len == 0) check.bad = true;
+            if (check.whole(at.ptr, "symbol")) |n| {
+                if (n < guides.symbols.len) guide.symbol = @intCast(n) else check.bad = true;
+            }
+            if (check.whole(at.ptr, "colour")) |n| {
+                if (n < guides.colours.len) guide.colour = @intCast(n) else check.bad = true;
+            }
+            var top: u32 = 0;
+            var i: usize = 0;
+            while (i < guides.max_entries) : (i += 1) {
+                var key_buf: [40]u8 = undefined;
+                const id_key = std.fmt.bufPrintSentinel(&key_buf, "entry.{d}.id", .{i}, 0) catch break;
+                if (!check.has(at.ptr, id_key.ptr)) break;
+                var one: guides.Entry = .{ .id = check.id(at.ptr, id_key.ptr), .ref = undefined };
+                var ref_buf: [40]u8 = undefined;
+                const ref_key = std.fmt.bufPrintSentinel(&ref_buf, "entry.{d}.ref", .{i}, 0) catch break;
+                const ref = refAt(check, at.ptr, ref_key.ptr, pins, book) orelse {
+                    check.bad = true;
+                    continue;
+                };
+                one.ref = ref;
+                var note_buf: [40]u8 = undefined;
+                const note_key = std.fmt.bufPrintSentinel(&note_buf, "entry.{d}.note", .{i}, 0) catch break;
+                check.words(at.ptr, note_key.ptr, &one.note);
+                // The same number twice, or the same place twice in one guide, is nothing this version writes.
+                const twice = one.id == 0 or guide.has(ref) != null or for (guide.entries.slice()) |other| {
+                    if (other.id == one.id) break true;
+                } else false;
+                if (twice) {
+                    check.bad = true;
+                    continue;
+                }
+                top = @max(top, one.id);
+                guide.entries.append(one) catch {
+                    check.bad = true;
+                    break;
+                };
+            }
+            // How many it had when written, so entries lost off the end are known to be lost.
+            if (check.whole(at.ptr, "entries")) |said| {
+                if (said != i) check.bad = true;
+            } else check.bad = true;
+            const next_entry = check.id(at.ptr, "entry_next");
+            if (next_entry <= top) check.bad = true;
+            guide.next_entry = @max(next_entry, top + 1);
+            highest = @max(highest, guide.id);
+            lib.list.append(guide) catch {
+                check.bad = true;
+                break;
+            };
+        }
+        if (check.guided) {
+            if (check.whole(guides_group, "count")) |said| {
+                if (said != index) check.bad = true;
+            } else check.bad = true;
+            const next = check.id(guides_group, "next");
+            if (next <= highest) check.bad = true;
+            lib.next_id = @max(next, highest + 1);
+        } else {
+            // A file from before guides has none, and says nothing of them.
+            if (index != 0 or lib.home != null or lib.work != null or c.g_key_file_has_group(file, guides_group) != 0) check.bad = true;
+        }
+        // A pin something points at is a saved pin; the file holds no other kind.
+        return lib;
+    }
+
+    fn writeGuides(file: ?*c.GKeyFile, lib: *const guides.Library) void {
+        var buf: [16]u8 = undefined;
+        c.g_key_file_set_uint64(file, guides_group, "next", lib.next_id);
+        c.g_key_file_set_uint64(file, guides_group, "count", lib.list.len);
+        if (lib.home) |ref| c.g_key_file_set_string(file, guides_group, "home", refText(&buf, ref).ptr);
+        if (lib.work) |ref| c.g_key_file_set_string(file, guides_group, "work", refText(&buf, ref).ptr);
+        for (lib.list.slice(), 0..) |*guide, index| {
+            var group_buf: [24]u8 = undefined;
+            const at = std.fmt.bufPrintSentinel(&group_buf, "guide.{d}", .{index}, 0) catch break;
+            c.g_key_file_set_uint64(file, at.ptr, "id", guide.id);
+            put(file, at.ptr, "name", guide.name.text());
+            c.g_key_file_set_uint64(file, at.ptr, "symbol", guide.symbol);
+            c.g_key_file_set_uint64(file, at.ptr, "colour", guide.colour);
+            c.g_key_file_set_uint64(file, at.ptr, "entry_next", guide.next_entry);
+            c.g_key_file_set_uint64(file, at.ptr, "entries", guide.entries.len);
+            for (guide.entries.slice(), 0..) |*one, i| {
+                var key: [40]u8 = undefined;
+                c.g_key_file_set_uint64(file, at.ptr, (std.fmt.bufPrintSentinel(&key, "entry.{d}.id", .{i}, 0) catch break).ptr, one.id);
+                c.g_key_file_set_string(file, at.ptr, (std.fmt.bufPrintSentinel(&key, "entry.{d}.ref", .{i}, 0) catch break).ptr, refText(&buf, one.ref).ptr);
+                put(file, at.ptr, (std.fmt.bufPrintSentinel(&key, "entry.{d}.note", .{i}, 0) catch break).ptr, one.note.text());
+            }
         }
     }
 
@@ -707,6 +923,8 @@ pub const Session = struct {
             guard.deinit();
             var pins = try app.tools.pins.read();
             pins.deinit();
+            var lib = try app.guides.store.read();
+            lib.deinit();
         }
         _ = try app.show_readout.get();
         _ = try app.show_overview.get();
@@ -810,6 +1028,11 @@ pub const Session = struct {
             defer guard.deinit();
             writePins(file, guard.value);
         }
+        {
+            var guard = app.guides.store.readUntracked() catch return;
+            defer guard.deinit();
+            writeGuides(file, guard.value);
+        }
 
         // Another window of this app, or anybody, wrote the file since: what
         // they wrote is newer than what this run read, and is not written over.
@@ -832,6 +1055,7 @@ pub const Session = struct {
         }
         self.on_disk = mark(data[0..size]);
         self.writes += 1;
+        self.noteFile();
         if ((app.saving.getUntracked() catch .fine) == .not_written) app.saving.set(.fine) catch {};
     }
 };
@@ -1311,7 +1535,7 @@ test "a file that cannot be understood whole is never written over, and nothing 
     try expectLeftAlone("[maps]\nx=1\ny=2\nzoom=near\n", .damaged);
     try expectLeftAlone("[maps]\nsaved=" ++ times("n123456789,", 100) ++ "\n", .damaged);
     // Which version wrote it.
-    try expectLeftAlone("[maps]\ndata=3\noffline_only=true\n[favorites]\ncustom=123\n", .newer);
+    try expectLeftAlone("[maps]\ndata=4\noffline_only=true\n[favorites]\ncustom=123\n", .newer);
     try expectLeftAlone("[maps]\ndata=oops\noffline_only=true\n", .damaged);
     try expectLeftAlone("[maps]\ndata=1\n", .damaged);
     try expectLeftAlone("[maps]\ndata=-2\n", .damaged);
@@ -1412,7 +1636,7 @@ test "a full book with the longest words is written and understood again" {
         }
         var book = try r.app.world.book.getUntracked();
         for (0..world.max_saved) |i| {
-            var place: world.Place = .{ .lat = -@as(f64, @floatFromInt(i)), .lon = 179.5, .osm = .{ .type = .relation, .id = std.math.maxInt(u64) - i } };
+            var place: world.Place = .{ .lat = -0.5 * @as(f64, @floatFromInt(i)), .lon = 179.5, .osm = .{ .type = .relation, .id = std.math.maxInt(u64) - i } };
             place.name.set(times("N", 160));
             place.where.set(times("w", 120));
             var entry: world.Saved = .{ .id = book.take(), .place = place };
@@ -1634,6 +1858,46 @@ test "a write that does not arrive is said, changes nothing, and is tried again"
     try t.expectEqual(.fine, try r.app.saving.getUntracked());
 }
 
+test "what the file holds is saved; a pin saved since says so only once it is written" {
+    const tmp = try Tmp.make(new_file);
+    defer tmp.done();
+    var r: world.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    var session: Session = .{ .app = &r.app, .path = c.g_strdup(tmp.path) };
+    defer session.deinit();
+    _ = try session.restore();
+    const read = try r.app.in_file.getUntracked();
+    try t.expectEqual(6, read.pins);
+    try t.expectEqual(3, read.places);
+    const fresh = (try r.app.tools.drop(.{ .lat = 10, .lon = 20 })).?;
+    try r.app.tools.setSaved(fresh, true);
+    try t.expect(fresh >= read.pins);
+    // The write does not arrive: the old pins are saved all the same, the new one is not yet.
+    try t.expectEqual(0, std.c.chmod(tmp.dir, 0o500));
+    const probe = tmp.beside(".probe");
+    defer c.g_free(probe);
+    if (c.g_file_set_contents(probe, "x", 1, null) != 0) return error.SkipZigTest;
+    session.write();
+    var saving = try r.app.saving.getUntracked();
+    try t.expectEqual(.not_written, saving);
+    try t.expectEqual(read.pins, (try r.app.in_file.getUntracked()).pins);
+    try t.expectEqualStrings("\u{2605} Saved", std.mem.span(saving.savedLabel(true)));
+    try t.expectEqualStrings("\u{2605} Not saved yet", std.mem.span(saving.savedLabel(fresh < read.pins)));
+    try t.expectEqualStrings("Not saved yet", saving.keptWords(false, "Saved pin"));
+    try t.expectEqual(0, std.c.chmod(tmp.dir, 0o700));
+    session.write();
+    saving = try r.app.saving.getUntracked();
+    try t.expect(fresh < (try r.app.in_file.getUntracked()).pins);
+    try t.expectEqualStrings("\u{2605} Saved", std.mem.span(saving.savedLabel(false)));
+    // Under a lock a thing of the file is still saved, and a new one is kept here only.
+    const locked: state.Saving = .damaged;
+    try t.expectEqualStrings("\u{2605} Saved", std.mem.span(locked.savedLabel(true)));
+    try t.expectEqualStrings("\u{2605} Not on disk", std.mem.span(locked.savedLabel(false)));
+    try t.expectEqualStrings("Saved pin", locked.keptWords(true, "Saved pin"));
+    try t.expectEqualStrings("Kept in this window only", locked.keptWords(false, "Saved pin"));
+}
+
 test "the copy of an old file: one already there and the same is enough, one that differs is kept and passed by, a name that is no file stops everything" {
     // The same already there: nothing more is made.
     {
@@ -1702,4 +1966,221 @@ test "an old file in a folder where no copy can be made is left alone" {
     try t.expectEqual(0, session.writes);
     try expectFile(tmp.path, old_file);
     try t.expectEqual(1, tmp.count());
+}
+
+/// A file of this version: two guides, Home on a pin, Work on a place kept without a star.
+const guided_file =
+    \\[maps]
+    \\data=3
+    \\saved=
+    \\pin_next=6
+    \\pins=2
+    \\
+    \\[world]
+    \\place_next=4
+    \\places=2
+    \\
+    \\[world.place.0]
+    \\id=2
+    \\lat=48.85837
+    \\lon=2.294481
+    \\level=16
+    \\osm=w5013364
+    \\name=Eiffel Tower
+    \\
+    \\[world.place.1]
+    \\id=3
+    \\lat=35.6586
+    \\lon=139.7454
+    \\level=16
+    \\star=false
+    \\name=Tokyo Tower
+    \\
+    \\[pin.0]
+    \\id=3
+    \\lat=45.5231
+    \\lon=-122.6765
+    \\name=Bike rack
+    \\
+    \\[pin.1]
+    \\id=5
+    \\lat=48.8606
+    \\lon=2.3376
+    \\name=Louvre
+    \\
+    \\[guides]
+    \\next=3
+    \\count=2
+    \\home=p5
+    \\work=s3
+    \\
+    \\[guide.0]
+    \\id=1
+    \\name=Paris
+    \\symbol=0
+    \\colour=0
+    \\entry_next=4
+    \\entries=2
+    \\entry.0.id=1
+    \\entry.0.ref=s2
+    \\entry.0.note=go at night
+    \\entry.1.id=3
+    \\entry.1.ref=p3
+    \\
+    \\[guide.1]
+    \\id=2
+    \\name=東京 Later
+    \\symbol=1
+    \\colour=1
+    \\entry_next=1
+    \\entries=0
+    \\
+;
+
+test "guides, Home and Work are read as written: each entry its own number, place and note" {
+    const tmp = try Tmp.make(guided_file);
+    defer tmp.done();
+    var before: guides.Library = undefined;
+    for (0..3) |pass| {
+        var r: world.TestRig = undefined;
+        try r.start();
+        defer r.stop() catch unreachable;
+        var session: Session = .{ .app = &r.app, .path = c.g_strdup(tmp.path) };
+        defer session.deinit();
+        _ = try session.restore();
+        try t.expectEqual(.fine, try r.app.saving.getUntracked());
+        var lib = try r.app.guides.store.getUntracked();
+        if (pass != 0) try t.expectEqualDeep(before, lib);
+        before = lib;
+        try t.expectEqual(2, lib.list.len);
+        try t.expectEqual(3, lib.next_id);
+        try t.expect(lib.home.?.eql(.{ .kind = .pin, .id = 5 }));
+        try t.expect(lib.work.?.eql(.{ .kind = .save, .id = 3 }));
+        const paris = lib.find(1).?;
+        try t.expectEqualStrings("Paris", paris.name.text());
+        try t.expectEqual(4, paris.next_entry);
+        try t.expectEqual(3, paris.entries.slice()[1].id);
+        try t.expect(paris.entries.slice()[1].ref.eql(.{ .kind = .pin, .id = 3 }));
+        try t.expectEqualStrings("go at night", paris.entries.slice()[0].note.text());
+        try t.expectEqualStrings("東京 Later", lib.find(2).?.name.text());
+        // Home is the Louvre pin by its number, whatever its place in the list.
+        try t.expectEqualStrings("Louvre", (try r.app.guides.shown(lib.home.?)).?.name.text());
+        // Work's place is kept with no star, and is not one of the Saved.
+        const book = try r.app.world.book.getUntracked();
+        try t.expect(book.saved.slice()[0].starred);
+        try t.expect(!book.saved.slice()[1].starred);
+        session.write();
+        try t.expectEqual(1, session.writes);
+    }
+}
+
+test "drop three pins, discard the first, make the second Home: after a restart Home is still the second" {
+    const tmp = try Tmp.make(null);
+    defer tmp.done();
+    var home: guides.Ref = undefined;
+    {
+        var r: world.TestRig = undefined;
+        try r.start();
+        defer r.stop() catch unreachable;
+        var session: Session = .{ .app = &r.app, .path = c.g_strdup(tmp.path) };
+        defer session.deinit();
+        _ = try session.restore();
+        try session.watch();
+        const kit = &r.app.tools;
+        const a = (try kit.drop(.{ .lat = 45.52, .lon = -122.68 })).?;
+        const b = (try kit.drop(.{ .lat = 48.86, .lon = 2.34 })).?;
+        const cc = (try kit.drop(.{ .lat = 35.68, .lon = 139.77 })).?;
+        try kit.rename(b, "B");
+        try kit.rename(cc, "C");
+        try kit.setSaved(cc, true);
+        try kit.remove(a);
+        // Naming it Home is what keeps it; and that alone is a change to write.
+        try r.host.settle();
+        try t.expect(try r.app.guides.set(.home, .{ .pin = b }));
+        home = (try r.app.guides.store.getUntracked()).home.?;
+    }
+    for (0..2) |_| {
+        var r: world.TestRig = undefined;
+        try r.start();
+        defer r.stop() catch unreachable;
+        var session: Session = .{ .app = &r.app, .path = c.g_strdup(tmp.path) };
+        defer session.deinit();
+        _ = try session.restore();
+        try t.expectEqual(.fine, try r.app.saving.getUntracked());
+        const now = (try r.app.guides.store.getUntracked()).home.?;
+        try t.expect(now.eql(home));
+        const shown = (try r.app.guides.shown(now)).?;
+        try t.expectEqualStrings("B", shown.name.text());
+        try t.expectEqual(48.86, shown.lat);
+        session.write();
+    }
+}
+
+test "a file whose guides cannot be taken whole is never written over" {
+    var buf: [4096]u8 = undefined;
+    // Pointing at a pin or a place the file does not hold.
+    try expectLeftAlone(swapped(&buf, guided_file, "entry.1.ref=p3\n", "entry.1.ref=p4\n"), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "entry.0.ref=s2\n", "entry.0.ref=s9\n"), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "home=p5\n", "home=p50\n"), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "work=s3\n", "work=the office\n"), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "entry.1.ref=p3\n", ""), .damaged);
+    // Numbers missing, repeated, or already spent.
+    try expectLeftAlone(swapped(&buf, guided_file, "entry.1.id=3\n", "entry.1.id=1\n"), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "entry.1.ref=p3\n", "entry.1.ref=s2\n"), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "entry_next=4\n", "entry_next=3\n"), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "id=2\nname=東京", "id=1\nname=東京"), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "next=3\ncount", "next=2\ncount"), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "next=3\ncount", "count"), .damaged);
+    // Fewer than it says it has: the end is gone.
+    try expectLeftAlone(swapped(&buf, guided_file, "count=2\n", "count=3\n"), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "entries=2\n", "entries=3\n"), .damaged);
+    try expectLeftAlone(guided_file[0..std.mem.indexOf(u8, guided_file, "[guide.1]").?], .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "[guide.1]", "[guide.2]"), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "entry.1.id=3\nentry.1.ref=p3\n", "entry.2.id=3\nentry.2.ref=p3\n"), .damaged);
+    // Things no version writes.
+    try expectLeftAlone(swapped(&buf, guided_file, "symbol=1\n", "symbol=77\n"), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "name=Paris\n", ""), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "name=Paris\n", "name=Paris\nshared=true\n"), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "star=false\n", "star=perhaps\n"), .damaged);
+    try expectLeftAlone(swapped(&buf, guided_file, "entry.0.note=go at night\n", "entry.0.note=go at night\nentry.0.colour=red\n"), .damaged);
+    // Guides in a file that says it is from before guides.
+    try expectLeftAlone(swapped(&buf, guided_file, "data=3\n", "data=2\n"), .damaged);
+    // A later version still.
+    try expectLeftAlone(swapped(&buf, guided_file, "data=3\n", "data=4\n"), .newer);
+}
+
+test "full guides with the longest notes are written and understood again" {
+    const tmp = try Tmp.make(null);
+    defer tmp.done();
+    var before: guides.Library = undefined;
+    {
+        var r: world.TestRig = undefined;
+        try r.start();
+        defer r.stop() catch unreachable;
+        var session: Session = .{ .app = &r.app, .path = c.g_strdup(tmp.path) };
+        defer session.deinit();
+        _ = try session.restore();
+        const all = &r.app.guides;
+        for (0..guides.max_guides) |n| {
+            const id = (try all.create(times("é", 40))).?;
+            for (0..guides.max_entries) |i| {
+                var place: world.Place = .{ .lat = @floatFromInt(i), .lon = 10, .osm = .{ .type = .node, .id = 1000 + i } };
+                place.name.set("P");
+                try t.expect(try all.add(id, .{ .place = place }));
+                if (n == 0) try all.setNote(id, @intCast(i + 1), times("n", 200));
+            }
+        }
+        before = try all.store.getUntracked();
+        session.write();
+        try t.expectEqual(1, session.writes);
+    }
+    var r: world.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    var session: Session = .{ .app = &r.app, .path = c.g_strdup(tmp.path) };
+    defer session.deinit();
+    _ = try session.restore();
+    try t.expectEqual(.fine, try r.app.saving.getUntracked());
+    try t.expectEqualDeep(before, try r.app.guides.store.getUntracked());
+    try t.expectEqual(guides.max_entries, (try r.app.world.book.getUntracked()).saved.len);
 }

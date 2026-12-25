@@ -255,3 +255,36 @@ button.world-tool:hover { background: alpha(var(--ink), 0.06); }
 .save-notice-title { font-weight: 700; }
 .save-notice-file { font-size: 12px; opacity: 0.85; }
 window.dark .save-notice { background: #4a3a08; color: #ffe9a8; border-bottom-color: #7a6214; }
+
+/* ---- Home and Work, guides ---- */
+.spots { margin: 8px 12px 4px 12px; }
+.spots .linked { margin-right: 8px; }
+.spots button.spot { min-height: 28px; padding: 0 9px; font-size: 13px; font-weight: 600; }
+.spots button.spot.unset { font-weight: 400; color: alpha(var(--ink), 0.6); }
+.spots button.spot-more { min-height: 28px; min-width: 22px; padding: 0 4px; color: alpha(var(--ink), 0.6); }
+.spot-hint { margin: 4px 8px 4px 8px; font-size: 12px; }
+.keeper { margin-top: 6px; }
+button.keeper-button { min-height: 28px; font-size: 13px; }
+.keeper-line { font-size: 12.5px; color: alpha(var(--ink), 0.7); margin: 2px 2px 0 2px; }
+.keeper-tick { min-width: 16px; font-weight: 700; color: #0a84ff; }
+.guides { margin: 0 6px; }
+.guides button.guide-row, .guides button.world-row { border: none; box-shadow: none; background: none; padding: 7px 10px; border-radius: 9px; min-height: 0; }
+.guides button.guide-row:hover, .guides button.world-row:hover { background: alpha(var(--ink), 0.055); }
+.guides button.guide-row:focus-visible { outline: 2px solid #0a84ff; outline-offset: -2px; }
+.guide-mark { font-size: 15px; min-width: 20px; }
+.guide-count { font-size: 12.5px; font-weight: 600; color: alpha(var(--ink), 0.55); margin-left: 8px; }
+.guide-head { margin: 0 4px 4px 4px; }
+button.guide-back { border: none; box-shadow: none; background: none; padding: 2px 6px; min-height: 24px; font-size: 13px; color: #0a84ff; }
+.guide-title { font-weight: 700; font-size: 15px; }
+.guide-entry { padding: 6px 4px 8px 4px; border-bottom: 1px solid alpha(var(--ink), 0.08); }
+button.guide-go { border: none; box-shadow: none; background: none; padding: 2px 6px; border-radius: 7px; min-height: 0; }
+button.guide-go:hover { background: alpha(var(--ink), 0.055); }
+button.guide-out { min-width: 22px; min-height: 22px; padding: 0; border-radius: 11px; border: none; box-shadow: none; background: none; font-size: 12px; color: alpha(var(--ink), 0.5); }
+button.guide-out:hover { background: alpha(var(--ink), 0.10); }
+entry.guide-note { min-height: 26px; font-size: 12.5px; margin: 2px 6px 0 6px; }
+.guides-empty { margin: 18px 14px; color: alpha(var(--ink), 0.6); }
+.guides-notice { margin: 4px 10px; font-size: 12.5px; color: alpha(var(--ink), 0.7); }
+button.danger { color: var(--bad); font-weight: 700; }
+.trip-ends { margin: 0 12px 8px 12px; }
+.trip-end-word { font-size: 12.5px; font-weight: 600; }
+.trip-ends button.trip-end { min-height: 24px; padding: 0 8px; font-size: 12px; }

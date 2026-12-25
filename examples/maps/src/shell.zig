@@ -23,7 +23,10 @@ const PrefsDialog = @import("prefs_dialog.zig").PrefsDialog;
 const RegionsPanel = @import("regions_panel.zig").RegionsPanel;
 const trip = @import("trip.zig");
 const world_ui = @import("world_ui.zig");
+const world_mod = @import("world.zig");
 const tools_ui = @import("tools_ui.zig");
+const guides_ui = @import("guides_ui.zig");
+const guides_mod = @import("guides.zig");
 const tools_mod = @import("tools.zig");
 const App = state.App;
 const Category = mapdata.Category;
@@ -647,6 +650,13 @@ const Sidebar = struct {
     street_timer: c.guint = 0,
     list: *c.GtkWidget,
     scroller: *c.GtkWidget,
+    /// Home and Work, above everything.
+    spots: guides_ui.Spots = undefined,
+    /// The third tab, and what it shows in place of the lists.
+    guides_tab: *c.GtkWidget,
+    guides: guides_ui.Panel = undefined,
+    /// Everything the first two tabs list, so the third can take its place.
+    lists: *c.GtkWidget,
     empty: *c.GtkWidget,
     empty_title: *c.GtkWidget,
     empty_hint: *c.GtkWidget,
@@ -688,6 +698,8 @@ const Sidebar = struct {
             .chip_grid = undefined,
             .in_view = ui.widget(c.gtk_toggle_button_new_with_label("On the map")),
             .saved = ui.widget(c.gtk_toggle_button_new_with_label("Saved")),
+            .guides_tab = ui.widget(c.gtk_toggle_button_new_with_label("Guides")),
+            .lists = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
             .count = ui.label("", "count"),
             .sort_note = ui.label("", "sort-note"),
             .streets = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
@@ -703,6 +715,9 @@ const Sidebar = struct {
         };
         ui.addClass(self.root, "sidebar");
         c.gtk_widget_set_size_request(self.root, width, -1);
+
+        self.spots.build(app);
+        ui.append(self.root, self.spots.root);
 
         c.gtk_search_entry_set_placeholder_text(@ptrCast(self.search), "Search places, cities or coordinates");
         c.gtk_search_entry_set_search_delay(@ptrCast(self.search), 0);
@@ -776,21 +791,29 @@ const Sidebar = struct {
         ui.addClass(modes, "mode-switch");
         c.gtk_box_set_homogeneous(@ptrCast(modes), 1);
         c.gtk_toggle_button_set_group(@ptrCast(self.saved), @ptrCast(self.in_view));
+        c.gtk_toggle_button_set_group(@ptrCast(self.guides_tab), @ptrCast(self.in_view));
         c.gtk_widget_set_tooltip_text(self.in_view, "Places inside the map view");
         c.gtk_widget_set_tooltip_text(self.saved, "Places you saved");
+        c.gtk_widget_set_tooltip_text(self.guides_tab, "Lists of places you made, each with your notes");
         ui.connect(self.in_view, "toggled", onMode, self);
         ui.connect(self.saved, "toggled", onMode, self);
+        ui.connect(self.guides_tab, "toggled", onMode, self);
         ui.append(modes, self.in_view);
         ui.append(modes, self.saved);
+        ui.append(modes, self.guides_tab);
         ui.append(self.root, modes);
-        ui.append(self.root, self.world.saved);
-        ui.append(self.root, self.count);
+        self.guides.build(app);
+        ui.append(self.root, self.guides.root);
+        c.gtk_widget_set_vexpand(self.lists, 1);
+        ui.append(self.root, self.lists);
+        ui.append(self.lists, self.world.saved);
+        ui.append(self.lists, self.count);
         // Takes the sidebar's width and cuts a long name short; it never widens the sidebar.
         c.gtk_label_set_ellipsize(@ptrCast(self.sort_note), c.PANGO_ELLIPSIZE_END);
         c.gtk_label_set_max_width_chars(@ptrCast(self.sort_note), 10);
         c.gtk_widget_set_halign(self.sort_note, c.GTK_ALIGN_FILL);
         c.gtk_widget_set_tooltip_text(self.sort_note, "How the list is ordered. Distances are straight lines, not walking routes.");
-        ui.append(self.root, self.sort_note);
+        ui.append(self.lists, self.sort_note);
 
         ui.addClass(self.streets, "streets");
         ui.append(self.streets, ui.label("STREETS", "section"));
@@ -810,7 +833,7 @@ const Sidebar = struct {
             slot.* = button;
         }
         c.gtk_widget_set_visible(self.streets, 0);
-        ui.append(self.root, self.streets);
+        ui.append(self.lists, self.streets);
 
         ui.addClass(self.list, "place-list");
         c.gtk_list_box_set_selection_mode(@ptrCast(self.list), c.GTK_SELECTION_SINGLE);
@@ -888,7 +911,7 @@ const Sidebar = struct {
         c.gtk_scrolled_window_set_policy(@ptrCast(self.scroller), c.GTK_POLICY_NEVER, c.GTK_POLICY_AUTOMATIC);
         c.gtk_scrolled_window_set_child(@ptrCast(self.scroller), self.list);
         c.gtk_widget_set_vexpand(self.scroller, 1);
-        ui.append(self.root, self.scroller);
+        ui.append(self.lists, self.scroller);
 
         ui.addClass(self.empty, "empty");
         // Wrap inside the sidebar instead of widening it.
@@ -899,7 +922,7 @@ const Sidebar = struct {
         ui.append(self.empty, self.empty_title);
         ui.append(self.empty, self.empty_hint);
         c.gtk_widget_set_vexpand(self.empty, 1);
-        ui.append(self.root, self.empty);
+        ui.append(self.lists, self.empty);
     }
 
     fn deinit(self: *Sidebar, gpa: std.mem.Allocator) void {
@@ -916,6 +939,9 @@ const Sidebar = struct {
     fn stop(self: *Sidebar) void {
         if (self.focus) |focus| _ = c.g_signal_handlers_disconnect_matched(focus, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
         self.focus = null;
+        self.guides.deinit();
+        // While the window is whole: a popover is taken off its button before the button goes.
+        self.spots.deinit();
     }
 
     fn watch(self: *Sidebar) !void {
@@ -933,6 +959,8 @@ const Sidebar = struct {
         _ = try g.RenderEffect.new(owner, self, showJumps);
         _ = try g.watch(owner, self, filterOf, scrollToTop, false);
         try self.world.watch();
+        try self.spots.watch();
+        try self.guides.watch();
     }
 
     fn placeOf(row: ?*c.GtkListBoxRow) usize {
@@ -1017,7 +1045,13 @@ const Sidebar = struct {
         const noun: []const u8 = if (n == 1) "place" else "places";
         const searching = mode != .saved and try app.searching.get();
         // Saved places around the world are listed above, by the world panel.
-        var elsewhere = if (mode == .saved) try app.world.book.field(.saved).len() else 0;
+        var elsewhere: usize = 0;
+        if (mode == .saved) {
+            // Only the starred ones: a place kept for a guide alone is not under Saved.
+            var book = try app.world.book.field(.saved).read();
+            defer book.deinit();
+            for (book.value.slice()) |*entry| elsewhere += @intFromBool(entry.starred);
+        }
         if (mode == .saved) {
             var pins = try app.tools.pins.read();
             defer pins.deinit();
@@ -1242,7 +1276,13 @@ const Sidebar = struct {
 
     fn showMode(self: *Sidebar) anyerror!void {
         const mode = try self.app.list_mode.get();
-        c.gtk_toggle_button_set_active(@ptrCast(if (mode == .saved) self.saved else self.in_view), 1);
+        c.gtk_toggle_button_set_active(@ptrCast(switch (mode) {
+            .in_view => self.in_view,
+            .saved => self.saved,
+            .guides => self.guides_tab,
+        }), 1);
+        // The Guides tab shows its own page where the other two show their lists.
+        c.gtk_widget_set_visible(self.lists, @intFromBool(mode != .guides));
     }
 
     fn showChips(self: *Sidebar) anyerror!void {
@@ -1287,7 +1327,7 @@ const Sidebar = struct {
     fn onMode(button: ?*c.GtkToggleButton, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         if (c.gtk_toggle_button_get_active(button) == 0) return;
-        const mode: state.ListMode = if (ui.widget(button) == self.saved) .saved else .in_view;
+        const mode: state.ListMode = if (ui.widget(button) == self.saved) .saved else if (ui.widget(button) == self.guides_tab) .guides else .in_view;
         if ((self.app.list_mode.getUntracked() catch return) != mode) ui.report(self.app.list_mode.set(mode));
     }
 
@@ -1357,6 +1397,13 @@ const Details = struct {
     copy_coords: *c.GtkWidget,
     add_to_trip: *c.GtkWidget,
     notice_timer: c.guint = 0,
+    keeper: guides_ui.Keeper = undefined,
+
+    fn subject(ctx: *anyopaque) anyerror!guides_mod.Subject {
+        const self: *Details = @ptrCast(@alignCast(ctx));
+        const index = try self.app.selected.get() orelse return .none;
+        return .{ .place = world_mod.World.fromBundled(self.app.map, index) };
+    }
 
     fn build(self: *Details, shell: *Shell) void {
         self.* = .{
@@ -1444,6 +1491,8 @@ const Details = struct {
         ui.addClass(self.add_to_trip, "add-to-trip");
         ui.connect(self.add_to_trip, "clicked", onAddToTrip, self);
         ui.append(root, self.add_to_trip);
+        self.keeper.build(shell.app, self, subject);
+        ui.append(root, self.keeper.root);
 
         const copies = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
         ui.addClass(copies, "actions");
@@ -1470,6 +1519,7 @@ const Details = struct {
         _ = try g.RenderEffect.new(self.app.owner, self, showHours);
         _ = try g.RenderEffect.new(self.app.owner, self, showNotice);
         _ = try g.RenderEffect.new(self.app.owner, self, showTripButton);
+        try self.keeper.watch(self.app.owner);
     }
 
     /// Says whether this place is already a visit, and stops at a full trip.
@@ -1556,8 +1606,9 @@ const Details = struct {
         }
 
         const saving = try self.app.saving.get();
-        c.gtk_button_set_label(@ptrCast(self.save), if (saved) saving.savedLabel() else "\u{2606} Save");
-        c.gtk_widget_set_tooltip_text(self.save, if (!saved) "Keep this place in Saved" else if (saving.locks()) state.Saving.kept_here else "Remove from your saved places");
+        const in_file = (try self.app.in_file.get()).saved.isSet(index);
+        c.gtk_button_set_label(@ptrCast(self.save), if (saved) saving.savedLabel(in_file) else "\u{2606} Save");
+        c.gtk_widget_set_tooltip_text(self.save, if (!saved) "Keep this place in Saved" else saving.tip(in_file, "Remove from your saved places"));
         if (saved) c.gtk_widget_add_css_class(self.save, "saved") else c.gtk_widget_remove_css_class(self.save, "saved");
         ui.setTextFmt(self.osm, "OpenStreetMap {t} {d}", .{ place.key.kind, place.key.id });
     }

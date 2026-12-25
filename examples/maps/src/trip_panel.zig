@@ -19,6 +19,7 @@ const far = @import("far.zig");
 const prefs = @import("prefs.zig");
 const tools_mod = @import("tools.zig");
 const ui = @import("ui.zig");
+const guides_mod = @import("guides.zig");
 const App = state.App;
 const Trips = trip.Trips;
 const VisitId = trip.VisitId;
@@ -429,6 +430,9 @@ const DocView = struct {
     scroller: *c.GtkWidget,
     empty: *c.GtkWidget,
     from_saved: *c.GtkWidget,
+    /// Home and Work as an end of the trip, one click each.
+    ends: *c.GtkWidget,
+    end_groups: [2]*c.GtkWidget = undefined,
 
     inspector: *c.GtkWidget,
     insp_head: *c.GtkWidget,
@@ -529,6 +533,7 @@ const DocView = struct {
             .scroller = ui.widget(c.gtk_scrolled_window_new()),
             .empty = ui.box(c.GTK_ORIENTATION_VERTICAL, 6),
             .from_saved = ui.widget(c.gtk_button_new_with_label("Start from Saved")),
+            .ends = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 10),
             .inspector = ui.box(c.GTK_ORIENTATION_VERTICAL, 4),
             .insp_head = ui.label("", "section"),
             .insp_title = ui.label("", "insp-title"),
@@ -576,6 +581,33 @@ const DocView = struct {
         ui.a11yName(self.name, "Trip name");
         self.signals.connect(self.name, "changed", onName, self);
         ui.append(root, self.name);
+
+        // Home and Work, each as a start or an end. Only the ones that are set show.
+        ui.addClass(self.ends, "trip-ends");
+        for ([_]guides_mod.Spot{ .home, .work }, 0..) |spot, i| {
+            const group = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 4);
+            const word = ui.label(spot.word(), "trip-end-word");
+            ui.append(group, word);
+            const pair = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0);
+            ui.addClass(pair, "linked");
+            for ([_]Trips.End{ .start, .end }) |end| {
+                const button = ui.widget(c.gtk_button_new_with_label(if (end == .start) "From" else "To"));
+                ui.addClass(button, "trip-end");
+                var said: [48]u8 = undefined;
+                const text = std.fmt.bufPrintSentinel(&said, "{s} the trip at {s}", .{ if (end == .start) "Start" else "End", spot.word() }, 0) catch continue;
+                c.gtk_widget_set_tooltip_text(button, text.ptr);
+                ui.a11yName(button, text.ptr);
+                c.g_object_set_data(@ptrCast(button), "zk-end", @ptrFromInt(@as(usize, i) * 2 + @intFromBool(end == .end) + 1));
+                self.signals.connect(button, "clicked", onEnd, self);
+                ui.append(pair, button);
+            }
+            ui.append(group, pair);
+            c.gtk_widget_set_visible(group, 0);
+            self.end_groups[i] = group;
+            ui.append(self.ends, group);
+        }
+        c.gtk_widget_set_visible(self.ends, 0);
+        ui.append(root, self.ends);
 
         const modes = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0);
         ui.addClass(modes, "linked");
@@ -722,6 +754,7 @@ const DocView = struct {
         _ = try g.RenderEffect.new(owner, self, showLit);
         _ = try g.RenderEffect.new(owner, self, showRows);
         _ = try g.RenderEffect.new(owner, self, showFromSaved);
+        _ = try g.RenderEffect.new(owner, self, showEnds);
         _ = try g.RenderEffect.new(owner, self, showInspector);
     }
 
@@ -817,7 +850,8 @@ const DocView = struct {
         if (n == 0) {
             ui.setText(self.summary, "");
         } else if (n == 1) {
-            ui.setText(self.summary, "1 visit \u{00B7} add another for directions");
+            // Only one end is known, and the other is asked for, not made up.
+            ui.setText(self.summary, "1 visit \u{00B7} now choose the other end: open a place and choose Directions To or From, or right-click the map.");
         } else if (failed) {
             ui.setTextFmt(self.summary, "{d} visits \u{00B7} no directions", .{n});
         } else if (legs.none) {
@@ -1303,6 +1337,31 @@ const DocView = struct {
             .cycling => mode.variantField(.cycling, .prefer_greenways).set(on),
             .driving => mode.variantField(.driving, .avoid_highways).set(on),
         });
+    }
+
+    /// Home and Work are offered as ends only while they are set.
+    fn showEnds(self: *DocView) anyerror!void {
+        const all = &self.panel.app.guides;
+        var any = false;
+        for ([_]guides_mod.Spot{ .home, .work }, self.end_groups) |spot, group| {
+            const set = try all.at(spot) != null;
+            c.gtk_widget_set_visible(group, @intFromBool(set));
+            any = any or set;
+        }
+        c.gtk_widget_set_visible(self.ends, @intFromBool(any));
+    }
+
+    /// One click: Home or Work becomes the start or the end. The other end is
+    /// never guessed: the summary asks for it.
+    fn onEnd(button: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        const code = @intFromPtr(c.g_object_get_data(@ptrCast(button), "zk-end")) - 1;
+        const spot: guides_mod.Spot = if (code / 2 == 0) .home else .work;
+        const end: Trips.End = if (code % 2 == 0) .start else .end;
+        const app = self.panel.app;
+        const ref = (app.guides.at(spot) catch return) orelse return;
+        const there = (app.guides.shown(ref) catch return) orelse return;
+        ui.report(app.directions(end, there.lat, there.lon, spot.word()));
     }
 
     fn onFromSaved(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {

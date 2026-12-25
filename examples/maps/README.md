@@ -155,7 +155,7 @@ open or closed now, because it does not know the place's time zone. Directions
 To and Directions From make the place the end or the start of the trip (see
 "Directions anywhere" below).
 
-Saved world places (up to 48) are kept in the session file with everything
+Saved world places are kept in the session file with everything
 that was known about them, are listed on the Saved tab, stand on the map as gold
 stars, and open with no network. With **Offline only** on, nothing here opens a
 connection: Portland search and coordinates go on working and the list says
@@ -167,6 +167,38 @@ show, and Retry asks for the same area again. A name printed on the map can be
 clicked: its card opens at once with the name, what kind of place it is and its
 coordinates, and its details follow if the services know a place of that name
 at that spot.
+
+## Guides, Home and Work
+
+**Guides** is the third tab beside *On the map* and *Saved*. A guide is a list of
+places you choose, each with a note that belongs to that guide: the same place in
+two guides has two notes, and one name everywhere. A guide's row shows its symbol,
+its name (cut short, never pushing the count away) and how many places it holds;
+one click opens it. Every place card and every dropped pin has **Add to Guide,
+Home or Work**: it ticks the guides the place is in, adds it to one or takes it
+out, and makes a new guide with it. Under the button one line says where the
+place is kept already. Up to 12 guides of 32 places each.
+
+**Home** and **Work** sit in one row at the top of the sidebar. Not set, they read
+*Set Home* and *Set Work* and one click offers what to set them to; set, one click
+shows the place on the map and the button beside it changes or clears it. They
+can also be set from any card, any pin, and the menu at any point of the map. In
+Directions, *From* and *To* beside Home or Work make it the start or the end in
+one click; the other end is asked for and never guessed.
+
+A place put in a guide, or made Home or Work, is kept without becoming one of the
+Saved: it has no star until you give it one, and it is let go when nothing points
+at it any more. A dropped pin that is Home, Work or in a guide is removed only at
+a second press, which says what goes with it; Undo puts all of it back. On the
+map a kept place wears one mark: Home or Work before the star, the star before a
+guide's diamond. Guides, their notes, Home and Work are kept in the session file
+(`[guides]`, `[guide.N]`) and open with no network; with **Offline only** on, a
+guide says that the map behind a place may be blank while its places and notes
+are all there. Session files of every earlier version open as they are.
+
+While the session file is not being written, something saved before is still
+*Saved*; something saved since reads *Not on disk* and *Kept in this window
+only*, or *Not saved yet* after a write that did not arrive.
 
 ## The menu at a point, pins and measuring
 

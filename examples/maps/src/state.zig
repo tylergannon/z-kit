@@ -48,7 +48,7 @@ pub const Streets = struct {
     }
 };
 
-pub const ListMode = enum { in_view, saved };
+pub const ListMode = enum { in_view, saved, guides };
 
 pub const pane_count = 2;
 
@@ -195,13 +195,33 @@ pub const Saving = enum {
         return saving != .fine and saving != .not_written;
     }
 
-    /// What a Save button says of something saved. While nothing is written
-    /// it must not say "Saved": the thing is kept until the window closes, no longer.
-    pub fn savedLabel(saving: Saving) [*:0]const u8 {
-        return if (saving.locks()) "\u{2605} Not on disk" else "\u{2605} Saved";
+    /// What a Save button says of something saved. What the file already
+    /// holds is saved whatever happens next. Something saved since is only
+    /// "Saved" once it is written: while nothing is written it is kept until
+    /// the window closes, and after a write that did not arrive it waits for the next.
+    pub fn savedLabel(saving: Saving, in_file: bool) [*:0]const u8 {
+        return if (in_file or saving == .fine) "\u{2605} Saved" else if (saving.locks()) "\u{2605} Not on disk" else "\u{2605} Not saved yet";
     }
 
-    pub const kept_here = "Kept for this window only: saved places are not being written to disk. Click to remove";
+    /// The same, for the line of a card that says what the thing is.
+    pub fn keptWords(saving: Saving, in_file: bool, saved: [:0]const u8) [:0]const u8 {
+        return if (in_file or saving == .fine) saved else if (saving.locks()) "Kept in this window only" else "Not saved yet";
+    }
+
+    pub fn tip(saving: Saving, in_file: bool, otherwise: [*:0]const u8) [*:0]const u8 {
+        return if (in_file or saving == .fine) otherwise else if (saving.locks()) kept_here else waiting;
+    }
+
+    pub const kept_here = "Kept in this window only: saved places are not being written to disk. Click to remove";
+    pub const waiting = "Not saved yet: the last write did not arrive. The next change tries again. Click to remove";
+};
+
+/// What the session file held when it was last read or written whole.
+pub const InFile = struct {
+    /// Dropped pins and kept world places with a number below these are in the file.
+    pins: u32 = 0,
+    places: u32 = 0,
+    saved: PlaceSet = .empty,
 };
 
 pub const App = struct {
@@ -210,6 +230,8 @@ pub const App = struct {
     worker: *g.Worker,
     service_switching: g.RwSignal(bool),
     saving: g.RwSignal(Saving),
+    /// What the session file holds, so a card can tell a thing saved there from one saved since.
+    in_file: g.RwSignal(InFile),
     /// Where the session file is, for the window to say when it is not being
     /// written. Set once, before the window is built.
     session_file: ?[*:0]const u8 = null,
@@ -306,6 +328,9 @@ pub const App = struct {
     world: @import("world.zig").World = undefined,
     /// What the user does to a point by hand: the menu there, pins, measuring.
     tools: @import("tools.zig").Tools = undefined,
+    /// Guides, Home and Work: what points at the pins and places kept above.
+    guides: @import("guides.zig").Guides = undefined,
+    rt: *g.Runtime = undefined,
 
     /// A search or a category chip is narrowing the map.
     focused: g.Memo(bool),
@@ -345,6 +370,7 @@ pub const App = struct {
             .worker = worker,
             .service_switching = try .new(owner, false),
             .saving = try .new(owner, .fine),
+            .in_file = try .new(owner, .{}),
             .config = config,
             .prefs = undefined,
             .search = try .new(owner, worker, search.find),
@@ -409,6 +435,8 @@ pub const App = struct {
         _ = try g.watch(owner, app, routeLanded, frameRoute, false);
         try app.trail.init(rt.allocator, owner, map, &app.trips);
         app.anchor = try .new(owner, app, computeAnchor);
+        app.rt = rt;
+        try app.guides.init(app, owner);
         try app.world.init(app, owner, worker);
         try app.tools.init(app, owner, worker);
     }
@@ -610,6 +638,14 @@ pub const App = struct {
     pub fn jumpTo(app: *App, lat: f64, lon: f64, level: f32) !void {
         const serial = if (try app.jump.getUntracked()) |last| last.serial +% 1 else 0;
         try app.jump.set(.{ .lat = lat, .lon = lon, .level = level, .serial = serial });
+    }
+
+    /// The middle of the map in front, as a point on the earth.
+    pub fn middle(app: *App) !?@import("world_services").LatLon {
+        const pane = try app.panes[try app.active_pane.getUntracked()].getUntracked() orelse try app.panes[0].getUntracked() orelse return null;
+        const cam = try pane.camera.getUntracked();
+        const at = app.map.world.latLon(.{ .x = cam.x, .y = cam.y });
+        return .{ .lat = at.lat, .lon = at.lon };
     }
 
     /// Whether the sidebar is on show: switched on, and either fitting or insisted on.
