@@ -53,14 +53,36 @@ reported after the last sample. The observed node peak includes each settled
 viewport during the scroll sweep. The standalone executor has zero runtime
 nodes and reports its queue workload in its label.
 
+## ReleaseFast results after node pooling
+
+This run of `5f1d105` started on 2026-12-25 at 23:19:01 UTC
+(Unix nanoseconds `1798240741978640683`). It used Zig 0.17.1 in `ReleaseFast`
+on Linux x86_64, AMD Ryzen 7 255 w/ Radeon 780M Graphics (target `znver4`),
+with `std.heap.DebugAllocator` (`safety = true`). Other builds were running
+on the same machine. Times are in microseconds for 21 samples after three warmups.
+
+| Workload | Minimum | Median | p95 | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| Chain, 100,000 memos | 16847.143 | 18066.943 | 22661.138 | 23156.305 |
+| Fan-out, 1,000 memos | 50.574 | 51.305 | 59.800 | 67.185 |
+| Fan-out, 100,000 memos | 10797.081 | 12911.309 | 15663.709 | 15738.548 |
+| Diamond, 1,000 branches | 66.143 | 66.784 | 67.455 | 78.686 |
+| Selector scroll, 50,000 keys | 8771.807 | 9495.307 | 9915.527 | 9966.761 |
+| Selector flip, 50,000 keys | 0.551 | 0.701 | 1.022 | 1.433 |
+| Executor, 100,000 tasks | 144.808 | 220.118 | 330.523 | 382.418 |
+
+Only selector scroll allocated during measurement, with a maximum of 50,000
+allocations totaling 800,000 bytes per sweep. All workloads recorded zero
+resizes or remaps. Cleanup passed with zero live runtime counts and no leaks.
+
 ## Allocator and cleanup
 
 `std.heap.DebugAllocator` with safety enabled backs both fixture construction
 and measured operations. Timings depend on that allocator even when the timed
 operation records zero allocations. Compare runs using the same allocator.
 
-On a Linux x86_64 Ryzen 7 255 with Zig 0.17.1 in `ReleaseFast`, three paired
-runs compared the checked-in benchmark with a scratch build backed by
+Before node pooling, three paired runs on a Linux x86_64 Ryzen 7 255 with Zig
+0.17.1 in `ReleaseFast` compared the benchmark with a scratch build backed by
 `std.heap.smp_allocator`. The allocator switch cut scroll medians to about a
 third, roughly doubled large fan-out medians, and increased chain medians about
 fourfold. The table shows the range of per-run medians in milliseconds.
