@@ -10,19 +10,22 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "reactive_graph", .module = graph.module("reactive_graph") }},
     });
+    addTests(b, b.step("test", "Run reactive store tests"), b.path("."), stores);
+}
+
+pub fn addTests(b: *std.Build, gate: *std.Build.Step, base: std.Build.LazyPath, stores: *std.Build.Module) void {
     const tests = b.addTest(.{ .root_module = stores });
-    const test_step = b.step("test", "Run reactive store tests");
-    test_step.dependOn(&b.addRunArtifact(tests).step);
+    gate.dependOn(&b.addRunArtifact(tests).step);
 
     const invalid = b.addObject(.{
         .name = "invalid-store-option",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/invalid_option.zig"),
-            .target = target,
-            .optimize = optimize,
+            .root_source_file = base.path(b, "src/invalid_option.zig"),
+            .target = stores.resolved_target,
+            .optimize = stores.optimize,
             .imports = &.{.{ .name = "reactive_stores", .module = stores }},
         }),
     });
     invalid.expect_errors = .{ .contains = "unknown store option skipp" };
-    test_step.dependOn(&invalid.step);
+    gate.dependOn(&invalid.step);
 }

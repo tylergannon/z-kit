@@ -806,6 +806,7 @@ pub fn rough(buf: []u8, bytes: u64) []const u8 {
 // ---- tests ----
 
 const t = std.testing;
+const tile_fixtures = @import("tile_fixtures");
 const testing = @import("testing.zig");
 
 test "the frame keeps clear of its card, and its ground crosses the date line as west greater than east" {
@@ -1226,7 +1227,7 @@ test "offline, a name is found on the downloaded maps, said as such; with no are
     const bounds = rig.frame(48.858, 2.305, 14);
     _ = try rig.seed(bounds, 0);
     try t.expect(inside(bounds, .{ .lat = 48.8583, .lon = 2.2945 }));
-    try rig.tmp.dir.writeFile(rig.host.threaded.io(), .{ .sub_path = "temporary/14-8296-5636.pbf", .data = @embedFile("paris.pbf") });
+    try rig.tmp.dir.writeFile(rig.host.threaded.io(), .{ .sub_path = "temporary/14-8296-5636.pbf", .data = tile_fixtures.bytes("paris.pbf") });
     try rig.open();
     const world = &rig.app.world;
     try rig.app.prefs.offline_only.set(true);

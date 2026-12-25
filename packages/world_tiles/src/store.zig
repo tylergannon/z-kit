@@ -555,6 +555,7 @@ pub const Store = struct {
     }
 };
 
+const tile_fixtures = @import("tile_fixtures");
 const testing = std.testing;
 const world = Coord{ .z = 2, .x = 2, .y = 1 };
 const tokyo = Coord{ .z = 14, .x = 14552, .y = 6451 };
@@ -571,11 +572,11 @@ test "offline cache, overzoom hit, protected region, clear" {
     var s = try testStore(&tmp);
     defer s.deinit();
     try testing.expectError(error.Offline, s.load(world, null));
-    try s.cache.put(tokyo, @embedFile("tokyo.pbf"));
+    try s.cache.put(tokyo, tile_fixtures.bytes("tokyo.pbf"));
     try testing.expect(s.cached(tokyo));
     try s.protect(tokyo);
-    try s.cache.put(world, @embedFile("world.pbf"));
-    try testing.expectEqual(@embedFile("world.pbf").len, try s.diskUsageBytes());
+    try s.cache.put(world, tile_fixtures.bytes("world.pbf"));
+    try testing.expectEqual(tile_fixtures.bytes("world.pbf").len, try s.diskUsageBytes());
     try s.setMaxBytes(1);
     try s.clearTemporaryCache();
     try testing.expectEqual(0, try s.diskUsageBytes());
@@ -587,7 +588,7 @@ test "offline cache, overzoom hit, protected region, clear" {
     defer testing.allocator.free(saved);
     try testing.expectEqual(1, saved.len);
     try testing.expectEqual(tokyo, saved[0].coord);
-    try testing.expectEqual(@embedFile("tokyo.pbf").len, saved[0].bytes);
+    try testing.expectEqual(tile_fixtures.bytes("tokyo.pbf").len, saved[0].bytes);
     try s.removeProtected(tokyo);
     try testing.expectError(error.Offline, s.load(tokyo, null));
 }
@@ -646,8 +647,8 @@ const Replay = struct {
         _ = r.requests.fetchAdd(1, .monotonic);
         r.started.set(s.io);
         try r.proceed.wait(s.io);
-        if (r.neighbor and std.mem.eql(u8, url, base ++ "14/8297/5636.pbf")) return s.gpa.dupe(u8, @embedFile("portland.pbf"));
-        if (std.mem.eql(u8, url, base ++ "14/8296/5636.pbf")) return s.gpa.dupe(u8, @embedFile("paris.pbf"));
+        if (r.neighbor and std.mem.eql(u8, url, base ++ "14/8297/5636.pbf")) return s.gpa.dupe(u8, tile_fixtures.bytes("portland.pbf"));
+        if (std.mem.eql(u8, url, base ++ "14/8296/5636.pbf")) return s.gpa.dupe(u8, tile_fixtures.bytes("paris.pbf"));
         return error.NotFound;
     }
 
@@ -811,7 +812,7 @@ test "protected corruption survives an offline miss, then repairs atomically wit
         r.store.setOffline(false);
         try r.start(null);
         try testing.expectEqual(1, r.requests.load(.monotonic));
-        try testing.expectEqual(@embedFile("paris.pbf").len, try r.store.protectedUsageBytes());
+        try testing.expectEqual(tile_fixtures.bytes("paris.pbf").len, try r.store.protectedUsageBytes());
         try testing.expectEqual(0, try r.store.diskUsageBytes());
         try r.store.clearTemporaryCache();
     }
@@ -822,7 +823,7 @@ test "protected corruption survives an offline miss, then repairs atomically wit
     const saved = try r.store.listProtected(testing.allocator);
     defer testing.allocator.free(saved);
     try testing.expectEqual(1, saved.len);
-    try testing.expectEqual(@embedFile("paris.pbf").len, saved[0].bytes);
+    try testing.expectEqual(tile_fixtures.bytes("paris.pbf").len, saved[0].bytes);
     try testing.expectEqual(saved[0].bytes, try r.store.protectedUsageBytes());
     try r.store.removeProtected(paris);
     try testing.expectEqual(0, try r.store.protectedUsageBytes());
@@ -843,7 +844,7 @@ test "late repair cannot resurrect a removed region or replace a newer protected
         try r.store.removeProtected(paris);
         if (replace) {
             // A different payload makes stale overwrites observable.
-            try r.store.cache.put(paris, @embedFile("tokyo.pbf"));
+            try r.store.cache.put(paris, tile_fixtures.bytes("tokyo.pbf"));
             try r.store.protect(paris);
         }
         r.proceed.set(testing.io);
@@ -885,7 +886,7 @@ test "overlapping regions share a validated download despite zero temporary cap,
         const p = try s.downloadRegion(a, .{});
         try testing.expect(p.complete());
         try testing.expectEqual(1, p.done_tiles);
-        try testing.expectEqual(@embedFile("paris.pbf").len, p.bytes);
+        try testing.expectEqual(tile_fixtures.bytes("paris.pbf").len, p.bytes);
         try testing.expect(s.covers(19, 8296 * 32 + 1, 5636 * 32 + 3));
         try testing.expect(!s.covers(14, 8297, 5636));
         try testing.expect(s.regionCovers(a, paris));
@@ -929,7 +930,7 @@ test "stale queued work and cancelled refresh leave the original generation read
     defer r.store.deinit();
     const s = &r.store;
     const id = try s.saveRegion("Tour", paris_spec);
-    try s.cache.put(paris, @embedFile("tokyo.pbf"));
+    try s.cache.put(paris, tile_fixtures.bytes("tokyo.pbf"));
     const p = try s.downloadRegion(id, .{});
     try s.updateRegion(id);
     try testing.expectError(error.StaleGeneration, s.downloadRegion(id, .{ .expected_generation = p.generation }));
@@ -941,7 +942,7 @@ test "stale queued work and cancelled refresh leave the original generation read
     r.proceed.set(testing.io);
     const fresh = try s.downloadRegion(id, .{});
     try testing.expect(fresh.generation != p.generation);
-    try testing.expectEqual(@embedFile("paris.pbf").len, fresh.bytes);
+    try testing.expectEqual(tile_fixtures.bytes("paris.pbf").len, fresh.bytes);
     var tile = try s.loadCached(paris);
     defer tile.deinit();
     try testing.expect(tile.layer("park") != null);
@@ -962,7 +963,7 @@ test "offline name search reads protected POIs and streets only, with explicit o
     const corner = m.unproject(.{ .x = 8296.0 / 16384.0, .y = 5636.0 / 16384.0 });
     const end = m.unproject(.{ .x = 8297.0 / 16384.0, .y = 5637.0 / 16384.0 });
     const spec = regions.Spec{ .bounds = .{ .west = corner.lon, .east = end.lon, .north = corner.lat, .south = end.lat }, .min_zoom = 14, .max_zoom = 14 };
-    try s.cache.put(paris, @embedFile("paris.pbf"));
+    try s.cache.put(paris, tile_fixtures.bytes("paris.pbf"));
     const id = try s.saveRegion("Paris", spec);
     const gpa = testing.allocator;
     const none = try s.searchOffline(gpa, "Eiffel", .{});
@@ -1042,8 +1043,8 @@ test "failed update retains old files across restart and publishes both replacem
         const s = &r.store;
         id = try s.saveRegion("Both", two_spec);
         overlap = try s.saveRegion("Shared", paris_spec);
-        try s.cache.put(paris, @embedFile("tokyo.pbf"));
-        try s.cache.put(neighbor, @embedFile("tokyo.pbf"));
+        try s.cache.put(paris, tile_fixtures.bytes("tokyo.pbf"));
+        try s.cache.put(neighbor, tile_fixtures.bytes("tokyo.pbf"));
         const first = try s.downloadRegion(id, .{});
         _ = try s.downloadRegion(overlap, .{});
         try s.updateRegion(id);
@@ -1055,7 +1056,7 @@ test "failed update retains old files across restart and publishes both replacem
         try testing.expect(list[0].updating and list[0].state == .failed);
         try testing.expectEqual(1, list[0].progress.failed_tiles);
         try testing.expectEqual(1, list[0].progress.done_tiles);
-        try testing.expectEqual(first.bytes + @embedFile("paris.pbf").len, try s.protectedUsageBytes());
+        try testing.expectEqual(first.bytes + tile_fixtures.bytes("paris.pbf").len, try s.protectedUsageBytes());
         try s.clearTemporaryCache();
     }
     {
@@ -1072,7 +1073,7 @@ test "failed update retains old files across restart and publishes both replacem
         const final = try s.downloadRegion(id, .{});
         try testing.expectEqual(1, r.requests.load(.monotonic));
         try testing.expect(final.complete() and final.failed_tiles == 0);
-        try testing.expectEqual(@embedFile("paris.pbf").len + @embedFile("portland.pbf").len, try s.protectedUsageBytes());
+        try testing.expectEqual(tile_fixtures.bytes("paris.pbf").len + tile_fixtures.bytes("portland.pbf").len, try s.protectedUsageBytes());
         try s.deleteRegion(id);
     }
     var s = try testStore(&tmp);
@@ -1178,9 +1179,9 @@ test "cache refuses a second owner before scanning or evicting and releases on c
         var a = try testStore(&tmp);
         defer a.deinit();
         id = try a.saveRegion("A", paris_spec);
-        try a.cache.put(paris, @embedFile("paris.pbf"));
+        try a.cache.put(paris, tile_fixtures.bytes("paris.pbf"));
         _ = try a.downloadRegion(id, .{});
-        try a.cache.put(neighbor, @embedFile("tokyo.pbf"));
+        try a.cache.put(neighbor, tile_fixtures.bytes("tokyo.pbf"));
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const len = try tmp.dir.realPath(testing.io, &buf);
         try testing.expectError(error.CacheInUse, Store.init(testing.allocator, testing.io, .{
@@ -1206,8 +1207,8 @@ test "corrupted stage over restart never replaces a good map" {
         defer r.store.deinit();
         const s = &r.store;
         id = try s.saveRegion("A", two_spec);
-        try s.cache.put(paris, @embedFile("tokyo.pbf"));
-        try s.cache.put(neighbor, @embedFile("tokyo.pbf"));
+        try s.cache.put(paris, tile_fixtures.bytes("tokyo.pbf"));
+        try s.cache.put(neighbor, tile_fixtures.bytes("tokyo.pbf"));
         _ = try s.downloadRegion(id, .{});
         try s.updateRegion(id);
         s.setOffline(false);
@@ -1244,7 +1245,7 @@ test "unresolved manifest references preserve the original tile for recovery" {
         var s = try testStore(&tmp);
         defer s.deinit();
         id = try s.saveRegion("Paris", paris_spec);
-        try s.cache.put(paris, @embedFile("paris.pbf"));
+        try s.cache.put(paris, tile_fixtures.bytes("paris.pbf"));
         _ = try s.downloadRegion(id, .{});
     }
     const path = "protected/areas-v1.json";
@@ -1279,7 +1280,7 @@ test "known damage invalidates every sharing area until a validated repair, even
         defer s.deinit();
         a = try s.saveRegion("A", paris_spec);
         b = try s.saveRegion("B", paris_spec);
-        try s.cache.put(paris, @embedFile("paris.pbf"));
+        try s.cache.put(paris, tile_fixtures.bytes("paris.pbf"));
         _ = try s.downloadRegion(a, .{});
         _ = try s.downloadRegion(b, .{});
         var buf: [48]u8 = undefined;
@@ -1325,7 +1326,7 @@ test "shared refresh and repair cannot push an overlapping area over its byte li
     const s = &r.store;
     const a = try s.saveRegion("A", two_spec);
     const b = try s.saveRegion("B", paris_spec);
-    const original = @embedFile("portland.pbf");
+    const original = tile_fixtures.bytes("portland.pbf");
     try s.cache.put(paris, original);
     try s.cache.put(neighbor, original);
     _ = try s.downloadRegion(a, .{});
@@ -1349,7 +1350,7 @@ test "shared refresh and repair cannot push an overlapping area over its byte li
     try testing.expect(!s.regionCovers(b, paris));
     try s.deleteRegion(a);
     try testing.expect((try s.downloadRegion(b, .{})).complete());
-    try testing.expectEqual(@embedFile("paris.pbf").len, try s.protectedUsageBytes());
+    try testing.expectEqual(tile_fixtures.bytes("paris.pbf").len, try s.protectedUsageBytes());
 }
 
 test "refused repair manifest keeps shared coverage failed and retryable across restart" {
@@ -1363,7 +1364,7 @@ test "refused repair manifest keeps shared coverage failed and retryable across 
         const s = &r.store;
         a = try s.saveRegion("A", paris_spec);
         b = try s.saveRegion("B", paris_spec);
-        try s.cache.put(paris, @embedFile("tokyo.pbf"));
+        try s.cache.put(paris, tile_fixtures.bytes("tokyo.pbf"));
         _ = try s.downloadRegion(a, .{});
         _ = try s.downloadRegion(b, .{});
         var buf: [48]u8 = undefined;

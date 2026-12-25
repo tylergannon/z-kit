@@ -1393,6 +1393,7 @@ fn turn(a: mvt.Point, b: mvt.Point, d: mvt.Point) f64 {
 
 // ---------------------------------------------------------------------------
 
+const tile_fixtures = @import("tile_fixtures");
 const testing = std.testing;
 
 /// Draws a capture into a plain picture and returns it, for the tests below.
@@ -1455,7 +1456,7 @@ const Shot = struct {
 };
 
 test "the world tile is mostly ocean and land, in every look, and dark is dark" {
-    const world = @embedFile("world.pbf");
+    const world = tile_fixtures.bytes("world.pbf");
     for ([_]prefs.MapStyle{ .explore, .muted, .transit }) |style| {
         var light: Shot = try .take(world, .{ .zoom = 2, .look = .{ .style = style } });
         defer light.deinit();
@@ -1478,7 +1479,7 @@ test "the world tile is mostly ocean and land, in every look, and dark is dark" 
 
 test "city tiles draw streets and buildings; close in, one corner of the tile fills the picture" {
     inline for (.{ "tokyo", "paris", "portland" }) |city| {
-        const bytes = @embedFile(city ++ ".pbf");
+        const bytes = tile_fixtures.bytes(city ++ ".pbf");
         const pal = Palette.of(.{});
         var whole: Shot = try .take(bytes, .{ .zoom = 14 });
         defer whole.deinit();
@@ -1501,7 +1502,7 @@ test "city tiles draw streets and buildings; close in, one corner of the tile fi
 }
 
 test "names: cities in the user's language with the local script beside, streets along their lines" {
-    var tile = try mvt.decode(testing.allocator, @embedFile("tokyo.pbf"));
+    var tile = try mvt.decode(testing.allocator, tile_fixtures.bytes("tokyo.pbf"));
     defer tile.deinit();
     const source: wt.mercator.TileCoord = .{ .z = 14, .x = 14552, .y = 6451 };
     var found = try labels(testing.allocator, &tile, source, .{ .zoom = 14 }, &.en);
@@ -1545,7 +1546,7 @@ test "names: cities in the user's language with the local script beside, streets
     // French names for a French reader, where the tile has them.
     try testing.expectEqualStrings("name:fr", Language.from("fr_FR.UTF-8").key());
     try testing.expectEqualStrings("name:en", Language.from("C").key());
-    var world = try mvt.decode(testing.allocator, @embedFile("world.pbf"));
+    var world = try mvt.decode(testing.allocator, tile_fixtures.bytes("world.pbf"));
     defer world.deinit();
     const fr: Language = .from("fr_FR.UTF-8");
     var names = try labels(testing.allocator, &world, .{ .z = 2, .x = 2, .y = 1 }, .{ .zoom = 2 }, &fr);
@@ -1567,7 +1568,7 @@ test "transit: rail, metro, light rail, tram and ferry are told apart, yards are
     const Count = struct { main: [Mode.all.len]usize = @splat(0), minor: usize = 0 };
     var counts: [3]Count = @splat(.{});
     inline for (.{ "tokyo", "paris", "portland" }, 0..) |city, n| {
-        var tile = try mvt.decode(testing.allocator, @embedFile(city ++ ".pbf"));
+        var tile = try mvt.decode(testing.allocator, tile_fixtures.bytes(city ++ ".pbf"));
         defer tile.deinit();
         for (tile.layer("transportation").?.features) |feature| {
             if (feature.kind != .linestring) continue;
@@ -1579,7 +1580,7 @@ test "transit: rail, metro, light rail, tram and ferry are told apart, yards are
         // In light and in dark, each kind the city has shows in its own colour.
         for ([_]bool{ false, true }) |dark| {
             const pal = Palette.of(.{ .style = .transit, .dark = dark });
-            var shot: Shot = try .take(@embedFile(city ++ ".pbf"), .{ .zoom = 14, .look = .{ .style = .transit, .dark = dark } });
+            var shot: Shot = try .take(tile_fixtures.bytes(city ++ ".pbf"), .{ .zoom = 14, .look = .{ .style = .transit, .dark = dark } });
             defer shot.deinit();
             if (dark) shot.save(city ++ "-14-transit-dark");
             try testing.expect(shot.share(pal.rail) > 0.0001);
@@ -1651,7 +1652,7 @@ test "transit: rail, metro, light rail, tram and ferry are told apart, yards are
 }
 
 test "transit: a stop is named early only beside a line the map can draw; bus stops come close up, after every station" {
-    var tile = try mvt.decode(testing.allocator, @embedFile("tokyo.pbf"));
+    var tile = try mvt.decode(testing.allocator, tile_fixtures.bytes("tokyo.pbf"));
     defer tile.deinit();
     const tracks = tile.layer("transportation");
     const extent: i32 = @intCast(tile.layer("poi").?.extent);

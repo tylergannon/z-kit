@@ -210,6 +210,7 @@ pub fn main() !void {
 }
 
 test {
+    try @import("discovery.zig").check();
     _ = @import("geo.zig");
     _ = @import("prefs.zig");
     _ = @import("netctl.zig");
