@@ -37,16 +37,24 @@ pub const Results = struct {
     }
 };
 
+/// Parse a latitude-first pair in decimal degrees or degrees and minutes.
 pub fn parseCoordinates(text: []const u8) ?LatLon {
     const point = coordinateComponents(text) orelse return null;
     return if (point.valid()) point else null;
 }
 
 fn coordinateComponents(text: []const u8) ?LatLon {
-    var parts = std.mem.splitScalar(u8, text, ',');
-    const lat = parseComponent(parts.next() orelse return null, 'N', 'S') orelse return null;
-    const lon = parseComponent(parts.next() orelse return null, 'E', 'W') orelse return null;
-    if (parts.next() != null) return null;
+    const input = std.mem.trim(u8, text, trim);
+    const lat_end, const lon_start = if (std.mem.findAny(u8, input, ",;")) |i|
+        .{ i, i + 1 }
+    else if (std.mem.findAny(u8, input, "NSns")) |i|
+        .{ i + 1, i + 1 }
+    else if (std.mem.findAny(u8, input, trim)) |i|
+        .{ i, i }
+    else
+        return null;
+    const lat = parseComponent(input[0..lat_end], 'N', 'S') orelse return null;
+    const lon = parseComponent(input[lon_start..], 'E', 'W') orelse return null;
     return .{ .lat = lat, .lon = lon };
 }
 
@@ -56,14 +64,31 @@ fn parseComponent(text: []const u8, positive: u8, negative: u8) ?f64 {
     const last = std.ascii.toUpper(digits[digits.len - 1]);
     const has_hemisphere = last == positive or last == negative;
     if (has_hemisphere) digits = std.mem.trimEnd(u8, digits[0 .. digits.len - 1], trim);
-    if (std.mem.endsWith(u8, digits, "°"))
-        digits = std.mem.trimEnd(u8, digits[0 .. digits.len - "°".len], trim);
     if (digits.len == 0 or (has_hemisphere and digits[0] == '-')) return null;
+    const value = parseAngle(digits) orelse return null;
+    return if (last == negative) -value else value;
+}
+
+fn parseAngle(digits: []const u8) ?f64 {
+    const degree_mark = std.mem.find(u8, digits, "°") orelse return parseDecimal(digits);
+    const degrees = parseDecimal(std.mem.trimEnd(u8, digits[0..degree_mark], trim)) orelse return null;
+    const remainder = std.mem.trimStart(u8, digits[degree_mark + "°".len ..], trim);
+    if (remainder.len == 0) return degrees;
+
+    const without_prime = std.mem.cutSuffix(u8, remainder, "′") orelse
+        std.mem.cutSuffix(u8, remainder, "'") orelse return null;
+    const minute_text = std.mem.trimEnd(u8, without_prime, trim);
+    const minutes = parseDecimal(minute_text) orelse return null;
+    if (@trunc(degrees) != degrees or minutes < 0 or minutes >= 60) return null;
+    if (minute_text[0] == '-' or minute_text[0] == '+') return null;
+    return if (std.math.signbit(degrees)) degrees - minutes / 60 else degrees + minutes / 60;
+}
+
+fn parseDecimal(digits: []const u8) ?f64 {
     for (digits, 0..) |ch, i| {
         if (!std.ascii.isDigit(ch) and ch != '.' and !(i == 0 and (ch == '-' or ch == '+'))) return null;
     }
-    const value = std.fmt.parseFloat(f64, digits) catch return null;
-    return if (last == negative) -value else value;
+    return std.fmt.parseFloat(f64, digits) catch null;
 }
 
 pub fn search(client: *net.Client, query: []const u8, viewport_bias: ?LatLon, cancel: ?*const net.CancelFlag) net.Error!Results {

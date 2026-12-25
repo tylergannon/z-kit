@@ -8,6 +8,8 @@ Pass the reactive worker's `control.flag` directly as the final argument to any 
 
 Each successful service call returns an owning `Results` value. Its slices and strings stay valid until `Results.deinit()`. For a local coordinate jump, use `geocode.parseCoordinates` or pass the coordinate string to `geocode.search`, which also works offline. Have the session owner serialize `Client.setOffline` calls on a worker. Turning offline bypasses cached online results and blocks new network requests. Its return confirms admitted transport has stopped, so the UI can acknowledge the transition when the worker finishes.
 
+Coordinates are latitude first. Both decimal degrees such as `48.8566, 2.3522` and degrees and minutes such as `48°51'N 2°21'E` or `48°51′N 2°21′E` are parsed locally.
+
 | Service | Request rules |
 | --- | --- |
 | Photon | Global search with a soft viewport bias. Reverse geocoding returns the nearest place. Queries request English names where the service provides them. |
