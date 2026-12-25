@@ -16,6 +16,8 @@ pub const Options = struct {
     cache_dir: []const u8,
     max_bytes: u64 = 256 * 1024 * 1024,
     offline_only: bool = false,
+    /// Test servers only. Exact HTTP loopback authority with an explicit port.
+    tilejson_url: ?[]const u8 = null,
     /// Retain this language in addition to name, name:en and name:latin.
     /// Use null to retain all translations.
     language: ?[]const u8 = "en",
@@ -47,6 +49,7 @@ pub const Store = struct {
     resolving: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) !Store {
+        const local = if (options.tilejson_url) |url| try Http.Loopback.parse(url) else null;
         const language = if (options.language) |code| try gpa.dupe(u8, code) else null;
         errdefer if (language) |code| gpa.free(code);
         var cache = try Cache.init(gpa, io, options.cache_dir, options.max_bytes);
@@ -60,6 +63,7 @@ pub const Store = struct {
             .catalog = catalog,
             .http = .{
                 .client = .{ .allocator = gpa, .io = io },
+                .local = local,
                 .timeout_ms = options.timeout_ms,
                 .offline = .init(options.offline_only),
             },
@@ -476,16 +480,16 @@ pub const Store = struct {
             if (err == error.Offline or err == error.Canceled or err == error.OutOfMemory) return err;
             const saved = s.cache.temporary.readFileAlloc(s.io, "template", s.gpa, .limited(257)) catch return err;
             defer s.gpa.free(saved);
-            s.template = Http.Template.parse(saved) catch return err;
+            s.template = Http.Template.parse(saved, s.http.origin()) catch return err;
             if (err == error.RateLimited or err == error.Unavailable or err == error.Timeout) return err;
             return s.template.?;
         }
     }
 
     fn fetchTemplate(s: *Store, cancel: Cancel, epoch: u64, stop: Cancel) !Http.Template {
-        const json = try s.http.getLimited(Http.endpoint, cancel, epoch, stop, 256 * 1024);
+        const json = try s.http.getLimited(s.http.tileJsonUrl(), cancel, epoch, stop, 256 * 1024);
         defer s.gpa.free(json);
-        return Http.Template.fromJson(s.gpa, json);
+        return Http.Template.fromJson(s.gpa, json, s.http.origin());
     }
 
     fn fetchTile(s: *Store, slot: *Slot) !mvt.Tile {
@@ -1394,4 +1398,28 @@ test "refused repair manifest keeps shared coverage failed and retryable across 
     const p = try s.downloadRegion(b, .{ .max_tiles = 1 });
     try testing.expectEqual(1, r.requests.load(.monotonic));
     try testing.expect(p.complete() and s.regionCovers(a, paris) and s.regionCovers(b, paris));
+}
+
+test "loopback store owns its URL and refuses production cache fallback" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &buf);
+    var opts = Options{ .cache_dir = buf[0..len], .tilejson_url = Http.endpoint };
+    try testing.expectError(error.InvalidTileJsonUrl, Store.init(testing.allocator, testing.io, opts));
+    const local = "http://127.0.0.1:4567/planet";
+    var url = local.*;
+    opts.tilejson_url = &url;
+    var s = try Store.init(testing.allocator, testing.io, opts);
+    defer s.deinit();
+    @memset(&url, 'x');
+    const Stub = struct {
+        fn serve(h: *Http, request: []const u8) ![]u8 {
+            try testing.expectEqualStrings(local, request);
+            return h.client.allocator.dupe(u8, "{\"tiles\":[\"http://localhost:4567/{z}/{x}/{y}.pbf\"]}");
+        }
+    };
+    s.http.transport = Stub.serve;
+    try s.cache.atomicWrite(s.cache.temporary, "template", Http.endpoint ++ "/v1/{z}/{x}/{y}.pbf");
+    try testing.expectError(error.BadTemplate, s.load(paris, null));
 }
