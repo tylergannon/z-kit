@@ -78,6 +78,18 @@ Charts and images, pivot tables, macros, `.xlsx` / `.ods`, collaboration and com
    - Also exercised: bursts of edits and undo during recalculation, formulas whose inputs switch (an `IF` changing branch), and unrelated cells staying live throughout.
    - **Never a mixed or stale answer:** the user never sees totals that combine old and new inputs, on screen or in a copy or export, and a superseded calculation never lands after a newer one.
 4. **Calculation honesty:** Numbers carry about 15 significant digits and say so. Display rounding is never used for math or saving. Formula notation is fixed regardless of system locale — dot decimal, comma between arguments — and is tested under two locales.
+   - **Declared differences from LibreOffice Calc `26.8.3.1` (independently verified, intentionally fixed in advance):**
+     - Number equality is exact IEEE-754 `f64` (`0.1+0.2=0.3` is `FALSE`, vs `TRUE` in Calc).
+     - `0^-1` returns `#DIV/0!` (vs `#NUM!` in Calc).
+     - Cross-type ordering follows number < text < boolean (`"z"<FALSE` is `TRUE`, vs `FALSE` in Calc).
+     - `SUM("5", TRUE)` converts direct arguments (`6`, vs `#VALUE!` in Calc); range reductions still skip text and booleans.
+     - Summation uses TwoSum-compensated lanes (`AVERAGE(1e16, 3, -1e16)` is `1`, vs `0` in Calc).
+     - `DATE(...)&""` formats as ISO `"YYYY-MM-DD"` (vs serial day number in Calc).
+     - Scientific-notation text conversion uses Zig `f64` formatting (`1E+21`, `1E-10` vs `1E+021`, `0.0000000001`).
+     - Gregorian calendar is used uniformly with years outside `1..9999` returning `#NUM!` (Calc accepts `DATE(0,1,1)` and `DATE(10000,1,1)`).
+     - `UPPER("straße")` produces `"STRAßE"` (vs `"STRAẞE"` in Calc); case mapping covers Latin, Greek, Cyrillic, Armenian, and fullwidth letters.
+     - Empty aggregate calls `MIN()`/`MAX()`/`SUM()`/`COUNT()`/`COUNTA()` return `0`, `AVERAGE()` returns `#DIV/0!` (Calc rejects `MIN()`).
+     - Negative `LEFT` count, `MID` start `0`, and nonpositive `VLOOKUP` column index return `#VALUE!`; `VLOOKUP` column index above width returns `#REF!`.
 5. **SIMD acceleration, credited only when measured:** Large column aggregates are timed with SIMD acceleration and against an unaccelerated run on the same machine. Acceleration is credited only if the measured improvement is published; otherwise none is claimed. Both runs must give identical values and errors, including cancellation between large and small numbers, blanks, mixed content, and odd-length ranges.
 6. **Memory & clean exit:** The reference sheet, one window, one display, and bounded history are held under the pre-agreed resident-memory ceiling. Fixed edit, undo, sheet, and file-reopen workloads repeated after warm-up stay within the pre-agreed plateau tolerance when comparing equal workbook and equal retained history; deleted cells may hold memory while they remain undoable. At a limit the app refuses the whole action cleanly, never applies part of it. Exit reports zero leaks and zero live reactive state — including when closed mid-recalculation or mid-import.
 7. **Data safety & stability:** No edit, paste, sort, import, or save drops user data without saying so first. Zero crashes, hangs, or GTK critical warnings under every errand and under hostile input (huge cell, deeply nested formula, malformed CSV, oversize paste).
