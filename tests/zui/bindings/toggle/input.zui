@@ -1,0 +1,14 @@
+<script lang="zig">
+const ui = @import("z_kit").native;
+const g = @import("reactive_graph");
+pub const Props = struct {
+    checked: g.RwSignal(bool),
+    changed: *?bool,
+    open: g.RwSignal(bool),
+};
+fn recordChange(self: *State, e: ui.Event) !void {
+    self.props.changed.* = e.data.toggle;
+}
+</script>
+<toggle id="tools" bind:checked={props.checked} onchange={recordChange}>Tools</toggle>
+<popover id="menu" ontoggle={try props.open.set(event.data.toggle)} />

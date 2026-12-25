@@ -1,0 +1,7 @@
+<script lang="zig">
+const stores = @import("reactive_stores");
+pub const Props = struct { query: stores.Store(stores.Vec(u8, 4)), input_len: *usize };
+</script>
+<field bind:value={props.query} oninput={{
+        props.input_len.* = event.data.edit.len;
+    }} />

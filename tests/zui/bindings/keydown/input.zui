@@ -1,0 +1,11 @@
+<script lang="zig">
+const ui = @import("z_kit").native;
+pub const Props = struct { key: *?ui.events.KeyEvent, target: *?ui.Node };
+fn record(self: *State, e: ui.Event) !void {
+    self.props.key.* = e.data.keydown;
+    self.props.target.* = e.target;
+}
+</script>
+<column onkeydown={record}>
+    <field id="search" />
+</column>

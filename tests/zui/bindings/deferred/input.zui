@@ -1,0 +1,15 @@
+<script lang="zig">
+const ui = @import("z_kit").native;
+const g = @import("reactive_graph");
+pub const Props = struct {
+    item_id: g.ReadSignal(u32),
+    removed: *?u32,
+    owner: g.Owner,
+};
+fn remove(id: u32, props: Props, e: ui.Event) !void {
+    if (e.data != .click or e.target != e.currentTarget) return error.WrongEvent;
+    props.owner.deinit();
+    props.removed.* = id;
+}
+</script>
+<button onclick={try remove(try props.item_id.getUntracked(), props, event)}>Delete</button>

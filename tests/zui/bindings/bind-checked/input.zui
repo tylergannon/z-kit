@@ -1,0 +1,5 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+pub const Props = struct { enabled: g.RwSignal(bool) };
+</script>
+<checkbox bind:checked={props.enabled} />
