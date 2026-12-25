@@ -265,7 +265,12 @@ pub fn repair(c: *Catalog, cache: *Cache, coord: Coord, revision: u64, bytes: []
     if (entry.revision != revision) return;
     try c.checkSharedBudget(cache, .{ .repair = .{ .coord = coord, .bytes = bytes.len } });
     try cache.repair(coord, revision, bytes);
-    if (entry.damaged and c.uses(coord)) try c.persist(cache);
+    if (entry.damaged and c.uses(coord)) c.persist(cache) catch |err| {
+        // The new file is valid, but restart will still see the damage marker.
+        // Keep the new size and revision while leaving all owners retryable.
+        cache.offline.getPtr(coord).?.damaged = true;
+        return err;
+    };
 }
 
 fn commit(c: *Catalog, cache: *Cache, next: Catalog) !void {
