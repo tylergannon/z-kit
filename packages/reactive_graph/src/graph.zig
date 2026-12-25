@@ -6,6 +6,7 @@ const Owner = @import("owner.zig").Owner;
 const Arc = @import("arc.zig").Arc;
 const Weak = @import("arc.zig").Weak;
 const Task = @import("executor.zig").Task;
+const push = @import("push.zig");
 const Sender = @import("channel.zig").Sender;
 
 pub const SubscriberSet = @import("subscribers.zig").SubscriberSet;
@@ -81,6 +82,7 @@ pub const Node = struct {
     subscribers: SubscriberSet = .{},
     version: u64 = 0,
     last_push: u64 = 0,
+    traversal: push.Traversal = .{},
     source_marks: u64 = 0,
     state: enum { dirty, check, clean } = .dirty,
     running: bool = false,
@@ -167,36 +169,16 @@ pub const Node = struct {
     pub fn notify(n: *Node) void {
         n.version += 1;
         n.rt.push_id += 1;
-        n.propagate(n.rt.push_id);
+        push.propagate(n, n.rt.push_id);
         n.rt.flushImmediate();
     }
 
-    // This walk only marks nodes and queues tasks. No user computations
-    // run until the entire fanout has been marked.
-    fn propagate(n: *Node, push_id: u64) void {
-        // Dirty nodes may have consumed their last wake during a failed pull
-        // or while paused. Deduplicate within one push, never across writes.
-        if (n.last_push == push_id) return;
-        n.last_push = push_id;
-        var subscribers = n.subscribers.cursor();
-        while (subscribers.next()) |handle| {
-            defer handle.deinit();
-            const sub = handle.get();
-            if (sub.stopped) continue;
-            if (sub.running) {
-                var read = false;
-                for (sub.next.reads.items) |e| {
-                    if (&e.source.block.value == n) read = true;
-                }
-                if (!read) continue;
-            }
-            if (sub.state == .clean) sub.state = .check;
-            if (sub.sender) |sender| {
-                sender.notify();
-            } else if (sub.immediate != null) {
-                sub.rt.immediate.enqueue(&sub.task);
-            } else sub.propagate(push_id);
+    /// A running observer only reacts to sources already read on this turn.
+    pub fn hasPendingRead(n: *const Node, source: *const Node) bool {
+        for (n.next.reads.items) |e| {
+            if (&e.source.block.value == source) return true;
         }
+        return false;
     }
 
     pub fn commitSources(n: *Node) void {

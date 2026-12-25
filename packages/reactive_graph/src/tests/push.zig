@@ -239,3 +239,43 @@ test "external publication errors preserve the first failure until checked or ba
     try t.expectError(error.First, rt.batch(&rt, publish));
     try rt.checkImmediate();
 }
+
+test "immediate effects run depth first after every sibling memo is marked" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const View = struct {
+        input: g.RwSignal(i32),
+        left: g.Memo(i32) = undefined,
+        right: g.Memo(i32) = undefined,
+        indirect_runs: usize = 0,
+        direct_runs: usize = 0,
+
+        fn read(v: *@This()) !i32 {
+            return v.input.get();
+        }
+        fn indirect(v: *@This()) !void {
+            const left = try v.left.get();
+            // Only the left path enqueues this effect. Reading the right path
+            // would return a stale value if the walk flushed at the first leaf.
+            try t.expectEqual(left, try v.right.getUntracked());
+            try t.expectEqual(v.direct_runs, v.indirect_runs);
+            v.indirect_runs += 1;
+        }
+        fn direct(v: *@This()) !void {
+            try v.input.track();
+            v.direct_runs += 1;
+            try t.expectEqual(v.indirect_runs, v.direct_runs);
+        }
+    };
+    var v = View{ .input = try .new(root, 0) };
+    v.left = try .new(root, &v, View.read);
+    v.right = try .new(root, &v, View.read);
+    _ = try g.ImmediateEffect.new(root, &v, View.indirect);
+    _ = try g.ImmediateEffect.new(root, &v, View.direct);
+    try v.input.set(1);
+    try v.input.set(2);
+    try t.expectEqual(3, v.indirect_runs);
+    try t.expectEqual(3, v.direct_runs);
+}
