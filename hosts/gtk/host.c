@@ -15,6 +15,8 @@ typedef struct {
     ZvRef target;
     uint64_t attachment;
     uint32_t echo_kind;
+    GtkEventController *keys;
+    GtkEventController *focus;
 } Binding;
 
 struct ZvGtk {
@@ -25,7 +27,7 @@ struct ZvGtk {
     ZvDispatchInput dispatch;
     void *user;
     bool writing, stopped;
-    size_t batches, edits, toggles, suppressed;
+    size_t batches, edits, toggles, suppressed, clicks, keys, focuses, blurs;
 };
 
 static Mapping *lookup(ZvGtk *host, ZvRef ref) {
@@ -68,7 +70,8 @@ void zv_gtk_run(ZvGtk *host) {
     if (!host->stopped) g_main_loop_run(host->loop);
 }
 
-static void emit(GtkWidget *widget, Binding *binding, uint32_t kind, uint32_t checked, const char *text) {
+static void emit(GtkWidget *widget, Binding *binding, uint32_t kind, uint32_t checked,
+                 const char *text, uint32_t key, uint32_t modifiers) {
     ZvGtk *host = binding->host;
     if (binding->echo_kind == kind) {
         host->suppressed++;
@@ -77,24 +80,81 @@ static void emit(GtkWidget *widget, Binding *binding, uint32_t kind, uint32_t ch
     if (host->stopped || gtk_widget_get_root(widget) != GTK_ROOT(host->window)) return;
     /* A callback may destroy the widget or alter its text. */
     char *owned = g_strdup(text);
-    const ZvInput input = {kind, checked, binding->target, binding->attachment,
-                           (const uint8_t *)owned, owned ? strlen(owned) : 0};
+    const ZvInput input = {
+        .kind = kind,
+        .checked = checked,
+        .target = binding->target,
+        .attachment = binding->attachment,
+        .bytes = (const uint8_t *)owned,
+        .len = owned ? strlen(owned) : 0,
+        .key = key,
+        .modifiers = modifiers,
+        .source = ZV_SOURCE_NATIVE,
+    };
     if (host->dispatch(host->user, ZV_ABI_VERSION, &input)) stop(host);
     g_free(owned);
 }
 
 static void clicked(GtkWidget *widget, Binding *binding) {
-    emit(widget, binding, ZV_CLICK, 0, NULL);
+    binding->host->clicks++;
+    emit(widget, binding, ZV_CLICK, 0, NULL, ZV_KEY_NONE, 0);
 }
 
 static void changed(GtkEditable *editable, Binding *binding) {
     binding->host->edits++;
-    emit(GTK_WIDGET(editable), binding, ZV_EDIT, 0, gtk_editable_get_text(editable));
+    emit(GTK_WIDGET(editable), binding, ZV_EDIT, 0, gtk_editable_get_text(editable), ZV_KEY_NONE, 0);
 }
 
 static void toggled(GtkCheckButton *button, Binding *binding) {
     binding->host->toggles++;
-    emit(GTK_WIDGET(button), binding, ZV_TOGGLE, gtk_check_button_get_active(button), NULL);
+    emit(GTK_WIDGET(button), binding, ZV_TOGGLE, gtk_check_button_get_active(button), NULL, ZV_KEY_NONE, 0);
+}
+
+static uint32_t map_key(guint keyval) {
+    switch (keyval) {
+        case GDK_KEY_Return:
+        case GDK_KEY_KP_Enter:
+        case GDK_KEY_ISO_Enter: return ZV_KEY_ENTER;
+        case GDK_KEY_Escape: return ZV_KEY_ESCAPE;
+        case GDK_KEY_Tab:
+        case GDK_KEY_ISO_Left_Tab: return ZV_KEY_TAB;
+        case GDK_KEY_BackSpace: return ZV_KEY_BACKSPACE;
+        case GDK_KEY_Up: return ZV_KEY_UP;
+        case GDK_KEY_Down: return ZV_KEY_DOWN;
+        case GDK_KEY_Left: return ZV_KEY_LEFT;
+        case GDK_KEY_Right: return ZV_KEY_RIGHT;
+        default: return ZV_KEY_OTHER;
+    }
+}
+
+static uint32_t map_modifiers(GdkModifierType state) {
+    uint32_t mods = 0;
+    if (state & GDK_SHIFT_MASK) mods |= ZV_MOD_SHIFT;
+    if (state & GDK_CONTROL_MASK) mods |= ZV_MOD_CTRL;
+    if (state & GDK_ALT_MASK) mods |= ZV_MOD_ALT;
+    if (state & GDK_SUPER_MASK) mods |= ZV_MOD_SUPER;
+    return mods;
+}
+
+static gboolean key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode,
+                            GdkModifierType state, Binding *binding) {
+    (void)keycode;
+    GtkWidget *widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller));
+    binding->host->keys++;
+    emit(widget, binding, ZV_KEYDOWN, 0, NULL, map_key(keyval), map_modifiers(state));
+    return FALSE;
+}
+
+static void focus_enter(GtkEventControllerFocus *controller, Binding *binding) {
+    GtkWidget *widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller));
+    binding->host->focuses++;
+    emit(widget, binding, ZV_FOCUS, 0, NULL, ZV_KEY_NONE, 0);
+}
+
+static void focus_leave(GtkEventControllerFocus *controller, Binding *binding) {
+    GtkWidget *widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller));
+    binding->host->blurs++;
+    emit(widget, binding, ZV_BLUR, 0, NULL, ZV_KEY_NONE, 0);
 }
 
 static char *copy_payload(const ZvOp *op) {
@@ -139,16 +199,25 @@ static bool create(ZvGtk *host, const ZvOp *op) {
     }
     host->len = MAX(host->len, slot + 1);
     host->mappings[slot] = (Mapping){g_object_ref_sink(widget), op->target.generation, op->detail};
-    Binding *binding = g_new(Binding, 1);
-    *binding = (Binding){host, op->target, op->attachment, 0};
+    Binding *binding = g_new0(Binding, 1);
+    *binding = (Binding){.host = host, .target = op->target, .attachment = op->attachment};
     g_object_set_data_full(G_OBJECT(widget), "zv-binding", binding, g_free);
     switch (op->detail) {
         case ZV_BUTTON: g_signal_connect(widget, "clicked", G_CALLBACK(clicked), binding); break;
         case ZV_FIELD:
             g_signal_connect(widget, "changed", G_CALLBACK(changed), binding);
-            g_signal_connect(widget, "activate", G_CALLBACK(clicked), binding);
+            binding->keys = gtk_event_controller_key_new();
+            gtk_event_controller_set_propagation_phase(binding->keys, GTK_PHASE_CAPTURE);
+            g_signal_connect(binding->keys, "key-pressed", G_CALLBACK(key_pressed), binding);
+            gtk_widget_add_controller(widget, binding->keys);
             break;
         case ZV_CHECKBOX: g_signal_connect(widget, "toggled", G_CALLBACK(toggled), binding); break;
+    }
+    if (op->detail == ZV_BUTTON || op->detail == ZV_FIELD || op->detail == ZV_CHECKBOX) {
+        binding->focus = gtk_event_controller_focus_new();
+        g_signal_connect(binding->focus, "enter", G_CALLBACK(focus_enter), binding);
+        g_signal_connect(binding->focus, "leave", G_CALLBACK(focus_leave), binding);
+        gtk_widget_add_controller(widget, binding->focus);
     }
     return true;
 }
@@ -220,7 +289,17 @@ static bool place(ZvGtk *host, GtkWidget *child, const ZvOp *op) {
 
 static void release(Mapping *mapping, bool unparent) {
     GtkWidget *widget = mapping->widget;
-    g_signal_handlers_disconnect_by_data(widget, g_object_get_data(G_OBJECT(widget), "zv-binding"));
+    Binding *binding = g_object_get_data(G_OBJECT(widget), "zv-binding");
+    g_signal_handlers_disconnect_by_data(widget, binding);
+    if (binding->keys) {
+        g_signal_handlers_disconnect_by_data(binding->keys, binding);
+        gtk_widget_remove_controller(widget, binding->keys);
+    }
+    if (binding->focus) {
+        g_signal_handlers_disconnect_by_data(binding->focus, binding);
+        gtk_widget_remove_controller(widget, binding->focus);
+    }
+    g_object_set_data(G_OBJECT(widget), "zv-binding", NULL);
     if (unparent) detach(widget);
     *mapping = (Mapping){0};
     g_object_unref(widget);
@@ -357,12 +436,13 @@ void zv_gtk_unwatch(GtkWidget **widget) {
 
 typedef struct {
     size_t slots, capacity, live;
-    size_t batches, edits, toggles, suppressed;
+    size_t batches, edits, toggles, suppressed, clicks, keys, focuses, blurs;
 } ZvGtkStats;
 
 ZvGtkStats zv_gtk_stats(ZvGtk *host) {
     size_t live = 0;
     for (size_t i = 0; i < host->len; ++i) live += host->mappings[i].widget != NULL;
     return (ZvGtkStats){host->len, host->capacity, live, host->batches,
-                        host->edits, host->toggles, host->suppressed};
+                        host->edits, host->toggles, host->suppressed,
+                        host->clicks, host->keys, host->focuses, host->blurs};
 }

@@ -13,7 +13,15 @@ _Static_assert(ZV_CREATE == 1 && ZV_PLACE == 2 && ZV_MOUNT == 3 &&
 _Static_assert(ZV_COLUMN == 1 && ZV_ROW == 2 && ZV_BUTTON == 3 &&
                ZV_FIELD == 4 && ZV_CHECKBOX == 5 && ZV_SCROLL == 6 &&
                ZV_HEADING == 7 && ZV_LABEL == 8, "widget tags");
-_Static_assert(ZV_CLICK == 1 && ZV_EDIT == 2 && ZV_TOGGLE == 3, "input tags");
+_Static_assert(ZV_CLICK == 1 && ZV_EDIT == 2 && ZV_TOGGLE == 3 &&
+               ZV_KEYDOWN == 4 && ZV_FOCUS == 5 && ZV_BLUR == 6, "input tags");
+_Static_assert(ZV_KEY_NONE == 0 && ZV_KEY_ENTER == 1 && ZV_KEY_ESCAPE == 2 &&
+               ZV_KEY_TAB == 3 && ZV_KEY_BACKSPACE == 4 && ZV_KEY_UP == 5 &&
+               ZV_KEY_DOWN == 6 && ZV_KEY_LEFT == 7 && ZV_KEY_RIGHT == 8 &&
+               ZV_KEY_OTHER == 9, "key tags");
+_Static_assert(ZV_MOD_SHIFT == 1 && ZV_MOD_CTRL == 2 &&
+               ZV_MOD_ALT == 4 && ZV_MOD_SUPER == 8, "modifier flags");
+_Static_assert(ZV_SOURCE_TEST == 0 && ZV_SOURCE_NATIVE == 1, "source tags");
 LAYOUT(ZvRef, 8, 4);
 OFFSET(ZvRef, slot, 0);
 OFFSET(ZvRef, generation, 4);
@@ -26,10 +34,13 @@ OFFSET(ZvOp, after, 24);
 OFFSET(ZvOp, attachment, 32);
 OFFSET(ZvOp, bytes, 40);
 OFFSET(ZvOp, len, 40 + sizeof(void *));
-LAYOUT(ZvInput, ROUND(24 + sizeof(void *) + sizeof(size_t), ALIGN), ALIGN);
+LAYOUT(ZvInput, ROUND(24 + sizeof(void *) + sizeof(size_t) + 12, ALIGN), ALIGN);
 OFFSET(ZvInput, kind, 0);
 OFFSET(ZvInput, checked, 4);
 OFFSET(ZvInput, target, 8);
 OFFSET(ZvInput, attachment, 16);
 OFFSET(ZvInput, bytes, 24);
 OFFSET(ZvInput, len, 24 + sizeof(void *));
+OFFSET(ZvInput, key, 24 + sizeof(void *) + sizeof(size_t));
+OFFSET(ZvInput, modifiers, 24 + sizeof(void *) + sizeof(size_t) + 4);
+OFFSET(ZvInput, source, 24 + sizeof(void *) + sizeof(size_t) + 8);

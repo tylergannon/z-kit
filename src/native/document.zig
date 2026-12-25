@@ -4,12 +4,12 @@ pub const events = @import("events.zig");
 
 pub const Element = enum(u32) { column = 1, row, button, field, checkbox, scroll, heading };
 pub const NodeType = enum { element, text, comment, fragment };
-pub const Attribute = enum { disabled, checked, value };
+pub const Attribute = enum { disabled, checked, value, id };
 
 pub fn AttributeValue(comptime key: Attribute) type {
     return switch (key) {
         .disabled, .checked => bool,
-        .value => []const u8,
+        .value, .id => []const u8,
     };
 }
 
@@ -35,7 +35,18 @@ pub const Node = enum(u128) {
     }
 };
 
-pub const Event = struct { target: Node, data: events.Data };
+/// The event data and propagation flag are borrowed until the callback returns.
+pub const Event = struct {
+    target: Node,
+    currentTarget: Node,
+    data: events.Data,
+    source: sdk.InputSource,
+    propagation_stopped: *bool,
+
+    pub fn stopPropagation(self: Event) void {
+        self.propagation_stopped.* = true;
+    }
+};
 pub const Listener = struct { owner: u64, serial: u64 };
 pub const Callback = *const fn (?*anyopaque, *Document, Event) anyerror!void;
 pub const Cleanup = *const fn (?*anyopaque) void;
@@ -56,6 +67,7 @@ const Slot = struct {
     attachment: u64 = 1,
     text: ?[]const u8 = null,
     value: ?[]const u8 = null,
+    id: ?[]const u8 = null,
     disabled: ?bool = null,
     checked: ?bool = null,
 
@@ -123,6 +135,7 @@ pub const Document = struct {
     fn freeStrings(self: *Document, slot: Slot) void {
         if (slot.text) |bytes| self.allocator.free(bytes);
         if (slot.value) |bytes| self.allocator.free(bytes);
+        if (slot.id) |bytes| self.allocator.free(bytes);
     }
 
     fn running(self: *const Document) !void {
@@ -257,12 +270,49 @@ pub const Document = struct {
         return self.nodeAt(self.slots.items[try self.index(node)].next);
     }
 
+    pub fn getElementById(self: *const Document, id: []const u8) ?Node {
+        const root = self.root orelse return null;
+        var cursor: ?Index = root;
+        while (cursor) |node| : (cursor = self.subtreeNext(root, node)) {
+            const name = self.slots.items[node].id orelse continue;
+            if (std.mem.eql(u8, id, name)) return self.handle(node);
+        }
+        return null;
+    }
+
+    fn validateIds(self: *const Document, first: ?Index, fragment: bool) !void {
+        const start = first orelse return;
+        const slots = self.slots.items;
+        // Moving an already-mounted subtree preserves the set of mounted IDs.
+        if (!fragment and self.connected(start)) return;
+        var incoming: std.StringHashMapUnmanaged(void) = .empty;
+        defer incoming.deinit(self.allocator);
+        var child: ?Index = start;
+        while (child) |top| : (child = if (fragment) slots[top].next else null) {
+            var cursor: ?Index = top;
+            while (cursor) |node| : (cursor = self.subtreeNext(top, node)) {
+                const name = slots[node].id orelse continue;
+                const entry = try incoming.getOrPut(self.allocator, name);
+                if (entry.found_existing) return error.DuplicateId;
+            }
+        }
+        if (incoming.count() == 0) return;
+        if (self.root) |root| {
+            var cursor: ?Index = root;
+            while (cursor) |node| : (cursor = self.subtreeNext(root, node)) {
+                const name = slots[node].id orelse continue;
+                if (incoming.contains(name)) return error.DuplicateId;
+            }
+        }
+    }
+
     pub fn mount(self: *Document, node: Node) !void {
         try self.writable();
         const id = try self.index(node);
         const slot = self.slots.items[id];
         if (self.root != null or slot.parent != null or slot.kind != .element or slot.element != .column)
             return error.InvalidRoot;
+        try self.validateIds(id, false);
         try self.batch.reserve(1);
         self.batch.append(.{ .code = .mount, .target = node.nativeRef() });
         self.root = id;
@@ -372,6 +422,7 @@ pub const Document = struct {
             }
             if (count > 1) return error.ChildLimit;
         }
+        if (parent_connected) try self.validateIds(first, fragment);
         try self.batch.reserve(required);
         current = first;
         while (current) |id| {
@@ -474,7 +525,7 @@ pub const Document = struct {
         if (slot.kind != .element or switch (key) {
             .value => slot.element != .field,
             .checked => slot.element != .checkbox,
-            .disabled => false,
+            .disabled, .id => false,
         }) return error.InvalidAttribute;
         return id;
     }
@@ -489,14 +540,18 @@ pub const Document = struct {
 
     pub fn setAttribute(self: *Document, node: Node, comptime key: Attribute, value: AttributeValue(key)) !void {
         try self.writable();
-        const slot = &self.slots.items[try self.attributeSlot(node, key)];
+        const id = try self.attributeSlot(node, key);
+        const slot = &self.slots.items[id];
         const previous = &@field(slot, @tagName(key));
-        if (key == .value) {
+        if (key == .value or key == .id) {
             try validText(value);
+            if (key == .id and value.len == 0) return error.InvalidId;
             if (previous.*) |old| if (std.mem.eql(u8, old, value)) return;
+            if (key == .id and self.connected(id) and self.getElementById(value) != null)
+                return error.DuplicateId;
             const owned = try self.allocator.dupe(u8, value);
             errdefer self.allocator.free(owned);
-            try self.queueText(.value, node, value);
+            if (key == .value) try self.queueText(.value, node, value);
             if (previous.*) |old| self.allocator.free(old);
             previous.* = owned;
         } else {
@@ -520,8 +575,8 @@ pub const Document = struct {
         const slot = &self.slots.items[try self.attributeSlot(node, key)];
         const previous = &@field(slot, @tagName(key));
         const old = previous.* orelse return;
-        if (key == .value) {
-            try self.queueText(.value, node, "");
+        if (key == .value or key == .id) {
+            if (key == .value) try self.queueText(.value, node, "");
             self.allocator.free(old);
         } else {
             try self.queueBool(node, key, false);
@@ -531,7 +586,7 @@ pub const Document = struct {
 
     pub fn addEventListener(self: *Document, target: Node, kind: events.Kind, call: Callback, context: ?*anyopaque, cleanup: ?Cleanup) !Listener {
         try self.writable();
-        if (!supports(self.slots.items[try self.index(target)], kind)) return error.InvalidEventTarget;
+        if (self.slots.items[try self.index(target)].kind != .element) return error.InvalidEventTarget;
         const serial = std.math.add(u64, self.next_listener, 1) catch return error.ListenerLimit;
         try self.listeners.append(self.allocator, .{
             .serial = serial,
@@ -575,12 +630,20 @@ pub const Document = struct {
         return self.root == cursor;
     }
 
-    fn supports(slot: Slot, kind: events.Kind) bool {
+    fn canOriginate(slot: Slot, kind: events.Kind) bool {
         if (slot.kind != .element) return false;
         return switch (kind) {
-            .click => slot.element == .button or slot.element == .field,
-            .edit => slot.element == .field,
+            .click => slot.element == .button,
+            .edit, .keydown => slot.element == .field,
             .toggle => slot.element == .checkbox,
+            .focus, .blur => slot.element == .field or slot.element == .button or slot.element == .checkbox,
+        };
+    }
+
+    fn bubbles(kind: events.Kind) bool {
+        return switch (kind) {
+            .click, .edit, .toggle, .keydown => true,
+            .focus, .blur => false,
         };
     }
 
@@ -594,6 +657,9 @@ pub const Document = struct {
             .checked = if (data == .toggle) @intFromBool(data.toggle) else 0,
             .bytes = if (data == .edit) data.edit.ptr else null,
             .len = if (data == .edit) data.edit.len else 0,
+            .key = if (data == .keydown) @backingInt(data.keydown.key) else @backingInt(sdk.Key.none),
+            .modifiers = if (data == .keydown) data.keydown.modifiers.toBits() else 0,
+            .source = @backingInt(sdk.InputSource.test_input),
         };
     }
 
@@ -609,14 +675,21 @@ pub const Document = struct {
         // Stale input never needs payload storage.
         const id = self.liveInput(target, input.attachment) orelse return;
         const kind = std.enums.fromInt(events.Kind, input.kind) orelse return;
-        if (!supports(self.slots.items[id], kind)) return;
+        if (!canOriginate(self.slots.items[id], kind)) return;
+        const key = std.enums.fromInt(sdk.Key, input.key) orelse return;
+        if (std.enums.fromInt(sdk.InputSource, input.source) == null) return;
+        if ((kind == .keydown) != (key != .none)) return;
+        if (kind != .keydown and input.modifiers != 0) return;
+        if ((input.modifiers & ~sdk.Modifiers.valid_mask) != 0) return;
+        if (kind != .edit and (input.bytes != null or input.len != 0)) return;
         switch (kind) {
             .edit => {
-                if (input.bytes == null and input.len != 0) return;
+                if (input.checked != 0 or input.len > std.math.maxInt(c_int) or
+                    (input.bytes == null and input.len != 0)) return;
                 validText(input.payload()) catch return;
             },
-            .toggle => if (input.checked > 1 or input.len != 0) return,
-            .click => if (input.len != 0) return,
+            .toggle => if (input.checked > 1) return,
+            .click, .keydown, .focus, .blur => if (input.checked != 0) return,
         }
         errdefer self.stopped = true;
         try self.queue.push(self.allocator, input);
@@ -628,27 +701,59 @@ pub const Document = struct {
 
     fn deliver(self: *Document, input: sdk.Input) !void {
         const target: Node = .init(self.owner, input.target);
-        var cursor = self.liveInput(target, input.attachment) orelse return;
+        const origin = self.liveInput(target, input.attachment) orelse return;
+        var cursor = origin;
+        var depth: usize = 0;
         while (true) {
             const slot = self.slots.items[cursor];
             if (slot.disabled == true) return;
+            depth += 1;
             cursor = slot.parent orelse break;
         }
         const kind: events.Kind = @fromBackingInt(@intCast(input.kind));
+        const should_bubble = bubbles(kind);
+        const path_len: usize = if (should_bubble) depth else 1;
+        var local_path: [16]Node = undefined;
+        const path = if (path_len <= local_path.len) local_path[0..path_len] else try self.allocator.alloc(Node, path_len);
+        defer if (path_len > local_path.len) self.allocator.free(path);
+        var ancestor: ?Index = origin;
+        for (path) |*current| {
+            const id = ancestor.?;
+            current.* = self.handle(id);
+            ancestor = self.slots.items[id].parent;
+        }
         const data: events.Data = switch (kind) {
             .click => .click,
             .edit => .{ .edit = input.payload() },
             .toggle => .{ .toggle = input.checked != 0 },
+            .keydown => .{ .keydown = .{
+                .key = @fromBackingInt(input.key),
+                .modifiers = sdk.Modifiers.fromBits(input.modifiers),
+            } },
+            .focus => .focus,
+            .blur => .blur,
         };
+        const source: sdk.InputSource = @fromBackingInt(input.source);
         const limit = self.listeners.items.len;
         var delivered = false;
-        for (0..limit) |i| {
-            const registration = self.listeners.items[i];
-            if (registration.removed or !registration.target.eql(target) or registration.kind != kind) continue;
-            try registration.call(registration.context, self, .{ .target = target, .data = data });
-            delivered = true;
-            try self.running();
-            if (self.liveInput(target, input.attachment) == null) break;
+        var stopped = false;
+        propagation: for (path) |current| {
+            _ = self.index(current) catch continue;
+            for (0..limit) |i| {
+                const registration = self.listeners.items[i];
+                if (registration.removed or !registration.target.eql(current) or registration.kind != kind) continue;
+                try registration.call(registration.context, self, .{
+                    .target = target,
+                    .currentTarget = current,
+                    .data = data,
+                    .source = source,
+                    .propagation_stopped = &stopped,
+                });
+                delivered = true;
+                try self.running();
+                if (self.liveInput(target, input.attachment) == null) break :propagation;
+            }
+            if (stopped) break;
         }
         if (delivered) try self.flush();
     }

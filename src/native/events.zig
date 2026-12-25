@@ -1,10 +1,17 @@
 const batch = @import("batch.zig");
 
 pub const Kind = batch.InputKind;
+pub const KeyEvent = struct {
+    key: batch.Key,
+    modifiers: batch.Modifiers = .{},
+};
 pub const Data = union(Kind) {
     click,
     edit: []const u8,
     toggle: bool,
+    keydown: KeyEvent,
+    focus,
+    blur,
 };
 
 const std = @import("std");

@@ -466,10 +466,10 @@ test "Todo: recording consumer checks adding, moves, Undo fallback, Clear and sh
     try strings("2 remaining", try doc.getText(app.remaining));
     try equal(true, (try doc.getAttribute(app.undo_button, .disabled)).?);
     try send(&doc, app.field, .{ .edit = " \t\u{2003}" });
-    try send(&doc, app.field, .click);
+    try send(&doc, app.field, .{ .keydown = .{ .key = .enter } });
     try order(&doc, app.active, &.{ first, second, app.active_end });
     try send(&doc, app.field, .{ .edit = "Buy milk" });
-    try send(&doc, app.field, .click);
+    try send(&doc, app.field, .{ .keydown = .{ .key = .enter } });
     const added = (try doc.getNextSibling(second)).?;
     const parts = try todo.Row.get(&doc, added);
     try strings("", (try doc.getAttribute(app.field, .value)).?);
@@ -497,7 +497,7 @@ test "Todo: recording consumer checks adding, moves, Undo fallback, Clear and sh
     try send(&doc, app.undo_button, .click);
     try order(&doc, app.active, &.{ first, app.active_end });
     try send(&doc, app.field, .{ .edit = "After Clear" });
-    try send(&doc, app.field, .click);
+    try send(&doc, app.field, .{ .keydown = .{ .key = .enter } });
     const latest = (try doc.getNextSibling(first)).?;
     const latest_parts = try todo.Row.get(&doc, latest);
     try send(&doc, latest_parts.field, .{ .edit = "Still editing" });
@@ -585,4 +585,124 @@ test "Commit: a fatal handler discards queued input and stops the session before
     try fails(error.DocumentStopped, doc.commit());
     try fails(error.DocumentStopped, send(&doc, field, .{ .edit = "retry" }));
     try equal(1, record.calls);
+}
+
+test "IDs: getElementById tracks mount, detach, reinsert, destroy and rejects duplicates" {
+    var doc = Document.init(allocator);
+    defer doc.deinit();
+    const root = try doc.createElement(.column);
+    const row = try doc.createElement(.row);
+    const btn = try doc.createElement(.button);
+    try doc.setAttribute(btn, .id, "save");
+    try fails(error.InvalidId, doc.setAttribute(btn, .id, ""));
+    try equal(@as(?Node, null), doc.getElementById("save")); // not mounted yet
+    try doc.insert(row, btn, null);
+    try doc.insert(root, row, null);
+    try doc.mount(root);
+    try equal(@as(?Node, btn), doc.getElementById("save"));
+    try equal(@as(?Node, null), doc.getElementById("missing"));
+
+    // Duplicate ID on attached node fails without altering tree.
+    const dup = try doc.createElement(.button);
+    try doc.setAttribute(dup, .id, "save");
+    try fails(error.DuplicateId, doc.insert(root, dup, null));
+    try equal(@as(?Node, null), try doc.getParent(dup));
+    try fails(error.DuplicateId, doc.setAttribute(row, .id, "save"));
+
+    // Detach hides from lookup; reinsert restores.
+    try doc.remove(row);
+    try equal(@as(?Node, null), doc.getElementById("save"));
+    try doc.insert(root, row, null);
+    try equal(@as(?Node, btn), doc.getElementById("save"));
+
+    // Destroy retires lookup permanently.
+    try doc.destroyTree(row);
+    try equal(@as(?Node, null), doc.getElementById("save"));
+}
+
+test "Events: bubbling path, stopPropagation, keydown modifiers, and target-only focus/blur" {
+    const Trace = struct {
+        entries: [16]u8 = undefined,
+        len: usize = 0,
+        stop_at_row: bool = false,
+        last_key: ui.sdk.Key = .none,
+        last_mods: ui.sdk.Modifiers = .{},
+        expected_target: Node = undefined,
+        row: Node = undefined,
+        root: Node = undefined,
+
+        fn push(self: *@This(), ch: u8) void {
+            self.entries[self.len] = ch;
+            self.len += 1;
+        }
+
+        fn onField(ctx: ?*anyopaque, _: *Document, ev: ui.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            try equal(self.expected_target, ev.target);
+            try equal(self.expected_target, ev.currentTarget);
+            if (ev.data == .keydown) {
+                self.last_key = ev.data.keydown.key;
+                self.last_mods = ev.data.keydown.modifiers;
+            }
+            self.push('F');
+        }
+
+        fn onRow(ctx: ?*anyopaque, _: *Document, ev: ui.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            try equal(self.expected_target, ev.target);
+            try equal(self.row, ev.currentTarget);
+            self.push('R');
+            if (self.stop_at_row) ev.stopPropagation();
+        }
+
+        fn onRoot(ctx: ?*anyopaque, _: *Document, ev: ui.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            try equal(self.expected_target, ev.target);
+            try equal(self.root, ev.currentTarget);
+            self.push('T');
+        }
+    };
+
+    var record = Record.init(allocator);
+    defer record.deinit();
+    var doc = Document.init(allocator);
+    defer doc.deinit();
+    try doc.bind(record.consumer());
+    const root = try doc.createElement(.column);
+    const row = try doc.createElement(.row);
+    const field = try doc.createElement(.field);
+    try doc.insert(row, field, null);
+    try doc.insert(root, row, null);
+    try doc.mount(root);
+    try doc.commit();
+
+    var trace: Trace = .{ .expected_target = field, .row = row, .root = root };
+    _ = try doc.addEventListener(field, .keydown, Trace.onField, &trace, null);
+    _ = try doc.addEventListener(row, .keydown, Trace.onRow, &trace, null);
+    _ = try doc.addEventListener(root, .keydown, Trace.onRoot, &trace, null);
+    _ = try doc.addEventListener(field, .focus, Trace.onField, &trace, null);
+    _ = try doc.addEventListener(row, .focus, Trace.onRow, &trace, null);
+    _ = try doc.addEventListener(field, .blur, Trace.onField, &trace, null);
+    _ = try doc.addEventListener(root, .blur, Trace.onRoot, &trace, null);
+
+    // Keydown bubbles F -> R -> T in one commit with modifiers preserved.
+    try send(&doc, field, .{ .keydown = .{ .key = .enter, .modifiers = .{ .ctrl = true, .shift = true } } });
+    try strings("FRT", trace.entries[0..trace.len]);
+    try equal(ui.sdk.Key.enter, trace.last_key);
+    try expect(trace.last_mods.ctrl and trace.last_mods.shift and !trace.last_mods.alt);
+    try equal(2, record.calls);
+
+    // stopPropagation stops after row.
+    trace.len = 0;
+    trace.stop_at_row = true;
+    try send(&doc, field, .{ .keydown = .{ .key = .escape } });
+    try strings("FR", trace.entries[0..trace.len]);
+    try equal(ui.sdk.Key.escape, trace.last_key);
+
+    // Focus and blur are target-only and must NOT bubble to row/root.
+    trace.len = 0;
+    trace.stop_at_row = false;
+    try send(&doc, field, .focus);
+    try send(&doc, field, .blur);
+    try strings("FF", trace.entries[0..trace.len]);
 }

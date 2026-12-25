@@ -45,7 +45,7 @@ pub const App = struct {
         const toolbar = try element(doc, root, .row);
         self.field = try element(doc, toolbar, .field);
         try self.listen(doc, self.field, .edit, edit);
-        try self.listen(doc, self.field, .click, add);
+        try self.listen(doc, self.field, .keydown, addOnEnter);
         _ = try self.button(doc, toolbar, "Add", add);
 
         const actions = try element(doc, root, .row);
@@ -144,6 +144,12 @@ pub const App = struct {
             }
         }
         return title[start orelse end .. end];
+    }
+
+    fn addOnEnter(context: ?*anyopaque, doc: *Document, event: Event) !void {
+        if (event.data.keydown.key == .enter and event.data.keydown.modifiers.isEmpty()) {
+            try add(context, doc, event);
+        }
     }
 
     fn add(context: ?*anyopaque, doc: *Document, _: Event) !void {

@@ -27,7 +27,20 @@ enum {
     ZV_COLUMN = 1, ZV_ROW, ZV_BUTTON, ZV_FIELD, ZV_CHECKBOX, ZV_SCROLL,
     ZV_HEADING, ZV_LABEL
 };
-enum { ZV_CLICK = 1, ZV_EDIT, ZV_TOGGLE };
+enum {
+    ZV_CLICK = 1, ZV_EDIT, ZV_TOGGLE, ZV_KEYDOWN, ZV_FOCUS, ZV_BLUR
+};
+enum {
+    ZV_KEY_NONE = 0, ZV_KEY_ENTER, ZV_KEY_ESCAPE, ZV_KEY_TAB, ZV_KEY_BACKSPACE,
+    ZV_KEY_UP, ZV_KEY_DOWN, ZV_KEY_LEFT, ZV_KEY_RIGHT, ZV_KEY_OTHER
+};
+enum {
+    ZV_MOD_SHIFT = 1u << 0,
+    ZV_MOD_CTRL  = 1u << 1,
+    ZV_MOD_ALT   = 1u << 2,
+    ZV_MOD_SUPER = 1u << 3
+};
+enum { ZV_SOURCE_TEST = 0, ZV_SOURCE_NATIVE };
 
 typedef struct {
     uint32_t code;
@@ -47,6 +60,9 @@ typedef struct {
     uint64_t attachment;
     const uint8_t *bytes;
     size_t len;
+    uint32_t key;
+    uint32_t modifiers;
+    uint32_t source;
 } ZvInput;
 
 /* Return zero on success. A rejected batch is terminal and is never replayed. */
