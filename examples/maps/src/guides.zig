@@ -189,9 +189,14 @@ pub const Undo = struct {
     whole: Guide = undefined,
     /// The places that were let go with it because nothing else pointed at them.
     places: s.Vec(world_mod.Saved, max_entries) = .{},
+    /// The pins that came with a guide and may leave with what goes.
+    pins: s.Vec(tools_mod.Dropped, max_entries) = .{},
 
     pub const What = enum { entry, guide };
 };
+
+/// How many places leave with a guide and how many stay.
+pub const Fate = struct { leave: u8 = 0, stay: u8 = 0 };
 
 /// What Start Trip would do, asked before anything is replaced.
 pub const TripAsk = struct {
@@ -201,6 +206,9 @@ pub const TripAsk = struct {
     /// Places in the guide, and how many of them a trip has room for.
     places: u8,
     fits: u8,
+    /// Which visits the open trip has and which entries the guide has, in
+    /// their order: Yes is to this question only while both are the same.
+    stamp: u64 = 0,
 };
 
 /// A guide read from a file, waiting for a yes or a no because taking it in
@@ -326,7 +334,7 @@ pub const Guides = struct {
                 switch (was.what) {
                     .entry => {
                         const guide = lib.find(was.guide) orelse return;
-                        const ref = try guides.revive(was.entry.ref, &was.places) orelse return;
+                        const ref = try guides.revive(was.entry.ref, &was.places, &was.pins) orelse return;
                         if (guide.has(ref) != null or guide.entries.len == max_entries) return;
                         var entry = was.entry;
                         entry.ref = ref;
@@ -338,7 +346,7 @@ pub const Guides = struct {
                         var i: usize = 0;
                         while (i < guide.entries.len) {
                             const entry = &guide.entries.items()[i];
-                            if (try guides.revive(entry.ref, &was.places)) |ref| {
+                            if (try guides.revive(entry.ref, &was.places, &was.pins)) |ref| {
                                 entry.ref = ref;
                                 i += 1;
                             } else _ = try guide.entries.orderedRemove(i);
@@ -353,9 +361,22 @@ pub const Guides = struct {
     }
 
     /// The thing an entry pointed at, kept again if it was let go. Null when it cannot be.
-    fn revive(self: *Guides, ref: Ref, places: *const s.Vec(world_mod.Saved, max_entries)) !?Ref {
+    fn revive(self: *Guides, ref: Ref, places: *const s.Vec(world_mod.Saved, max_entries), gone_pins: *const s.Vec(tools_mod.Dropped, max_entries)) !?Ref {
         switch (ref.kind) {
-            .pin => return if (try self.app.tools.pinById(ref.id) != null) ref else null,
+            .pin => {
+                if (try self.app.tools.pinById(ref.id) != null) return ref;
+                // A pin that left with its guide comes back as it was, under its own number.
+                for (gone_pins.slice()) |was| {
+                    if (was.id != ref.id) continue;
+                    var pins = try self.app.tools.pins.getUntracked();
+                    if (pins.list.len == tools_mod.max_pins) return null;
+                    pins.next_id = @max(pins.next_id, was.id + 1);
+                    try pins.list.append(was);
+                    try self.app.tools.pins.patch(pins);
+                    return ref;
+                }
+                return null;
+            },
             .save => {
                 if (try self.app.world.keptById(ref.id) != null) return ref;
                 for (places.slice()) |was| {
@@ -376,10 +397,22 @@ pub const Guides = struct {
         return try self.app.world.keptById(ref.id);
     }
 
+    /// A pin that came with a guide, as it is now: it may leave when its entry does.
+    fn pinThatMayGo(self: *Guides, ref: Ref) !?tools_mod.Dropped {
+        if (ref.kind != .pin) return null;
+        const pin = try self.app.tools.pinById(ref.id) orelse return null;
+        return if (pin.brought) pin else null;
+    }
+
     /// Whether everything Undo would put back can be: every place is kept
     /// still, or there is room to keep it again.
     fn canRevive(self: *Guides, was: *const Undo) !bool {
         var need: usize = 0;
+        var need_pins: usize = 0;
+        for (was.pins.slice()) |*pin| {
+            if (try self.app.tools.pinById(pin.id) == null) need_pins += 1;
+        }
+        if (need_pins > tools_mod.max_pins - (try self.app.tools.pins.getUntracked()).list.len) return false;
         const refs: []const Entry = switch (was.what) {
             .entry => (&was.entry)[0..1],
             .guide => was.whole.entries.slice(),
@@ -489,7 +522,10 @@ pub const Guides = struct {
             {
                 var before = try self.store.readUntracked();
                 defer before.deinit();
-                for (guide.entries.slice()) |entry| if (try self.wouldGo(entry.ref)) |place| try last.places.append(place);
+                for (guide.entries.slice()) |entry| {
+                    if (try self.wouldGo(entry.ref)) |place| try last.places.append(place);
+                    if (try self.pinThatMayGo(entry.ref)) |pin| try last.pins.append(pin);
+                }
             }
             _ = try lib.list.orderedRemove(i);
             try self.app.rt.batch(.{ self, &lib, &guide, id, &last }, struct {
@@ -508,7 +544,44 @@ pub const Guides = struct {
     /// Something stopped pointing at a kept thing. If nothing else does, a
     /// place without a star goes. A pin stays: it is the user's own mark.
     fn let(self: *Guides, ref: Ref) !void {
-        if (ref.kind == .save) try self.app.world.release(ref.id);
+        switch (ref.kind) {
+            .save => try self.app.world.release(ref.id),
+            // A pin that only came with a guide leaves when nothing points at it
+            // any more, as a place without a star does. A pin of the user's own stays.
+            .pin => {
+                const pin = try self.app.tools.pinById(ref.id) orelse return;
+                if (!pin.brought or try self.pointedAt(ref)) return;
+                var pins = try self.app.tools.pins.getUntracked();
+                for (pins.list.slice(), 0..) |one, i| if (one.id == ref.id) {
+                    _ = try pins.list.orderedRemove(i);
+                    break;
+                };
+                if (try self.app.tools.card.getUntracked()) |card| if (card.id == ref.id) try self.app.tools.closeCard();
+                try self.app.tools.pins.patch(pins);
+            },
+        }
+    }
+
+    /// What deleting a guide would do to its places: how many leave with it,
+    /// and how many stay because they are saved or used elsewhere.
+    pub fn fate(self: *Guides, guide_id: u32) !Fate {
+        var guard = try self.store.readUntracked();
+        defer guard.deinit();
+        var leaving: u8 = 0;
+        var staying: u8 = 0;
+        for (guard.value.list.slice()) |*guide| {
+            if (guide.id != guide_id) continue;
+            for (guide.entries.slice()) |*entry| {
+                const uses = guard.value.uses(entry.ref);
+                const only_here = !uses.home and !uses.work and uses.guides <= 1;
+                const own = switch (entry.ref.kind) {
+                    .save => if (try self.app.world.keptById(entry.ref.id)) |kept| kept.starred else false,
+                    .pin => if (try self.app.tools.pinById(entry.ref.id)) |pin| !pin.brought else false,
+                };
+                if (only_here and !own) leaving += 1 else staying += 1;
+            }
+        }
+        return .{ .leave = leaving, .stay = staying };
     }
 
     /// Makes a guide, puts the subject in it if there is one, and shows it in
@@ -714,15 +787,24 @@ pub const Guides = struct {
 
     /// How a trip from this guide stands right now. Null for no guide or an empty one.
     fn tripAsk(self: *Guides, guide_id: u32) !?TripAsk {
+        var stamp = std.hash.Wyhash.init(0);
         const places: usize = blk: {
             var guard = try self.store.readUntracked();
             defer guard.deinit();
-            for (guard.value.list.slice()) |*guide| if (guide.id == guide_id) break :blk guide.entries.len;
+            for (guard.value.list.slice()) |*guide| if (guide.id == guide_id) {
+                for (guide.entries.slice()) |*entry| {
+                    stamp.update(std.mem.asBytes(&entry.id));
+                    stamp.update(std.mem.asBytes(&entry.ref.id));
+                    stamp.update(&.{@backingInt(entry.ref.kind)});
+                }
+                break :blk guide.entries.len;
+            };
             return null;
         };
         if (places == 0) return null;
-        const now = (try self.app.trips.sequence.getUntracked()).len;
-        return .{ .guide = guide_id, .replaces = now, .places = @intCast(places), .fits = @intCast(@min(places, trip.max_stops)) };
+        const seq = try self.app.trips.sequence.getUntracked();
+        stamp.update(std.mem.sliceAsBytes(seq.id[0..seq.len]));
+        return .{ .guide = guide_id, .replaces = seq.len, .places = @intCast(places), .fits = @intCast(@min(places, trip.max_stops)), .stamp = stamp.final() };
     }
 
     /// Yes to what `trip_ask` said, if that is still how things stand.
@@ -732,7 +814,7 @@ pub const Guides = struct {
         // The open trip or the guide changed while the question stood: Yes was
         // to another question, so this one is asked afresh.
         const now = try self.tripAsk(ask.guide) orelse return;
-        if (now.replaces != ask.replaces or now.places != ask.places) {
+        if (now.stamp != ask.stamp) {
             if (now.replaces != 0 or now.places > trip.max_stops) return self.trip_ask.set(now);
         }
         try self.makeTrip(ask.guide);
@@ -951,6 +1033,8 @@ pub const Guides = struct {
                     fresh.id = pins.next_id;
                     pins.next_id += 1;
                     fresh.saved = true;
+                    // Here for this guide only, until the user makes it their own.
+                    fresh.brought = true;
                     try pins.list.append(fresh);
                     break :blk .{ .kind = .pin, .id = fresh.id };
                 },
@@ -1018,6 +1102,7 @@ pub const Guides = struct {
             var last: Undo = .{ .what = .entry, .index = @intCast(i), .guide = guide_id, .entry = entry };
             try self.hush();
             if (try self.wouldGo(entry.ref)) |place| try last.places.append(place);
+            if (try self.pinThatMayGo(entry.ref)) |pin| try last.pins.append(pin);
             _ = try guide.entries.orderedRemove(i);
             try self.app.rt.batch(.{ self, &lib, &entry, &last }, struct {
                 fn run(ctx: anytype) !void {
@@ -1618,6 +1703,13 @@ test "Start Trip copies a guide's order once, asks before it replaces a trip or 
     try t.expectEqual(mine, try trips.active());
     try t.expectEqual(4, (try mine.store.getUntracked()).stops.len);
     try guides.cancelTrip();
+    // The same number of places in another order is another question too.
+    try guides.startTrip(guide);
+    try guides.nudge(guide, first, true);
+    try guides.confirmTrip();
+    try t.expect(try guides.trip_ask.getUntracked() != null);
+    try t.expectEqual(mine, try trips.active());
+    try guides.cancelTrip();
     // Yes: the trip is the guide as it stands now.
     try guides.startTrip(guide);
     try guides.confirmTrip();
@@ -1795,6 +1887,72 @@ test "two pins alike in a file come in as two: a pin here answers for one of the
     try t.expect(made.entries.slice()[0].ref.eql(.{ .kind = .pin, .id = mine }));
     try t.expect(!made.entries.slice()[1].ref.eql(made.entries.slice()[0].ref));
     try t.expectEqual(2, (try r.app.tools.pins.getUntracked()).list.len);
+}
+
+test "a pin that only came with a guide leaves with it and comes back with Undo; one made the user's own, or used as Home, stays" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const kit = &r.app.tools;
+    var staged: guide_file.Staged = .{};
+    staged.name.set("Harbour");
+    for ([_][]const u8{ "Quay", "Locker", "Bench" }, 0..) |name, i| {
+        var pin: tools_mod.Dropped = .{ .id = 0, .lat = 10 + @as(f64, @floatFromInt(i)), .lon = 20, .saved = true };
+        pin.name.set(name);
+        staged.items[i] = .{ .what = .{ .pin = pin } };
+    }
+    staged.items[0].note.set("meet here");
+    staged.items[3] = .{ .what = .{ .place = .{ .id = 0, .starred = false, .place = spotAt(48.858, 2.294, "Eiffel Tower", 5013364) } } };
+    staged.len = 4;
+    try guides.take(&staged);
+    const guide = (try guides.store.getUntracked()).list.slice()[0];
+    const quay = guide.entries.slice()[0].ref.id;
+    const locker = guide.entries.slice()[1].ref.id;
+    const bench = guide.entries.slice()[2].ref.id;
+    for ([_]u32{ quay, locker, bench }) |id| try t.expect((try kit.pinById(id)).?.brought);
+    // Renamed, the locker is the user's own. The bench becomes Home.
+    try kit.rename(locker, "My locker");
+    try t.expect(!(try kit.pinById(locker)).?.brought);
+    try t.expect(try guides.set(.home, .{ .pin = bench }));
+
+    // Said before it happens: the quay and the tower go, the locker and Home stay.
+    try t.expect(std.meta.eql(Fate{ .leave = 2, .stay = 2 }, try guides.fate(guide.id)));
+    try guides.delete(guide.id);
+    try t.expectEqual(null, try kit.pinById(quay));
+    try t.expect(try kit.pinById(locker) != null);
+    try t.expect(try kit.pinById(bench) != null);
+    try t.expectEqual(0, (try r.app.world.book.getUntracked()).saved.len);
+
+    // Undo: all of it, the quay under its own number and still the guide's.
+    try t.expect(try guides.undo());
+    var lib = try guides.store.getUntracked();
+    const back = lib.find(guide.id).?;
+    try t.expectEqual(4, back.entries.len);
+    try t.expect(back.entries.slice()[0].ref.eql(.{ .kind = .pin, .id = quay }));
+    try t.expectEqualStrings("meet here", back.entries.slice()[0].note.text());
+    try t.expectEqualStrings("Quay", (try kit.pinById(quay)).?.name.text());
+    try t.expect((try kit.pinById(quay)).?.brought);
+
+    // Taken out of the guide alone, the same: gone, and back with Undo.
+    try guides.remove(guide.id, back.entries.slice()[0].id);
+    try t.expectEqual(null, try kit.pinById(quay));
+    try t.expect(try guides.undo());
+    try t.expect(try kit.pinById(quay) != null);
+
+    // Home moves off the bench while its guide still holds it: it stays. When
+    // the guide lets go of it too, it leaves, since nobody made it their own.
+    try guides.clear(.home);
+    try t.expect(try kit.pinById(bench) != null);
+    lib = try guides.store.getUntracked();
+    try guides.remove(guide.id, lib.find(guide.id).?.entries.slice()[2].id);
+    try t.expectEqual(null, try kit.pinById(bench));
+    // A pin dropped by hand and put in a guide never leaves with it.
+    const mine = (try kit.drop(.{ .lat = 1, .lon = 2 })).?;
+    try t.expect(try guides.add(guide.id, .{ .pin = mine }));
+    try guides.delete(guide.id);
+    try t.expect(try kit.pinById(mine) != null);
+    try t.expectEqual(null, try kit.pinById(quay));
 }
 
 test "a guide file that cannot be taken changes nothing: broken, no room for the guide, its places or its pins" {

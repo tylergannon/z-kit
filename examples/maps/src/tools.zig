@@ -41,6 +41,10 @@ pub const Dropped = struct {
     address: Str(160) = .{},
     /// Kept between runs. An unsaved pin lasts until the app closes.
     saved: bool = false,
+    /// Came in with an imported guide and has not been touched since: not
+    /// saved by hand, renamed, noted or moved. Such a pin is here only for
+    /// its guide and leaves with it; any of those makes it the user's own.
+    brought: bool = false,
 
     /// What to call it: the user's name, else what it is. Never the name of
     /// whatever stands nearest: a pin on the riverbank is not the café beside it.
@@ -597,6 +601,7 @@ pub const Tools = struct {
         _ = try tools.edit(id, std.mem.trim(u8, name, " \t\r\n"), struct {
             fn change(text: []const u8, p: *Dropped) void {
                 p.name.set(text);
+                p.brought = false;
             }
         }.change);
     }
@@ -605,6 +610,7 @@ pub const Tools = struct {
         _ = try tools.edit(id, std.mem.trim(u8, note, " \t\r\n"), struct {
             fn change(text: []const u8, p: *Dropped) void {
                 p.note.set(text);
+                p.brought = false;
             }
         }.change);
     }
@@ -615,6 +621,7 @@ pub const Tools = struct {
         _ = try tools.edit(id, saved, struct {
             fn change(on: bool, p: *Dropped) void {
                 p.saved = on;
+                p.brought = false;
             }
         }.change);
     }
@@ -626,6 +633,7 @@ pub const Tools = struct {
                 p.lat = at.lat;
                 p.lon = at.lon;
                 p.address = .{};
+                p.brought = false;
             }
         }.change);
         if (!moved) return;

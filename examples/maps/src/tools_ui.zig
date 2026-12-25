@@ -379,15 +379,17 @@ pub const PinCard = struct {
         }
         const saving = try self.app.saving.get();
         const in_file = pin.id < (try self.app.in_file.get()).pins;
-        ui.setText(self.kind, if (!pin.saved) "Temporary pin \u{00B7} not saved" else saving.keptWords(in_file, "Saved pin"));
+        // A pin that came with a guide is kept for the guide, not yet for itself.
+        const own = pin.saved and !pin.brought;
+        ui.setText(self.kind, if (!pin.saved) "Temporary pin \u{00B7} not saved" else if (pin.brought) "Came with a guide \u{00B7} leaves with it unless saved" else saving.keptWords(in_file, "Saved pin"));
         c.gtk_label_set_wrap(@ptrCast(self.kind), 1);
         c.gtk_label_set_max_width_chars(@ptrCast(self.kind), 10);
         c.gtk_widget_set_halign(self.kind, c.GTK_ALIGN_FILL);
         var buf: [64]u8 = undefined;
         c.gtk_label_set_text(@ptrCast(self.coords), coordinates(&buf, pin.lat, pin.lon, true).ptr);
-        c.gtk_button_set_label(@ptrCast(self.save), if (pin.saved) saving.savedLabel(in_file) else "\u{2606} Save");
-        c.gtk_widget_set_tooltip_text(self.save, if (!pin.saved) "Keep this pin on this computer" else saving.tip(in_file, "Stop keeping this pin between runs"));
-        if (pin.saved) c.gtk_widget_add_css_class(self.save, "saved") else c.gtk_widget_remove_css_class(self.save, "saved");
+        c.gtk_button_set_label(@ptrCast(self.save), if (own) saving.savedLabel(in_file) else "\u{2606} Save");
+        c.gtk_widget_set_tooltip_text(self.save, if (!own) "Keep this pin on this computer" else saving.tip(in_file, "Stop keeping this pin between runs"));
+        if (own) c.gtk_widget_add_css_class(self.save, "saved") else c.gtk_widget_remove_css_class(self.save, "saved");
         c.gtk_button_set_label(@ptrCast(self.move), if (on.moving) "Cancel Move" else "Move");
         c.gtk_button_set_label(@ptrCast(self.remove), if (on.confirm) "Confirm" else "Remove");
         if (on.confirm) c.gtk_widget_add_css_class(self.remove, "danger") else c.gtk_widget_remove_css_class(self.remove, "danger");
@@ -443,7 +445,7 @@ pub const PinCard = struct {
         const self = of(data);
         const card = self.open() orelse return;
         const pin = (self.app.tools.pinById(card.id) catch null) orelse return;
-        ui.report(self.app.tools.setSaved(card.id, !pin.saved));
+        ui.report(self.app.tools.setSaved(card.id, !pin.saved or pin.brought));
     }
 
     fn onMove(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
