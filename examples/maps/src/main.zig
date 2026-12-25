@@ -4,6 +4,7 @@ const c = @import("c");
 const g = @import("reactive_graph");
 const mapdata = @import("mapdata.zig");
 const state = @import("state.zig");
+const areas = @import("areas.zig");
 const route = @import("route.zig");
 const wt = @import("world_tiles");
 const ws = @import("world_services");
@@ -32,19 +33,22 @@ fn config() state.Config {
     var cfg: state.Config = .{};
     cfg.search_delay.ms = envNumber("ZKIT_MAPS_SEARCH_DELAY_MS");
     if (c.g_getenv("ZKIT_MAPS_SEARCH_SLOW")) |text| cfg.search_delay.only = .from(std.mem.span(text));
-    // Region packs wait a little per part by default, so their progress is visible.
-    cfg.region_delay_ms = if (c.g_getenv("ZKIT_MAPS_REGION_DELAY_MS") != null) envNumber("ZKIT_MAPS_REGION_DELAY_MS") else 350;
     cfg.route_delay_ms = envNumber("ZKIT_MAPS_ROUTE_DELAY_MS");
     return cfg;
 }
 
 /// The folder the world's tiles are kept in: `ZKIT_MAPS_CACHE`, else the user's cache folder.
-fn openStore(gpa: std.mem.Allocator, io: std.Io) ?wt.store.Store {
+/// `dir` is given the folder's path, the caller's to free; `closed` says why there is no store.
+fn openStore(gpa: std.mem.Allocator, io: std.Io, dir: *?[*:0]u8, closed: *areas.Closed) ?wt.store.Store {
     const override = c.g_getenv("ZKIT_MAPS_CACHE");
+    closed.* = .none;
     if (override != null and std.mem.eql(u8, std.mem.span(override), "none")) return null;
     const path: [*:0]u8 = if (override != null) c.g_strdup(override) else c.g_build_filename(c.g_get_user_cache_dir(), "z-kit-maps", "tiles", @as(?*anyopaque, null));
-    defer c.g_free(path);
+    dir.* = path;
+    closed.* = .open;
     return wt.store.Store.init(gpa, io, .{ .cache_dir = std.mem.span(path) }) catch |err| {
+        // Another Maps on the same folder: said in the app, where offline areas would be.
+        closed.* = if (err == error.CacheInUse) .in_use else .broken;
         std.log.warn("the map cache at {s} could not be opened ({t}); showing the bundled map only", .{ path, err });
         return null;
     };
@@ -112,8 +116,13 @@ pub fn main() !void {
     defer pool.deinit();
     // The world's vector tiles: fetched from OpenFreeMap, kept on disk. Without a
     // cache folder the app still runs, on the bundled map alone.
-    var store: ?wt.store.Store = openStore(gpa, pool.io());
+    var cache_dir: ?[*:0]u8 = null;
+    defer if (cache_dir) |path| c.g_free(path);
+    var cache_closed: areas.Closed = .none;
+    var store: ?wt.store.Store = openStore(gpa, pool.io(), &cache_dir, &cache_closed);
     defer if (store) |*open| open.deinit();
+    // What the offline areas' jobs share. It outlives the worker, like the store.
+    var area_base: areas.Base = undefined;
     // Place search and details. Opened once the session says whether the app is
     // offline; closed after the worker has joined every job that could be using it.
     var services: ?ws.Client = null;
@@ -143,9 +152,12 @@ pub fn main() !void {
         try app.trips.attach(.{ .client = &services.?, .delay_ms = envNumber("ZKIT_MAPS_SERVICE_DELAY_MS") });
     }
     var net: Net = undefined;
+    app.areas.closed = cache_closed;
     if (store) |*open| {
         try net.start(&app, open);
         app.net = &net;
+        area_base = .{ .store = open, .dir = if (cache_dir) |path| std.mem.span(path) else "", .delay_ms = envNumber("ZKIT_MAPS_AREA_DELAY_MS") };
+        try app.areas.attach(&area_base);
     }
     // The saved trip, if there is one, is what you were planning last time.
     if (trip_file.defaultPath()) |path| {
@@ -211,7 +223,7 @@ test {
     _ = @import("trip_file.zig");
     _ = @import("persist.zig");
     _ = @import("search.zig");
-    _ = @import("regions.zig");
+    _ = @import("areas.zig");
     _ = @import("route.zig");
     _ = @import("trail.zig");
     _ = @import("world.zig");

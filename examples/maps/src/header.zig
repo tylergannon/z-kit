@@ -49,7 +49,7 @@ pub const Header = struct {
             .compare = ui.widget(c.gtk_check_button_new_with_label("Compare Two Maps")),
             .overview = ui.widget(c.gtk_check_button_new_with_label("Overview Map")),
             .readout = ui.widget(c.gtk_check_button_new_with_label("Coordinates Readout")),
-            .regions = ui.widget(c.gtk_check_button_new_with_label("Offline Regions")),
+            .regions = ui.widget(c.gtk_check_button_new_with_label("Offline Areas")),
             .on_prefs = on_prefs,
             .ctx = ctx,
         };
@@ -179,7 +179,7 @@ pub const Header = struct {
         ui.connect(self.overview, "toggled", onCheck, &app.show_overview);
         ui.connect(self.readout, "toggled", onCheck, &app.show_readout);
         ui.connect(self.regions, "toggled", onCheck, &app.show_regions);
-        c.gtk_widget_set_tooltip_text(self.regions, "Adds the Regions button, for keeping parts of the map on this computer");
+        c.gtk_widget_set_tooltip_text(self.regions, "Keeps the Offline Areas button in the header, for keeping parts of the map on this computer");
         for ([_]*c.GtkWidget{ self.compare, self.overview, self.readout, self.regions }) |check| ui.append(box, check);
         ui.append(box, ui.widget(c.gtk_separator_new(c.GTK_ORIENTATION_HORIZONTAL)));
         ui.connect(item(box, ui.label("Preferences\u{2026}", null), "Ctrl+,"), "clicked", onPrefs, self);

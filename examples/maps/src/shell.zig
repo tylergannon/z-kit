@@ -20,7 +20,7 @@ const carto = @import("carto.zig");
 const wt = @import("world_tiles");
 const Header = @import("header.zig").Header;
 const PrefsDialog = @import("prefs_dialog.zig").PrefsDialog;
-const RegionsPanel = @import("regions_panel.zig").RegionsPanel;
+const areas_ui = @import("areas_ui.zig");
 const trip = @import("trip.zig");
 const world_ui = @import("world_ui.zig");
 const world_mod = @import("world.zig");
@@ -52,7 +52,9 @@ pub const Shell = struct {
     prefs_dialog: PrefsDialog = undefined,
     /// The handler on the window's surface that reports its size.
     surface_layout: c.gulong = 0,
-    regions: RegionsPanel = undefined,
+    /// The Offline Areas button and list, and the card for framing a new one over the main map.
+    areas: areas_ui.Panel = undefined,
+    frame_card: areas_ui.FrameCard = undefined,
     sidebar: Sidebar = undefined,
     details: Details = undefined,
     /// The card for a place anywhere in the world. It stands where `details` does; only one is open.
@@ -159,9 +161,11 @@ pub const Shell = struct {
         try self.toast.watch();
         try self.save_notice.watch();
         _ = try g.watch(owner, self, askedNearby, focusSearch, false);
-        try self.regions.build(owner, &app.regions);
-        c.gtk_header_bar_pack_end(@ptrCast(self.header.bar), self.regions.button);
-        _ = try g.RenderEffect.new(owner, self, showRegions);
+        try self.areas.build(owner, app);
+        c.gtk_header_bar_pack_end(@ptrCast(self.header.bar), self.areas.button);
+        try self.frame_card.build(owner, app);
+        c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.frame_card.root);
+        _ = try g.RenderEffect.new(owner, self, showAreasButton);
         return self;
     }
 
@@ -357,8 +361,11 @@ pub const Shell = struct {
         self.prefs_dialog.dress(dark);
     }
 
-    fn showRegions(self: *Shell) anyerror!void {
-        c.gtk_widget_set_visible(self.regions.button, @intFromBool(try self.app.show_regions.get()));
+    /// The button is there when asked for in the menu, and whenever there is an area to look after.
+    fn showAreasButton(self: *Shell) anyerror!void {
+        const wanted = try self.app.show_regions.get();
+        const any = (try self.app.areas.list()).len != 0;
+        c.gtk_widget_set_visible(self.areas.button, @intFromBool(wanted or any or try self.app.areas.panel_open.get()));
     }
 
     /// Mounts the trip panel while its switch is on. The trip itself lives in

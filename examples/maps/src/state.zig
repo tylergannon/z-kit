@@ -10,7 +10,7 @@ const trip = @import("trip.zig");
 const search = @import("search.zig");
 const route = @import("route.zig");
 const Trail = @import("trail.zig").Trail;
-const regions = @import("regions.zig");
+const areas = @import("areas.zig");
 const testing = @import("testing.zig");
 const pins = @import("pins.zig");
 const prefs_mod = @import("prefs.zig");
@@ -32,8 +32,6 @@ pub const Area = struct { rect: geo.Rect, serial: u32 };
 
 pub const Config = struct {
     search_delay: search.Delay = .{},
-    /// Wait per strip of a region pack, so its progress can be seen.
-    region_delay_ms: u32 = 0,
     /// Makes every route take this much longer, so an edit or a closed pane mid-load can be tried.
     route_delay_ms: u32 = 0,
 };
@@ -309,7 +307,7 @@ pub const App = struct {
     net_epoch: g.RwSignal(u32),
     /// Somewhere on the planet to fly the active map to: a typed city or coordinates.
     jump: g.RwSignal(?Jump),
-    /// The header shows the Offline Regions button.
+    /// The header shows the Offline Areas button even when there are no areas yet.
     show_regions: g.RwSignal(bool),
     /// The sidebar is open.
     show_sidebar: g.RwSignal(bool),
@@ -321,7 +319,8 @@ pub const App = struct {
     /// The user opened the sidebar in a window too narrow for it; it shows anyway.
     sidebar_forced: g.RwSignal(bool),
     /// Offline region packs.
-    regions: regions.Regions,
+    /// The parts of the world map kept on this computer.
+    areas: areas.Areas,
 
     /// The trip being planned, its panel switch and its directions.
     trips: trip.Trips,
@@ -411,7 +410,7 @@ pub const App = struct {
             .search_refused = try .new(owner, false),
             .search_failed = undefined,
             .trips = undefined,
-            .regions = undefined,
+            .areas = undefined,
             .trail = undefined,
             .hovered = undefined,
             .anchor = undefined,
@@ -431,7 +430,7 @@ pub const App = struct {
         _ = try g.watch(owner, app, queryOf, runSearch, true);
         app.in_view = try .new(owner, app, computeInView);
         app.listed = try .new(owner, app, computeListed);
-        try app.regions.init(owner, worker, map, config.region_delay_ms);
+        try app.areas.init(app, owner);
         try app.trips.init(rt.allocator, owner, map, .{ .worker = worker, .box = box, .route_delay_ms = config.route_delay_ms, .offline = app.prefs.offline_only, .service_switching = app.service_switching });
         _ = try g.watch(owner, app, routeLanded, frameRoute, false);
         try app.trail.init(rt.allocator, owner, map, &app.trips);
@@ -463,6 +462,7 @@ pub const App = struct {
         app.gate.deinit();
         app.trips.deinit();
         app.owner.deinit();
+        app.areas.deinit();
         app.trail.deinit();
     }
 

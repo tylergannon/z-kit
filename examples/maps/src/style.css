@@ -86,14 +86,23 @@ window.dark switch:checked { background: #0a84ff; }
 .streets .section { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.45); margin: 4px 10px 2px 10px; }
 .streets button.street { border: none; box-shadow: none; background: none; padding: 5px 10px; border-radius: 8px; min-height: 0; }
 .streets button.street:hover { background: alpha(var(--ink), 0.06); }
-.regions { padding: 6px 4px 4px 4px; }
-.regions-title { font-size: 15px; font-weight: 700; margin: 2px 8px 6px 8px; }
-.region { padding: 8px; border-top: 1px solid alpha(var(--ink), 0.08); }
-.region progressbar { margin: 4px 0 2px 0; }
-.region progressbar trough, .region progressbar progress { min-height: 4px; min-width: 20px; }
-.regions-foot { padding: 8px; border-top: 1px solid alpha(var(--ink), 0.08); }
-.regions .dim { font-size: 12px; color: alpha(var(--ink), 0.55); }
-.regions .problem { color: var(--bad); }
+.areas { padding: 6px 4px 4px 4px; }
+.areas-title { font-size: 15px; font-weight: 700; margin: 2px 8px 6px 8px; }
+.areas-note { margin: 2px 8px 8px 8px; }
+.area { padding: 9px 8px; border-top: 1px solid alpha(var(--ink), 0.08); }
+.area .row-name { font-weight: 700; font-size: 13.5px; }
+.area progressbar { margin: 4px 0 2px 0; }
+.area progressbar trough, .area progressbar progress { min-height: 4px; min-width: 20px; }
+.area button { min-height: 24px; padding: 1px 9px; font-size: 12px; margin-top: 3px; }
+.area-confirm { margin-top: 4px; font-size: 12.5px; }
+.areas-foot { padding: 8px; border-top: 1px solid alpha(var(--ink), 0.08); }
+.areas .dim { font-size: 12px; color: alpha(var(--ink), 0.6); }
+.areas .problem, .frame-card .problem { color: var(--bad); font-size: 12.5px; }
+.frame-card { margin: 14px; padding: 13px 14px 12px 14px; font-size: 12.5px; }
+.frame-title { font-size: 15px; font-weight: 700; }
+.frame-cost { font-size: 14px; font-weight: 700; font-feature-settings: "tnum"; margin-top: 2px; }
+.frame-section { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.5); margin-top: 6px; }
+.frame-card .dim { font-size: 12px; color: alpha(var(--ink), 0.62); }
 .trip-spinner { margin-right: 12px; }
 .route-choice { margin: 2px 12px 8px 12px; }
 .route-choice button { font-size: 12.5px; min-height: 26px; padding: 0 4px; }

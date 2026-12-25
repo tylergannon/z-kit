@@ -8,6 +8,7 @@ const g = @import("reactive_graph");
 const prefs = @import("prefs.zig");
 const state = @import("state.zig");
 const ui = @import("ui.zig");
+const areas_mod = @import("areas.zig");
 const App = state.App;
 const Prefs = prefs.Prefs;
 
@@ -27,6 +28,12 @@ pub const PrefsDialog = struct {
     cap: *c.GtkWidget = undefined,
     usage: *c.GtkWidget = undefined,
     clear: *c.GtkWidget = undefined,
+    /// Backs out of clearing the cache. There only while the question is asked.
+    keep: *c.GtkWidget = undefined,
+    /// Clear Cache was pressed once: the row asks, and says what is spared.
+    armed: g.RwSignal(bool) = undefined,
+    areas_note: *c.GtkWidget = undefined,
+    manage: *c.GtkWidget = undefined,
     /// One wait, started when map pictures arrive, before asking the cache how
     /// full it is: a burst of arrivals is measured once.
     timer: c.guint = 0,
@@ -55,6 +62,7 @@ pub const PrefsDialog = struct {
         const window = ui.widget(c.gtk_window_new());
         errdefer c.gtk_window_destroy(@ptrCast(window));
         self.owner = owner;
+        self.armed = try .new(owner, false);
         c.gtk_window_set_title(@ptrCast(window), "Preferences");
         c.gtk_window_set_transient_for(@ptrCast(window), @ptrCast(self.parent));
         c.gtk_window_set_default_size(@ptrCast(window), 500, 660);
@@ -77,6 +85,14 @@ pub const PrefsDialog = struct {
         self.cap = ui.widget(c.gtk_spin_button_new_with_range(Prefs.min_cache_mb, Prefs.max_cache_mb, 32));
         self.usage = ui.label("", "row-note");
         self.clear = ui.widget(c.gtk_button_new_with_label("Clear Cache"));
+        c.gtk_widget_set_tooltip_text(self.clear, "Removes map you have only looked at. Offline areas are not touched.");
+        self.keep = ui.widget(c.gtk_button_new_with_label("Keep"));
+        c.gtk_widget_set_visible(self.keep, 0);
+        const clearing = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
+        ui.append(clearing, self.keep);
+        ui.append(clearing, self.clear);
+        self.areas_note = ui.label("", "row-note");
+        self.manage = ui.widget(c.gtk_button_new_with_label("Manage\u{2026}"));
 
         var rows = group(page, "APPEARANCE");
         row(rows, "Theme", null, self.theme);
@@ -88,7 +104,8 @@ pub const PrefsDialog = struct {
         rows = group(page, "OFFLINE AND STORAGE");
         row(rows, "Offline only", "Nothing is fetched from the network. The map shows what is already on this computer.", self.offline);
         row(rows, "Map cache limit (MB)", "Map tiles you have looked at are kept on disk up to this size, oldest dropped first.", self.cap);
-        rowWith(rows, "Map cache", self.usage, self.clear);
+        rowWith(rows, "Map cache", self.usage, clearing);
+        rowWith(rows, "Offline areas", self.areas_note, self.manage);
         rows = group(page, "OPEN DATA SERVICES");
         for (services) |service| {
             const line = ui.box(c.GTK_ORIENTATION_VERTICAL, 2);
@@ -109,6 +126,8 @@ pub const PrefsDialog = struct {
         ui.connect(self.offline, "notify::active", onOffline, self);
         ui.connect(self.cap, "value-changed", onCap, self);
         ui.connect(self.clear, "clicked", onClear, self);
+        ui.connect(self.keep, "clicked", onKeep, self);
+        ui.connect(self.manage, "clicked", onManage, self);
         ui.connect(window, "close-request", onCloseRequest, self);
         const keys = c.gtk_event_controller_key_new();
         ui.connect(keys, "key-pressed", onKey, self);
@@ -211,17 +230,37 @@ pub const PrefsDialog = struct {
         const used = try self.app.cache_used.get();
         const cap = try self.app.prefs.cache_cap_mb.get();
         const limit = try self.app.cache_limit.get();
+        const armed = try self.armed.get();
+        const areas = &self.app.areas;
+        const kept = try areas.totals.get();
+        const count = (try areas.list()).len;
         const has_store = self.app.net != null;
         c.gtk_widget_set_sensitive(self.clear, @intFromBool(has_store and used != 0));
         c.gtk_widget_set_sensitive(self.cap, @intFromBool(has_store));
-        if (!has_store) return ui.setText(self.usage, "No cache folder is open; the map is not kept on disk.");
-        const mb = @as(f64, @floatFromInt(used)) / (1024.0 * 1024.0);
+        c.gtk_widget_set_sensitive(self.manage, @intFromBool(has_store or areas.closed == .in_use));
+        c.gtk_widget_set_visible(self.keep, @intFromBool(armed));
+        c.gtk_button_set_label(@ptrCast(self.clear), if (armed) "Clear Browsed Map" else "Clear Cache");
+        if (armed) ui.addClass(self.clear, "destructive-action") else c.gtk_widget_remove_css_class(self.clear, "destructive-action");
+        var a: [96]u8 = undefined;
+        var b: [32]u8 = undefined;
+        ui.setText(self.areas_note, switch (areas.closed) {
+            .open => if (count == 0) "None yet. Frame a part of the map to keep it, and the names on it, on this computer." else std.fmt.bufPrint(&a, "{d} {s}, {s}. Kept until you delete them.", .{ count, if (count == 1) "area" else "areas", areas_mod.sizeText(&b, kept.areas) }) catch "",
+            .in_use => "Another Maps window is using the map folder, so this one can't show or change offline areas. Close the other, then start Maps again.",
+            .none, .broken => "No cache folder is open, so no area can be kept.",
+        });
+        if (!has_store) return ui.setText(self.usage, if (areas.closed == .in_use) "Another Maps window is using the map folder; this one keeps no map on disk." else "No cache folder is open; the map is not kept on disk.");
+        const mb = megabytes(used);
+        if (armed) return ui.setTextFmt(self.usage, "Remove the {d:.1} MB of map you have only looked at? Your offline areas ({s}) are not touched.", .{ mb, areas_mod.sizeText(&b, kept.areas) });
         if (try self.app.cache_problem.get()) {
             // Say the limit that really applies, not the one that was asked for.
             if (limit.refused_mb != null and limit.in_force_mb != 0) return ui.setTextFmt(self.usage, "A limit of {d} MB could not be set; {d} MB still applies. Using {d:.1} MB.", .{ limit.refused_mb.?, limit.in_force_mb, mb });
             return ui.setTextFmt(self.usage, "The cache could not be changed; the limit is not in force. Using {d:.1} MB.", .{mb});
         }
-        ui.setTextFmt(self.usage, "Using {d:.1} MB of {d} MB. Saved offline regions are kept apart.", .{ mb, cap });
+        ui.setTextFmt(self.usage, "Using {d:.1} MB of {d} MB for map you have looked at. Offline areas are kept apart and are not cleared from here.", .{ mb, cap });
+    }
+
+    fn megabytes(bytes: u64) f64 {
+        return @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0);
     }
 
     /// Wears the look on show. The main window says when, so that this window
@@ -284,10 +323,27 @@ pub const PrefsDialog = struct {
         ui.report(self.app.prefs.setCacheCap(@intCast(@max(0, c.gtk_spin_button_get_value_as_int(spin)))));
     }
 
+    /// The first press asks, saying what goes and what stays; the second clears.
     fn onClear(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         if (self.window == null) return;
+        const armed = self.armed.getUntracked() catch false;
+        ui.report(self.armed.set(!armed));
+        if (!armed) return;
         if (self.app.net) |net| ui.report(net.clear());
+    }
+
+    fn onKeep(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        if (self.window == null) return;
+        ui.report(self.armed.set(false));
+    }
+
+    fn onManage(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        if (self.window == null) return;
+        ui.report(self.app.areas.openPanel());
+        self.close();
     }
 
     fn touched(self: *PrefsDialog) anyerror!u32 {

@@ -31,10 +31,10 @@ Needs Zig 0.17.1 and GTK 4 development files (`pkg-config gtk4`).
 | **Map Style** | Explore, Muted or Transit colours, and Light, Dark or Match the System. The window's own colours follow. |
 | **Directions** | Show or hide the trip panel |
 | Share button | Copy a link to this view (it opens in a browser), or its coordinates |
-| Menu button (☰) | Show or hide Compare Two Maps, Overview Map, Coordinates Readout and the Offline Regions button; open Preferences |
+| Menu button (☰) | Show or hide Compare Two Maps, Overview Map, Coordinates Readout and the Offline Areas button; open Preferences |
 | Overview Map | The whole world, with a box where each map is looking. Click or drag in it to move the active map there; a flight in progress stops. |
-| Ctrl+, | Preferences: theme, map style, kilometres or miles, what the mouse wheel does, reduce motion, **Offline only**, the map cache's size limit, how full it is and **Clear Cache**, and the list of data services the app can contact |
-| **Regions** (after switching it on in the menu) | Make offline packs of four neighbourhoods, several at once, each with its own progress, Cancel and Remove. With the list closed, the button shows a spinner and how many are packing, then names a pack when it is ready. |
+| Ctrl+, | Preferences: theme, map style, kilometres or miles, what the mouse wheel does, reduce motion, **Offline only**, the map cache's size limit, how full it is and **Clear Cache** (which asks first, and says that offline areas are not touched), your offline areas, and the list of data services the app can contact |
+| **Offline Areas** (in the header once you have an area or switch it on in the menu; also **Manage…** in Preferences) | Keep parts of the world map on this computer. See *Offline areas* below. |
 | Category chips (Coffee, Food, Bars, …) | Show only those categories. Several chips combine. Typed words search every category, and the chips fade while they do. |
 | **Saved** | List every place you saved from a details card. Only the search narrows it. |
 | **Copy Address**, **Copy Coordinates** | Put that text on the clipboard |
@@ -175,6 +175,43 @@ has not been saved, renamed, noted or moved since (its card says "Came with a
 guide · leaves with it unless saved"). The second press of Delete says both
 numbers first ("1 place goes with it. 2 stay because you saved or use them."),
 and Undo brings all of it back.
+
+## Offline areas
+
+**Offline Areas → New Area…** puts a frame on the main map. Move and zoom the map
+until the frame holds what you want; it may cross the date line. Before anything is
+downloaded the card says what the frame would take: the number of tiles (exact), the
+size (a guess, said as one: "Roughly ~16 MB"), the free room on the disk, and the limit
+for one area, 3,000 tiles and 50 MB, which is what the free map service allows a guest.
+A frame over the limit turns red and cannot be downloaded; zoom in and save a second
+area for the rest. Nothing is split for you. The card also says what will work there
+without a connection: the map and your saved places and guides, yes; search by the
+names on the downloaded map, roughly (a street is found at about the right spot, house
+numbers and some businesses are not); directions outside Portland, no.
+
+An area holds zoom levels 0 to 14; closer views are drawn sharp from level 14. Each
+area downloads by itself, one tile at a time, beside any others. Its row shows its
+name, its size on disk, the day it was last whole, how many tiles of how many are in,
+and why it stopped if it did. **Pause** keeps everything so far and **Resume** or
+**Retry** carries on from there, also after the app was closed. **Cancel** throws away
+a first download that never finished; on an area being updated it throws away only the
+unfinished update. **Update** downloads the area afresh while the copy you have stays
+in use until the new one is whole. **Delete** asks first and says what goes; tiles
+another area also covers stay with that area. **Go To** shows the whole area.
+
+The list also gives the total for all offline areas and, apart from it, the size of
+the map you have only looked at, which is what **Clear Cache** in Preferences removes.
+
+While the list is open, while a new area is framed, and whenever **Offline only** is
+on, each area is outlined on the map with its name ("not whole yet" until it is).
+Offline, the map inside an outline is whole down to street level; outside it the map
+shows what little it has, coarser, with a notice that says the map is only saved
+inside the outlined areas. It is never left blank with a spinner.
+
+Only one Maps at a time can use the map folder. A second one says so in this list and
+in Preferences, and shows and changes no areas.
+
+Areas are recorded in the tile store's own folder, not in the session file.
 
 ## The Transit style
 
@@ -348,7 +385,7 @@ These make background work slow enough to watch. All are milliseconds.
 | --- | --- |
 | `ZKIT_MAPS_SEARCH_DELAY_MS` | Every search waits this long |
 | `ZKIT_MAPS_SEARCH_SLOW=<text>` | With the above, only a search for exactly this text waits. Type `po` then `pow` to see an older, slower search finish last and not replace the newer one. |
-| `ZKIT_MAPS_REGION_DELAY_MS` | Wait per part of a region pack (350 when unset) |
+| `ZKIT_MAPS_AREA_DELAY_MS` | Wait before each tile of an offline area's download, so its progress can be watched |
 | `ZKIT_MAPS_ROUTE_DELAY_MS` | Directions wait this long |
 | `ZKIT_MAPS_TILE_DELAY_MS` | Each map tile waits this long, which shows the stretched stand-in |
 | `ZKIT_MAPS_PHOTON_URL=<url>` | Place search is asked here instead of photon.komoot.io. Plain `http://127.0.0.1:…` works, so tests and loops talk to a stand-in on this computer |
@@ -422,7 +459,7 @@ the query and what was changed. Place details are copied from OSM tags; nothing 
 | `src/sprites.zig` | Ready-drawn pictures of labels and pins, bounded in memory |
 | `src/bridge.zig` | Runs the reactive executor and delivers finished background work from a GLib main-loop source |
 | `src/search.zig` | Search for places and streets, as background work |
-| `src/regions.zig`, `src/regions_panel.zig` | Region packs and their popover |
+| `src/areas.zig`, `src/areas_ui.zig` | Offline areas: the list kept in step with the tile store, one download chain per area; the header list and the card for framing a new one |
 | `src/route.zig` | Directions for a whole trip, with an alternate and turn list, as background work |
 | `src/trail.zig` | The simulated GPS trail and its GPX export |
 | `src/trip.zig` | The trip as a `reactive_stores` Store, its directions, the trip file format. No GTK. |
