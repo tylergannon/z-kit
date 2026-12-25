@@ -1263,7 +1263,10 @@ test "offline, a name is found on the downloaded maps, said as such; with no are
     try t.expect(rows.local and rows.len != 0);
     const first = rows.items[0];
     try t.expect(std.ascii.findIgnoreCase(first.name.text(), "eiffel") != null);
-    try t.expectEqualStrings("Downloaded map", first.where.text());
+    // One name standing on the map several times over close by is one row: nobody could choose between them.
+    for (rows.list(), 0..) |*a, i| for (rows.list()[i + 1 ..]) |*b| {
+        try t.expect(!std.ascii.eqlIgnoreCase(a.name.text(), b.name.text()) or @import("world.zig").metres(a.lat, a.lon, b.lat, b.lon) > 600);
+    };
     try t.expect(first.osm == null);
     try t.expect(inside(bounds, .{ .lat = first.lat, .lon = first.lon }));
 
@@ -1328,13 +1331,19 @@ test "offline, a name is found on the downloaded maps, said as such; with no are
     try rig.host.settle();
     try t.expectEqual(.ok, try world.status.get());
     try t.expect((try world.rows.get()).local);
-    try rig.app.prefs.offline_only.set(true);
-    try rig.host.settle();
 
-    // The area deleted: nothing is left to search, and the search says what it needs.
+    // The area those rows were read from is deleted: they go with it, service or no
+    // service, and the words are left for the user to ask again.
     try rig.app.areas.remove(rig.named("Paris West").?.id);
     try rig.host.settle();
     try t.expect(rig.named("Not here yet") != null);
+    try t.expectEqual(0, (try world.rows.get()).len);
+    try t.expectEqual(null, try world.asked.get());
+    try t.expectEqualStrings("eiffel", (try world.text.get()).text());
+
+    // Offline with nothing left to search, the search says what it needs.
+    try rig.app.prefs.offline_only.set(true);
+    try rig.host.settle();
     try t.expectEqual(.offline, try world.status.get());
 }
 

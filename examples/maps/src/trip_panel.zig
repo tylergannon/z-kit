@@ -46,6 +46,9 @@ pub const TripPanel = struct {
     notice_timer: c.guint = 0,
     /// Cancels a file dialog that is still open when the panel closes.
     choosing: ?*c.GCancellable = null,
+    /// The trail as it stood when Export was pressed, kept while the file is being chosen:
+    /// what is written is what was on show then, whatever the route has become since.
+    exporting: ?[]u8 = null,
     signals: ui.Connections = .{},
 
     pub const width = 316;
@@ -118,6 +121,7 @@ pub const TripPanel = struct {
             c.g_cancellable_cancel(cancel);
             c.g_object_unref(cancel);
         }
+        self.dropExport();
         if (self.file) |path| c.g_free(path);
         c.g_object_unref(self.root);
         self.gpa.destroy(self);
@@ -158,7 +162,8 @@ pub const TripPanel = struct {
         c.gtk_button_set_label(@ptrCast(self.trail_record), if (status == .recording) "Stop" else "Record");
         c.gtk_widget_set_tooltip_text(self.trail_record, if (status == .recording) "Stop recording" else "Walk the route on show and record where the simulated GPS goes");
         c.gtk_widget_set_sensitive(self.trail_record, @intFromBool(status == .recording or routed));
-        c.gtk_widget_set_sensitive(self.trail_export, @intFromBool(status == .finished and count > 1));
+        // Not while new directions are on their way: the trail on show is about to be put away.
+        c.gtk_widget_set_sensitive(self.trail_export, @intFromBool(status == .finished and count > 1 and !legs.stale));
         switch (status) {
             .idle => if (routed) ui.setTextFmt(self.trail_status, "Plays at {d}\u{00D7} speed", .{pace}) else ui.setText(self.trail_status, "Needs a route"),
             .recording => ui.setTextFmt(self.trail_status, "Recording \u{00B7} {d} points", .{count}),
@@ -175,6 +180,8 @@ pub const TripPanel = struct {
     fn onTrailExport(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         if (self.choosing != null) return;
+        self.dropExport();
+        self.exporting = self.trailBytes() orelse return self.say(.failed);
         const dialog = c.gtk_file_dialog_new();
         defer c.g_object_unref(dialog);
         c.gtk_file_dialog_set_title(dialog, "Export the Trail as GPX");
@@ -201,22 +208,36 @@ pub const TripPanel = struct {
             const self = of(data);
             if (self.choosing) |cancel| c.g_object_unref(cancel);
             self.choosing = null;
+            self.dropExport();
             return;
         }
         defer c.g_object_unref(file);
         const self = of(data);
         if (self.choosing) |cancel| c.g_object_unref(cancel);
         self.choosing = null;
+        defer self.dropExport();
+        const bytes = self.exporting orelse return self.say(.failed);
         const path = c.g_file_get_path(file) orelse return self.say(.failed);
         defer c.g_free(path);
-        self.exportTrail(path);
+        if (c.g_file_set_contents(path, bytes.ptr, @intCast(bytes.len), null) == 0) return self.say(.failed);
+        self.say(.exported);
     }
 
-    /// Writes the recorded trail to `path` as GPX.
-    pub fn exportTrail(self: *TripPanel, path: [*:0]const u8) void {
+    /// The recorded trail as a GPX file's bytes, the caller's to free. Null when there is no trail to write.
+    fn trailBytes(self: *TripPanel) ?[]u8 {
         var name_buf: [64]u8 = undefined;
         const name = self.tripName(&name_buf);
-        const bytes = self.app.trail.gpx(self.gpa, if (name.len != 0) name else "Simulated GPS trail") catch return self.say(.failed);
+        return self.app.trail.gpx(self.gpa, if (name.len != 0) name else "Simulated GPS trail") catch null;
+    }
+
+    fn dropExport(self: *TripPanel) void {
+        if (self.exporting) |bytes| self.gpa.free(bytes);
+        self.exporting = null;
+    }
+
+    /// Writes the recorded trail to `path` as GPX. With no trail, the file is left as it was.
+    pub fn exportTrail(self: *TripPanel, path: [*:0]const u8) void {
+        const bytes = self.trailBytes() orelse return self.say(.failed);
         defer self.gpa.free(bytes);
         if (c.g_file_set_contents(path, bytes.ptr, @intCast(bytes.len), null) == 0) return self.say(.failed);
         self.say(.exported);
@@ -662,7 +683,7 @@ const DocView = struct {
         for (&self.route_buttons, 0..) |*button, i| {
             button.* = ui.widget(c.gtk_toggle_button_new());
             if (i != 0) c.gtk_toggle_button_set_group(@ptrCast(button.*), @ptrCast(self.route_buttons[0]));
-            c.gtk_widget_set_tooltip_text(button.*, if (i == 0) "The route the map suggests first" else "A second way; it is the dashed line on the map");
+            c.gtk_widget_set_tooltip_text(button.*, if (i == 0) "The route the map suggests first" else "A second way");
             self.signals.connect(button.*, "toggled", onRoute, self);
             ui.append(self.routes, button.*);
         }
@@ -924,6 +945,8 @@ const DocView = struct {
         if (!legs.has_alternate) c.gtk_button_set_label(@ptrCast(self.route_buttons[1]), "No other route");
         for (self.route_buttons, ways, 0..) |button, way, i| {
             if (i == 1 and !legs.has_alternate) break;
+            // Which is solid and which dashed goes by which is taken, not by which is A.
+            c.gtk_widget_set_tooltip_text(button, if ((i == 1) == legs.alternate) "The route taken: the solid line on the map" else "The other way: the dashed line on the map. Click to take it.");
             var time: [32]u8 = undefined;
             var dist: [32]u8 = undefined;
             var than: [96]u8 = undefined;

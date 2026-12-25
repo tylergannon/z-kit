@@ -161,7 +161,9 @@ stars, and open with no network. With **Offline only** on, nothing here opens a
 connection: Portland search and coordinates go on working. Where you have
 downloaded an offline area, the names on that map are searched instead, in the
 background (a newer search puts an older one away): places, places of interest and
-streets, nearest first. The rows stand under **From downloaded maps** with the notice
+streets, the best match first and the nearer of equals before the farther. A name that
+stands on the map several times close together (each entrance of a station) is one row.
+When an area is deleted, an answer read from it goes too. The rows stand under **From downloaded maps** with the notice
 "Search names on the downloaded map. Street locations are approximate. House numbers
 and some businesses won't appear." The same happens with a connection when the search
 service fails or is slow. With no area downloaded the list says that searching the
@@ -371,7 +373,8 @@ or a route anywhere in the world, through every visit and along the way you chos
 none takes more than a minute and a half; the strip says the speed. It is a simulated
 GPS trail, not a real position. Changing the route in any way (a visit, the way of
 travel, the other route) puts the trail away: two routes are never joined into one
-trail. **Export…** writes the recorded trail as a GPX 1.1 file.
+trail. **Export…** writes the recorded trail as a GPX 1.1 file: the trail as it stood
+when Export was pressed, and never an empty one over a file you chose.
 
 | Button | What it does |
 | --- | --- |

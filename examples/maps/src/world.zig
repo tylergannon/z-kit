@@ -379,6 +379,7 @@ pub const World = struct {
         // Immediate: the switch has stopped everything by the time setting it returns.
         _ = try g.ImmediateEffect.new(owner, world, offlineChanged);
         _ = try g.watch(owner, world, statusOf, onStatus, false);
+        _ = try g.watch(owner, world, coverage, coverageChanged, false);
         _ = try g.watch(owner, world, arrivedDetails, keepDetails, false);
         // From the first look on: a map can close before this has looked once.
         _ = try g.watch(owner, world, cardOrphaned, closeOrphan, true);
@@ -420,6 +421,27 @@ pub const World = struct {
         const base = areas.base orelse return null;
         for (areas.infos) |*info| if (info.updated_at != 0) return base.store;
         return null;
+    }
+
+    /// Which downloaded maps there are to search: changes when one is added, made whole or taken away.
+    fn coverage(world: *World) anyerror!u64 {
+        var key: u64 = 0;
+        for (try world.app.areas.list()) |*info| {
+            if (info.updated_at != 0) key +%= std.hash.int(info.id) +% 1;
+        }
+        return key;
+    }
+
+    /// An answer from the downloaded maps is only as good as the maps it was read from.
+    /// When those change under it, the same question is put to what is there now;
+    /// with none left, the answer goes and the words wait for Enter.
+    fn coverageChanged(world: *World, now: u64, was: ?u64) anyerror!void {
+        if (was == now) return;
+        const asked = try world.asked.getUntracked() orelse return;
+        if (!asked.local) return;
+        if (world.onDisk() != null and asked.text.eql(&try world.text.getUntracked())) return world.send(.{ .on_disk = asked });
+        try world.callBack();
+        try world.asked.set(null);
     }
 
     /// The same, for a memo: it is told when the list of areas changes.
@@ -1259,7 +1281,9 @@ fn wait(control: g.Control, ms: u32) !void {
 fn findOnDisk(control: g.Control, store: *wt.store.Store, in: *const SearchInput) anyerror!Found {
     const hits = try store.searchOffline(control.gpa, in.text.text(), .{
         .near = if (in.bias) |at| .{ .lat = at.lat, .lon = at.lon } else null,
-        .limit = max_results,
+        // More than are shown: one name often stands on the map several times over (each
+        // entrance of a station, each piece of a street), and those are shown as one row.
+        .limit = max_results * 4,
         .cancel = control.flag,
     });
     defer control.gpa.free(hits);
@@ -1269,13 +1293,13 @@ fn findOnDisk(control: g.Control, store: *wt.store.Store, in: *const SearchInput
         var place: Place = .{ .lat = hit.position.lat, .lon = hit.position.lon };
         place.name.set(hit.name());
         if (place.name.len == 0) continue;
+        if (sameNearby(found.list(), &place)) continue;
         // What the map itself says it is, and no more: there is no address behind a name on a tile.
         place.kind.set(switch (hit.kind) {
             .place => "Place",
             .poi => "Place of interest",
             .street => "Street, about here",
         });
-        place.where.set("Downloaded map");
         place.level = switch (hit.kind) {
             .place => 13,
             .poi => 17,
@@ -1285,6 +1309,17 @@ fn findOnDisk(control: g.Control, store: *wt.store.Store, in: *const SearchInput
         found.len += 1;
     }
     return found;
+}
+
+/// How close two things of one name on a downloaded map are taken for one thing: nobody can choose between them.
+const same_within_m = 600;
+
+fn sameNearby(kept: []const Place, place: *const Place) bool {
+    for (kept) |*other| {
+        if (!std.ascii.eqlIgnoreCase(other.name.text(), place.name.text())) continue;
+        if (metres(other.lat, other.lon, place.lat, place.lon) <= same_within_m) return true;
+    }
+    return false;
 }
 
 /// On a worker.

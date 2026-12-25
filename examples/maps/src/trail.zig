@@ -281,6 +281,9 @@ pub const Trail = struct {
 
     /// The recorded trail as a GPX 1.1 file. The caller frees it.
     pub fn gpx(trail: *const Trail, gpa: std.mem.Allocator, name: []const u8) ![]u8 {
+        // No trail, no file: a route change puts the trail away, and an empty
+        // track must never be written over a file someone chose.
+        if (trail.track.items.len < 2) return error.NothingRecorded;
         var out: std.Io.Writer.Allocating = .init(gpa);
         errdefer out.deinit();
         // Times are the simulated walk's own clock, counted from when recording began.
@@ -464,6 +467,7 @@ test "a route anywhere in the world is walked the same way: every visit, the way
     try t.expectEqual(.idle, try trail.status.get());
     try t.expectEqual(0, try trail.count.get());
     try t.expectEqual(0, trail.spots.items.len + trail.track.items.len);
+    try t.expectError(error.NothingRecorded, trail.gpx(t.allocator, "Fiji"));
     // Walked, it is that way and no other: down round the bend.
     try trail.record(true);
     try host.settle();
