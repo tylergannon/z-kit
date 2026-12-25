@@ -79,11 +79,12 @@ const Pull = struct {
     /// changes when the node itself computes, so the index and the recorded
     /// version stay valid while inputs run arbitrary code.
     index: usize = 0,
-    /// The runtime's push when this pass over the inputs began. A later one
-    /// means some computation wrote a signal during the pass.
+    /// The runtime's push when the frame opened, and when the current pass
+    /// over the inputs began. A later push means a computation wrote a signal.
+    opened: u64 = 0,
     push_id: u64 = 0,
-    /// On the second and last pass, which settles only inputs that moved.
-    again: bool = false,
+    /// Completed passes. Those after the first settle only inputs that moved.
+    passes: usize = 0,
     /// The node waiting on this one. Null where the pull began. Every other
     /// frame's node is held by a strong reference, released on ascent. The
     /// caller holds the node where the pull began.
@@ -280,7 +281,7 @@ pub const Node = struct {
 
     fn openPull(n: *Node, parent: ?Observer) void {
         n.checking = true;
-        n.pull = .{ .push_id = n.rt.push_id, .parent = parent };
+        n.pull = .{ .opened = n.rt.push_id, .push_id = n.rt.push_id, .parent = parent };
     }
 
     /// The next input to settle, as a strong reference, or null once the
@@ -288,25 +289,33 @@ pub const Node = struct {
     ///
     /// A later input's computation may write to an earlier input or to its
     /// sources. The push finds this node already `.check` and leaves no mark
-    /// on it. So if anything was written during the first pass, a second one
-    /// settles the inputs that moved, in the same order, and an input that
-    /// comes out equal still spares this node a run. If inputs keep moving
-    /// each other through the second pass, the node runs instead. That bounds
-    /// the check at two visits per input.
+    /// on it. So after a pass in which anything was written, another settles
+    /// the inputs that moved, in the same order, and inputs that come out
+    /// equal still spare this node a run.
+    ///
+    /// Passes are bounded by the inputs pushed since the frame opened, plus
+    /// one. Unless inputs invalidate each other in a cycle, every pass
+    /// settles for good all moved inputs whose own invalidators are settled,
+    /// which is at least one. Exceeding the bound therefore proves a cycle,
+    /// and only then does the node run without a changed input.
     fn nextInput(n: *Node) ?Observer {
         while (n.state == .check) {
             if (n.pull.index == n.sources.count()) {
                 if (n.rt.push_id == n.pull.push_id) return null;
-                if (n.pull.again) {
-                    if (n.anyInputMoved()) n.state = .dirty;
+                n.pull.passes += 1;
+                const inputs = n.surveyInputs();
+                if (!inputs.moved) return null;
+                if (n.pull.passes > inputs.pushed) {
+                    n.state = .dirty;
                     return null;
                 }
-                n.pull = .{ .push_id = n.rt.push_id, .again = true, .parent = n.pull.parent };
+                n.pull.index = 0;
+                n.pull.push_id = n.rt.push_id;
                 continue;
             }
             const e = n.sources.reads.items[n.pull.index];
             if (e.source.upgrade()) |source| {
-                if (!n.pull.again or source.get().movedSince(e.version)) return source;
+                if (n.pull.passes == 0 or source.get().movedSince(e.version)) return source;
                 source.deinit();
             }
             n.pull.index += 1;
@@ -314,13 +323,17 @@ pub const Node = struct {
         return null;
     }
 
-    fn anyInputMoved(n: *const Node) bool {
+    fn surveyInputs(n: *const Node) struct { pushed: usize, moved: bool } {
+        var pushed: usize = 0;
+        var moved = false;
         for (n.sources.reads.items) |e| {
             const source = e.source.upgrade() orelse continue;
             defer source.deinit();
-            if (source.get().movedSince(e.version)) return true;
+            const s = source.get();
+            if (s.last_push > n.pull.opened) pushed += 1;
+            if (s.movedSince(e.version)) moved = true;
         }
-        return false;
+        return .{ .pushed = pushed, .moved = moved };
     }
 
     /// Whether an input a check already passed has, or may have, a new value.

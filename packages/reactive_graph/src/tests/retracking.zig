@@ -157,7 +157,8 @@ fn expectSettled(rt: *const g.Runtime, memos: anytype) !void {
     for (memos) |memo| {
         const n = memo.ref.get().?.get();
         try t.expect(!n.checking and !n.running);
-        try t.expect(n.pull.parent == null and n.pull.index == 0 and n.pull.push_id == 0 and !n.pull.again);
+        try t.expect(n.pull.parent == null and n.pull.index == 0 and n.pull.push_id == 0);
+        try t.expect(n.pull.opened == 0 and n.pull.passes == 0);
         try t.expectEqual(0, n.source_marks);
         try t.expectEqual(0, n.next.count());
     }
@@ -830,8 +831,86 @@ test "inputs that keep writing to each other cannot trap a check" {
         for (&peers) |*p| p.runs = 0;
         try a.set(0);
         try t.expectEqual(0, try reader.get());
-        // Two passes of the check, then one run of the reader.
-        for (peers) |p| try t.expectEqual(3, p.runs);
+        // Two pushed inputs allow three passes. Then the reader runs.
+        for (peers) |p| try t.expectEqual(4, p.runs);
         try expectSettled(&rt, [_]g.Memo(u64){ peers[0].memo, peers[1].memo, reader });
     }
+}
+
+test "a finite cascade of writes between inputs settles before any reader runs" {
+    // Each cell writes to the one before it, against the order of the reads,
+    // so every pass of the reader's check settles just one more input.
+    const Cascade = struct {
+        const Self = @This();
+        const Cell = struct {
+            cascade: *Self,
+            index: usize,
+
+            fn compute(cell: Cell) anyerror!u64 {
+                const c = cell.cascade;
+                c.cell_runs[cell.index] += 1;
+                const value = try c.signals[cell.index].get();
+                if (cell.index == 0) return value % 2;
+                if (value > 0) try c.signals[cell.index - 1].set(value);
+                return 0;
+            }
+        };
+        rt: *g.Runtime,
+        len: usize,
+        signals: [16]g.RwSignal(u64) = undefined,
+        memos: [16]g.Memo(u64) = undefined,
+        cell_runs: [16]usize = @splat(0),
+        memo_runs: usize = 0,
+        effect_runs: usize = 0,
+        cleanups: usize = 0,
+        shown: u64 = 0,
+
+        fn sum(c: *Self) anyerror!u64 {
+            var total: u64 = 0;
+            for (c.memos[0..c.len]) |memo| total += try memo.get();
+            return total;
+        }
+        fn derive(c: *Self) anyerror!u64 {
+            c.memo_runs += 1;
+            return c.sum();
+        }
+        fn show(c: *Self) anyerror!void {
+            c.effect_runs += 1;
+            try g.Owner.current(c.rt).?.onCleanup(c, cleaned);
+            c.shown = try c.sum();
+        }
+        fn cleaned(c: *Self) void {
+            c.cleanups += 1;
+        }
+    };
+    for ([_]usize{ 2, 3, 4, 16 }) |len| for ([_]bool{ false, true }) |effect_first| {
+        var rt = g.Runtime.init(t.allocator);
+        defer rt.deinit();
+        const root = try g.Owner.new(&rt);
+        defer root.deinit();
+        var c = Cascade{ .rt = &rt, .len = len };
+        for (c.signals[0..len], c.memos[0..len], 0..) |*signal, *memo, i| {
+            signal.* = try .new(root, 0);
+            memo.* = try .new(root, Cascade.Cell{ .cascade = &c, .index = i }, Cascade.Cell.compute);
+        }
+        const reader = try g.Memo(u64).new(root, &c, Cascade.derive);
+        try t.expectEqual(0, try reader.get());
+        _ = try g.RenderEffect.new(root, &c, Cascade.show);
+        // Two equal outcomes, then a real change.
+        for ([_]u64{ 2, 4, 5 }) |value| {
+            c.cell_runs = @splat(0);
+            try c.signals[len - 1].set(value);
+            if (effect_first) try rt.executor.runUntilIdle();
+            try t.expectEqual(value % 2, try reader.get());
+            try rt.executor.runUntilIdle();
+            const changes: usize = @intCast(value % 2);
+            try t.expectEqual(value % 2, c.shown);
+            try t.expectEqual(1 + changes, c.memo_runs);
+            try t.expectEqual(1 + changes, c.effect_runs);
+            try t.expectEqual(changes, c.cleanups);
+            for (c.cell_runs[0..len]) |runs| try t.expectEqual(1, runs);
+        }
+        try expectSettled(&rt, c.memos[0..len]);
+        try expectSettled(&rt, [_]g.Memo(u64){reader});
+    };
 }
