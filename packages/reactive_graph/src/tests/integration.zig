@@ -474,3 +474,157 @@ fn allFailures(a: std.mem.Allocator) !void {
 test "all async constructors, dispatch, owned clones, subscriptions, stream and transition unwind on OOM" {
     try t.checkAllAllocationFailures(t.allocator, allFailures, .{});
 }
+
+test "executor cancellation detaches the only task, head, middle and tail without disturbing FIFO" {
+    const Trace = struct {
+        order: [5]usize = undefined,
+        len: usize = 0,
+        wakes: usize = 0,
+
+        fn wake(trace: *@This()) void {
+            trace.wakes += 1;
+        }
+    };
+    const Entry = struct {
+        task: g.Task = .{ .run = run },
+        id: usize,
+        trace: *Trace,
+
+        fn run(task: *g.Task) !void {
+            const entry: *@This() = @fieldParentPtr("task", task);
+            const trace = entry.trace;
+            try t.expect(trace.len < trace.order.len);
+            trace.order[trace.len] = entry.id;
+            trace.len += 1;
+        }
+    };
+    var trace: Trace = .{};
+    var executor: g.Executor = .{};
+    executor.setWake(&trace, Trace.wake);
+    var entries: [5]Entry = undefined;
+    for (&entries, 0..) |*entry, id| entry.* = .{ .id = id, .trace = &trace };
+
+    const only = &entries[0].task;
+    executor.cancel(only);
+    executor.enqueue(only);
+    executor.enqueue(only);
+    try t.expectEqual(1, executor.pending);
+    executor.cancel(only);
+    executor.cancel(only);
+    try t.expectEqual(0, executor.pending);
+    try t.expect(!executor.hasWork());
+    try t.expectEqual(1, trace.wakes);
+
+    for (&entries) |*entry| executor.enqueue(&entry.task);
+    try t.expectEqual(entries.len, executor.pending);
+    const removed = [_]usize{ 2, 0, 4 };
+    for (removed) |id| {
+        const task = &entries[id].task;
+        executor.cancel(task);
+        executor.cancel(task);
+        try t.expect(!task.queued and task.prev == null and task.next == null);
+    }
+    try t.expectEqual(2, executor.pending);
+    for (removed) |id| executor.enqueue(&entries[id].task);
+    executor.enqueue(&entries[3].task);
+
+    try executor.runUntilIdle();
+    try t.expectEqualSlices(usize, &.{ 1, 3, 2, 0, 4 }, trace.order[0..trace.len]);
+    try t.expectEqual(0, executor.pending);
+    try t.expect(!executor.hasWork());
+    try t.expectEqual(2, trace.wakes);
+}
+
+test "executor cancellation and enqueue inside runFor or drain preserve the budget and rearm the wake" {
+    const Turn = struct {
+        executor: g.Executor = .{},
+        driver: g.Task = .{ .run = drive },
+        victim: g.Task = .{ .run = unexpected },
+        added: g.Task = .{ .run = record },
+        driver_runs: usize = 0,
+        added_runs: usize = 0,
+        wakes: usize = 0,
+
+        fn drive(task: *g.Task) !void {
+            const turn: *@This() = @fieldParentPtr("driver", task);
+            try t.expect(!task.queued and task.prev == null and task.next == null);
+            turn.driver_runs += 1;
+            if (turn.driver_runs == 2) return;
+
+            turn.executor.cancel(task);
+            turn.executor.cancel(&turn.victim);
+            try t.expect(!turn.executor.hasWork());
+            turn.executor.enqueue(&turn.added);
+            turn.executor.enqueue(task);
+            try t.expectEqual(1, turn.wakes);
+        }
+
+        fn unexpected(_: *g.Task) !void {
+            return error.CancelledTaskRan;
+        }
+
+        fn record(task: *g.Task) !void {
+            const turn: *@This() = @fieldParentPtr("added", task);
+            turn.added_runs += 1;
+        }
+
+        fn wake(turn: *@This()) void {
+            turn.wakes += 1;
+        }
+    };
+    for ([_]bool{ false, true }) |drain| {
+        var turn: Turn = .{};
+        const executor = &turn.executor;
+        executor.setWake(&turn, Turn.wake);
+        executor.enqueue(&turn.driver);
+        executor.enqueue(&turn.victim);
+
+        if (drain) try executor.drain() else try executor.runFor(1);
+        try t.expectEqual(1, turn.driver_runs);
+        try t.expectEqual(@as(usize, if (drain) 1 else 0), turn.added_runs);
+        try t.expectEqual(@as(usize, if (drain) 1 else 2), executor.pending);
+        try t.expectEqual(2, turn.wakes);
+
+        try executor.drain();
+        try t.expectEqual(2, turn.driver_runs);
+        try t.expectEqual(1, turn.added_runs);
+        try t.expectEqual(0, executor.pending);
+        try t.expect(!executor.hasWork());
+        try t.expectEqual(2, turn.wakes);
+    }
+}
+
+test "executor enqueues 100,000 tasks and cancels out of order while preserving FIFO for survivors" {
+    const Entry = struct {
+        task: g.Task = .{ .run = run },
+        id: usize,
+        next_id: *usize,
+
+        fn run(task: *g.Task) !void {
+            const entry: *@This() = @fieldParentPtr("task", task);
+            try t.expectEqual(entry.next_id.*, entry.id);
+            entry.next_id.* += 2;
+        }
+    };
+    var executor: g.Executor = .{};
+    var next_id: usize = 0;
+    const entries = try t.allocator.alloc(Entry, 100_000);
+    defer t.allocator.free(entries);
+    for (entries, 0..) |*entry, id| {
+        entry.* = .{ .id = id, .next_id = &next_id };
+        executor.enqueue(&entry.task);
+    }
+    try t.expectEqual(entries.len, executor.pending);
+
+    // Remove the odd IDs from tail to head, leaving every even ID queued.
+    for (0..entries.len / 2) |offset| {
+        const id = entries.len - 1 - 2 * offset;
+        executor.cancel(&entries[id].task);
+    }
+    try t.expectEqual(entries.len / 2, executor.pending);
+
+    try executor.drain();
+    try t.expectEqual(entries.len, next_id);
+    try t.expectEqual(0, executor.pending);
+    try t.expect(!executor.hasWork());
+}
