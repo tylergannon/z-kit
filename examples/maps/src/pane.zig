@@ -124,9 +124,6 @@ pub const MapPane = struct {
         const owner = self.state.owner;
         try self.world.init(gpa, owner, app.world_hub, app.map.world);
         errdefer self.world.deinit();
-        // This map is one of those a change of look waits for.
-        app.gate.join(.{ .ctx = self, .ready = readyFor });
-        errdefer app.gate.leave(self);
         _ = try g.RenderEffect.new(owner, self, showNotice);
         _ = try g.watch(owner, self, offlineWanted, offlineChanged, false);
         // This pane's own count of loads it is waiting for. It goes with the pane.
@@ -134,6 +131,7 @@ pub const MapPane = struct {
         _ = try g.RenderEffect.new(owner, self, showBusy);
         _ = try g.RenderEffect.new(owner, self, repaint);
         _ = try g.watch(owner, self, arrivals, onArrival, false);
+        _ = try g.watch(owner, self, chosenLook, onChosen, true);
         _ = try g.RenderEffect.new(owner, self, showReadout);
         _ = try g.RenderEffect.new(owner, self, showScale);
         _ = try g.RenderEffect.new(owner, self, showCursor);
@@ -149,7 +147,6 @@ pub const MapPane = struct {
     /// widgets and frees it. The caller has already taken `root` out of its parent.
     pub fn destroy(self: *MapPane) void {
         if (self.tick != 0) c.gtk_widget_remove_tick_callback(self.area, self.tick);
-        self.app.gate.leave(self);
         self.state.deinit();
         self.signals.disconnectAll();
         canvas.detach(self.area);
@@ -496,16 +493,27 @@ pub const MapPane = struct {
         return self.world.announced;
     }
 
-    /// Whether this map can show `look` whole now. Asked by the gate, never from a frame.
-    fn readyFor(ctx: *anyopaque, look: prefs.Look, now: i64) bool {
-        const self: *MapPane = @ptrCast(@alignCast(ctx));
-        return self.world.ready(look, now);
+    fn chosenLook(self: *MapPane) anyerror!prefs.Look {
+        return self.app.prefs.look.get();
+    }
+
+    fn onChosen(self: *MapPane, _: prefs.Look, _: ?prefs.Look) anyerror!void {
+        try self.reportLook();
+    }
+
+    /// Says, in this pane's own state, whether the map can show the look chosen
+    /// whole right now. Worked out afresh each time, never from a frame: when
+    /// the choice changes and when pictures arrive. The app waits on it.
+    fn reportLook(self: *MapPane) !void {
+        const chosen = try self.app.prefs.look.getUntracked();
+        const can: ?prefs.Look = if (self.world.ready(chosen, c.g_get_monotonic_time())) chosen else null;
+        if (!std.meta.eql(can, try self.state.look_ready.getUntracked())) try self.state.look_ready.set(can);
     }
 
     /// Pictures came in, so the disk cache may have grown: whoever shows its size is told.
     /// And a chosen look that was waiting for them may now be ready to show.
     fn onArrival(self: *MapPane, _: u64, _: ?u64) anyerror!void {
-        try self.app.gate.check();
+        try self.reportLook();
         try self.app.cache_touched.set(try self.app.cache_touched.getUntracked() +% 1);
     }
 

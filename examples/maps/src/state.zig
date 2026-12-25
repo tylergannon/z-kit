@@ -67,6 +67,10 @@ pub const Pane = struct {
     /// Counts each time something outside the view took hold of the map, so
     /// the view stops whatever animation was moving it.
     steered: g.RwSignal(u32),
+    /// This map's own report: the look it can show whole right now, when that
+    /// is the look chosen; null while it cannot. The app's `looks_ready` is
+    /// derived from these, so a change of look waits for every map on screen.
+    look_ready: g.RwSignal(?prefs_mod.Look),
     viewport: g.Memo(geo.Rect),
     /// The place pin under the pointer, if any.
     pin_hover: g.Memo(?PlaceIndex),
@@ -83,6 +87,7 @@ pub const Pane = struct {
             .pointer = try .new(owner, null),
             .dragging = try .new(owner, false),
             .steered = try .new(owner, 0),
+            .look_ready = try .new(owner, null),
             .viewport = undefined,
             .pin_hover = undefined,
         };
@@ -164,6 +169,10 @@ pub const Pane = struct {
     }
 };
 
+/// What the tile store has been told about its size. `in_force_mb` is zero
+/// until a limit has been taken; `refused_mb` is a limit it would not take.
+pub const CacheLimit = struct { in_force_mb: u32 = 0, refused_mb: ?u32 = null };
+
 pub const App = struct {
     map: *const Map,
     owner: g.Owner,
@@ -225,6 +234,10 @@ pub const App = struct {
     /// drawn in. It trails `prefs.look`, the look chosen, by the moment the
     /// maps need to have the new one whole. See `lookgate.zig`.
     look_shown: g.RwSignal(prefs_mod.Look),
+    /// Whether every map on screen reports itself ready for the look chosen.
+    looks_ready: g.Memo(bool) = undefined,
+    /// The cache limit the store has in force, and one it refused, told together.
+    cache_limit: g.RwSignal(CacheLimit),
     gate: @import("lookgate.zig").Gate = undefined,
     /// Counts each time the tile store has finished going online or offline.
     net_epoch: g.RwSignal(u32),
@@ -303,6 +316,7 @@ pub const App = struct {
             .cache_problem = try .new(owner, false),
             .cache_touched = try .new(owner, 0),
             .look_shown = try .new(owner, .{}),
+            .cache_limit = try .new(owner, .{}),
             .jump = try .new(owner, null),
             .show_regions = try .new(owner, false),
             .show_sidebar = try .new(owner, true),
@@ -329,7 +343,8 @@ pub const App = struct {
             .listed = undefined,
         };
         try app.prefs.init(owner);
-        try app.gate.start(owner, app.prefs.look, app.look_shown);
+        app.looks_ready = try .new(owner, app, computeLooksReady);
+        try app.gate.start(owner, app.prefs.look, app.looks_ready, app.look_shown);
         app.focused = try .new(owner, app, computeFocused);
         app.hovered = try .new(owner, app, computeHovered);
         app.matching = try .new(owner, app, computeMatching);
@@ -343,6 +358,21 @@ pub const App = struct {
         try app.trips.init(rt.allocator, owner, map, .{ .worker = worker, .box = box, .route_delay_ms = config.route_delay_ms });
         try app.trail.init(rt.allocator, owner, map, &app.trips);
         app.anchor = try .new(owner, app, computeAnchor);
+    }
+
+    /// Every published pane has reported the chosen look. A pane that closes
+    /// leaves `panes`, and with that this stops depending on it.
+    fn computeLooksReady(app: *App) anyerror!bool {
+        const want = try app.prefs.look.get();
+        var all = true;
+        for (app.panes) |slot| if (try slot.get()) |pane| {
+            const can = try pane.look_ready.get() orelse {
+                all = false;
+                continue;
+            };
+            if (!std.meta.eql(can, want)) all = false;
+        };
+        return all;
     }
 
     pub fn deinit(app: *App) void {

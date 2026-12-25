@@ -21,6 +21,8 @@ pub const Net = struct {
     cap_mb: u32,
     /// A limit the store refused: not sent again until the user picks another.
     cap_refused: ?u32 = null,
+    /// The last disk call that was not a new limit (emptying, measuring) failed.
+    failed: bool = false,
     busy: bool = false,
     want_clear: bool = false,
     want_measure: bool = true,
@@ -76,9 +78,22 @@ pub const Net = struct {
         try net.sync();
     }
 
+    /// Tells the app what the store has in force and what it refused, together.
+    fn publish(net: *Net) !void {
+        const limit: state.CacheLimit = .{ .in_force_mb = net.cap_mb, .refused_mb = net.cap_refused };
+        if (!std.meta.eql(limit, try net.app.cache_limit.getUntracked())) try net.app.cache_limit.set(limit);
+        try state.Prefs.choose(net.app.cache_problem, net.cap_refused != null or net.failed);
+    }
+
     fn sync(net: *Net) !void {
         if (net.busy) return;
         const cap = try net.app.prefs.cache_cap_mb.getUntracked();
+        if (cap == net.cap_mb and net.cap_refused != null) {
+            // Back on the limit that is in force: nothing is being refused any more,
+            // and the one that was may be asked for again later.
+            net.cap_refused = null;
+            try net.publish();
+        }
         const order: Order = .{
             .store = net.store,
             .cap_mb = if (cap != net.cap_mb and cap != net.cap_refused) cap else null,
@@ -112,15 +127,19 @@ pub const Net = struct {
                     net.cap_mb = mb;
                     net.cap_refused = null;
                 }
+                net.failed = false;
                 try state.Prefs.choose(net.app.cache_used, bytes);
                 // A limit the store refused stays refused, and stays said, until the
-                // user picks one it takes: measuring the cache does not make it so.
-                try state.Prefs.choose(net.app.cache_problem, net.cap_refused != null);
+                // user picks one it takes or goes back to the one in force:
+                // measuring the cache does not make it so.
+                try net.publish();
             } else |err| {
                 std.log.warn("the map cache did not take a change: {t}", .{err});
                 // Said plainly in Preferences, and not sent again as it stands.
-                if (l.order.cap_mb) |mb| net.cap_refused = mb;
-                try state.Prefs.choose(net.app.cache_problem, true);
+                if (l.order.cap_mb) |mb| {
+                    net.cap_refused = mb;
+                } else net.failed = true;
+                try net.publish();
             }
             try net.sync();
         }
