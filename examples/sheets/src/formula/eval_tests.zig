@@ -178,6 +178,50 @@ test "arithmetic converts blanks, numeric text, booleans and nothing else" {
     try s.expectExpr(bad(.name), s.node(.{ .unknown_name = "SUMM" }));
 }
 
+test "A1+1 and A1*B1 evaluate without allocating" {
+    var s = Sheet.init(&.{&.{ num(3), num(4) }});
+    defer s.deinit();
+    try s.reads.ensureTotalCapacity(s.arena.allocator(), 2);
+    const a1 = s.cell(0, 0);
+    const add = s.bin(.add, a1, s.lit(num(1)));
+    const multiply = s.bin(.multiply, a1, s.cell(0, 1));
+
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const ctx: eval.Context = .{ .arena = failing.allocator(), .current = Sheet.home, .data = &s, .read = Sheet.read };
+    try expectSame(num(4), try evaluate(ctx, add));
+    s.reads.clearRetainingCapacity();
+    try expectSame(num(12), try evaluate(ctx, multiply));
+    try testing.expectEqual(0, failing.allocated_bytes);
+    try testing.expect(!failing.has_induced_failure);
+}
+
+test "single binary expressions and left-deep chains read in order and keep the first error's origin" {
+    const cells: [3]t.CellCoord = .{ .{ .row = 0, .col = 0 }, .{ .row = 0, .col = 1 }, .{ .row = 0, .col = 2 } };
+    const inherited = from(.na, .{ .row = 7, .col = 8 });
+    const cases = [_]struct {
+        row: [3]t.Value,
+        single_result: t.Value,
+        chain_result: t.Value,
+    }{
+        .{ .row = .{ num(12), num(3), num(2) }, .single_result = num(4), .chain_result = num(2) },
+        .{ .row = .{ bad(.ref), inherited, num(2) }, .single_result = from(.ref, cells[0]), .chain_result = from(.ref, cells[0]) },
+        .{ .row = .{ num(12), inherited, num(2) }, .single_result = inherited, .chain_result = inherited },
+        .{ .row = .{ num(12), num(0), inherited }, .single_result = bad(.div_zero), .chain_result = bad(.div_zero) },
+    };
+    var row = cases[0].row;
+    var s = Sheet.init(&.{&row});
+    defer s.deinit();
+    const single = s.bin(.divide, s.cell(0, 0), s.cell(0, 1));
+    const chain = s.bin(.subtract, single, s.cell(0, 2));
+    for (cases) |case| {
+        row = case.row;
+        try s.expectExpr(case.single_result, single);
+        try testing.expectEqualSlices(t.CellCoord, cells[0..2], s.reads.items);
+        try s.expectExpr(case.chain_result, chain);
+        try testing.expectEqualSlices(t.CellCoord, &cells, s.reads.items);
+    }
+}
+
 test "text join writes numbers with 15 digits and dates as ISO" {
     var s = Sheet.init(&.{});
     defer s.deinit();
@@ -623,14 +667,22 @@ test "a long chain evaluates and runaway nesting is refused" {
 
 test "a reader failure is not a formula error" {
     const Broken = struct {
-        fn read(_: *anyopaque, _: t.Address) !t.Value {
-            return error.Canceled;
+        fn read(ptr: *anyopaque, address: t.Address) !t.Value {
+            const value = try Sheet.read(ptr, address);
+            return if (address.cell.col == 1) error.Canceled else value;
         }
     };
-    var s = Sheet.init(&.{});
+    var s = Sheet.init(&.{&.{bad(.ref)}});
     defer s.deinit();
     const ctx: eval.Context = .{ .arena = s.arena.allocator(), .current = Sheet.home, .data = &s, .read = Broken.read };
-    try testing.expectError(error.Canceled, evaluate(ctx, s.fun(.IFERROR, &.{ s.cell(0, 0), s.lit(num(1)) })));
+    try testing.expectError(error.Canceled, evaluate(ctx, s.fun(.IFERROR, &.{ s.cell(0, 1), s.lit(num(1)) })));
+    const single = s.bin(.add, s.cell(0, 0), s.cell(0, 1));
+    const chain = s.bin(.add, single, s.cell(0, 2));
+    for ([_]*const ast.Expr{ single, chain }) |expr| {
+        s.reads.clearRetainingCapacity();
+        try testing.expectError(error.Canceled, evaluate(ctx, expr));
+        try testing.expectEqualSlices(t.CellCoord, &.{ .{ .row = 0, .col = 0 }, .{ .row = 0, .col = 1 } }, s.reads.items);
+    }
 }
 
 const numeric_functions = [_]ast.Function{ .SUM, .AVERAGE, .MIN, .MAX, .COUNT };

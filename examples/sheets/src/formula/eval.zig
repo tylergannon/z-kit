@@ -144,8 +144,15 @@ fn applyUnary(op: ast.Unary, value: t.Value) Fault!t.Value {
     });
 }
 
-/// Walks a left-leaning chain in a loop so a long sum does not use up the stack.
 fn binaryChain(ctx: Context, expr: *const ast.Expr, depth: u32) anyerror!t.Value {
+    const binary = expr.binary;
+    if (binary.left.* != .binary) {
+        const left = try scalar(ctx, binary.left, depth + 1);
+        const right = try scalar(ctx, binary.right, depth + 1);
+        return caught(applyBinary(ctx, binary.op, left, right));
+    }
+
+    // Walk longer left-leaning chains in a loop to keep stack use bounded.
     var chain: std.ArrayList(*const ast.Expr) = .empty;
     defer chain.deinit(ctx.arena);
     var leftmost = expr;
