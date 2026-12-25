@@ -7,6 +7,8 @@
         .reactive_graph = .{ .path = "packages/reactive_graph" },
         .reactive_stores = .{ .path = "packages/reactive_stores" },
         .maps_routing = .{ .path = "packages/maps_routing" },
+        .world_tiles = .{ .path = "packages/world_tiles" },
+        .world_services = .{ .path = "packages/world_services" },
     },
     .paths = .{
         "build.zig",

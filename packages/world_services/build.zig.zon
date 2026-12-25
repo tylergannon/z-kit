@@ -1,0 +1,8 @@
+.{
+    .fingerprint = 0x86d260101c9dbbb2,
+    .name = .world_services,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src", "testdata", "README.md" },
+}

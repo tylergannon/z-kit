@@ -23,6 +23,9 @@ io: Io,
 temporary: Io.Dir,
 protected: Io.Dir,
 index: std.AutoHashMapUnmanaged(Coord, *Entry) = .empty,
+offline: std.AutoHashMapUnmanaged(Coord, OfflineEntry) = .empty,
+offline_bytes: u64 = 0,
+revision: u64 = 0,
 lru: std.DoublyLinkedList = .{},
 usage: u64 = 0,
 cap: u64,
@@ -32,13 +35,14 @@ pub fn init(gpa: Allocator, io: Io, path: []const u8, cap: u64) !Cache {
     const root = try Io.Dir.cwd().createDirPathOpen(io, path, .{});
     defer root.close(io);
     const temporary = try root.createDirPathOpen(io, "temporary", .{ .open_options = .{ .iterate = true, .follow_symlinks = false } });
-    const protected = root.createDirPathOpen(io, "protected", .{ .open_options = .{ .follow_symlinks = false } }) catch |err| {
+    const protected = root.createDirPathOpen(io, "protected", .{ .open_options = .{ .iterate = true, .follow_symlinks = false } }) catch |err| {
         temporary.close(io);
         return err;
     };
     var cache = Cache{ .gpa = gpa, .io = io, .temporary = temporary, .protected = protected, .cap = cap };
     errdefer cache.deinit();
-    try cache.scan();
+    try cache.scan(cache.temporary, false);
+    try cache.scan(cache.protected, true);
     return cache;
 }
 
@@ -46,6 +50,7 @@ pub fn deinit(c: *Cache) void {
     var it = c.index.valueIterator();
     while (it.next()) |e| c.gpa.destroy(e.*);
     c.index.deinit(c.gpa);
+    c.offline.deinit(c.gpa);
     c.temporary.close(c.io);
     c.protected.close(c.io);
     c.* = undefined;
@@ -68,26 +73,33 @@ fn parseFilename(name: []const u8) ?Coord {
     return coord;
 }
 
-fn scan(c: *Cache) !void {
+fn scan(c: *Cache, dir: Io.Dir, protected: bool) !void {
     var sorted: std.ArrayList(*Entry) = .empty;
     defer sorted.deinit(c.gpa);
-    var it = c.temporary.iterate();
+    var it = dir.iterate();
     while (try it.next(c.io)) |file| {
         if (file.kind != .file) continue;
         // std.Io.File.Atomic uses 16 hex digits for staging files.
         if (file.name.len == 16 and std.mem.findNone(u8, file.name, "0123456789abcdef") == null) {
-            try c.temporary.deleteFile(c.io, file.name);
+            try dir.deleteFile(c.io, file.name);
             continue;
         }
         const coord = parseFilename(file.name) orelse continue;
-        const stat = try c.temporary.statFile(c.io, file.name, .{ .follow_symlinks = false });
-        if (stat.size > mvt.max_bytes or stat.size > c.cap) {
-            try c.temporary.deleteFile(c.io, file.name);
+        const stat = try dir.statFile(c.io, file.name, .{ .follow_symlinks = false });
+        if (protected) {
+            // Even malformed files retain their offline membership.
+            try c.offline.ensureUnusedCapacity(c.gpa, 1);
+            c.recordProtected(coord, stat.size);
+            continue;
+        }
+        if (stat.size == 0 or stat.size > mvt.max_bytes or stat.size > c.cap) {
+            try dir.deleteFile(c.io, file.name);
             continue;
         }
         const entry = try c.add(coord, stat.size, stat.mtime.nanoseconds);
         try sorted.append(c.gpa, entry);
     }
+    if (protected) return;
     std.mem.sortUnstable(*Entry, sorted.items, {}, Entry.older);
     for (sorted.items) |e| c.lru.append(&e.node);
     try c.trim(c.cap, max_entries);
@@ -140,28 +152,48 @@ pub fn clear(c: *Cache) !void {
     c.index.clearAndFree(c.gpa);
 }
 
-pub fn atomicWrite(c: *Cache, name: []const u8, bytes: []const u8) !void {
-    var af = try c.temporary.createFileAtomic(c.io, name, .{ .replace = true });
+pub fn atomicWrite(c: *Cache, dir: Io.Dir, name: []const u8, bytes: []const u8) !void {
+    var af = try dir.createFileAtomic(c.io, name, .{ .replace = true });
     defer af.deinit(c.io);
     try af.file.writeStreamingAll(c.io, bytes);
     try af.replace(c.io);
 }
 
 pub fn put(c: *Cache, coord: Coord, bytes: []const u8) !void {
-    if (c.cap == 0 or bytes.len > c.cap or bytes.len > mvt.max_bytes or c.contains(coord)) return;
+    if (bytes.len == 0 or bytes.len > c.cap or bytes.len > mvt.max_bytes or c.contains(coord)) return;
     try c.trim(c.cap - bytes.len, max_entries - 1);
     const e = try c.add(coord, bytes.len, 0);
     c.lru.append(&e.node);
     errdefer c.forget(e);
     var buf: [48]u8 = undefined;
-    try c.atomicWrite(filename(&buf, coord), bytes);
+    try c.atomicWrite(c.temporary, filename(&buf, coord), bytes);
 }
 
 pub fn contains(c: *Cache, coord: Coord) bool {
-    if (c.index.contains(coord)) return true;
+    return c.index.contains(coord) or c.offline.contains(coord);
+}
+
+const OfflineEntry = struct { bytes: u64, revision: u64 };
+
+fn recordProtected(c: *Cache, coord: Coord, bytes: u64) void {
+    c.revision +%= 1;
+    c.offline.putAssumeCapacity(coord, .{ .bytes = bytes, .revision = c.revision });
+    c.offline_bytes += bytes;
+}
+
+pub fn protectedRevision(c: *Cache, coord: Coord) ?u64 {
+    return (c.offline.get(coord) orelse return null).revision;
+}
+
+/// Replace only the same damaged file. A user may have removed the region
+/// or saved a newer copy while the request was in flight.
+pub fn repair(c: *Cache, coord: Coord, revision: u64, bytes: []const u8) !void {
+    const previous = c.offline.get(coord) orelse return;
+    if (previous.revision != revision) return;
     var buf: [48]u8 = undefined;
-    const stat = c.protected.statFile(c.io, filename(&buf, coord), .{ .follow_symlinks = false }) catch return false;
-    return stat.kind == .file;
+    try c.atomicWrite(c.protected, filename(&buf, coord), bytes);
+    c.offline_bytes -= previous.bytes;
+    c.recordProtected(coord, bytes.len);
 }
 
 /// Move a browsed tile into the separate offline budget without copying.
@@ -172,12 +204,33 @@ pub fn protect(c: *Cache, coord: Coord) !void {
     };
     var buf: [48]u8 = undefined;
     const name = filename(&buf, coord);
+    try c.offline.ensureUnusedCapacity(c.gpa, 1);
     try c.temporary.rename(name, c.protected, name, c.io);
+    c.recordProtected(coord, e.size);
     c.forget(e);
+}
+
+pub const ProtectedTile = struct { coord: Coord, bytes: u64 };
+
+pub fn listProtected(c: *Cache, gpa: Allocator) ![]ProtectedTile {
+    const result = try gpa.alloc(ProtectedTile, c.offline.count());
+    var it = c.offline.iterator();
+    for (result) |*tile| {
+        const entry = it.next().?;
+        tile.* = .{ .coord = entry.key_ptr.*, .bytes = entry.value_ptr.bytes };
+    }
+    return result;
+}
+
+pub fn removeProtected(c: *Cache, coord: Coord) !void {
+    var buf: [48]u8 = undefined;
+    try removeFile(c.protected, c.io, filename(&buf, coord));
+    if (c.offline.fetchRemove(coord)) |e| c.offline_bytes -= e.value.bytes;
 }
 
 pub fn read(c: *Cache, coord: Coord) ![]u8 {
     const entry = c.index.get(coord);
+    if (entry == null and !c.offline.contains(coord)) return error.Offline;
     const dir = if (entry == null) c.protected else c.temporary;
     var buf: [48]u8 = undefined;
     const file = dir.openFile(c.io, filename(&buf, coord), .{ .follow_symlinks = false }) catch |err| {
@@ -187,7 +240,12 @@ pub fn read(c: *Cache, coord: Coord) ![]u8 {
     };
     defer file.close(c.io);
     const stat = try file.stat(c.io);
-    if (stat.kind != .file or stat.size > mvt.max_bytes) return error.InvalidTile;
+    if (stat.kind != .file or stat.size == 0 or stat.size > mvt.max_bytes or
+        (entry != null and entry.?.size != stat.size))
+    {
+        try c.remove(coord);
+        return error.Offline;
+    }
     const bytes = try c.gpa.alloc(u8, @intCast(stat.size));
     errdefer c.gpa.free(bytes);
     if (try file.readPositionalAll(c.io, bytes, 0) != bytes.len) return error.Truncated;
