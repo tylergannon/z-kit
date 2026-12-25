@@ -4,6 +4,8 @@ const g = @import("../root.zig");
 const t = std.testing;
 const expectIdle = @import("../testing/subscribers.zig").expectIdle;
 const Counter = @import("../testing/counter.zig").Counter;
+const Pool = @import("../arc.zig").Pool;
+const Node = @import("../graph.zig").Node;
 
 test "explicit strong/weak lifetime, shared signal halves and triggers" {
     var rt = g.Runtime.init(t.allocator);
@@ -104,6 +106,12 @@ test "subscriber cursor retains live handles in order across removal and expired
 
 test "subscriber cursor compacts interleaved expiry across 1024 registrations" {
     var allocator = t.FailingAllocator.init(t.allocator, .{});
+    try compactInterleavedExpiry(&allocator);
+    try t.expectEqual(allocator.allocations, allocator.deallocations);
+    try t.expectEqual(allocator.allocated_bytes, allocator.freed_bytes);
+}
+
+fn compactInterleavedExpiry(allocator: *t.FailingAllocator) !void {
     const a = allocator.allocator();
     var rt = g.Runtime.init(a);
     defer rt.deinit();
@@ -116,6 +124,9 @@ test "subscriber cursor compacts interleaved expiry across 1024 registrations" {
     for (0..triggers.len / 2) |index| expire(&triggers[index * 2]);
     try t.expectEqual(triggers.len, set.count());
     try t.expectEqual(triggers.len / 2, rt.stats.nodes);
+    // Each expired node keeps its slot until the cursor drops its edge.
+    const before = rt.nodes.usage();
+    try t.expectEqual(triggers.len, before.slots);
     const deallocations = allocator.deallocations;
     const allocations = allocator.alloc_index;
     const resizes = allocator.resize_index;
@@ -126,7 +137,11 @@ test "subscriber cursor compacts interleaved expiry across 1024 registrations" {
         try t.expect(cursor.next() == null);
         try t.expectEqual(triggers.len / 2, set.count());
     }
-    try t.expectEqual(deallocations + triggers.len / 2, allocator.deallocations);
+    // Exactly the expired slots retire. Live neighbours keep every slab.
+    const after = rt.nodes.usage();
+    try t.expectEqual(triggers.len / 2, after.slots);
+    try t.expectEqual(before.slabs, after.slabs);
+    try t.expectEqual(deallocations, allocator.deallocations);
     try t.expectEqual(allocations, allocator.alloc_index);
     try t.expectEqual(resizes, allocator.resize_index);
 }
@@ -182,7 +197,7 @@ test "subscriber reserve OOM preserves edges and an abandoned cursor frees a slo
     const live = [_]g.ArcTrigger{ first, second };
     var expired: ?g.ArcTrigger = try g.ArcTrigger.new(&rt);
     defer if (expired) |trigger| trigger.deinit();
-    var allocator = t.FailingAllocator.init(t.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
+    var allocator = t.FailingAllocator.init(t.allocator, .{ .fail_index = 4, .resize_fail_index = 0 });
     const a = allocator.allocator();
     var set: g.SubscriberSet = .{};
     defer set.deinit(a);
@@ -212,6 +227,220 @@ test "subscriber reserve OOM preserves edges and an abandoned cursor frees a slo
     try t.expect(cursor.next() == null);
     set.remove(first.ref.get());
     try t.expectEqual(live_count, set.count());
+}
+
+test "50,000 subscribers leave in reverse without a search and keep registration order" {
+    const len = 50_000;
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    var set: g.SubscriberSet = .{};
+    defer set.deinit(t.allocator);
+    const triggers = try t.allocator.alloc(?g.ArcTrigger, len);
+    defer t.allocator.free(triggers);
+    @memset(triggers, null);
+    defer for (triggers) |trigger| if (trigger) |live| live.deinit();
+    try registerTriggers(&rt, &set, triggers);
+
+    try removeReversed(&set, triggers, 30_000);
+    try expectOrder(&set, &.{triggers[0..30_000]});
+    // The walk closed the gap. Reopen it at the tail, then register after it.
+    try removeReversed(&set, triggers[0..30_000], 20_000);
+    try t.expectEqual(20_000, set.gap_start);
+    try t.expectEqual(10_000, set.gap_len);
+    for (triggers[40_000..]) |trigger| {
+        try set.reserve(t.allocator);
+        set.append(trigger.?.ref);
+    }
+    // First the newer edges behind the gap leave, then the older ones.
+    try removeReversed(&set, triggers[40_000..], 5_000);
+    try t.expectEqual(25_000, set.count());
+
+    // An expired head moves the gap to the front and a cursor stops there.
+    expire(&triggers[0]);
+    {
+        var cursor = set.cursor();
+        try expectNext(&cursor, triggers[1].?);
+        try t.expectEqual(24_999, set.count());
+    }
+    try removeReversed(&set, triggers[40_000..45_000], 1);
+    try expectOrder(&set, &.{ triggers[1..20_000], triggers[40_000..40_001] });
+    try removeReversed(&set, triggers[40_000..40_001], 0);
+    try removeReversed(&set, triggers[1..20_000], 10_000);
+
+    // Leaving in registration order needs no search once the gap is in front.
+    set.remove(triggers[1].?.ref.get());
+    for (triggers[2..10_001]) |trigger| {
+        const node = trigger.?.ref.get();
+        try t.expectEqual(0, set.guess(node));
+        set.remove(node);
+    }
+    try t.expectEqual(0, set.count());
+    set.remove(triggers[1].?.ref.get());
+    var cursor = set.cursor();
+    try t.expect(cursor.next() == null);
+    try t.expectEqual(0, set.gap_len);
+}
+
+/// Removes registrations from the end until `keep` of this run remain.
+fn removeReversed(set: *g.SubscriberSet, triggers: []const ?g.ArcTrigger, keep: usize) !void {
+    var index = triggers.len;
+    while (index > keep) {
+        index -= 1;
+        const node = triggers[index].?.ref.get();
+        const before = set.count();
+        // The run being removed is always last, so the guess must find it.
+        try t.expectEqual(before - 1, set.guess(node));
+        set.remove(node);
+        try t.expectEqual(before - 1, set.count());
+        try t.expectEqual(before - 1, set.gap_start);
+        try t.expectEqual(set.edges.items.len, set.gap_start + set.gap_len);
+    }
+}
+
+fn expectOrder(set: *g.SubscriberSet, live_runs: []const []const ?g.ArcTrigger) !void {
+    var cursor = set.cursor();
+    for (live_runs) |run| for (run) |trigger| try expectNext(&cursor, trigger.?);
+    try t.expect(cursor.next() == null);
+}
+
+test "node slabs keep addresses stable, reuse slots and return high-water memory" {
+    var counting = t.FailingAllocator.init(t.allocator, .{});
+    var rt = g.Runtime.init(counting.allocator());
+    defer rt.deinit();
+    const per_slab = Pool.slab_capacity;
+    var triggers: [5 * per_slab]?g.ArcTrigger = @splat(null);
+    defer for (triggers) |trigger| if (trigger) |live| live.deinit();
+    var random = std.Random.DefaultPrng.init(7);
+
+    for (0..4) |_| {
+        for (&triggers) |*slot| slot.* = try g.ArcTrigger.new(&rt);
+        try t.expectEqualDeep(Pool.Usage{ .slots = triggers.len, .slabs = 5 }, rt.nodes.usage());
+        var nodes: [triggers.len]*const anyopaque = undefined;
+        for (&nodes, triggers) |*node, trigger| node.* = trigger.?.ref.get();
+
+        // Replacing scattered nodes reuses exactly the slots they left.
+        random.random().shuffle(?g.ArcTrigger, &triggers);
+        const half = triggers[0 .. triggers.len / 2];
+        for (half) |*slot| expire(slot);
+        try t.expectEqual(triggers.len - half.len, rt.nodes.usage().slots);
+        for (half) |*slot| slot.* = try g.ArcTrigger.new(&rt);
+        try t.expectEqualDeep(Pool.Usage{ .slots = triggers.len, .slabs = 5 }, rt.nodes.usage());
+        var reused: [triggers.len]*const anyopaque = undefined;
+        for (&reused, triggers) |*node, trigger| node.* = trigger.?.ref.get();
+        std.mem.sort(*const anyopaque, &nodes, {}, byAddress);
+        std.mem.sort(*const anyopaque, &reused, {}, byAddress);
+        try t.expectEqualSlices(*const anyopaque, &nodes, &reused);
+
+        // One empty slab stays. The other four return to the allocator.
+        random.random().shuffle(?g.ArcTrigger, &triggers);
+        for (&triggers) |*slot| expire(slot);
+        try t.expectEqualDeep(Pool.Usage{ .slabs = 1 }, rt.nodes.usage());
+        try t.expectEqual(counting.deallocations + 1, counting.allocations);
+        try t.expect(counting.allocated_bytes - counting.freed_bytes <= Pool.slab_bytes);
+    }
+
+    // Crossing an empty boundary repeatedly touches the allocator for the
+    // payload alone.
+    const freed = counting.freed_bytes;
+    for (0..100) |_| (try g.ArcTrigger.new(&rt)).deinit();
+    try t.expect(counting.freed_bytes - freed < Pool.slab_bytes);
+    try t.expectEqualDeep(Pool.Usage{ .slabs = 1 }, rt.nodes.usage());
+}
+
+fn byAddress(_: void, a: *const anyopaque, b: *const anyopaque) bool {
+    return @intFromPtr(a) < @intFromPtr(b);
+}
+
+test "a slot is recycled only after its last weak handle" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const first = try g.ArcTrigger.new(&rt);
+    const address = first.ref.get();
+    const weak = first.ref.downgrade();
+    const other = weak.clone();
+    first.deinit();
+    try t.expectEqual(0, rt.stats.nodes);
+    try t.expectEqual(1, rt.nodes.usage().slots);
+    {
+        const second = try g.ArcTrigger.new(&rt);
+        defer second.deinit();
+        try t.expect(second.ref.get() != address);
+        try t.expect(weak.upgrade() == null);
+        weak.deinit();
+        try t.expectEqual(2, rt.nodes.usage().slots);
+        other.deinit();
+        try t.expectEqual(1, rt.nodes.usage().slots);
+        const third = try g.ArcTrigger.new(&rt);
+        defer third.deinit();
+        try t.expectEqual(address, third.ref.get());
+    }
+}
+
+test "exported weak handles outlive the runtime and free detached slabs" {
+    var counting = t.FailingAllocator.init(t.allocator, .{});
+    const per_slab = Pool.slab_capacity;
+    // Fill one slab and start a second, so both list kinds are detached.
+    var weak: [per_slab + 2]g.Weak(Node) = undefined;
+    {
+        var rt = g.Runtime.init(counting.allocator());
+        defer rt.deinit();
+        for (&weak) |*handle| {
+            const trigger = try g.ArcTrigger.new(&rt);
+            defer trigger.deinit();
+            handle.* = trigger.ref.downgrade();
+        }
+        try t.expectEqual(0, rt.stats.nodes);
+        try t.expectEqualDeep(Pool.Usage{ .slots = weak.len, .slabs = 2 }, rt.nodes.usage());
+    }
+    try t.expectEqual(counting.deallocations + 2, counting.allocations);
+    for (weak[0 .. per_slab - 1]) |handle| {
+        try t.expect(handle.upgrade() == null);
+        handle.deinit();
+    }
+    try t.expectEqual(counting.deallocations + 2, counting.allocations);
+    const last = weak[per_slab - 1].clone();
+    weak[per_slab - 1].deinit();
+    try t.expect(last.upgrade() == null);
+    try t.expectEqual(counting.deallocations + 2, counting.allocations);
+    last.deinit();
+    try t.expectEqual(counting.deallocations + 1, counting.allocations);
+    for (weak[per_slab..]) |handle| handle.deinit();
+    try t.expectEqual(counting.allocations, counting.deallocations);
+    try t.expectEqual(counting.allocated_bytes, counting.freed_bytes);
+}
+
+test "a failed node allocation leaves the pool and the allocator balanced" {
+    // With no slab at all, then with every slot of the only slab taken.
+    for ([_]usize{ 0, Pool.slab_capacity }) |established| {
+        var failing = t.FailingAllocator.init(t.allocator, .{});
+        {
+            var rt = g.Runtime.init(failing.allocator());
+            defer rt.deinit();
+            var signals: [Pool.slab_capacity]?g.ArcRwSignal(u64) = @splat(null);
+            defer for (signals) |signal| if (signal) |live| live.deinit();
+            for (signals[0..established]) |*slot| slot.* = try g.ArcRwSignal(u64).new(&rt, 0);
+
+            const usage = rt.nodes.usage();
+            const held = failing.allocated_bytes - failing.freed_bytes;
+            var offset: usize = 0;
+            while (true) : (offset += 1) {
+                failing.fail_index = failing.alloc_index + offset;
+                const result = g.ArcRwSignal(u64).new(&rt, 0);
+                failing.fail_index = std.math.maxInt(usize);
+                if (result) |signal| {
+                    try t.expectEqual(usage.slabs + 1, rt.nodes.usage().slabs);
+                    signal.deinit();
+                    break;
+                } else |err| try t.expectEqual(error.OutOfMemory, err);
+                try t.expectEqual(established, rt.stats.nodes);
+                try t.expectEqualDeep(usage, rt.nodes.usage());
+                try t.expectEqual(held, failing.allocated_bytes - failing.freed_bytes);
+            }
+            // The slab is refused as well as at least one payload.
+            try t.expect(offset >= 2);
+        }
+        try t.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
 }
 
 fn registerTriggers(rt: *g.Runtime, set: *g.SubscriberSet, triggers: []?g.ArcTrigger) !void {

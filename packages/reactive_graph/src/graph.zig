@@ -10,6 +10,7 @@ const push = @import("push.zig");
 const Sender = @import("channel.zig").Sender;
 
 pub const SubscriberSet = @import("subscribers.zig").SubscriberSet;
+const reserveEdges = @import("subscribers.zig").reserveEdges;
 pub const Observer = Arc(Node);
 const Edge = struct { source: Weak(Node), version: u64 };
 
@@ -123,7 +124,7 @@ pub const Node = struct {
         const ptr = try rt.allocator.create(P);
         errdefer rt.allocator.destroy(ptr);
         ptr.* = payload;
-        const node = try Observer.newWithDrop(rt.allocator, .{
+        const node = try Observer.newPooled(&rt.nodes, rt.allocator, .{
             .rt = rt,
             .payload = ptr,
             .destroy = struct {
@@ -179,10 +180,10 @@ pub const Node = struct {
         if (sub.next.contains(source, marks.next)) return;
         const a = n.rt.allocator;
         // Reserve both directions before publishing either weak reference.
-        try sub.next.reads.ensureUnusedCapacity(a, 1);
+        try reserveEdges(Edge, &sub.next.reads, a, sub.next.count() + 1);
         // The lists trade places on commit. Growing both here means a later
         // run that repeats these reads allocates nothing.
-        try sub.sources.reads.ensureTotalCapacity(a, sub.next.count() + 1);
+        try reserveEdges(Edge, &sub.sources.reads, a, sub.next.count() + 1);
         if (!sub.sources.contains(source, marks.old)) {
             try n.subscribers.reserve(a);
             n.subscribers.append(observer);
