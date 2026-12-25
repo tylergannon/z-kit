@@ -24,6 +24,8 @@ const Camera = geo.Camera;
 pub const Query = search.Query;
 
 /// Test knobs read from the environment by `main`; all zero in normal use.
+pub const Area = struct { rect: geo.Rect, serial: u32 };
+
 pub const Config = struct {
     search_delay: search.Delay = .{},
     /// Wait per strip of a region pack, so its progress can be seen.
@@ -176,6 +178,11 @@ pub const App = struct {
     goto: g.RwSignal(?PlaceIndex),
     /// A spot on the map (a street, a turn) asked to be brought into view. Each write is a new request.
     look_at: g.RwSignal(?geo.Point),
+    /// A part of the map asked to be fitted into view. The serial makes each ask a new one.
+    show_area: g.RwSignal(?Area),
+    /// The street just chosen from the search list (an index into `Map.lines`),
+    /// drawn highlighted until the view that set it clears it.
+    marked_street: g.RwSignal(?u32),
 
     /// The simulated GPS trail along the trip's route.
     trail: Trail,
@@ -241,6 +248,8 @@ pub const App = struct {
             .panes = .{ try .new(owner, null), try .new(owner, null) },
             .goto = try .new(owner, null),
             .look_at = try .new(owner, null),
+            .show_area = try .new(owner, null),
+            .marked_street = try .new(owner, null),
             .streets = undefined,
             .searching = undefined,
             .search_refused = try .new(owner, false),
@@ -443,6 +452,30 @@ pub const App = struct {
     /// Asks the active pane to bring a spot on the map into view.
     pub fn lookAt(app: *App, at: geo.Point) !void {
         try app.look_at.set(at);
+    }
+
+    /// Goes to a street from the search list and marks it.
+    pub fn showStreet(app: *App, street: search.Street) !void {
+        try app.marked_street.set(street.line);
+        try app.look_at.set(street.at);
+    }
+
+    /// Asks the active pane to fit every visit of the trip into view.
+    pub fn showTrip(app: *App) !void {
+        const seq = try app.trips.sequence.getUntracked();
+        var rect: ?geo.Rect = null;
+        for (seq.place[0..seq.len]) |maybe| {
+            const at = app.map.places[maybe orelse continue].at;
+            if (rect) |*r| {
+                r.x0 = @min(r.x0, at.x);
+                r.y0 = @min(r.y0, at.y);
+                r.x1 = @max(r.x1, at.x);
+                r.y1 = @max(r.y1, at.y);
+            } else rect = .{ .x0 = at.x, .y0 = at.y, .x1 = at.x, .y1 = at.y };
+        }
+        const whole = rect orelse return;
+        const serial = if (try app.show_area.getUntracked()) |last| last.serial +% 1 else 0;
+        try app.show_area.set(.{ .rect = whole, .serial = serial });
     }
 
     pub fn showOnMap(app: *App, place: PlaceIndex) !void {

@@ -217,8 +217,10 @@ pub const Hub = struct {
 pub const Cache = struct {
     hub: ?*Hub = null,
     ticket: Hub.Ticket = undefined,
-    /// Counts tiles that arrived for ground on show. The view's repaint effect reads it.
-    arrived: g.RwSignal(u32) = undefined,
+    /// Fires when a tile arrives for ground on show. The view's repaint effect tracks it.
+    arrived: g.Trigger = undefined,
+    /// How often it fired, for the tests.
+    announced: u64 = 0,
     slots: [capacity]?Tile = @splat(null),
     count: usize = 0,
     frame: u32 = 0,
@@ -267,7 +269,7 @@ pub const Cache = struct {
     /// `cache` must stay at this address until `deinit`. `owner` is the view's.
     pub fn init(cache: *Cache, owner: g.Owner, hub: *Hub) !void {
         cache.* = .{};
-        cache.arrived = try g.RwSignal(u32).new(owner, 0);
+        cache.arrived = try g.Trigger.new(owner);
         cache.ticket = hub.register(cache) orelse return;
         cache.hub = hub;
     }
@@ -501,11 +503,12 @@ pub const Cache = struct {
 
     /// Tells the view there is something new to paint.
     fn announce(cache: *Cache) !void {
-        const n = cache.arrived.getUntracked() catch |err| switch (err) {
-            error.Disposed => return,
+        cache.announced += 1;
+        cache.arrived.notify() catch |err| switch (err) {
+            // The view is closing; nobody is left to repaint.
+            error.Disposed => {},
             else => return err,
         };
-        try cache.arrived.set(n +% 1);
     }
 
     fn tileBytes(device: c_int) usize {
@@ -605,12 +608,12 @@ test "tiles are drawn by workers and match drawing the map directly" {
     try t.expect(cache.flying_count > 0);
     // Tiles arrive over several turns, each one asking for a repaint through the signal.
     var paints: usize = 0;
-    var seen = try cache.arrived.getUntracked();
+    var seen = cache.announced;
     while (cache.whole_zoom != cam.zoom) : (paints += 1) {
         try t.expect(paints < 200);
         try host.settle();
-        try t.expect(try cache.arrived.getUntracked() != seen or cache.flying_count == 0);
-        seen = try cache.arrived.getUntracked();
+        try t.expect(cache.announced != seen or cache.flying_count == 0);
+        seen = cache.announced;
         try t.expect(cache.paint(canvas.cr, cam, Canvas.size, 1, false));
     }
     try host.settle();

@@ -12,6 +12,15 @@ pub const RegionsPanel = struct {
     button: *c.GtkWidget,
     rows: [regions.count]Row,
     clear: *c.GtkWidget,
+    /// What the header button shows: a spinner and a count while packs are being
+    /// made, and for a few seconds the name of one that has just finished.
+    spinner: *c.GtkWidget,
+    caption: *c.GtkWidget,
+    /// The region that just became ready. Written by the watch below and by the timer.
+    just_ready: g.RwSignal(?u8),
+    ready_timer: c.guint = 0,
+
+    const Stage = enum { none, loading, ready, failed };
 
     const Row = struct {
         panel: *RegionsPanel,
@@ -28,8 +37,16 @@ pub const RegionsPanel = struct {
             .button = ui.widget(c.gtk_menu_button_new()),
             .rows = undefined,
             .clear = ui.widget(c.gtk_button_new_with_label("Clear Finished")),
+            .spinner = ui.widget(c.gtk_spinner_new()),
+            .caption = ui.label("Regions", null),
+            .just_ready = try .new(owner, null),
         };
-        c.gtk_menu_button_set_label(@ptrCast(self.button), "Regions");
+        try owner.onCleanup(self, stopTimer);
+        const face = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
+        ui.append(face, self.spinner);
+        ui.append(face, self.caption);
+        ui.append(face, ui.widget(c.gtk_image_new_from_icon_name("pan-down-symbolic")));
+        c.gtk_menu_button_set_child(@ptrCast(self.button), face);
         c.gtk_widget_set_tooltip_text(self.button, "Keep parts of the map on this device");
         const popover = ui.widget(c.gtk_popover_new());
         c.gtk_menu_button_set_popover(@ptrCast(self.button), popover);
@@ -83,6 +100,54 @@ pub const RegionsPanel = struct {
         ui.append(foot, self.clear);
         ui.append(root, foot);
         _ = try g.RenderEffect.new(owner, self, showClear);
+        _ = try g.RenderEffect.new(owner, self, showButton);
+        _ = try g.watch(owner, self, stages, noteReady, false);
+    }
+
+    fn stages(self: *RegionsPanel) anyerror![regions.count]Stage {
+        var out: [regions.count]Stage = undefined;
+        for (self.model.status, &out) |status, *stage| stage.* = switch (try status.get()) {
+            .none => .none,
+            .loading => .loading,
+            .ready => .ready,
+            .failed => .failed,
+        };
+        return out;
+    }
+
+    /// A pack that was being made and is now ready gets named on the button for a while.
+    fn noteReady(self: *RegionsPanel, now: [regions.count]Stage, before: ?[regions.count]Stage) anyerror!void {
+        const was = before orelse return;
+        for (now, was, 0..) |stage, old, i| {
+            if (stage != .ready or old != .loading) continue;
+            try self.just_ready.set(@intCast(i));
+            if (self.ready_timer != 0) _ = c.g_source_remove(self.ready_timer);
+            self.ready_timer = c.g_timeout_add(5000, onReadyShown, self);
+        }
+    }
+
+    fn onReadyShown(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self: *RegionsPanel = @ptrCast(@alignCast(data.?));
+        self.ready_timer = 0;
+        ui.report(self.just_ready.set(null));
+        return 0;
+    }
+
+    fn stopTimer(self: *RegionsPanel) void {
+        if (self.ready_timer != 0) _ = c.g_source_remove(self.ready_timer);
+        self.ready_timer = 0;
+    }
+
+    fn showButton(self: *RegionsPanel) anyerror!void {
+        const busy = try self.model.busy.get();
+        const ready = try self.just_ready.get();
+        c.gtk_widget_set_visible(self.spinner, @intFromBool(busy != 0));
+        c.gtk_spinner_set_spinning(@ptrCast(self.spinner), @intFromBool(busy != 0));
+        if (ready) |index| {
+            ui.setTextFmt(self.caption, "{s} ready", .{regions.list[index].name});
+        } else if (busy != 0) {
+            ui.setTextFmt(self.caption, "Packing {d} {s}", .{ busy, if (busy == 1) "region" else "regions" });
+        } else ui.setText(self.caption, "Regions");
     }
 
     fn showRow(row: *Row) anyerror!void {

@@ -414,6 +414,7 @@ const DocView = struct {
     /// This view's own "work is on its way" count: directions it reads that are still loading.
     busy: g.Suspense = undefined,
     spinner: *c.GtkWidget,
+    show_all: *c.GtkWidget,
     /// The two ways to make the trip, when the network offers a second.
     routes: *c.GtkWidget,
     route_buttons: [2]*c.GtkWidget = undefined,
@@ -476,6 +477,7 @@ const DocView = struct {
             .option = ui.widget(c.gtk_check_button_new()),
             .summary = ui.label("", "trip-summary"),
             .spinner = ui.widget(c.gtk_spinner_new()),
+            .show_all = ui.widget(c.gtk_button_new_with_label("Show All")),
             .routes = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0),
             .steps_head = ui.label("DIRECTIONS", "section"),
             .steps = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
@@ -547,7 +549,7 @@ const DocView = struct {
         ui.append(root, self.option);
         const summary_line = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
         c.gtk_label_set_wrap(@ptrCast(self.summary), 1);
-        c.gtk_label_set_max_width_chars(@ptrCast(self.summary), 30);
+        c.gtk_label_set_max_width_chars(@ptrCast(self.summary), 18);
         c.gtk_label_set_xalign(@ptrCast(self.summary), 0);
         c.gtk_widget_set_hexpand(self.summary, 1);
         ui.append(summary_line, self.summary);
@@ -555,6 +557,12 @@ const DocView = struct {
         c.gtk_widget_set_valign(self.spinner, c.GTK_ALIGN_CENTER);
         c.gtk_widget_set_tooltip_text(self.spinner, "Working out directions");
         ui.append(summary_line, self.spinner);
+        ui.addClass(self.show_all, "flat");
+        ui.addClass(self.show_all, "show-all");
+        c.gtk_widget_set_valign(self.show_all, c.GTK_ALIGN_CENTER);
+        c.gtk_widget_set_tooltip_text(self.show_all, "Fit the whole trip on the map");
+        self.signals.connect(self.show_all, "clicked", onShowAll, self);
+        ui.append(summary_line, self.show_all);
         ui.append(root, summary_line);
 
         ui.addClass(self.routes, "linked");
@@ -733,6 +741,7 @@ const DocView = struct {
             });
         }
         c.gtk_widget_set_visible(self.summary, @intFromBool(n != 0));
+        c.gtk_widget_set_visible(self.show_all, @intFromBool(n != 0));
         c.gtk_widget_set_visible(self.scroller, @intFromBool(n != 0));
         c.gtk_widget_set_visible(self.empty, @intFromBool(n == 0));
     }
@@ -752,8 +761,11 @@ const DocView = struct {
     /// "Route A · 6 min" and "Route B · 8 min", when there is a second way.
     fn showRoutes(self: *DocView) anyerror!void {
         const legs = try self.trips.legs.get();
-        const shown = legs.has_alternate and !legs.stale and legs.seq.len >= 2;
+        // While new directions are worked out the old choice stays where it was, greyed,
+        // so the panel does not jump.
+        const shown = legs.has_alternate and !legs.none and legs.seq.len >= 2;
         c.gtk_widget_set_visible(self.routes, @intFromBool(shown));
+        c.gtk_widget_set_sensitive(self.routes, @intFromBool(!legs.stale));
         if (!shown) return;
         var guard = try self.trips.plan.read();
         defer guard.deinit();
@@ -779,9 +791,15 @@ const DocView = struct {
     }
 
     /// The turn list for the route on show. Each turn is a button that brings
-    /// that corner into view. Hidden while the directions are being worked out again.
+    /// that corner into view. While the directions are being worked out again the
+    /// previous list stays in place, greyed and not clickable, under the summary's
+    /// "Previous route · recalculating".
     fn showSteps(self: *DocView) anyerror!void {
         const legs = try self.trips.legs.get();
+        const greyed = legs.stale and !legs.none and legs.seq.len >= 2;
+        c.gtk_widget_set_sensitive(self.steps, @intFromBool(!greyed));
+        c.gtk_widget_set_sensitive(self.steps_head, @intFromBool(!greyed));
+        if (greyed) return;
         self.step_signals.disconnectAll();
         while (c.gtk_widget_get_first_child(self.steps)) |child| c.gtk_box_remove(@ptrCast(self.steps), child);
         var count: usize = 0;
@@ -828,6 +846,10 @@ const DocView = struct {
             ui.append(self.steps, button);
             count += 1;
         }
+    }
+
+    fn onShowAll(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        ui.report(of(data).panel.app.showTrip());
     }
 
     fn onStep(button: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {

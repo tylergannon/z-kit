@@ -75,6 +75,8 @@ pub const Regions = struct {
     status: [count]g.Memo(Status),
     /// At least one region is ready or failed, so "Clear finished" has something to do.
     any_finished: g.Memo(bool),
+    /// How many regions are packing right now.
+    busy: g.Memo(u8),
     /// Regions whose parts could not all be started. Written only by `sync`.
     refused: g.RwSignal([count]bool),
     slots: [count]Slot,
@@ -94,6 +96,7 @@ pub const Regions = struct {
             .refused = try .new(owner, @splat(false)),
             .status = undefined,
             .any_finished = undefined,
+            .busy = undefined,
             .slots = undefined,
         };
         for (&regions.slots, &regions.status, 0..) |*slot, *status, i| {
@@ -101,6 +104,7 @@ pub const Regions = struct {
             status.* = try .new(owner, slot, computeStatus);
         }
         regions.any_finished = try .new(owner, regions, computeAnyFinished);
+        regions.busy = try .new(owner, regions, computeBusy);
         // Immediate, so a request made before the first turn of the loop is not missed.
         _ = try g.watch(owner, regions, wantedOf, sync, true);
     }
@@ -194,6 +198,14 @@ pub const Regions = struct {
         if (failed) return .failed;
         if (done == strips) return .{ .ready = total };
         return .{ .loading = .{ .done = done, .total = strips } };
+    }
+
+    fn computeBusy(regions: *Regions) anyerror!u8 {
+        var n: u8 = 0;
+        for (regions.status) |status| {
+            if (try status.get() == .loading) n += 1;
+        }
+        return n;
     }
 
     fn computeAnyFinished(regions: *Regions) anyerror!bool {

@@ -207,6 +207,8 @@ pub const TripOverlay = struct {
     other: ?Other = null,
     /// The simulated GPS trail so far, in map metres. The last point is where "you" are.
     trail: []const Point = &.{},
+    /// A street chosen from the search list (an index into `Map.lines`), to highlight.
+    street: ?u32 = null,
 
     /// The visit the inspector is on, to ring its marker.
     inspected: ?trip.VisitId = null,
@@ -240,7 +242,10 @@ pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View, overlay: ?
     if (!base_done) drawBase(cr, map, scene.cam, scene.size);
     c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
     c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
-    if (overlay) |planned| drawTripRoute(cr, view, map, planned);
+    if (overlay) |planned| {
+        if (planned.street) |line| drawMarkedStreet(cr, view, map, line);
+        drawTripRoute(cr, view, map, planned);
+    }
 
     const layout: *c.PangoLayout = c.pango_cairo_create_layout(cr).?;
     defer c.g_object_unref(layout);
@@ -274,6 +279,29 @@ pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View, overlay: ?
 }
 
 /// The simulated GPS trail: where "you" have been, and a blue dot where you are.
+/// Every piece of the chosen street, glowing, so it is plain which line was asked for.
+fn drawMarkedStreet(cr: *c.cairo_t, view: View, map: *const Map, index: u32) void {
+    if (index >= map.lines.len) return;
+    const name = map.lines[index].name;
+    c.cairo_save(cr);
+    defer c.cairo_restore(cr);
+    c.cairo_new_path(cr);
+    var any = false;
+    for (map.lines) |line| {
+        if (!std.mem.eql(u8, line.name, name) or !line.bounds.overlaps(view.world)) continue;
+        view.trace(cr, line.points);
+        any = true;
+    }
+    if (!any) return;
+    c.cairo_set_dash(cr, null, 0, 0);
+    c.cairo_set_line_width(cr, roadWidth(roadStyle(map.lines[index].class), view.cam.zoom) + 9);
+    color(cr, palette.accent, 0.3);
+    c.cairo_stroke_preserve(cr);
+    c.cairo_set_line_width(cr, 2.5);
+    color(cr, palette.accent, 0.85);
+    c.cairo_stroke(cr);
+}
+
 fn drawTrail(cr: *c.cairo_t, view: View, trail: []const Point) void {
     if (trail.len == 0) return;
     c.cairo_save(cr);
