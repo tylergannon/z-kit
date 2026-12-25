@@ -36,11 +36,17 @@ pub fn Action(comptime I: type, comptime O: type) type {
         const State = struct {
             allocator: std.mem.Allocator,
             dispatched: u64 = 0,
+            published: ?u64 = null,
             entries: std.ArrayList(Entry) = .empty,
 
             fn close(s: *State) void {
-                for (s.entries.items) |e| if (e.job) |job| job.cancel();
+                s.retireAll();
                 s.entries.deinit(s.allocator);
+            }
+
+            fn retireAll(s: *State) void {
+                for (s.entries.items) |e| if (e.job) |job| job.cancel();
+                s.entries.clearRetainingCapacity();
             }
 
             fn take(s: *State, id: u64) ?Entry {
@@ -89,6 +95,9 @@ pub fn Action(comptime I: type, comptime O: type) type {
                     if (count == 0) try a.input_signal.set(null);
                     if (winner and !(output.? == .err and output.?.err == error.Canceled)) {
                         try publish(O, a.result_signal, &output);
+                        // Still in the publication batch. Dropping the previous
+                        // result may have closed the action, so reacquire state.
+                        if (a.item.get()) |live| live.published = ticket.id;
                         try a.version_signal.set(try a.version_signal.getUntracked() + 1);
                     }
                 }
@@ -131,15 +140,26 @@ pub fn Action(comptime I: type, comptime O: type) type {
 
         /// Consumes input on every path. Resolve or abort the returned ticket.
         pub fn begin(self: Self, in: I) !Ticket {
-            return self.launch(in, false);
+            return self.launch(in, .{});
+        }
+
+        /// Like begin, retiring all older tickets when this one is accepted.
+        pub fn beginLatest(self: Self, in: I) !Ticket {
+            return self.launch(in, .{ .latest = true });
         }
 
         /// Consumes input on every path. The returned ticket may be discarded.
         pub fn dispatch(self: Self, in: I) !Ticket {
-            return self.launch(in, true);
+            return self.launch(in, .{ .offload = true });
         }
 
-        fn launch(self: Self, in: I, comptime offload: bool) !Ticket {
+        /// Like dispatch, retiring older tickets and requesting cancellation
+        /// of their workers on acceptance. Pending never dips between jobs.
+        pub fn dispatchLatest(self: Self, in: I) !Ticket {
+            return self.launch(in, .{ .offload = true, .latest = true });
+        }
+
+        fn launch(self: Self, in: I, comptime options: struct { offload: bool = false, latest: bool = false }) !Ticket {
             var owned: ?I = in;
             defer w.drop(?I)(&owned);
             const state = self.item.get() orelse return error.Disposed;
@@ -148,11 +168,12 @@ pub fn Action(comptime I: type, comptime O: type) type {
             var guard = try self.input_signal.write();
             guard.untrack();
             defer guard.deinit();
-            const job = if (offload) blk: {
+            const job = if (options.offload) blk: {
                 var copy = try w.dupe(I, &in);
                 errdefer w.drop(I)(&copy);
                 break :blk try self.start(self.worker, copy, ticket);
             } else null;
+            if (options.latest) state.retireAll();
             state.entries.appendAssumeCapacity(.{ .id = ticket.id, .job = job });
             state.dispatched = ticket.id;
             const count = state.entries.items.len;
@@ -175,6 +196,15 @@ pub fn Action(comptime I: type, comptime O: type) type {
             if (self.item.get() == null) return error.Disposed;
             return self.result_signal.split()[0];
         }
+
+        /// Track the ticket ID of the retained outcome, including errors.
+        /// Null until the first publication. Cancellation leaves it intact.
+        pub fn publishedId(self: Self) !?u64 {
+            var guard = try self.result_signal.read();
+            defer guard.deinit();
+            return (self.item.get() orelse return error.Disposed).published;
+        }
+
         pub fn input(self: Self) !g.ReadSignal(?I) {
             if (self.item.get() == null) return error.Disposed;
             return self.input_signal.split()[0];

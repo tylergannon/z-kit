@@ -23,7 +23,7 @@ test "action: a late older result never replaces a newer one" {
     const a = try Search.new(h.root, &h.worker, shout);
     var slow = Gate.init(false);
     _ = try a.dispatch(try q("ca", &slow));
-    _ = try a.dispatch(try q("cafe", null));
+    const winner = try a.dispatch(try q("cafe", null));
     for (0..5000) |_| {
         if (try (try a.version()).getUntracked() != 0) break;
         try h.turn();
@@ -34,13 +34,15 @@ test "action: a late older result never replaces a newer one" {
     slow.store(true, .release);
     try h.settle();
     try expectValue(a, "CAFE");
+    try t.expectEqual(winner.id, try a.publishedId());
     try t.expect(!try a.pending());
     try t.expectEqual(1, try (try a.version()).getUntracked());
     try t.expect((try (try a.input()).getUntracked()) == null);
     // Errors are values, not lost.
-    _ = try a.dispatch(try q("", null));
+    const failed = try a.dispatch(try q("", null));
     try h.settle();
     try t.expectEqual(error.Empty, (try (try a.value()).getUntracked()).?.err);
+    try t.expectEqual(failed.id, try a.publishedId());
 }
 
 test "action: abort settles at once, a stale abort does nothing, UI code can resolve" {
@@ -64,6 +66,98 @@ test "action: abort settles at once, a stale abort does nothing, UI code can res
     try t.expect(try a.pending());
     try dialog.resolve(try Text.init(t.allocator, "picked"));
     try expectValue(a, "picked");
+}
+
+test "action: publishedId tracks the retained success or error across retries and aborts" {
+    var h: Host = undefined;
+    try h.init(1, .unlimited);
+    defer h.deinit();
+    const a = try Search.new(h.root, &h.worker, shout);
+    const View = struct {
+        search: Search,
+        runs: usize = 0,
+        id: ?u64 = null,
+        failure: ?anyerror = null,
+
+        fn render(v: *@This()) !void {
+            v.runs += 1;
+            v.id = try v.search.publishedId();
+            var result = try (try v.search.value()).readUntracked();
+            defer result.deinit();
+            try t.expectEqual(v.id == null, result.value.* == null);
+            v.failure = if (result.value.*) |outcome| switch (outcome) {
+                .ok => null,
+                .err => |err| err,
+            } else null;
+        }
+    };
+    var view = View{ .search = a };
+    _ = try g.ImmediateEffect.new(h.root, &view, View.render);
+    try t.expectEqual(1, view.runs);
+    const first = try a.dispatchLatest(try q("same", null));
+    try h.settle();
+    try t.expectEqual(first.id, view.id.?);
+    try expectValue(a, "SAME");
+    const retry = try a.beginLatest(try q("same", null));
+    try retry.abort();
+    try t.expectEqual(first.id, try a.publishedId());
+    try t.expectEqual(2, view.runs);
+
+    const failed = try a.beginLatest(try q("same", null));
+    try failed.resolve(error.Timeout);
+    try retry.resolve(try Text.init(t.allocator, "late"));
+    try t.expectEqual(failed.id, view.id.?);
+    try t.expectEqual(error.Timeout, view.failure.?);
+    const canceled = try a.beginLatest(try q("same", null));
+    try canceled.resolve(error.Canceled);
+    try t.expectEqual(failed.id, try a.publishedId());
+    try t.expectEqual(3, view.runs);
+    try t.expectEqual(2, try (try a.version()).getUntracked());
+    {
+        const blocked = try a.beginLatest(try q("next", null));
+        var previous = try (try a.value()).readUntracked();
+        defer previous.deinit();
+        try t.expectError(error.Borrowed, blocked.resolve(try Text.init(t.allocator, "blocked")));
+        try t.expectEqual(error.Timeout, previous.value.*.?.err);
+        try t.expectEqual(failed.id, try a.publishedId());
+    }
+    a.deinit();
+    try t.expectError(error.Disposed, a.publishedId());
+}
+
+test "action: latest retires running, queued and manual tickets only on acceptance" {
+    var h: Host = undefined;
+    var never = Gate.init(false);
+    try h.init(1, .unlimited);
+    defer h.deinit();
+    const a = try Search.new(h.root, &h.worker, shout);
+    const running = try a.dispatch(try q("running", &never));
+    const queued = try a.dispatch(try q("queued", &never));
+    const manual = try a.begin(try q("manual", null));
+    h.worker.limit = 0;
+    try t.expectError(error.InvalidLimit, a.dispatchLatest(try q("rejected", null)));
+    h.worker.limit = 1;
+    try t.expectEqual(3, try a.in_flight.getUntracked());
+    try t.expectEqualStrings("manual", (try (try a.input()).getUntracked()).?.text.s);
+
+    const winner = try a.dispatchLatest(try q("winner", null));
+    try t.expectEqual(1, try a.in_flight.getUntracked());
+    try running.abort();
+    try queued.abort();
+    try manual.resolve(try Text.init(t.allocator, "stale"));
+    try t.expect(try a.pending());
+    try h.settle();
+    try t.expect(!try a.pending());
+    try t.expectEqual(winner.id, try a.publishedId());
+    try expectValue(a, "WINNER");
+
+    _ = try a.dispatchLatest(try q("blocked", &never));
+    const replacement = try a.beginLatest(try q("replace", null));
+    try replacement.abort();
+    try t.expect(!try a.pending());
+    try h.settle();
+    try t.expectEqual(winner.id, try a.publishedId());
+    try t.expectEqual(1, try (try a.version()).getUntracked());
 }
 
 test "action: closing its pane mid-request cancels, frees, and never calls back" {
@@ -347,6 +441,7 @@ fn allFailures(a: std.mem.Allocator) !void {
     _ = try action.dispatch(.{ .text = try Text.init(a, "hello") });
     const ticket = try action.begin(.{ .text = try Text.init(a, "manual") });
     try ticket.resolve(try Text.init(a, "result"));
+    _ = try action.dispatchLatest(.{ .text = try Text.init(a, "replace") });
     const multi = try g.MultiAction(Q, Text).new(root, &worker, shout);
     _ = try multi.dispatch(.{ .text = try Text.init(a, "job") });
     const stream = try g.Stream(Text).new(root);
