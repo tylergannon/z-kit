@@ -53,6 +53,8 @@ const palette = struct {
     const accent: Rgb = .hex(0x0A84FF);
     const route: Rgb = .hex(0x2F7BF5);
     const route_marker: Rgb = .hex(0x1D2B4F);
+    const route_other: Rgb = .hex(0x7487A8);
+    const trail: Rgb = .hex(0x0C9AA6);
     const compare: Rgb = .hex(0xAF52DE);
 };
 
@@ -195,11 +197,21 @@ const View = struct {
 /// Paints one full map view.
 /// The planned trip as the map draws it.
 pub const TripOverlay = struct {
+    /// The visits as they are now: the numbered markers follow these at once.
+    seq: *const trip.Sequence,
+    /// The directions on show, which may be the previous ones while new ones load.
     legs: *const trip.Legs,
     /// Route polylines in map metres; each leg names its slice.
     line: []const Point,
+    /// The way not chosen, drawn underneath as a thin dashed line.
+    other: ?Other = null,
+    /// The simulated GPS trail so far, in map metres. The last point is where "you" are.
+    trail: []const Point = &.{},
+
     /// The visit the inspector is on, to ring its marker.
     inspected: ?trip.VisitId = null,
+
+    pub const Other = struct { legs: *const [trip.max_stops - 1]trip.Leg, line: []const Point };
 };
 
 /// The base map: land, parks, water, buildings and streets, with no names or pins.
@@ -249,7 +261,36 @@ pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View, overlay: ?
     placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, .rest);
     drawAreaLabels(cr, layout, fonts, view, map, &taken);
     drawPins(cr, layout, fonts, scene, &pin_layout, &pin_labels);
-    if (overlay) |planned| drawTripMarkers(cr, layout, fonts, view, map, planned);
+    if (overlay) |planned| {
+        drawTripMarkers(cr, layout, fonts, view, map, planned);
+        drawTrail(cr, view, planned.trail);
+    }
+}
+
+/// The simulated GPS trail: where "you" have been, and a blue dot where you are.
+fn drawTrail(cr: *c.cairo_t, view: View, trail: []const Point) void {
+    if (trail.len == 0) return;
+    c.cairo_save(cr);
+    defer c.cairo_restore(cr);
+    c.cairo_new_path(cr);
+    for (trail, 0..) |world, n| {
+        const p = view.cam.toScreen(view.size, world);
+        if (n == 0) c.cairo_move_to(cr, p.x, p.y) else c.cairo_line_to(cr, p.x, p.y);
+    }
+    c.cairo_set_dash(cr, null, 0, 0);
+    c.cairo_set_line_width(cr, 3);
+    color(cr, palette.trail, 0.9);
+    c.cairo_stroke(cr);
+    const head = view.cam.toScreen(view.size, trail[trail.len - 1]);
+    c.cairo_arc(cr, head.x, head.y, 15, 0, 2 * std.math.pi);
+    color(cr, palette.trail, 0.18);
+    c.cairo_fill(cr);
+    c.cairo_arc(cr, head.x, head.y, 8, 0, 2 * std.math.pi);
+    c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
+    c.cairo_fill(cr);
+    c.cairo_arc(cr, head.x, head.y, 5.5, 0, 2 * std.math.pi);
+    color(cr, palette.trail, 1);
+    c.cairo_fill(cr);
 }
 
 /// The directions between visits: a blue line along the streets, dotted when on
@@ -260,6 +301,27 @@ fn drawTripRoute(cr: *c.cairo_t, view: View, map: *const Map, planned: TripOverl
     if (legs.seq.len < 2) return;
     c.cairo_save(cr);
     defer c.cairo_restore(cr);
+    // Previous directions, kept while new ones are worked out, are drawn washed out.
+    const strength: f64 = if (legs.stale) 0.4 else 1;
+    if (planned.other) |other| {
+        for (other.legs[0 .. legs.seq.len - 1]) |leg| {
+            if (leg.state != .routed or leg.count < 2 or leg.first + leg.count > other.line.len) continue;
+            c.cairo_new_path(cr);
+            for (other.line[leg.first..][0..leg.count], 0..) |world, n| {
+                const p = view.cam.toScreen(view.size, world);
+                if (n == 0) c.cairo_move_to(cr, p.x, p.y) else c.cairo_line_to(cr, p.x, p.y);
+            }
+            c.cairo_set_dash(cr, null, 0, 0);
+            c.cairo_set_line_width(cr, 6.5);
+            c.cairo_set_source_rgba(cr, 1, 1, 1, 0.9 * strength);
+            c.cairo_stroke_preserve(cr);
+            const dashes = [_]f64{ 9, 7 };
+            c.cairo_set_dash(cr, &dashes, dashes.len, 0);
+            c.cairo_set_line_width(cr, 3.5);
+            color(cr, palette.route_other, strength);
+            c.cairo_stroke(cr);
+        }
+    }
     for (legs.leg[0 .. legs.seq.len - 1], 0..) |leg, i| {
         c.cairo_new_path(cr);
         if (leg.state == .routed) {
@@ -270,14 +332,14 @@ fn drawTripRoute(cr: *c.cairo_t, view: View, map: *const Map, planned: TripOverl
             }
             c.cairo_set_dash(cr, null, 0, 0);
             c.cairo_set_line_width(cr, 8);
-            c.cairo_set_source_rgba(cr, 1, 1, 1, 0.9);
+            c.cairo_set_source_rgba(cr, 1, 1, 1, 0.9 * strength);
             c.cairo_stroke_preserve(cr);
             if (legs.mode == .walking) {
                 const dots = [_]f64{ 0.1, 8.5 };
                 c.cairo_set_dash(cr, &dots, dots.len, 0);
                 c.cairo_set_line_width(cr, 5);
             } else c.cairo_set_line_width(cr, 4.5);
-            color(cr, palette.route, 1);
+            color(cr, palette.route, strength);
             c.cairo_stroke(cr);
         } else {
             const from = legs.seq.place[i] orelse continue;
@@ -297,7 +359,7 @@ fn drawTripRoute(cr: *c.cairo_t, view: View, map: *const Map, planned: TripOverl
 
 /// A numbered disc beside each visit's place. Two visits to one place sit side by side.
 fn drawTripMarkers(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, view: View, map: *const Map, planned: TripOverlay) void {
-    const seq = &planned.legs.seq;
+    const seq = planned.seq;
     for (seq.place[0..seq.len], 0..) |maybe, i| {
         const place = maybe orelse continue;
         var earlier: f64 = 0;

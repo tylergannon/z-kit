@@ -6,6 +6,7 @@ const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
 const geo = @import("geo.zig");
+const route = @import("route.zig");
 const mapdata = @import("mapdata.zig");
 const pins = @import("pins.zig");
 const render = @import("render.zig");
@@ -50,6 +51,9 @@ pub const MapPane = struct {
     use_tiles: bool = true,
     /// Screen width on the left that a floating card covers; fly-to aims clear of it.
     covered_left: f32 = 0,
+    busy: g.Suspense = undefined,
+    busy_pill: *c.GtkWidget,
+    busy_spinner: *c.GtkWidget,
     /// How far down the view that card can reach when it is at its tallest.
     const card_reach = 560;
 
@@ -66,6 +70,8 @@ pub const MapPane = struct {
             .readout = ui.label("", "readout"),
             .scale_area = ui.widget(c.gtk_drawing_area_new()),
             .scale_label = ui.label("", "scale-label"),
+            .busy_pill = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 7),
+            .busy_spinner = ui.widget(c.gtk_spinner_new()),
         };
         _ = c.g_object_ref_sink(self.root);
         errdefer c.g_object_unref(self.root);
@@ -77,6 +83,9 @@ pub const MapPane = struct {
         errdefer self.state.deinit();
 
         const owner = self.state.owner;
+        // This pane's own count of loads it is waiting for. It goes with the pane.
+        self.busy = try g.Suspense.provide(owner);
+        _ = try g.RenderEffect.new(owner, self, showBusy);
         _ = try g.RenderEffect.new(owner, self, repaint);
         _ = try g.RenderEffect.new(owner, self, showReadout);
         _ = try g.RenderEffect.new(owner, self, showScale);
@@ -111,6 +120,16 @@ pub const MapPane = struct {
         c.gtk_drawing_area_set_draw_func(@ptrCast(area), onDraw, self, null);
         self.signals.connect(area, "resize", onResize, self);
         c.gtk_overlay_set_child(@ptrCast(self.root), area);
+
+        ui.addClass(self.busy_pill, "card");
+        ui.addClass(self.busy_pill, "busy-pill");
+        c.gtk_widget_set_halign(self.busy_pill, c.GTK_ALIGN_CENTER);
+        c.gtk_widget_set_valign(self.busy_pill, c.GTK_ALIGN_START);
+        c.gtk_widget_set_can_target(self.busy_pill, 0);
+        ui.append(self.busy_pill, self.busy_spinner);
+        ui.append(self.busy_pill, ui.label("Finding route\u{2026}", null));
+        c.gtk_widget_set_visible(self.busy_pill, 0);
+        c.gtk_overlay_add_overlay(@ptrCast(self.root), self.busy_pill);
 
         const drag = c.gtk_gesture_drag_new();
         c.gtk_gesture_single_set_button(@ptrCast(drag), 1);
@@ -200,6 +219,18 @@ pub const MapPane = struct {
 
     // ---- effects: the only code that touches this pane's widgets after build ----
 
+    /// The "Finding route" pill. Reading the plan in this pane's own effect is what
+    /// registers the pane with it; `busy` counts the loads this pane then waits for.
+    fn showBusy(self: *MapPane) anyerror!void {
+        {
+            var plan = try self.app.trips.plan.read();
+            plan.deinit();
+        }
+        const pending = try self.busy.pending();
+        c.gtk_widget_set_visible(self.busy_pill, @intFromBool(pending));
+        c.gtk_spinner_set_spinning(@ptrCast(self.busy_spinner), @intFromBool(pending));
+    }
+
     fn repaint(self: *MapPane) anyerror!void {
         _ = try self.state.camera.get();
         _ = try self.app.matching.get();
@@ -207,6 +238,7 @@ pub const MapPane = struct {
         _ = try self.app.hovered.get();
         _ = try self.app.saved.get();
         _ = try self.app.trips.legs.get();
+        _ = try self.app.trips.sequence.get();
         _ = try self.app.trips.inspected.get();
         _ = try self.isMarked();
         c.gtk_widget_queue_draw(self.area);
@@ -370,14 +402,26 @@ pub const MapPane = struct {
             self.draw_micros += c.g_get_monotonic_time() - began;
         }
         const view = self.scene() catch return;
-        // Read the memo first: it is what fills the route line it describes.
         const trips = &self.app.trips;
         const legs = trips.legs.getUntracked() catch return;
+        const seq = trips.sequence.getUntracked() catch return;
+        // The plan owns the route lines. It is borrowed for the length of this draw only.
+        var plan_guard = trips.plan.read() catch return;
+        defer plan_guard.deinit();
+        const plan: ?*const route.Plan = if (plan_guard.value.*) |*outcome| switch (outcome.*) {
+            .ok => |*found| found,
+            .err => null,
+        } else null;
         // ZKIT_MAPS_TILES=off draws the base map afresh every frame, for comparing speed.
         const based = self.use_tiles and self.tiles.paint(cr.?, self.app.map, view.cam, view.size, self.displayScale());
         render.drawMap(cr.?, self.fonts, view, .{
+            .seq = &seq,
             .legs = &legs,
-            .line = trips.line.items,
+            .line = if (plan) |found| found.choice(legs.alternate).line else &.{},
+            .other = if (plan) |found| if (found.alternate != null) .{
+                .legs = &found.choice(!legs.alternate).legs,
+                .line = found.choice(!legs.alternate).line,
+            } else null else null,
             .inspected = trips.inspected.getUntracked() catch null,
         }, based);
         const marked = (self.app.show_compare.getUntracked() catch false) and (self.app.active_pane.getUntracked() catch 0) == self.state.index;
@@ -431,6 +475,25 @@ pub const MapPane = struct {
         ui.report(self.state.moveTo(.{ .x = from.x - off.x / from.zoom, .y = from.y - off.y / from.zoom, .zoom = from.zoom }));
     }
 
+    /// Which route (false the first, true the alternate) is the one not on show and
+    /// passes within `reach` map metres of `at`. Null when there is none.
+    fn otherRouteAt(self: *MapPane, at: Point, reach: f32) ?bool {
+        const trips = &self.app.trips;
+        const legs = trips.legs.getUntracked() catch return null;
+        if (!legs.has_alternate or legs.stale) return null;
+        var guard = trips.plan.read() catch return null;
+        defer guard.deinit();
+        const outcome = guard.value.* orelse return null;
+        const plan = switch (outcome) {
+            .ok => |*found| found,
+            .err => return null,
+        };
+        // Where the two share a street the click is on both: that is not a choice.
+        if (route.distanceToLine(plan.choice(legs.alternate).line, at) <= reach) return null;
+        if (route.distanceToLine(plan.choice(!legs.alternate).line, at) > reach) return null;
+        return !legs.alternate;
+    }
+
     fn onDragEnd(gesture: ?*c.GtkGestureDrag, dx: f64, dy: f64, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         ui.report(self.state.dragging.set(false));
@@ -441,7 +504,13 @@ pub const MapPane = struct {
             _ = c.gtk_gesture_drag_get_start_point(gesture, &x, &y);
             const view = self.scene() catch return;
             const hit = pins.Layout.compute(view).hit(.{ .x = @floatCast(x + dx), .y = @floatCast(y + dy) });
-            const place = hit orelse return ui.report(self.app.select(null));
+            const place = hit orelse {
+                // A click on the dashed line of the other route switches to it.
+                if (self.otherRouteAt(view.cam.toWorld(view.size, .{ .x = @floatCast(x + dx), .y = @floatCast(y + dy) }), 9 / view.cam.zoom)) |alternate| {
+                    return ui.report(self.app.trips.chooseAlternate(alternate));
+                }
+                return ui.report(self.app.select(null));
+            };
             // A pin whose card would open on top of it is brought out from under the card.
             const at = view.cam.toScreen(view.size, self.app.map.places[place].at);
             const hidden = self.covered_left > 0 and at.x < self.covered_left + 40 and at.y < card_reach;

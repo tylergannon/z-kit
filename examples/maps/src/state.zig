@@ -8,6 +8,7 @@ const geo = @import("geo.zig");
 const mapdata = @import("mapdata.zig");
 const trip = @import("trip.zig");
 const search = @import("search.zig");
+const route = @import("route.zig");
 const regions = @import("regions.zig");
 const testing = @import("testing.zig");
 const pins = @import("pins.zig");
@@ -26,6 +27,8 @@ pub const Config = struct {
     search_delay: search.Delay = .{},
     /// Wait per strip of a region pack, so its progress can be seen.
     region_delay_ms: u32 = 0,
+    /// Makes every route take this much longer, so an edit or a closed pane mid-load can be tried.
+    route_delay_ms: u32 = 0,
 };
 
 /// Streets the search found, small enough to copy into the views.
@@ -204,7 +207,7 @@ pub const App = struct {
     pub const home: Camera = .{ .x = -330, .y = 60, .zoom = 1.25 };
 
     /// `app` must stay at this address: memos keep a pointer to it.
-    pub fn init(app: *App, rt: *g.Runtime, map: *const Map, worker: *g.Worker, config: Config) !void {
+    pub fn init(app: *App, rt: *g.Runtime, map: *const Map, worker: *g.Worker, box: *route.Box, config: Config) !void {
         const owner = try g.Owner.new(rt);
         errdefer owner.deinit();
         app.* = .{
@@ -248,7 +251,7 @@ pub const App = struct {
         app.in_view = try .new(owner, app, computeInView);
         app.listed = try .new(owner, app, computeListed);
         try app.regions.init(owner, worker, map, config.region_delay_ms);
-        try app.trips.init(rt.allocator, owner, map);
+        try app.trips.init(rt.allocator, owner, map, .{ .worker = worker, .box = box, .route_delay_ms = config.route_delay_ms });
         app.anchor = try .new(owner, app, computeAnchor);
     }
 
@@ -441,12 +444,14 @@ test "the sidebar follows the active pane and survives that pane closing" {
     const gpa = std.testing.allocator;
     var map = try Map.load(gpa, Map.embedded);
     defer map.deinit();
+    var box: route.Box = .{};
+    defer box.deinit();
     var host: testing.Host = undefined;
     host.init();
     defer host.deinit();
     const rt = &host.rt;
     var app: App = undefined;
-    try app.init(rt, &map, &host.worker, .{});
+    try app.init(rt, &map, &host.worker, &box, .{});
     defer app.deinit();
 
     var main: Pane = undefined;
@@ -503,6 +508,8 @@ test "overlapping searches: the newest text wins, and aborting it does not reviv
     const gpa = std.testing.allocator;
     var map = try Map.load(gpa, Map.embedded);
     defer map.deinit();
+    var box: route.Box = .{};
+    defer box.deinit();
     var host: testing.Host = undefined;
     host.init();
     defer host.deinit();
@@ -510,7 +517,7 @@ test "overlapping searches: the newest text wins, and aborting it does not reviv
     // The older search finishes last. The newer one still stands.
     {
         var app: App = undefined;
-        try app.init(&host.rt, &map, &host.worker, .{ .search_delay = .{ .ms = 40, .only = .from("po") } });
+        try app.init(&host.rt, &map, &host.worker, &box, .{ .search_delay = .{ .ms = 40, .only = .from("po") } });
         defer app.deinit();
         try app.query.set(.from("po"));
         try host.turn();
@@ -529,7 +536,7 @@ test "overlapping searches: the newest text wins, and aborting it does not reviv
     // older one, still running, never publishes.
     {
         var app: App = undefined;
-        try app.init(&host.rt, &map, &host.worker, .{ .search_delay = .{ .ms = 30 } });
+        try app.init(&host.rt, &map, &host.worker, &box, .{ .search_delay = .{ .ms = 30 } });
         defer app.deinit();
         try app.query.set(.from("po"));
         try host.turn();

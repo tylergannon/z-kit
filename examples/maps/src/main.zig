@@ -4,6 +4,7 @@ const c = @import("c");
 const g = @import("reactive_graph");
 const mapdata = @import("mapdata.zig");
 const state = @import("state.zig");
+const route = @import("route.zig");
 const Bridge = @import("bridge.zig").Bridge;
 const Clock = @import("clock.zig").Clock;
 const Session = @import("persist.zig").Session;
@@ -28,6 +29,7 @@ fn config() state.Config {
     if (c.g_getenv("ZKIT_MAPS_SEARCH_SLOW")) |text| cfg.search_delay.only = .from(std.mem.span(text));
     // Region packs wait a little per part by default, so their progress is visible.
     cfg.region_delay_ms = if (c.g_getenv("ZKIT_MAPS_REGION_DELAY_MS") != null) envNumber("ZKIT_MAPS_REGION_DELAY_MS") else 350;
+    cfg.route_delay_ms = envNumber("ZKIT_MAPS_ROUTE_DELAY_MS");
     return cfg;
 }
 
@@ -49,6 +51,9 @@ pub fn main() !void {
     defer map.deinit();
     // Background work: route finding, search, tile drawing. The pool itself is
     // unlimited so a retiring job can overlap its successor; `limit` is the real cap.
+    // The street network for directions, loaded by a worker and freed after the last one has stopped.
+    var box: route.Box = .{};
+    defer box.deinit();
     var pool = std.Io.Threaded.init(gpa, .{ .concurrent_limit = .unlimited });
     defer pool.deinit();
     var rt = g.Runtime.init(gpa);
@@ -61,7 +66,7 @@ pub fn main() !void {
     defer bridge.detach();
 
     var app: state.App = undefined;
-    try app.init(&rt, &map, &worker, config());
+    try app.init(&rt, &map, &worker, &box, config());
     var app_open = true;
     defer if (app_open) app.deinit();
     var session = Session.init(&app);
@@ -117,5 +122,6 @@ test {
     _ = @import("trip_panel.zig");
     _ = @import("search.zig");
     _ = @import("regions.zig");
+    _ = @import("route.zig");
     _ = g;
 }

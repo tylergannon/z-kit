@@ -9,6 +9,7 @@ const std = @import("std");
 const g = @import("reactive_graph");
 const s = @import("reactive_stores");
 const routing = @import("maps_routing");
+const route = @import("route.zig");
 const geo = @import("geo.zig");
 const mapdata = @import("mapdata.zig");
 const Map = mapdata.Map;
@@ -144,18 +145,31 @@ pub const Leg = struct {
 
 /// Directions between consecutive visits. `leg[i]` goes from visit i to visit i+1.
 pub const Legs = struct {
-    /// Changes whenever the directions were worked out again.
+    /// Changes whenever different directions are on show.
     generation: u32 = 0,
+    /// The visits these directions were worked out for.
     seq: Sequence = .{},
     mode: routing.Mode = .walking,
     leg: [max_stops - 1]Leg = @splat(.{}),
+    /// Nothing has been worked out yet.
+    none: bool = true,
+    /// The trip changed and the new directions are not back yet: these are the
+    /// previous ones, to be shown as such, never as current.
+    stale: bool = false,
+    has_alternate: bool = false,
+    /// These are the alternate's numbers, not the first route's.
+    alternate: bool = false,
 
     pub const Total = struct { metres: f32 = 0, seconds: f32 = 0, routed: u8 = 0, missing: u8 = 0 };
 
     pub fn total(legs: *const Legs) Total {
+        return totalOf(&legs.leg, legs.seq.len);
+    }
+
+    pub fn totalOf(all: *const [max_stops - 1]Leg, visits: usize) Total {
         var sum: Total = .{};
-        if (legs.seq.len < 2) return sum;
-        for (legs.leg[0 .. legs.seq.len - 1]) |leg| {
+        if (visits < 2) return sum;
+        for (all[0 .. visits - 1]) |leg| {
             if (leg.state == .routed) {
                 sum.metres += leg.metres;
                 sum.seconds += leg.seconds;
@@ -184,12 +198,10 @@ pub const Trips = struct {
     gpa: std.mem.Allocator,
     map: *const Map,
     parent: g.Owner,
-    graph: ?routing.Graph = null,
-    graph_tried: bool = false,
-    /// Route polylines in map metres, indexed by `Leg.first` and `Leg.count`.
-    /// Written only by the `legs` memo; read it after reading that memo.
-    line: std.ArrayList(geo.Point) = .empty,
-    generation: u32 = 0,
+    worker: *g.Worker,
+    box: *route.Box,
+    route_delay_ms: u32,
+    requests: u32 = 0,
 
     current: g.RwSignal(?*Doc),
     /// Whether the trip panel is open.
@@ -198,16 +210,37 @@ pub const Trips = struct {
     inspected: g.RwSignal(?VisitId),
     notice: g.RwSignal(Notice),
 
+    /// Show the alternate route when the plan has one.
+    use_alternate: g.RwSignal(bool),
+
     sequence: g.Memo(Sequence),
     options: g.Memo(routing.Options),
+    /// Directions for `sequence` and `options`, worked out on a worker thread.
+    /// One load runs at a time; edits made meanwhile fold into one reload, and
+    /// the previous plan stays readable until the new one lands.
+    plan: g.AsyncDerived(route.Plan),
+    /// The numbers of the plan on show, small enough to copy into the views.
     legs: g.Memo(Legs),
 
+    pub const Setup = struct {
+        worker: *g.Worker,
+        /// Outlives the worker.
+        box: *route.Box,
+        /// Test knob: makes every route take this much longer.
+        route_delay_ms: u32 = 0,
+    };
+
     /// `trips` must stay at this address: memos keep a pointer to it.
-    pub fn init(trips: *Trips, gpa: std.mem.Allocator, owner: g.Owner, map: *const Map) !void {
+    pub fn init(trips: *Trips, gpa: std.mem.Allocator, owner: g.Owner, map: *const Map, setup: Setup) !void {
         trips.* = .{
             .gpa = gpa,
             .map = map,
             .parent = owner,
+            .worker = setup.worker,
+            .box = setup.box,
+            .route_delay_ms = setup.route_delay_ms,
+            .use_alternate = try .new(owner, false),
+            .plan = undefined,
             .current = try .new(owner, null),
             .show = try .new(owner, false),
             .inspected = try .new(owner, null),
@@ -218,8 +251,9 @@ pub const Trips = struct {
         };
         trips.sequence = try .new(owner, trips, computeSequence);
         trips.options = try .new(owner, trips, computeOptions);
-        trips.legs = try .new(owner, trips, computeLegs);
         try trips.open(.{});
+        trips.plan = try .new(owner, setup.worker, trips, request, route.load);
+        trips.legs = try .new(owner, trips, computeLegs);
     }
 
     /// Call before the parent owner is disposed.
@@ -228,8 +262,6 @@ pub const Trips = struct {
             doc.owner.deinit();
             trips.gpa.destroy(doc);
         }
-        if (trips.graph) |*graph| graph.deinit();
-        trips.line.deinit(trips.gpa);
     }
 
     pub fn active(trips: *Trips) !*Doc {
@@ -264,81 +296,40 @@ pub const Trips = struct {
         return (try open_doc.store.field(.mode).get()).options();
     }
 
-    fn computeLegs(trips: *Trips) anyerror!Legs {
+    /// The tracked source of `plan`: runs on the UI thread whenever the visits
+    /// or the travel options change, and hands the worker plain data.
+    fn request(trips: *Trips) anyerror!route.Request {
         const seq = try trips.sequence.get();
         const options = try trips.options.get();
-        trips.generation +%= 1;
-        var legs: Legs = .{ .generation = trips.generation, .seq = seq, .mode = options.mode };
-        trips.line.clearRetainingCapacity();
-        if (seq.len < 2) return legs;
-        if (!trips.graph_tried) {
-            trips.graph_tried = true;
-            trips.graph = routing.Graph.portland(trips.gpa) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => null,
-            };
-        }
-        for (legs.leg[0 .. seq.len - 1], 0..) |*leg, i| {
-            const from = seq.place[i] orelse {
-                leg.state = .unknown_place;
-                continue;
-            };
-            const to = seq.place[i + 1] orelse {
-                leg.state = .unknown_place;
-                continue;
-            };
-            leg.* = try trips.route(from, to, options);
-        }
-        return legs;
+        trips.requests +%= 1;
+        return .{ .box = trips.box, .map = trips.map, .serial = trips.requests, .seq = seq, .options = options, .delay_ms = trips.route_delay_ms };
     }
 
-    fn route(trips: *Trips, from: PlaceIndex, to: PlaceIndex, options: routing.Options) !Leg {
-        const map = trips.map;
-        const a = map.places[from].at;
-        const b = map.places[to].at;
-        var leg: Leg = .{ .first = @intCast(trips.line.items.len) };
-        if (from == to) {
-            leg.state = .routed;
-            return leg;
-        }
-        const graph = if (trips.graph) |*loaded| loaded else {
-            leg.state = .no_route;
-            return leg;
+    fn computeLegs(trips: *Trips) anyerror!Legs {
+        const loading = try trips.plan.loading();
+        const alternate = try trips.use_alternate.get();
+        const seq = try trips.sequence.get();
+        const options = try trips.options.get();
+        var guard = try trips.plan.read();
+        defer guard.deinit();
+        const outcome = guard.value.* orelse return .{ .stale = loading };
+        const plan = switch (outcome) {
+            .ok => |*found| found,
+            .err => return .{ .stale = loading },
         };
-        const start = map.latLon(a);
-        const end = map.latLon(b);
-        var found = graph.routeLatLon(trips.gpa, .{ .lat = start.lat, .lon = start.lon }, .{ .lat = end.lat, .lon = end.lon }, options) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => {
-                leg.state = .no_route;
-                return leg;
-            },
+        const use = alternate and plan.alternate != null;
+        // Stale also when the request for these very visits has not been sent yet.
+        const current = std.meta.eql(plan.seq, seq) and std.meta.eql(plan.options, options);
+        return .{
+            .generation = plan.serial *% 2 +% @intFromBool(use),
+            .seq = plan.seq,
+            .mode = plan.options.mode,
+            .leg = plan.choice(use).legs,
+            .none = plan.seq.len < 2,
+            .stale = loading or !current,
+            .has_alternate = plan.alternate != null,
+            .alternate = use,
         };
-        defer found.deinit();
-        // The line starts and ends at the two doors, joined to the street network between.
-        try trips.line.ensureUnusedCapacity(trips.gpa, found.points.len + 2);
-        trips.line.appendAssumeCapacity(a);
-        for (found.points) |p| {
-            const at = found.projection.latLon(p);
-            trips.line.appendAssumeCapacity(map.fromLatLon(.{ .lat = at.lat, .lon = at.lon }));
-        }
-        trips.line.appendAssumeCapacity(b);
-        leg.count = @intCast(trips.line.items.len - leg.first);
-        leg.state = .routed;
-        // Count the walk between each door and the street as well, so a leg is never
-        // shorter than the straight line between its two places.
-        const line = trips.line.items[leg.first..];
-        const doors = if (found.points.len == 0) distance(a, b) else distance(a, line[1]) + distance(line[line.len - 2], b);
-        leg.metres = @as(f32, @floatCast(found.distance_m)) + doors;
-        leg.seconds = @as(f32, @floatCast(found.eta_s)) + doors / door_walk_speed;
-        return leg;
-    }
-
-    /// Walking pace between a door and the street, in metres a second (4.8 km/h, the router's own).
-    const door_walk_speed = 4.8 / 3.6;
-
-    fn distance(a: geo.Point, b: geo.Point) f32 {
-        return std.math.hypot(a.x - b.x, a.y - b.y);
     }
 
     // ---- inputs: what event handlers may call ----
@@ -441,6 +432,10 @@ pub const Trips = struct {
         if (try trips.inspected.getUntracked() != id) try trips.inspected.set(id);
     }
 
+    pub fn chooseAlternate(trips: *Trips, alternate: bool) !void {
+        if (try trips.use_alternate.getUntracked() != alternate) try trips.use_alternate.set(alternate);
+    }
+
     pub fn setShown(trips: *Trips, on: bool) !void {
         if (try trips.show.getUntracked() != on) try trips.show.set(on);
     }
@@ -536,25 +531,39 @@ pub fn parseFile(bytes: []const u8) error{NotATrip}!Trip {
 // ---- tests ----
 
 const t = std.testing;
+const testing = @import("testing.zig");
 
 const Rig = struct {
     map: Map,
-    rt: g.Runtime,
+    host: testing.Host,
+    box: route.Box,
     owner: g.Owner,
     trips: Trips,
 
     fn start(rig: *Rig) !void {
+        return rig.startWith(0);
+    }
+
+    fn startWith(rig: *Rig, route_delay_ms: u32) !void {
         rig.map = try Map.load(t.allocator, Map.embedded);
-        rig.rt = g.Runtime.init(t.allocator);
-        rig.owner = try g.Owner.new(&rig.rt);
-        try rig.trips.init(t.allocator, rig.owner, &rig.map);
+        rig.host.init();
+        rig.box = .{};
+        rig.owner = try g.Owner.new(&rig.host.rt);
+        try rig.trips.init(t.allocator, rig.owner, &rig.map, .{ .worker = &rig.host.worker, .box = &rig.box, .route_delay_ms = route_delay_ms });
     }
 
     fn stop(rig: *Rig) void {
         rig.trips.deinit();
         rig.owner.deinit();
-        rig.rt.deinit();
+        rig.host.deinit();
+        rig.box.deinit();
         rig.map.deinit();
+    }
+
+    /// The directions once every pending load has landed.
+    fn legs(rig: *Rig) !Legs {
+        try rig.host.settle();
+        return rig.trips.legs.get();
     }
 
     fn named(rig: *Rig, name: []const u8) PlaceIndex {
@@ -614,30 +623,26 @@ test "the route follows order and travel mode, not notes" {
     _ = try trips.addStop(rig.named("Shake Shack"));
     _ = try trips.addStop(rig.named("Multnomah Whiskey Library"));
 
-    const walking = try trips.legs.get();
+    const walking = try rig.legs();
     try t.expectEqual(3, walking.seq.len);
     for (walking.leg[0..2]) |leg| {
         try t.expectEqual(.routed, leg.state);
         try t.expect(leg.metres > 20 and leg.metres < 2000 and leg.seconds > 10);
-        try t.expect(leg.count >= 2 and leg.first + leg.count <= trips.line.items.len);
-    }
-    // A leg counts the walk from door to street, so it is never shorter than the straight line.
-    for (walking.leg[0..2], walking.seq.place[0..2], walking.seq.place[1..3]) |leg, from, to| {
-        try t.expect(leg.metres >= Trips.distance(rig.map.places[from.?].at, rig.map.places[to.?].at) - 0.5);
+        try t.expect(leg.count >= 2);
     }
 
     // A note is not part of the route: the directions are not worked out again.
     const stops = (try trips.active()).stops();
     try stops.atKey(a).field(.note).set(text(Note, "browse the Pearl Room"));
     try stops.atKey(a).field(.arrival).set(.{ .minute = 18 * 60 });
-    try t.expectEqual(walking.generation, (try trips.legs.get()).generation);
+    try t.expectEqual(walking.generation, (try rig.legs()).generation);
 
     // The mode is: same streets, different pace.
     const doc = try trips.active();
     try t.expect(try doc.store.field(.mode).is(.walking));
     try trips.setMode(.cycling);
     try t.expect(try doc.store.field(.mode).is(.cycling));
-    const cycling = try trips.legs.get();
+    const cycling = try rig.legs();
     try t.expect(cycling.generation != walking.generation);
     try t.expect(cycling.total().seconds < walking.total().seconds);
     // An option of one mode cannot be set while another mode is chosen.
@@ -646,7 +651,7 @@ test "the route follows order and travel mode, not notes" {
     try t.expect(!(try trips.options.get()).prefer_greenways);
 
     try trips.moveStop(a, 1);
-    try t.expect((try trips.legs.get()).generation != cycling.generation);
+    try t.expect((try rig.legs()).generation != cycling.generation);
 }
 
 test "merging a revision keeps the trip, its owner and an open editor; reopening starts fresh" {
@@ -688,22 +693,22 @@ test "merging a revision keeps the trip, its owner and an open editor; reopening
     // A revision may keep a visit's id and order but send it somewhere else.
     // The sequence and the directions must follow; a note alone must not.
     var moved = try doc.store.getUntracked();
-    const before = try trips.legs.get();
+    const before = try rig.legs();
     moved.stops.items()[1].note = text(Note, "same place, new note");
     _ = try trips.merge(moved);
-    try t.expectEqual(before.generation, (try trips.legs.get()).generation);
+    try t.expectEqual(before.generation, (try rig.legs()).generation);
     moved.stops.items()[1].place = rig.map.places[powells].key;
     _ = try trips.merge(moved);
     try t.expectEqual(powells, (try trips.sequence.get()).place[1].?);
-    try t.expect((try trips.legs.get()).generation != before.generation);
+    try t.expect((try rig.legs()).generation != before.generation);
 
     // Reopening is a new trip: new Owner, new Store, and the old editor is gone.
-    const nodes_before = rig.rt.stats.nodes;
+    const nodes_before = rig.host.rt.stats.nodes;
     try trips.open(revision);
     try t.expect(try trips.active() != doc);
     try t.expectError(error.Disposed, note.get());
     try t.expectEqual(2, (try trips.sequence.get()).len);
-    try t.expect(rig.rt.stats.nodes <= nodes_before);
+    try t.expect(rig.host.rt.stats.nodes <= nodes_before);
 }
 
 test "opening a trip never leaves a freed or leaked trip published, even when a set reports an old error" {
@@ -714,7 +719,7 @@ test "opening a trip never leaves a freed or leaked trip published, even when a 
     _ = try trips.addStop(rig.named("Shake Shack"));
 
     // Some earlier effect failed; the next write reports it after doing its job.
-    rig.rt.recordImmediateFailure(error.ObserverFailed);
+    rig.host.rt.recordImmediateFailure(error.ObserverFailed);
     var other: Trip = .{};
     try other.stops.append(.{ .id = 5, .place = .{ .kind = .node, .id = 1 } });
     try other.stops.append(.{ .id = 6, .place = .{ .kind = .node, .id = 2 } });
@@ -753,4 +758,61 @@ test "a trip file round-trips and a damaged one is refused whole" {
     try t.expectError(error.NotATrip, parseFile("zkit-trip 1\nstop=1 n5 - a\nstop=1 n6 - b\n"));
     try t.expectError(error.NotATrip, parseFile("zkit-trip 1\nstop=1 n5 25:00 a\n"));
     try t.expectEqual(8, (try parseFile("zkit-trip 1\nnext=3\nstop=7 n5 - \n")).next_id);
+}
+
+test "directions load off the UI thread: the previous route stays, marked stale, and edits made meanwhile fold into one reload" {
+    var rig: Rig = undefined;
+    try rig.startWith(30);
+    defer rig.stop();
+    const trips = &rig.trips;
+    const host = &rig.host;
+    const a = try trips.addStop(rig.named("Powell's City of Books"));
+    _ = try trips.addStop(rig.named("Shake Shack"));
+    // Nothing is worked out on this thread: the answer is simply not there yet.
+    try host.turn();
+    const waiting = try trips.legs.get();
+    try t.expect(waiting.none and waiting.stale);
+    try t.expect(try trips.plan.loading());
+
+    const first = try rig.legs();
+    try t.expect(!first.none and !first.stale and first.leg[0].state == .routed);
+    const loads = trips.requests;
+
+    // Three edits while one load runs: the route on show is the old one, flagged.
+    _ = try trips.addStop(rig.named("Multnomah Whiskey Library"));
+    try host.turn();
+    const during = try trips.legs.get();
+    try t.expect(during.stale);
+    try t.expectEqual(first.generation, during.generation);
+    try t.expectEqual(2, during.seq.len);
+    try trips.setMode(.cycling);
+    try host.turn();
+    try trips.moveStop(a, 2);
+    try host.turn();
+    try t.expect((try trips.legs.get()).stale);
+
+    // It settles on the last edit: the plan on show is the newest request's.
+    const last = try rig.legs();
+    try t.expect(!last.stale and last.seq.len == 3 and last.mode == .cycling);
+    try t.expect(std.meta.eql(last.seq, try trips.sequence.get()));
+    try t.expect(!try trips.plan.loading());
+    {
+        var guard = try trips.plan.read();
+        defer guard.deinit();
+        try t.expectEqual(trips.requests, guard.value.*.?.ok.serial);
+    }
+    try t.expect(trips.requests > loads);
+
+    // Choosing the alternate changes what is on show without a new load.
+    if (last.has_alternate) {
+        try trips.chooseAlternate(true);
+        const other = try trips.legs.get();
+        try t.expect(other.alternate and other.generation != last.generation);
+        try t.expect(!try trips.plan.loading());
+    }
+
+    // Closing everything mid-load leaves nothing behind (checked by the allocator and the stats).
+    _ = try trips.addStop(rig.named("Powell's City of Books"));
+    try host.turn();
+    try t.expect(try trips.plan.loading());
 }
