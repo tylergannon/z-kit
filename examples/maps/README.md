@@ -52,7 +52,17 @@ Saved places, the map position, the panel switches and every preference are kept
 written with its own number (`id=`), given once and never again, so it is the same
 one after a restart whatever else was removed. A session file from before those
 numbers opens as it is; before it is first written over it is copied, byte for byte,
-to `session.ini.pre-w4.bak`, and if that copy cannot be made the file is left alone. `ZKIT_MAPS_STATS=1` prints the live reactive
+to `session.ini.pre-w4.bak`, and the copy is read back. A copy already there is never
+replaced: one that differs is passed by and the new copy is named `.pre-w4.bak.1`.
+
+The file is only ever written when all of it was read and understood. If it is there
+but cannot be opened, is cut short or damaged (a pin without half its coordinates, a
+gap in the list, a setting that says nothing known), was written by a newer version,
+cannot be copied aside first, or was changed by another window of the app since this
+one read it, then this window writes nothing for as long as it is open, the file stays
+exactly as it was, and a band across the top of the window says so and where the file
+is. What could be read is still shown, and Offline Only is on if the file could not
+say. A change made just before the window closes is written. `ZKIT_MAPS_STATS=1` prints the live reactive
 node counts at exit; all zero means nothing leaked, and frame timings for each map.
 Map tiles are cached in `$XDG_CACHE_HOME/z-kit-maps/tiles`; `ZKIT_MAPS_CACHE=<dir>` moves
 that and `ZKIT_MAPS_CACHE=none` runs with no cache and no network. `ZKIT_MAPS_AT="lat,lon,zoom"`

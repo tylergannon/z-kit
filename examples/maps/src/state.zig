@@ -173,11 +173,40 @@ pub const Pane = struct {
 /// until a limit has been taken; `refused_mb` is a limit it would not take.
 pub const CacheLimit = struct { in_force_mb: u32 = 0, refused_mb: ?u32 = null };
 
+/// Whether what the user keeps is being written to the session file, and if
+/// not, why not. The one place that says so: the session sets it, the window shows it.
+pub const Saving = enum {
+    fine,
+    /// The last write did not arrive. The next change tries again.
+    not_written,
+    /// The file is there and could not be opened.
+    unreadable,
+    /// The file, or something in it, could not be understood.
+    damaged,
+    /// The file was written by a later version.
+    newer,
+    /// The file is from an older version and no whole copy of it could be put beside it.
+    no_copy,
+    /// Somebody else wrote the file after this run read it.
+    changed_elsewhere,
+
+    /// Whether nothing more is written this run.
+    pub fn locks(saving: Saving) bool {
+        return saving != .fine and saving != .not_written;
+    }
+};
+
 pub const App = struct {
     map: *const Map,
     owner: g.Owner,
     worker: *g.Worker,
     service_switching: g.RwSignal(bool),
+    saving: g.RwSignal(Saving),
+    /// Where the session file is, for the window to say when it is not being
+    /// written. Set once, before the window is built.
+    session_file: ?[*:0]const u8 = null,
+    /// Offline Only was turned on for this run because the session file could not say. Set once, likewise.
+    offline_forced: bool = false,
     config: Config,
     /// What the user chose in Preferences.
     prefs: Prefs,
@@ -307,6 +336,7 @@ pub const App = struct {
             .owner = owner,
             .worker = worker,
             .service_switching = try .new(owner, false),
+            .saving = try .new(owner, .fine),
             .config = config,
             .prefs = undefined,
             .search = try .new(owner, worker, search.find),
