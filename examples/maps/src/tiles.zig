@@ -480,8 +480,10 @@ pub const Cache = struct {
     /// A tile came back, or its order ended without one. Takes the pixels.
     fn land(cache: *Cache, key: Key, pixels: ?Pixels) !void {
         // The job is finished from here on; forget its pointer first.
+        var canceled = false;
         for (&cache.flying) |*slot| if (slot.*) |flight| {
             if (flight.key.eql(key)) {
+                canceled = flight.canceled;
                 slot.* = null;
                 cache.flying_count -= 1;
                 break;
@@ -498,7 +500,11 @@ pub const Cache = struct {
             }
         }
         cache.feed();
-        if (on_show) try cache.announce();
+        // An order canceled by a zoom the view has since come back from is wanted
+        // again, and this frame's list has already passed it by: ask for a repaint,
+        // which orders it afresh.
+        const wanted_again = canceled and key.zoom == cache.zoom and key.device == cache.device and cache.shown.has(key.tx, key.ty) and !cache.has(key);
+        if (on_show or wanted_again) try cache.announce();
     }
 
     /// Tells the view there is something new to paint.
@@ -745,4 +751,42 @@ test "a big sharp window stays inside the tile budget" {
     try t.expectEqual(256, cache.device);
     try host.settle();
     try t.expect(cache.held <= Cache.budget);
+}
+
+test "zooming away and straight back still fills every tile" {
+    var map = try mapdata.Map.load(t.allocator, mapdata.Map.embedded);
+    defer map.deinit();
+    var hub: Hub = .{};
+    defer hub.deinit();
+    var host: Host = undefined;
+    host.init();
+    defer host.deinit();
+    // Slow enough that the first orders are still out when the zoom comes back.
+    hub.open(&host.worker, &map, 20);
+    const owner = try g.Owner.new(&host.rt);
+    defer owner.deinit();
+    var cache: Cache = undefined;
+    try cache.init(owner, &hub);
+    defer cache.deinit();
+    var canvas: Canvas = .init();
+    defer canvas.deinit();
+
+    const home: geo.Camera = .{ .x = 0, .y = 0, .zoom = 2 };
+    try t.expect(cache.paint(canvas.cr, home, Canvas.size, 1, false));
+    try host.turn();
+    try t.expect(cache.paint(canvas.cr, .{ .x = 0, .y = 0, .zoom = 3 }, Canvas.size, 1, false));
+    try t.expect(cache.paint(canvas.cr, home, Canvas.size, 1, false));
+    // From here the view repaints only when told a tile is there to paint, as the app does.
+    var seen = cache.announced;
+    for (0..2000) |_| {
+        try host.turn();
+        if (cache.announced != seen) {
+            seen = cache.announced;
+            try t.expect(cache.paint(canvas.cr, home, Canvas.size, 1, false));
+        }
+        if (cache.whole_zoom == home.zoom) break;
+        host.ms(1);
+    }
+    try t.expectEqual(home.zoom, cache.whole_zoom);
+    try host.settle();
 }
