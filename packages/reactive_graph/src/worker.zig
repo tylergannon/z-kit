@@ -83,6 +83,23 @@ pub const Job = struct {
     }
 };
 
+/// Copyable UI-thread handle. Copies expire together when delivery starts
+/// or the owner cleans up. The runtime must outlive calls to cancel.
+pub const CancelToken = struct {
+    const Slot = g.ArenaItem(?*Job);
+    slot: Slot,
+
+    fn release(ptr: *?*Job) void {
+        if (ptr.*) |job| job.cancel();
+    }
+
+    /// Idempotent. A live owner still receives error.Canceled.
+    pub fn cancel(self: CancelToken) void {
+        const ptr = self.slot.get() orelse return;
+        release(ptr);
+    }
+};
+
 /// Keep at a stable address. `wake` is called from worker threads.
 pub const Worker = struct {
     rt: *g.Runtime,
@@ -100,6 +117,45 @@ pub const Worker = struct {
     tail: ?*Job = null,
     closed: bool = false,
     failed_starts: usize = 0,
+
+    /// Like submit, with borrowed callback context tied to owner. Owner
+    /// cleanup cancels the job, suppresses done and drops any late output.
+    /// Delivery retires the token before calling user code. No history is kept.
+    pub fn submitScoped(
+        self: *Worker,
+        owner: g.Owner,
+        comptime I: type,
+        comptime O: type,
+        input: I,
+        ctx: anytype,
+        comptime work: fn (Control, *const I) anyerror!O,
+        comptime done: fn (@TypeOf(ctx), anyerror!O) anyerror!void,
+    ) !CancelToken {
+        if (owner.rt != self.rt) return error.WrongRuntime;
+        const Delivery = struct {
+            owner: g.Owner,
+            slot: CancelToken.Slot,
+            ctx: @TypeOf(ctx),
+
+            fn finish(d: @This(), result: anyerror!O) anyerror!void {
+                if (d.slot.get()) |ptr| {
+                    ptr.* = null;
+                    d.slot.dispose();
+                    // A cleanup callback may itself dispatch the executor
+                    // before the owner's arena items have been released.
+                    if (d.owner.isActive()) return done(d.ctx, result);
+                }
+                var output = result catch return;
+                drop(O)(&output);
+            }
+        };
+        const slot = try CancelToken.Slot.newWithDrop(owner, null, CancelToken.release);
+        errdefer slot.dispose();
+        const delivery = Delivery{ .owner = owner, .slot = slot, .ctx = ctx };
+        const job = try self.submit(I, O, input, delivery, work, Delivery.finish);
+        slot.get().?.* = job;
+        return .{ .slot = slot };
+    }
 
     /// `done` runs on the UI thread exactly once and owns the outcome.
     /// On error the caller still owns input and ctx. The returned job

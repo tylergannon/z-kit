@@ -171,6 +171,18 @@ defer root.deinit();
   input after delivery. Use a struct with public `deinit(*T)` for owned
   buffers. Never return an alias into the input. The raw job pointer is
   valid only until delivery begins.
+- For a view or bounded cache, use
+  `const token = try worker.submitScoped(owner, I, O, input, ctx, work, done);`.
+  The owner and worker share a runtime. The UI can copy the `CancelToken`
+  and call `token.cancel()` repeatedly while the runtime lives. After
+  delivery starts, stale copies do nothing, even if the slot is reused.
+  Explicit cancellation delivers `error.Canceled` while the owner is active.
+  Owner cleanup cancels outstanding jobs, skips callbacks and drops late
+  outputs. The context is borrowed and must stay valid until cleanup or
+  delivery. A borrowed UI pointer is safe only within that lifetime.
+  If submission fails, the caller still owns the input. On success the
+  job owns it, so worker code must remain safe after the view closes.
+  No completed-job history is retained.
 - Close owners first. Worker.deinit cancels, joins and releases the queue
   at shutdown. Then release the runtime and finally the Threaded pool.
 

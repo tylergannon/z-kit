@@ -179,6 +179,13 @@ pub const Owner = struct {
         return data.closing;
     }
 
+    /// False during cleanup as well as after disposal. A paused owner is
+    /// still active and can accept resources and worker completions.
+    pub fn isActive(self: Owner) bool {
+        _ = self.active() catch return false;
+        return true;
+    }
+
     pub fn child(self: Owner) !Owner {
         const data = try self.active();
         return create(self.rt, &data.children, self);
