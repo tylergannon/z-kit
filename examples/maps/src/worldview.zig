@@ -1731,9 +1731,17 @@ const Names = struct {
         return made;
     }
 
+    /// What a name's picture is remembered by. A name's `id` is who it is; the
+    /// picture also depends on whether its second line, in its own script, is
+    /// drawn, and that comes and goes with the zoom. One id for both would fit
+    /// the two-line picture into the one-line box, or the other way round.
+    fn pictureId(label: *const carto.Label) u64 {
+        return if (label.local.len == 0) label.id else label.id ^ std.hash.Wyhash.hash(0x6c6f63616c, label.local);
+    }
+
     /// How big a name's picture will be, measured once. Null when it cannot be drawn.
     fn sizeOf(names: *Names, label: *const carto.Label, look: Look, code: u8, sharp: f64, sharp_code: u16) ?Sprite {
-        const key: SpriteKey = .{ .id = label.id, .look = 0, .sharp = sharp_code };
+        const key: SpriteKey = .{ .id = pictureId(label), .look = 0, .sharp = sharp_code };
         if (names.sizes.get(key)) |known| return known;
         if (names.sizes.count() > 32768) names.sizes.clearRetainingCapacity();
         const found = names.make(label, look, code, sharp, sharp_code, true);
@@ -1744,7 +1752,7 @@ const Names = struct {
     /// The texture of one name in this look, drawn now if it is new. Null when
     /// it cannot be drawn: no memory, or no font on this computer has its letters.
     fn spriteOf(names: *Names, label: *const carto.Label, look: Look, code: u8, sharp: f64, sharp_code: u16) ?Sprite {
-        const key: SpriteKey = .{ .id = label.id, .look = code, .sharp = sharp_code };
+        const key: SpriteKey = .{ .id = pictureId(label), .look = code, .sharp = sharp_code };
         if (names.sprites.getPtr(key)) |found| {
             found.used = names.round;
             return found.*;
@@ -1758,7 +1766,7 @@ const Names = struct {
     }
 
     fn make(names: *Names, label: *const carto.Label, look: Look, code: u8, sharp: f64, sharp_code: u16, only_size: bool) ?Sprite {
-        const key: SpriteKey = .{ .id = label.id, .look = code, .sharp = sharp_code };
+        const key: SpriteKey = .{ .id = pictureId(label), .look = code, .sharp = sharp_code };
         if (names.scratch == null) {
             names.scratch = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, 1, 1);
             const cr = c.cairo_create(names.scratch) orelse return null;
