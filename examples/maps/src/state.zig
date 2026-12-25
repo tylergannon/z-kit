@@ -234,6 +234,11 @@ pub const App = struct {
     /// drawn in. It trails `prefs.look`, the look chosen, by the moment the
     /// maps need to have the new one whole. See `lookgate.zig`.
     look_shown: g.RwSignal(prefs_mod.Look),
+    /// The look the maps are ready for and the window is to change to. The
+    /// gate writes it; the window takes it up at the start of its next frame
+    /// by writing `look_shown` and its own colours together, so the map and
+    /// the window around it change in that one frame.
+    look_due: g.RwSignal(prefs_mod.Look),
     /// Whether every map on screen reports itself ready for the look chosen.
     looks_ready: g.Memo(bool) = undefined,
     /// The cache limit the store has in force, and one it refused, told together.
@@ -316,6 +321,7 @@ pub const App = struct {
             .cache_problem = try .new(owner, false),
             .cache_touched = try .new(owner, 0),
             .look_shown = try .new(owner, .{}),
+            .look_due = try .new(owner, .{}),
             .cache_limit = try .new(owner, .{}),
             .jump = try .new(owner, null),
             .show_regions = try .new(owner, false),
@@ -344,7 +350,7 @@ pub const App = struct {
         };
         try app.prefs.init(owner);
         app.looks_ready = try .new(owner, app, computeLooksReady);
-        try app.gate.start(owner, app.prefs.look, app.looks_ready, app.look_shown);
+        try app.gate.start(owner, app.prefs.look, app.looks_ready, app.look_due);
         app.focused = try .new(owner, app, computeFocused);
         app.hovered = try .new(owner, app, computeHovered);
         app.matching = try .new(owner, app, computeMatching);
