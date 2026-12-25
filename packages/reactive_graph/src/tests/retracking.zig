@@ -147,3 +147,482 @@ test "wide nested memos deduplicate shared sources and replace reordered equal b
     try w.reverse.notify();
     try t.expectEqual(773, try outer.get());
 }
+
+/// A pull must leave no trace of itself in the runtime or in any node.
+fn expectSettled(rt: *const g.Runtime, memos: anytype) !void {
+    try t.expect(!rt.isTracking());
+    try t.expect(rt.current_owner == null);
+    try t.expectEqual(0, rt.tracking_depth);
+    try t.expectEqual(0, rt.stats.guards);
+    for (memos) |memo| {
+        const n = memo.ref.get().?.get();
+        try t.expect(!n.checking and !n.running);
+        try t.expect(n.pull.parent == null and n.pull.index == 0);
+        try t.expectEqual(0, n.source_marks);
+        try t.expectEqual(0, n.next.count());
+    }
+}
+
+/// Memos in a line, each adding one to the one before it.
+const Chain = struct {
+    const Cell = struct {
+        chain: *Chain,
+        index: usize,
+
+        fn compute(cell: Cell) anyerror!u64 {
+            const c = cell.chain;
+            c.runs += 1;
+            const frame = @frameAddress();
+            c.low = @min(c.low, frame);
+            c.high = @max(c.high, frame);
+            c.deepest = @max(c.deepest, c.input.ref.rt.tracking_depth);
+            if (cell.index == 0) return if (c.parity) try c.input.get() % 2 else c.input.get();
+            const value = try c.memos[cell.index - 1].get();
+            if (c.fail_at == cell.index) return error.Transient;
+            return value + 1;
+        }
+    };
+    input: g.RwSignal(u64),
+    memos: []g.Memo(u64),
+    parity: bool = false,
+    fail_at: ?usize = null,
+    runs: usize = 0,
+    low: usize = std.math.maxInt(usize),
+    high: usize = 0,
+    deepest: usize = 0,
+
+    /// Built from the input outward, so each first run finds a clean input.
+    fn establish(c: *Chain, owner: g.Owner) !void {
+        for (c.memos, 0..) |*memo, i| {
+            memo.* = try .new(owner, Cell{ .chain = c, .index = i }, Cell.compute);
+            try t.expectEqual(i, try memo.get());
+        }
+        c.resetCounters();
+    }
+
+    fn last(c: *Chain) g.Memo(u64) {
+        return c.memos[c.memos.len - 1];
+    }
+
+    fn resetCounters(c: *Chain) void {
+        c.runs = 0;
+        c.low = std.math.maxInt(usize);
+        c.high = 0;
+        c.deepest = 0;
+    }
+};
+
+test "a 100,000 memo chain settles in constant stack without allocating" {
+    const len = 100_000;
+    // Counts every request, and refuses all of them while fail_index is low.
+    var counting = std.testing.FailingAllocator.init(t.allocator, .{});
+    var rt = g.Runtime.init(counting.allocator());
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const memos = try t.allocator.alloc(g.Memo(u64), len);
+    defer t.allocator.free(memos);
+    var c = Chain{ .input = try .new(root, 0), .memos = memos };
+    try c.establish(root);
+
+    counting.fail_index = counting.alloc_index;
+    // The first edit after the initial run, then repeats.
+    for ([_]u64{ 5, 6, 7 }) |value| {
+        c.resetCounters();
+        try c.input.set(value);
+        try t.expectEqual(value + len - 1, try c.last().get());
+        try t.expectEqual(len, c.runs);
+        // Every computation ran at the same native stack depth.
+        try t.expectEqual(c.low, c.high);
+    }
+
+    // An unchanged first memo settles the other 99,999 by checking alone.
+    c.parity = true;
+    try c.input.set(9);
+    try t.expectEqual(1 + len - 1, try c.last().get());
+    c.resetCounters();
+    try c.input.set(11);
+    try t.expectEqual(1 + len - 1, try c.last().get());
+    try t.expectEqual(1, c.runs);
+
+    // A failure at the bottom unwinds every frame, and the next edit recovers.
+    c.parity = false;
+    c.fail_at = 1;
+    try c.input.set(20);
+    try t.expectError(error.Transient, c.last().get());
+    try expectSettled(&rt, memos);
+    c.fail_at = null;
+    c.resetCounters();
+    try c.input.set(30);
+    try t.expectEqual(30 + len - 1, try c.last().get());
+    try t.expectEqual(len, c.runs);
+    // The memo that failed runs without a check and pulls its input itself.
+    try t.expectEqual(2, c.deepest);
+    try t.expect(!counting.has_induced_failure);
+    counting.fail_index = std.math.maxInt(usize);
+    try expectSettled(&rt, memos);
+}
+
+test "diamond readers see one consistent edit and run once each" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const Diamond = struct {
+        source: g.RwSignal(i32),
+        left: g.Memo(i32) = undefined,
+        right: g.Memo(i32) = undefined,
+        right_far: g.Memo(i32) = undefined,
+        runs: [4]usize = @splat(0),
+
+        fn double(d: *@This()) !i32 {
+            d.runs[0] += 1;
+            return 2 * try d.source.get();
+        }
+        fn negate(d: *@This()) !i32 {
+            d.runs[1] += 1;
+            return -try d.source.get();
+        }
+        fn far(d: *@This()) !i32 {
+            d.runs[2] += 1;
+            return d.right.get();
+        }
+        fn join(d: *@This()) !i32 {
+            d.runs[3] += 1;
+            const source = try d.source.get();
+            const left = try d.left.get();
+            const right = try d.right_far.get();
+            try t.expectEqual(2 * source, left);
+            try t.expectEqual(-source, right);
+            return left + right;
+        }
+    };
+    var d = Diamond{ .source = try .new(root, 1) };
+    d.left = try .new(root, &d, Diamond.double);
+    d.right = try .new(root, &d, Diamond.negate);
+    d.right_far = try .new(root, &d, Diamond.far);
+    const join = try g.Memo(i32).new(root, &d, Diamond.join);
+    try t.expectEqual(1, try join.get());
+    for (2..5) |i| {
+        try d.source.set(@intCast(i));
+        try t.expectEqual(@as(i32, @intCast(i)), try join.get());
+        try t.expectEqual(@as([4]usize, @splat(i)), d.runs);
+    }
+    try expectSettled(&rt, [_]g.Memo(i32){ d.left, d.right, d.right_far, join });
+}
+
+test "switching a branch neither computes nor keeps the abandoned one" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const If = struct {
+        divisor: g.RwSignal(i32),
+        safe: g.Memo(bool) = undefined,
+        quotient: g.Memo(i32) = undefined,
+        quotient_runs: usize = 0,
+        runs: usize = 0,
+
+        fn isSafe(c: *@This()) !bool {
+            return try c.divisor.get() != 0;
+        }
+        fn divide(c: *@This()) !i32 {
+            c.quotient_runs += 1;
+            return std.math.divExact(i32, 12, try c.divisor.get());
+        }
+        fn choose(c: *@This()) !i32 {
+            c.runs += 1;
+            return if (try c.safe.get()) c.quotient.get() else -1;
+        }
+    };
+    var c = If{ .divisor = try .new(root, 3) };
+    c.safe = try .new(root, &c, If.isSafe);
+    c.quotient = try .new(root, &c, If.divide);
+    const choice = try g.Memo(i32).new(root, &c, If.choose);
+    try t.expectEqual(4, try choice.get());
+    // The condition settles first and ends the check, so the division that
+    // the old run depended on is never attempted with a zero divisor.
+    try c.divisor.set(0);
+    try t.expectEqual(-1, try choice.get());
+    try t.expectEqual(1, c.quotient_runs);
+    const node = choice.ref.get().?.get();
+    try t.expectEqual(1, node.sources.count());
+    try t.expectEqual(0, c.quotient.ref.get().?.get().subscribers.count());
+    try c.divisor.set(4);
+    try t.expectEqual(3, try choice.get());
+    try t.expectEqual(2, node.sources.count());
+    // An equal condition falls through to the changed branch.
+    try c.divisor.set(6);
+    try t.expectEqual(2, try choice.get());
+    try t.expectEqual(4, c.runs);
+    try expectSettled(&rt, [_]g.Memo(i32){ c.quotient, choice });
+}
+
+test "self and indirect cycles fail cleanly on first and established pulls" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const Cycle = struct {
+        // Which memo the first one reads: none, itself, or the far end.
+        mode: g.RwSignal(enum { open, self, loop }),
+        memos: [3]g.Memo(i32) = undefined,
+
+        fn first(c: *@This()) anyerror!i32 {
+            return switch (try c.mode.get()) {
+                .open => 1,
+                .self => c.memos[0].get(),
+                .loop => c.memos[2].get(),
+            };
+        }
+        fn second(c: *@This()) anyerror!i32 {
+            return 1 + try c.memos[0].get();
+        }
+        fn third(c: *@This()) anyerror!i32 {
+            return 1 + try c.memos[1].get();
+        }
+    };
+    var c = Cycle{ .mode = try .new(root, .loop) };
+    c.memos = .{
+        try .new(root, &c, Cycle.first),
+        try .new(root, &c, Cycle.second),
+        try .new(root, &c, Cycle.third),
+    };
+    // Never established: every level is a running computation.
+    for (c.memos) |memo| try t.expectError(error.ReactiveCycle, memo.get());
+    try expectSettled(&rt, c.memos);
+    for (0..2) |_| {
+        try c.mode.set(.open);
+        try t.expectEqual(3, try c.memos[2].get());
+        // Established: the first memo computes above two suspended frames
+        // and closes the loop onto the outermost one.
+        try c.mode.set(.loop);
+        try t.expectError(error.ReactiveCycle, c.memos[2].get());
+        try expectSettled(&rt, c.memos);
+        try c.mode.set(.open);
+        try t.expectEqual(3, try c.memos[2].get());
+        try c.mode.set(.self);
+        try t.expectError(error.ReactiveCycle, c.memos[2].get());
+        try t.expectError(error.ReactiveCycle, c.memos[0].get());
+        try expectSettled(&rt, c.memos);
+    }
+}
+
+test "a failed pull keeps every prior dependency and drops the staged ones" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const C = struct {
+        a: g.RwSignal(i32),
+        b: g.RwSignal(i32),
+        extra: g.RwSignal(i32),
+        memos: [3]g.Memo(i32) = undefined,
+
+        fn bottom(c: *@This()) anyerror!i32 {
+            const a = try c.a.get();
+            if (a < 0) {
+                try c.extra.track();
+                return error.Negative;
+            }
+            return a + try c.b.get();
+        }
+        fn middle(c: *@This()) anyerror!i32 {
+            return c.memos[0].get();
+        }
+        fn top(c: *@This()) anyerror!i32 {
+            return c.memos[1].get();
+        }
+    };
+    var c = C{ .a = try .new(root, 1), .b = try .new(root, 10), .extra = try .new(root, 0) };
+    c.memos = .{
+        try .new(root, &c, C.bottom),
+        try .new(root, &c, C.middle),
+        try .new(root, &c, C.top),
+    };
+    const top = c.memos[2];
+    try t.expectEqual(11, try top.get());
+    try c.a.set(-1);
+    // The failure is not cached. Each pull retries until an input changes.
+    for (0..2) |_| {
+        try t.expectError(error.Negative, top.get());
+        try expectSettled(&rt, c.memos);
+        for (c.memos, [_]usize{ 2, 1, 1 }) |memo, count| {
+            try t.expectEqual(count, memo.ref.get().?.get().sources.count());
+        }
+        try t.expectEqual(0, c.extra.ref.get().?.get().subscribers.count());
+    }
+    // The failed run never reached b, but its earlier subscription survives.
+    const bottom = c.memos[0].ref.get().?.get();
+    const push_id = bottom.last_push;
+    try c.b.set(20);
+    try t.expect(bottom.last_push != push_id);
+    try c.a.set(2);
+    try t.expectEqual(22, try top.get());
+}
+
+test "memos disposed during a pull survive until their frames close" {
+    for ([_]bool{ false, true }) |change| {
+        var rt = g.Runtime.init(t.allocator);
+        defer rt.deinit();
+        const root = try g.Owner.new(&rt);
+        defer root.deinit();
+        const C = struct {
+            input: g.RwSignal(i32),
+            victims: g.Owner,
+            change: bool,
+            memos: [4]g.Memo(i32) = undefined,
+
+            fn first(c: *@This()) anyerror!i32 {
+                const value = try c.input.get();
+                if (value == 0) return 0;
+                // Both memos waiting on this one lose their last owner here.
+                c.victims.deinit();
+                return if (c.change) value else 0;
+            }
+            fn second(c: *@This()) anyerror!i32 {
+                return c.memos[0].get();
+            }
+            fn third(c: *@This()) anyerror!i32 {
+                return c.memos[1].get();
+            }
+            fn fourth(c: *@This()) anyerror!i32 {
+                return c.memos[2].get();
+            }
+        };
+        var c = C{ .input = try .new(root, 0), .victims = try root.child(), .change = change };
+        c.memos = .{
+            try .new(root, &c, C.first),
+            try .new(c.victims, &c, C.second),
+            try .new(c.victims, &c, C.third),
+            try .new(root, &c, C.fourth),
+        };
+        const top = c.memos[3];
+        try t.expectEqual(0, try top.get());
+        const nodes = rt.stats.nodes;
+        try c.input.set(1);
+        // A closed memo cannot run again. One whose inputs turn out equal
+        // never needs to, so its reader keeps a value that is still right.
+        if (change) {
+            try t.expectError(error.Disposed, top.get());
+        } else {
+            try t.expectEqual(0, try top.get());
+        }
+        try t.expectEqual(nodes - 2, rt.stats.nodes);
+        try t.expect(c.memos[1].isDisposed() and c.memos[2].isDisposed());
+        try expectSettled(&rt, [_]g.Memo(i32){ c.memos[0], top });
+    }
+}
+
+test "a computation may pull another chain and write while frames are suspended" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    var outer_memos: [64]g.Memo(u64) = undefined;
+    var inner_memos: [64]g.Memo(u64) = undefined;
+    var inner = Chain{ .input = try .new(root, 0), .memos = &inner_memos };
+    try inner.establish(root);
+    const Bridge = struct {
+        rt: *g.Runtime,
+        trigger: g.RwSignal(u64),
+        inner: *Chain,
+
+        // Ends the outer chain. Its write starts a push through the inner
+        // chain while all the outer frames are suspended, then its read
+        // starts a second pull.
+        fn compute(b: *@This()) anyerror!u64 {
+            const value = try b.trigger.get();
+            const observer = b.rt.observer.?.block;
+            const scope = b.rt.current_owner.?;
+            try b.inner.input.set(value);
+            const result = try b.inner.last().get();
+            try t.expectEqual(1, b.rt.tracking_depth);
+            try t.expectEqual(observer, b.rt.observer.?.block);
+            try t.expectEqual(scope, b.rt.current_owner.?);
+            return result;
+        }
+        fn next(previous: *g.Memo(u64)) anyerror!u64 {
+            return previous.get();
+        }
+    };
+    var bridge = Bridge{ .rt = &rt, .trigger = try .new(root, 0), .inner = &inner };
+    outer_memos[0] = try .new(root, &bridge, Bridge.compute);
+    try t.expectEqual(63, try outer_memos[0].get());
+    for (outer_memos[1..], outer_memos[0..63]) |*memo, *previous| {
+        memo.* = try .new(root, previous, Bridge.next);
+        try t.expectEqual(63, try memo.get());
+    }
+    inner.resetCounters();
+    for (1..4) |value| {
+        try bridge.trigger.set(value);
+        try t.expectEqual(value + 63, try outer_memos[63].get());
+        try t.expectEqual(value * 64, inner.runs);
+    }
+    // A failure in the nested pull closes both sets of frames.
+    inner.fail_at = 30;
+    try bridge.trigger.set(9);
+    try t.expectError(error.Transient, outer_memos[63].get());
+    try expectSettled(&rt, outer_memos);
+    try expectSettled(&rt, inner_memos);
+    inner.fail_at = null;
+    try bridge.trigger.set(10);
+    try t.expectEqual(73, try outer_memos[63].get());
+}
+
+test "pulls nested past the mark limit keep wide shared sources distinct" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const depth = 40;
+    const Nest = struct {
+        const Self = @This();
+        const Level = struct {
+            nest: *Self,
+            index: usize,
+
+            fn compute(level: Level) anyerror!u64 {
+                const n = level.nest;
+                n.deepest = @max(n.deepest, n.rt.tracking_depth);
+                // Every level reads the same inputs, half on each side of
+                // the nested pull, and reads them all twice.
+                var total: u64 = 0;
+                for (n.inputs[0..8]) |s| total += try s.get();
+                if (level.index > 0) total += try n.memos[level.index - 1].get();
+                for (n.inputs) |s| total += try s.get();
+                return total;
+            }
+        };
+        rt: *g.Runtime,
+        inputs: [16]g.RwSignal(u64) = undefined,
+        memos: [depth]g.Memo(u64) = undefined,
+        deepest: usize = 0,
+    };
+    var n = Nest{ .rt = &rt };
+    for (&n.inputs) |*s| s.* = try .new(root, 1);
+    for (&n.memos, 0..) |*memo, i| memo.* = try .new(root, Nest.Level{ .nest = &n, .index = i }, Nest.Level.compute);
+    // Nothing is established, so this pull nests one computation per level.
+    try t.expectEqual(24 * depth, try n.memos[depth - 1].get());
+    try t.expectEqual(depth, n.deepest);
+    n.deepest = 0;
+    // Input 15 follows the nested memo in each source list, so the nested
+    // memo settles first and no computation runs inside another.
+    try n.inputs[15].set(2);
+    try t.expectEqual(25 * depth, try n.memos[depth - 1].get());
+    try t.expectEqual(1, n.deepest);
+    try n.inputs[0].set(2);
+    // Input 0 precedes the nested memo, so it ends each check before that
+    // memo settles. Each run then pulls the next from inside itself.
+    try t.expectEqual(27 * depth, try n.memos[depth - 1].get());
+    try t.expectEqual(depth, n.deepest);
+    for (n.memos, 0..) |memo, i| {
+        try t.expectEqual(@as(usize, if (i == 0) 16 else 17), memo.ref.get().?.get().sources.count());
+    }
+    for (n.inputs) |s| {
+        const node = s.ref.get().?.get();
+        try t.expectEqual(0, node.source_marks);
+        try t.expectEqual(depth, node.subscribers.count());
+    }
+    try expectSettled(&rt, n.memos);
+}

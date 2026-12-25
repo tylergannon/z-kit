@@ -66,6 +66,25 @@ pub const SourceSet = struct {
     }
 };
 
+/// One suspended level of a pull, kept in the node so an established chain
+/// costs no stack and no allocation at any depth. Separate from
+/// `push.Traversal`, because a computation run by the pull may write a signal
+/// and start a push through nodes whose pull is still suspended.
+///
+/// One frame per node is enough. A frame is open only while its node is
+/// `checking` or `running`, and `refresh` rejects both as a cycle, so a pull
+/// nested inside a computation never reaches a frame that is in use.
+const Pull = struct {
+    /// The input being settled, as an index into `sources`. That list only
+    /// changes when the node itself computes, so the index and the recorded
+    /// version stay valid while inputs run arbitrary code.
+    index: usize = 0,
+    /// The node waiting on this one. Null where the pull began. Every other
+    /// frame's node is held by a strong reference, released on ascent. The
+    /// caller holds the node where the pull began.
+    parent: ?Observer = null,
+};
+
 pub const Node = struct {
     rt: *Runtime,
     payload: *anyopaque,
@@ -83,6 +102,7 @@ pub const Node = struct {
     version: u64 = 0,
     last_push: u64 = 0,
     traversal: push.Traversal = .{},
+    pull: Pull = .{},
     source_marks: u64 = 0,
     state: enum { dirty, check, clean } = .dirty,
     running: bool = false,
@@ -153,6 +173,9 @@ pub const Node = struct {
         const a = n.rt.allocator;
         // Reserve both directions before publishing either weak reference.
         try sub.next.reads.ensureUnusedCapacity(a, 1);
+        // The lists trade places on commit. Growing both here means a later
+        // run that repeats these reads allocates nothing.
+        try sub.sources.reads.ensureTotalCapacity(a, sub.next.count() + 1);
         if (!sub.sources.contains(source, marks.old)) {
             try n.subscribers.reserve(a);
             n.subscribers.append(observer);
@@ -187,28 +210,98 @@ pub const Node = struct {
         std.mem.swap(SourceSet, &n.sources, &n.next);
     }
 
+    /// Brings a node up to date, computing only what a changed input reaches.
+    ///
+    /// Iterative: the walk down through `.check` nodes and the cascade of
+    /// recomputations back up. Each input settles before its reader runs, so
+    /// a computation that repeats its reads finds them clean and returns at
+    /// once. Depth is bounded by memory already held in the nodes.
+    ///
+    /// Recursive: a computation whose own `get()` reaches a memo that has not
+    /// settled. That memo must run inside the call, using native stack for
+    /// one compute/get/refresh nesting. This happens when the memo
+    /// - is `.dirty`, because it never ran or its last run failed. Build a
+    ///   very deep chain from its inputs outward to keep first pulls shallow.
+    /// - was not among the previous reads, as after a change of branch.
+    /// - was read after the input that changed. The first change ends the
+    ///   check, since a later input may belong to a branch no longer taken.
+    ///   A chain where every memo reads one shared signal before the memo
+    ///   below it thus nests to its full depth when that signal changes.
+    ///   Reading the deep input first keeps such a chain iterative.
     pub fn refresh(handle: Observer) anyerror!void {
-        const n = handle.get();
+        if (!try handle.get().needsPull()) return;
+        handle.get().checking = true;
+        var current = handle;
+        errdefer abandonPull(current);
+        while (true) {
+            const n = current.get();
+            if (n.state == .check and n.pull.index < n.sources.count()) {
+                const source = n.sources.reads.items[n.pull.index].source.upgrade() orelse {
+                    n.pull.index += 1;
+                    continue;
+                };
+                const s = source.get();
+                const stale = s.needsPull() catch |err| {
+                    source.deinit();
+                    return err;
+                };
+                if (stale) {
+                    s.checking = true;
+                    s.pull.parent = current;
+                    current = source;
+                } else {
+                    n.settleInput(s);
+                    source.deinit();
+                }
+                continue;
+            }
+            n.checking = false;
+            if (n.state == .check) n.state = .clean else try recompute(current);
+            const parent = n.pull.parent;
+            n.pull = .{};
+            const reader = parent orelse return;
+            reader.get().settleInput(n);
+            // May free the node and run cleanups, with its reader still
+            // marked as checking.
+            current.deinit();
+            current = reader;
+        }
+    }
+
+    /// Whether a pull has work to do here. Rejects nodes no pull may enter.
+    fn needsPull(n: *const Node) !bool {
         if (n.stopped) return error.Disposed;
         if (n.running or n.checking) return error.ReactiveCycle;
-        if (n.compute == null or n.state == .clean) return;
-        if (n.state == .check) {
-            n.checking = true;
-            defer n.checking = false;
-            for (n.sources.reads.items) |e| {
-                const source = e.source.upgrade() orelse continue;
-                defer source.deinit();
-                try refresh(source);
-                if (source.get().version != e.version) {
-                    n.state = .dirty;
-                    break;
-                }
-            }
-            if (n.state == .check) {
-                n.state = .clean;
-                return;
-            }
+        return n.compute != null and n.state != .clean;
+    }
+
+    /// Accounts for the input at the frame's index once it is up to date. The
+    /// first changed input ends the check, leaving later ones unvisited as
+    /// the new run may no longer read them.
+    fn settleInput(n: *Node, source: *const Node) void {
+        if (source.version != n.sources.reads.items[n.pull.index].version) n.state = .dirty;
+        n.pull.index += 1;
+    }
+
+    /// Closes every frame of a failed pull, innermost first. Waiting nodes
+    /// stay `.check` with their sources intact, so a later pull can retry.
+    fn abandonPull(innermost: Observer) void {
+        var current = innermost;
+        while (true) {
+            const n = current.get();
+            const parent = n.pull.parent;
+            n.checking = false;
+            n.pull = .{};
+            const reader = parent orelse return;
+            current.deinit();
+            current = reader;
         }
+    }
+
+    /// Runs one computation in a fresh scope, then commits its reads or rolls
+    /// them back. All runtime state it changes is restored on every exit.
+    fn recompute(handle: Observer) anyerror!void {
+        const n = handle.get();
         if (n.readers > 0) return error.Borrowed;
         n.running = true;
         defer n.running = false;
