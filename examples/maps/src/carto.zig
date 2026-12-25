@@ -381,6 +381,15 @@ pub fn draw(cr: *c.cairo_t, tile: *const mvt.Tile, spec: Spec) void {
     c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
     c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
 
+    // Built-up ground first, so the woods and lawns inside a city show on top of it.
+    if (z < 13) if (tile.layer("landuse")) |layer| {
+        const f: Frame = .init(cr, layer.extent, spec);
+        set(cr, pal.urban, 1);
+        for (layer.features) |feature| {
+            if (feature.kind != .polygon or !is(feature.str("class"), .{ "residential", "suburb", "neighbourhood", "quarter" })) continue;
+            if (f.rings(feature)) c.cairo_fill(cr);
+        }
+    };
     if (tile.layer("landcover")) |layer| {
         const f: Frame = .init(cr, layer.extent, spec);
         for (layer.features) |feature| {
@@ -398,7 +407,7 @@ pub fn draw(cr: *c.cairo_t, tile: *const mvt.Tile, spec: Spec) void {
         for (layer.features) |feature| {
             if (feature.kind != .polygon) continue;
             const class = feature.str("class");
-            const rgb = if (is(class, .{ "residential", "suburb", "neighbourhood", "quarter" })) (if (z < 13) pal.urban else continue) else if (is(class, .{ "hospital", "school", "university", "college", "kindergarten" })) pal.campus else if (is(class, .{ "industrial", "commercial", "retail", "railway", "garages", "military" })) pal.industrial else if (is(class, .{ "pitch", "playground", "track" })) pal.pitch else if (is(class, .{ "cemetery", "stadium", "zoo", "theme_park" })) pal.grass else if (is(class, .{"park"})) pal.park else continue;
+            const rgb = if (is(class, .{ "hospital", "school", "university", "college", "kindergarten" })) pal.campus else if (is(class, .{ "industrial", "commercial", "retail", "railway", "garages", "military" })) pal.industrial else if (is(class, .{ "pitch", "playground", "track" })) pal.pitch else if (is(class, .{ "cemetery", "stadium", "zoo", "theme_park" })) pal.grass else if (is(class, .{"park"})) pal.park else continue;
             if (!f.rings(feature)) continue;
             set(cr, rgb, 1);
             c.cairo_fill(cr);
@@ -407,7 +416,8 @@ pub fn draw(cr: *c.cairo_t, tile: *const mvt.Tile, spec: Spec) void {
     if (tile.layer("park")) |layer| {
         const f: Frame = .init(cr, layer.extent, spec);
         for (layer.features) |feature| {
-            if (feature.kind != .polygon or !f.rings(feature)) continue;
+            // A protected area is often a heritage zone over a dense old town, not green ground.
+            if (feature.kind != .polygon or is(feature.str("class"), .{"protected_area"}) or !f.rings(feature)) continue;
             // National parks and reserves: a wash, so the land inside still reads.
             set(cr, pal.park, 0.45);
             c.cairo_fill(cr);
@@ -890,6 +900,20 @@ fn poiGroup(class: []const u8, subclass: []const u8) PoiGroup {
 
 /// Collects the names for the piece of ground `spec` covers. `source` is the
 /// tile `tile` was loaded as.
+/// Countries by land area, largest first (ISO 3166 two-letter codes): the order
+/// they claim room for their names in. Anything not listed follows, by tile rank.
+const countries_by_size = "RU CA US CN BR AU IN AR KZ DZ CD SA MX ID SD LY IR MN PE TD NE AO ML ZA CO ET BO MR EG TZ NG VE PK NA MZ TR CL ZM MM AF SO CF UA MG BW KE FR YE TH ES TM CM PG SE UZ MA IQ PY ZW JP DE CG FI VN MY NO CI PL OM IT PH EC BF NZ GA GN GB UG GH RO LA GY BY KG SN SY KH UY";
+
+fn countryOrder(iso: []const u8, rank: f64) u8 {
+    if (iso.len == 2) {
+        var i: usize = 0;
+        while (i + 2 <= countries_by_size.len) : (i += 3) {
+            if (std.ascii.eqlIgnoreCase(countries_by_size[i..][0..2], iso)) return @intCast(i / 3);
+        }
+    }
+    return @intFromFloat(std.math.clamp(100 + rank, 100, 255));
+}
+
 pub fn labels(gpa: std.mem.Allocator, tile: *const mvt.Tile, source: wt.mercator.TileCoord, spec: Spec, lang: *const Language) !Labels {
     var out: Labels = .{ .arena = .init(gpa) };
     errdefer out.deinit();
@@ -926,15 +950,19 @@ pub fn labels(gpa: std.mem.Allocator, tile: *const mvt.Tile, source: wt.mercator
         const at = spot.inside(feature.paths[0][0], layer.extent) orelse continue;
         const names = namesOf(feature, lang);
         if (names.text.len == 0) continue;
-        // Capitals come first among cities of a rank.
+        // The city's own name means nothing once a few blocks fill the window.
+        if (kind == .city and (z < 2.5 or z >= 14.5) or kind == .town and z >= 15.5) continue;
+        // Capitals come first among cities of a rank; countries go by size, since
+        // the tile gives Belgium and Germany the same rank.
         const capital = (feature.number("capital") orelse 9) <= 2;
         try list.append(a, .{
             .kind = kind,
-            .rank = @intFromFloat(std.math.clamp(rank * 2 + @as(f64, if (capital) 0 else 1), 0, 255)),
+            .rank = if (kind == .country) countryOrder(feature.str("iso_a2"), rank) else @intFromFloat(std.math.clamp(rank * 2 + @as(f64, if (capital) 0 else 1), 0, 255)),
             .x = at[0],
             .y = at[1],
             .text = try a.dupe(u8, names.text),
-            .local = if (kind == .suburb or kind == .village) "" else try a.dupe(u8, names.local),
+            // Far out there is room for a country or for its second line, not both.
+            .local = if (kind == .suburb or kind == .village or kind == .country and z < 3.5) "" else try a.dupe(u8, names.local),
         });
     };
     if (tile.layer("water_name")) |layer| for (layer.features) |feature| {

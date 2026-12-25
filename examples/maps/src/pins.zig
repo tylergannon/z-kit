@@ -34,13 +34,18 @@ pub const View = struct {
     in_trip: PlaceSet = .empty,
 };
 
-/// The deepest rank drawn as a badge, and as a dot, at a zoom.
-fn depth(zoom: f32) struct { badge: u8, dot: u8 } {
-    if (zoom < 0.75) return .{ .badge = 0, .dot = 0 };
-    if (zoom < 1.4) return .{ .badge = 1, .dot = 2 };
-    if (zoom < 2.2) return .{ .badge = 2, .dot = 3 };
-    return .{ .badge = 3, .dot = 3 };
+/// The deepest rank drawn as a badge at a zoom, and whether the places that
+/// found no room for one still show as bare dots. Dots without names are noise
+/// until the map is close enough to tell them apart (about level 17).
+fn depth(zoom: f32) struct { badge: u8, dots: bool } {
+    if (zoom < 0.75) return .{ .badge = 0, .dots = false };
+    if (zoom < 1.4) return .{ .badge = 1, .dots = false };
+    if (zoom < 2.4) return .{ .badge = 2, .dots = false };
+    return .{ .badge = 3, .dots = true };
 }
+
+/// The most badges a plain view shows: a map names a few places well, not all of them.
+pub const max_badges = 25;
 
 pub const Layout = struct {
     kind: [mapdata.max_places]Kind = @splat(.hidden),
@@ -56,6 +61,8 @@ pub const Layout = struct {
         const screen: geo.Rect = .{ .x0 = -40, .y0 = -40, .x1 = view.size.w + 40, .y1 = view.size.h + 60 };
         // First pass: who is on screen at all, as a dot.
         var may_badge: PlaceSet = .empty;
+        var keep: PlaceSet = .empty;
+        var badges: usize = 0;
         for (places, 0..) |place, i| {
             out.at[i] = view.cam.toScreen(view.size, place.at);
             // Your own places stay on the map whatever the search and chips say:
@@ -63,8 +70,11 @@ pub const Layout = struct {
             const mine = view.saved.isSet(i) or view.in_trip.isSet(i) or (view.selected != null and view.selected.? == i);
             if (!(view.shown.isSet(i) or mine) or !screen.contains(out.at[i])) continue;
             const kept = mine or view.focused;
-            if (kept or place.rank <= limit.dot) out.kind[i] = .dot;
-            if (kept or place.rank <= limit.badge) may_badge.set(i);
+            if (kept) keep.set(i);
+            if (kept or place.rank <= limit.badge) {
+                out.kind[i] = .dot;
+                may_badge.set(i);
+            }
         }
         if (view.selected) |s| if (s < places.len and screen.contains(out.at[s])) {
             out.kind[s] = .balloon;
@@ -77,12 +87,19 @@ pub const Layout = struct {
                 if (out.kind[i] != .dot or !may_badge.isSet(i)) continue;
                 const saved = view.saved.isSet(i) or view.in_trip.isSet(i);
                 if (if (pass == 0) !saved else (saved or place.rank != pass - 1)) continue;
+                if (!keep.isSet(i) and badges >= max_badges) continue;
                 if (out.roomFor(i)) {
                     out.kind[i] = .badge;
                     out.claim(@intCast(i));
+                    if (!keep.isSet(i)) badges += 1;
                 }
             }
         }
+        // What found no room: a dot close in, nothing further out. The user's own
+        // places and the matches of a search always stay.
+        if (!limit.dots) for (&out.kind, 0..) |*kind, i| {
+            if (kind.* == .dot and !keep.isSet(i)) kind.* = .hidden;
+        };
         if (view.hovered) |h| if (h < places.len and out.kind[h] == .dot) {
             out.kind[h] = .badge;
         };

@@ -957,9 +957,9 @@ const Names = struct {
     }
 
     fn offer(names: *Names, label: *carto.Label, sight: Sight, natural: f64) void {
-        if (label.kind == .poi or label.kind == .station) if (names.skip) |r| {
+        if (names.skip) |r| {
             if (label.x >= r[0] and label.x <= r[2] and label.y >= r[1] and label.y <= r[3]) return;
-        };
+        }
         // The copy of the planet nearest the window's middle.
         var u = label.x;
         const mid = sight.u0 + sight.w / 2 / sight.span;

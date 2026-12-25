@@ -612,8 +612,9 @@ pub const MapPane = struct {
         };
         c.gtk_snapshot_translate(snapshot, &nudge);
         self.world.paint(snapshot, view.cam, view.size, sharp, look, ahead);
-        // Where the app's own pins stand, they are the places; the world's would say them twice.
-        const own_places: ?geo.Rect = if (state.Pane.pinsVisible(self.app.map.world, view.cam)) self.app.map.bounds else null;
+        // Where the app's own pins stand, it names the ground too, so pins and
+        // street names share one claim on room; the world's names stop at its edge.
+        const own_places: ?geo.Rect = if (ownNames(view.cam)) self.app.map.bounds else null;
         if (self.world.paintNames(snapshot, view.cam, view.size, sharp, look, moving, own_places)) c.gtk_widget_queue_draw(self.area);
         c.gtk_snapshot_restore(snapshot);
 
@@ -629,6 +630,12 @@ pub const MapPane = struct {
                 c.gtk_snapshot_append_color(snapshot, &rgba, &edge);
             }
         }
+    }
+
+    /// Close enough in for Portland's pins to stand as badges: from here the app
+    /// names its own ground.
+    fn ownNames(cam: Camera) bool {
+        return cam.zoom >= 0.75;
     }
 
     /// The part of the window where Portland's own data shows, if any of it does.
@@ -694,7 +701,7 @@ pub const MapPane = struct {
             .trail = self.app.trail.points.items,
             .street = self.app.marked_street.getUntracked() catch null,
             .inspected = trips.inspected.getUntracked() catch null,
-        }, true, .{ .sprites = if (self.use_sprites) &self.sprites else null, .scale = scale, .base_names = own_base });
+        }, true, .{ .sprites = if (self.use_sprites) &self.sprites else null, .scale = scale, .base_names = own_base or ownNames(view.cam) });
     }
 
     /// Where this view's corner sits on the window's surface, in window units.
