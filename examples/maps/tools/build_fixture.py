@@ -251,7 +251,10 @@ def rank_of(category, t):
     score = {HOTELS: 2, CULTURE: 2, PARKS: 2, COFFEE: 1, FOOD: 1, BARS: 1, SHOPS: 0, TRANSIT: 2}[category]
     if t.get("highway") == "bus_stop":
         score = -2
-    score += 3 if (t.get("wikidata") or t.get("wikipedia") or t.get("brand:wikidata")) else 0
+    # A place's own encyclopedia entry counts. A chain's entry does not: being a
+    # branch of something well known does not make this branch a landmark.
+    score += 3 if (t.get("wikidata") or t.get("wikipedia")) else 0
+    score -= 1 if (t.get("brand") or t.get("brand:wikidata")) else 0
     score += 2 if (t.get("website") or t.get("contact:website")) else 0
     score += 1 if t.get("opening_hours") else 0
     score += 1 if (t.get("phone") or t.get("contact:phone")) else 0

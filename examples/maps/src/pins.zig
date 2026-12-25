@@ -30,11 +30,13 @@ pub const View = struct {
     selected: ?PlaceIndex = null,
     hovered: ?PlaceIndex = null,
     saved: PlaceSet = .empty,
+    /// Places with a visit in the trip.
+    in_trip: PlaceSet = .empty,
 };
 
 /// The deepest rank drawn as a badge, and as a dot, at a zoom.
 fn depth(zoom: f32) struct { badge: u8, dot: u8 } {
-    if (zoom < 0.75) return .{ .badge = 0, .dot = 1 };
+    if (zoom < 0.75) return .{ .badge = 0, .dot = 0 };
     if (zoom < 1.4) return .{ .badge = 1, .dot = 2 };
     if (zoom < 2.2) return .{ .badge = 2, .dot = 3 };
     return .{ .badge = 3, .dot = 3 };
@@ -56,12 +58,15 @@ pub const Layout = struct {
         var may_badge: PlaceSet = .empty;
         for (places, 0..) |place, i| {
             out.at[i] = view.cam.toScreen(view.size, place.at);
-            if (!view.shown.isSet(i) or !screen.contains(out.at[i])) continue;
-            const kept = view.focused or view.saved.isSet(i);
+            // Your own places stay on the map whatever the search and chips say:
+            // you are usually choosing something else near them.
+            const mine = view.saved.isSet(i) or view.in_trip.isSet(i) or (view.selected != null and view.selected.? == i);
+            if (!(view.shown.isSet(i) or mine) or !screen.contains(out.at[i])) continue;
+            const kept = mine or view.focused;
             if (kept or place.rank <= limit.dot) out.kind[i] = .dot;
             if (kept or place.rank <= limit.badge) may_badge.set(i);
         }
-        if (view.selected) |s| if (s < places.len and view.shown.isSet(s) and screen.contains(out.at[s])) {
+        if (view.selected) |s| if (s < places.len and screen.contains(out.at[s])) {
             out.kind[s] = .balloon;
             out.claim(s);
         };
@@ -70,7 +75,7 @@ pub const Layout = struct {
         for (0..5) |pass| {
             for (places, 0..) |place, i| {
                 if (out.kind[i] != .dot or !may_badge.isSet(i)) continue;
-                const saved = view.saved.isSet(i);
+                const saved = view.saved.isSet(i) or view.in_trip.isSet(i);
                 if (if (pass == 0) !saved else (saved or place.rank != pass - 1)) continue;
                 if (out.roomFor(i)) {
                     out.kind[i] = .badge;

@@ -111,8 +111,8 @@ pub const Shell = struct {
     /// Call before `App.deinit`, which owns the scopes these views were created under.
     pub fn closeViews(self: *Shell) void {
         if (c.g_getenv("ZKIT_MAPS_STATS") != null and self.main.draws != 0) {
-            std.debug.print("main map: {d} frames drawn, {d:.2} ms each on average\n", .{
-                self.main.draws, @as(f64, @floatFromInt(self.main.draw_micros)) / 1000.0 / @as(f64, @floatFromInt(self.main.draws)),
+            std.debug.print("main map: {d} frames drawn, {d:.2} ms each on average, {d} base tiles rendered\n", .{
+                self.main.draws, @as(f64, @floatFromInt(self.main.draw_micros)) / 1000.0 / @as(f64, @floatFromInt(self.main.draws)), self.main.tiles.rendered,
             });
         }
         self.details.deinit();
@@ -262,6 +262,7 @@ const Sidebar = struct {
     in_view: *c.GtkWidget,
     saved: *c.GtkWidget,
     count: *c.GtkWidget,
+    sort_note: *c.GtkWidget,
     list: *c.GtkWidget,
     scroller: *c.GtkWidget,
     empty: *c.GtkWidget,
@@ -269,8 +270,11 @@ const Sidebar = struct {
     empty_hint: *c.GtkWidget,
     /// One row per place, indexed by place.
     rows: []Row,
-    /// Places in the order their rows sit in the list: best-known first.
-    order: []PlaceIndex,
+    /// Each place's position in the list order now in force; rows sort by it.
+    /// A to Z normally, nearest first while a place is selected.
+    order: []f32,
+    /// Each place's rank in A to Z order.
+    alphabetical: []f32,
     /// What the widgets currently show, so an effect only touches rows that change.
     rows_shown: mapdata.PlaceSet = .empty,
     row_hovered: ?PlaceIndex = null,
@@ -278,15 +282,19 @@ const Sidebar = struct {
     reveal_row: ?*c.GtkWidget = null,
     reveal_idle: c.guint = 0,
 
-    const Row = struct { sidebar: *Sidebar, place: PlaceIndex, row: *c.GtkWidget, star: *c.GtkWidget };
+    const Row = struct { sidebar: *Sidebar, place: PlaceIndex, row: *c.GtkWidget, star: *c.GtkWidget, status: *c.GtkWidget, dist: *c.GtkWidget };
     const Chip = struct { sidebar: *Sidebar, category: Category, button: *c.GtkWidget };
 
     fn build(self: *Sidebar, shell: *Shell) !void {
         const app = shell.app;
         const rows = try shell.gpa.alloc(Row, app.map.places.len);
         errdefer shell.gpa.free(rows);
-        const order = try shell.gpa.alloc(PlaceIndex, app.map.places.len);
+        const order = try shell.gpa.alloc(f32, app.map.places.len);
         errdefer shell.gpa.free(order);
+        const alphabetical = try shell.gpa.alloc(f32, app.map.places.len);
+        errdefer shell.gpa.free(alphabetical);
+        const by_name = try shell.gpa.alloc(PlaceIndex, app.map.places.len);
+        defer shell.gpa.free(by_name);
         self.* = .{
             .app = app,
             .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
@@ -295,6 +303,7 @@ const Sidebar = struct {
             .in_view = ui.widget(c.gtk_toggle_button_new_with_label("On the map")),
             .saved = ui.widget(c.gtk_toggle_button_new_with_label("Saved")),
             .count = ui.label("", "count"),
+            .sort_note = ui.label("", "sort-note"),
             .list = ui.widget(c.gtk_list_box_new()),
             .scroller = ui.widget(c.gtk_scrolled_window_new()),
             .empty = ui.box(c.GTK_ORIENTATION_VERTICAL, 6),
@@ -302,6 +311,7 @@ const Sidebar = struct {
             .empty_hint = ui.label("", null),
             .rows = rows,
             .order = order,
+            .alphabetical = alphabetical,
         };
         ui.addClass(self.root, "sidebar");
         c.gtk_widget_set_size_request(self.root, 312, -1);
@@ -354,6 +364,12 @@ const Sidebar = struct {
         ui.append(modes, self.saved);
         ui.append(self.root, modes);
         ui.append(self.root, self.count);
+        // Takes the sidebar's width and cuts a long name short; it never widens the sidebar.
+        c.gtk_label_set_ellipsize(@ptrCast(self.sort_note), c.PANGO_ELLIPSIZE_END);
+        c.gtk_label_set_max_width_chars(@ptrCast(self.sort_note), 10);
+        c.gtk_widget_set_halign(self.sort_note, c.GTK_ALIGN_FILL);
+        c.gtk_widget_set_tooltip_text(self.sort_note, "How the list is ordered. Distances are straight lines, not walking routes.");
+        ui.append(self.root, self.sort_note);
 
         ui.addClass(self.list, "place-list");
         c.gtk_list_box_set_selection_mode(@ptrCast(self.list), c.GTK_SELECTION_SINGLE);
@@ -361,20 +377,28 @@ const Sidebar = struct {
         ui.a11yName(self.list, "Places");
         ui.connect(self.list, "row-activated", onRowActivated, self);
 
-        for (self.order, 0..) |*slot, i| slot.* = @intCast(i);
-        std.mem.sort(PlaceIndex, self.order, app.map, struct {
+        for (by_name, 0..) |*slot, i| slot.* = @intCast(i);
+        std.mem.sort(PlaceIndex, by_name, app.map, struct {
             fn before(map: *const mapdata.Map, x: PlaceIndex, y: PlaceIndex) bool {
-                const px = map.places[x];
-                const py = map.places[y];
-                if (px.rank != py.rank) return px.rank < py.rank;
-                return std.ascii.lessThanIgnoreCase(px.name, py.name);
+                return std.ascii.lessThanIgnoreCase(map.places[x].name, map.places[y].name);
             }
         }.before);
-        for (self.order) |index| {
+        for (by_name, 0..) |index, position| self.alphabetical[index] = @floatFromInt(position);
+        @memcpy(self.order, self.alphabetical);
+        c.gtk_list_box_set_sort_func(@ptrCast(self.list), onSortRows, self, null);
+        for (by_name) |index| {
             const place = app.map.places[index];
             const row = &self.rows[index];
             // Rows start hidden; `showList` shows the ones that belong.
-            row.* = .{ .sidebar = self, .place = index, .row = ui.widget(c.gtk_list_box_row_new()), .star = ui.label("\u{2605}", "star") };
+            row.* = .{
+                .sidebar = self,
+                .place = index,
+                .row = ui.widget(c.gtk_list_box_row_new()),
+                .star = ui.label("\u{2605}", "star"),
+                .status = ui.label("", "row-status"),
+                .dist = ui.label("", "row-dist"),
+            };
+            c.g_object_set_data(@ptrCast(row.row), "zk-place", @ptrFromInt(@as(usize, index) + 1));
             c.gtk_widget_set_visible(row.row, 0);
             const line = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 9);
             const dot = ui.label("", "row-dot");
@@ -400,11 +424,19 @@ const Sidebar = struct {
                 c.gtk_label_set_ellipsize(@ptrCast(street), c.PANGO_ELLIPSIZE_END);
                 ui.append(text, street);
             }
+            c.gtk_widget_set_visible(row.status, 0);
+            ui.append(text, row.status);
             ui.append(line, text);
-            c.gtk_widget_set_valign(row.star, c.GTK_ALIGN_CENTER);
+            const side = ui.box(c.GTK_ORIENTATION_VERTICAL, 2);
+            c.gtk_widget_set_valign(side, c.GTK_ALIGN_CENTER);
+            c.gtk_widget_set_halign(row.dist, c.GTK_ALIGN_END);
+            c.gtk_widget_set_visible(row.dist, 0);
+            ui.append(side, row.dist);
+            c.gtk_widget_set_halign(row.star, c.GTK_ALIGN_END);
             c.gtk_widget_set_tooltip_text(row.star, "Saved");
             c.gtk_widget_set_visible(row.star, 0);
-            ui.append(line, row.star);
+            ui.append(side, row.star);
+            ui.append(line, side);
             c.gtk_list_box_row_set_child(@ptrCast(row.row), line);
             const motion = c.gtk_event_controller_motion_new();
             ui.connect(motion, "enter", onRowEnter, row);
@@ -433,6 +465,7 @@ const Sidebar = struct {
         if (self.reveal_idle != 0) _ = c.g_source_remove(self.reveal_idle);
         gpa.free(self.rows);
         gpa.free(self.order);
+        gpa.free(self.alphabetical);
     }
 
     fn watch(self: *Sidebar) !void {
@@ -444,6 +477,68 @@ const Sidebar = struct {
         _ = try g.RenderEffect.new(owner, self, showMode);
         _ = try g.RenderEffect.new(owner, self, showChips);
         _ = try g.RenderEffect.new(owner, self, showHover);
+        _ = try g.RenderEffect.new(owner, self, showOrder);
+        _ = try g.RenderEffect.new(owner, self, showOpen);
+        _ = try g.watch(owner, self, filterOf, scrollToTop, false);
+    }
+
+    fn placeOf(row: ?*c.GtkListBoxRow) usize {
+        return @intFromPtr(c.g_object_get_data(@ptrCast(row), "zk-place")) - 1;
+    }
+
+    fn onSortRows(a: ?*c.GtkListBoxRow, b: ?*c.GtkListBoxRow, data: ?*anyopaque) callconv(.c) c_int {
+        const self = of(data);
+        const x = self.order[placeOf(a)];
+        const y = self.order[placeOf(b)];
+        return if (x < y) -1 else if (x > y) 1 else 0;
+    }
+
+    /// The order the list is in, and the line that says so. With a place open
+    /// the list runs nearest first from it, and each row shows how far.
+    fn showOrder(self: *Sidebar) anyerror!void {
+        const places = self.app.map.places;
+        var buf: [16]u8 = undefined;
+        if (try self.app.selected.get()) |selected| {
+            const from = places[selected].at;
+            for (places, self.order, self.rows, 0..) |place, *slot, row, i| {
+                const metres = std.math.hypot(place.at.x - from.x, place.at.y - from.y);
+                slot.* = metres;
+                c.gtk_widget_set_visible(row.dist, @intFromBool(i != selected));
+                if (i != selected) ui.setText(row.dist, straightLine(&buf, metres));
+            }
+            ui.setTextFmt(self.sort_note, "Nearest first \u{00B7} straight line from {s}", .{places[selected].name});
+        } else {
+            @memcpy(self.order, self.alphabetical);
+            for (self.rows) |row| c.gtk_widget_set_visible(row.dist, 0);
+            ui.setText(self.sort_note, "A to Z");
+        }
+        c.gtk_list_box_invalidate_sort(@ptrCast(self.list));
+    }
+
+    /// "Open · Closes 9 PM" on every row whose hours are fully understood.
+    /// It follows the clock, not the list, so scrolling the map costs nothing here.
+    fn showOpen(self: *Sidebar) anyerror!void {
+        const now = try self.app.now.get();
+        var buf: [64]u8 = undefined;
+        for (self.app.map.places, self.rows) |place, row| {
+            const line = if (now) |moment| hours.describe(&buf, place.hours, moment) else null;
+            c.gtk_widget_set_visible(row.status, @intFromBool(line != null));
+            const status = line orelse continue;
+            ui.setText(row.status, status.text);
+            c.gtk_widget_remove_css_class(row.status, if (status.open) "closed" else "open");
+            c.gtk_widget_add_css_class(row.status, if (status.open) "open" else "closed");
+        }
+    }
+
+    const Filter = struct { query: state.Query, categories: mapdata.CategorySet, mode: state.ListMode };
+
+    fn filterOf(self: *Sidebar) anyerror!Filter {
+        return .{ .query = try self.app.query.get(), .categories = try self.app.categories.get(), .mode = try self.app.list_mode.get() };
+    }
+
+    /// A changed search, chip or tab starts the list from its top again.
+    fn scrollToTop(self: *Sidebar, _: Filter, _: ?Filter) anyerror!void {
+        c.gtk_adjustment_set_value(c.gtk_scrolled_window_get_vadjustment(@ptrCast(self.scroller)), 0);
     }
 
     fn of(data: ?*anyopaque) *Sidebar {
@@ -480,6 +575,7 @@ const Sidebar = struct {
         c.gtk_widget_set_visible(self.scroller, @intFromBool(n != 0));
         c.gtk_widget_set_visible(self.empty, @intFromBool(n == 0));
         c.gtk_widget_set_visible(self.count, @intFromBool(n != 0));
+        c.gtk_widget_set_visible(self.sort_note, @intFromBool(n > 1));
         if (n != 0) return;
         if ((try app.matching.get()).count() == 0) {
             if (query.len != 0) {
@@ -490,9 +586,8 @@ const Sidebar = struct {
                 ui.setText(self.empty_hint, "Switch a category off to see more.");
             }
         } else if (mode == .saved) {
-            const narrowed = query.len != 0 or filtered;
-            ui.setText(self.empty_title, if (narrowed) "No saved places match" else "No saved places yet");
-            ui.setText(self.empty_hint, if (narrowed) "Clear the search or categories to see everything you saved." else "Open a place and choose Save to keep it here.");
+            ui.setText(self.empty_title, if (query.len != 0) "No saved places match" else "No saved places yet");
+            ui.setText(self.empty_hint, if (query.len != 0) "Clear the search to see everything you saved." else "Open a place and choose Save to keep it here.");
         } else {
             ui.setText(self.empty_title, "Nothing here in this part of the map");
             ui.setText(self.empty_hint, "Zoom out or move the map to see more.");
@@ -588,9 +683,7 @@ const Sidebar = struct {
     }
 
     fn onRowActivated(_: ?*c.GtkListBox, row: ?*c.GtkListBoxRow, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        const index = c.gtk_list_box_row_get_index(row);
-        if (index >= 0) ui.report(self.app.showOnMap(self.order[@intCast(index)]));
+        ui.report(of(data).app.showOnMap(@intCast(placeOf(row))));
     }
 
     fn onRowEnter(_: ?*c.GtkEventControllerMotion, _: f64, _: f64, data: ?*anyopaque) callconv(.c) void {
@@ -604,6 +697,12 @@ const Sidebar = struct {
         if ((app.row_hover.getUntracked() catch null) == row.place) ui.report(app.hoverRow(null));
     }
 };
+
+/// "350 m", "1.2 km"
+fn straightLine(buf: []u8, metres: f32) []const u8 {
+    if (metres < 995) return std.mem.print(buf, "{d} m", .{@as(u32, @intFromFloat(@round(metres / 10) * 10))}) catch "";
+    return std.mem.print(buf, "{d:.1} km", .{metres / 1000}) catch "";
+}
 
 /// "Restaurant · Thai": what a place is, from its OpenStreetMap tags. With
 /// `with_branch`, a chain's branch name goes in the middle.

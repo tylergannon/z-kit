@@ -16,6 +16,8 @@ pub const Bridge = struct {
     rt: *g.Runtime,
     source: *c.GSource,
     dispatches: u64 = 0,
+    /// Time spent running effects, for the stats line.
+    micros: i64 = 0,
 
     /// Ahead of GDK's frame clock (GDK_PRIORITY_REDRAW is G_PRIORITY_HIGH_IDLE + 20).
     const eager = c.G_PRIORITY_HIGH_IDLE + 10;
@@ -73,7 +75,9 @@ pub const Bridge = struct {
     fn dispatch(source: [*c]c.GSource, _: c.GSourceFunc, _: c.gpointer) callconv(.c) c.gboolean {
         const self = of(source);
         self.dispatches += 1;
+        const began = c.g_get_monotonic_time();
         self.rt.executor.drain() catch |err| std.log.err("reactive effect failed: {t}", .{err});
+        self.micros += c.g_get_monotonic_time() - began;
         const wanted: c.gint = if (self.rt.executor.hasWork()) yielding else eager;
         if (c.g_source_get_priority(source) != wanted) c.g_source_set_priority(source, wanted);
         return 1;

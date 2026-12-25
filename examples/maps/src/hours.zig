@@ -29,6 +29,41 @@ const Day = struct {
     spans: [4]Span = undefined,
     len: u8 = 0,
 };
+/// Splits on ";" (a rule that replaces a day's hours) and on a comma that is
+/// followed by a new day name after some times (a rule that adds to them).
+const RuleIterator = struct {
+    text: []const u8,
+    at: usize = 0,
+    additional: bool = false,
+
+    const Found = struct { rule: []const u8, additional: bool };
+
+    fn next(it: *RuleIterator) ?Found {
+        if (it.at > it.text.len) return null;
+        const start = it.at;
+        const this_additional = it.additional;
+        var seen_digit = false;
+        var i = start;
+        while (i < it.text.len) : (i += 1) {
+            const ch = it.text[i];
+            if (std.ascii.isDigit(ch)) seen_digit = true;
+            if (ch == ';') {
+                it.additional = false;
+                break;
+            }
+            if (ch == ',' and seen_digit) {
+                const rest = std.mem.trimStart(u8, it.text[i + 1 ..], " ");
+                if (rest.len != 0 and std.ascii.isAlphabetic(rest[0])) {
+                    it.additional = true;
+                    break;
+                }
+            }
+        }
+        it.at = i + 1;
+        return .{ .rule = std.mem.trim(u8, it.text[start..i], " "), .additional = this_additional };
+    }
+};
+
 pub const Week = struct {
     days: [7]Day = @splat(.{}),
     always: bool = false,
@@ -38,9 +73,9 @@ pub const Week = struct {
         const text = std.mem.trim(u8, raw, " ");
         if (text.len == 0) return null;
         if (std.mem.eql(u8, text, "24/7")) return .{ .always = true };
-        var rules = std.mem.splitScalar(u8, text, ';');
-        while (rules.next()) |rule_raw| {
-            const rule = std.mem.trim(u8, rule_raw, " ");
+        var rules: RuleIterator = .{ .text = text };
+        while (rules.next()) |found| {
+            const rule = found.rule;
             if (rule.len == 0) continue;
             // Split "days times": the day part is everything before the first digit or "off".
             var split: usize = 0;
@@ -89,7 +124,16 @@ pub const Week = struct {
                 }
             }
             for (chosen, &week.days) |yes, *slot| if (yes) {
-                slot.* = day;
+                if (!found.additional) {
+                    slot.* = day;
+                    continue;
+                }
+                // "Mo-Su 09:00-14:30, We-Mo 17:00-21:00": the second rule adds hours.
+                for (day.spans[0..day.len]) |span| {
+                    if (slot.len == slot.spans.len) return null;
+                    slot.spans[slot.len] = span;
+                    slot.len += 1;
+                }
             };
         }
         return week;
@@ -212,6 +256,15 @@ test "past midnight, split days and days off" {
     try expectLine("Closed \u{00B7} Opens Tue 11 AM", lunch, 0, 12, 0);
     // A later rule replaces an earlier one for its days.
     try expectLine("Closed \u{00B7} Opens Tue 9 AM", "Mo-Su 09:00-17:00; Mo off", 0, 10, 0);
+}
+
+test "a comma before a new day adds hours instead of replacing them" {
+    const brunch_and_dinner = "Mo-Su 09:00-14:30, We-Mo 17:00-21:00";
+    try expectLine("Open \u{00B7} Closes 9 PM", brunch_and_dinner, 4, 18, 30);
+    try expectLine("Closed \u{00B7} Opens 5 PM", brunch_and_dinner, 4, 15, 0);
+    // Tuesday has brunch only.
+    try expectLine("Closed \u{00B7} Opens Wed 9 AM", brunch_and_dinner, 1, 18, 30);
+    try expectLine("Open \u{00B7} Closes 2:30 PM", brunch_and_dinner, 1, 10, 0);
 }
 
 test "never guess" {

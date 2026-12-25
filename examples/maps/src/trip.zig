@@ -119,6 +119,13 @@ pub const Sequence = struct {
     id: [max_stops]VisitId = @splat(0),
     place: [max_stops]?PlaceIndex = @splat(null),
 
+    /// The places visited, as a set, so the map can keep their pins in sight.
+    pub fn places(seq: *const Sequence) mapdata.PlaceSet {
+        var set: mapdata.PlaceSet = .empty;
+        for (seq.place[0..seq.len]) |maybe| if (maybe) |place| set.set(place);
+        return set;
+    }
+
     pub fn indexOf(seq: *const Sequence, id: VisitId) ?usize {
         return std.mem.indexOfScalar(VisitId, seq.id[0..seq.len], id);
     }

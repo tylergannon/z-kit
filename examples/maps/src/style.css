@@ -1,4 +1,5 @@
-window { background: #f6f5f2; color: #1d1d1f; }
+/* A fixed icon palette: without it GTK recomputes one from settings and keeps the colours. */
+window { background: #f6f5f2; color: #1d1d1f; -gtk-icon-palette: success #2ec27e, warning #e5a50a, error #e01b24; }
 label { color: inherit; }
 headerbar { min-height: 44px; }
 .sidebar { background: #f7f6f3; border-right: 1px solid alpha(black, 0.10); }
@@ -20,6 +21,13 @@ headerbar { min-height: 44px; }
 .dim { color: alpha(black, 0.55); font-size: 12.5px; }
 .star { color: #d6336c; font-size: 15px; }
 .row-dot { font-size: 11px; margin-top: 3px; }
+.row-status { font-size: 12px; font-weight: 600; }
+.row-status.open { color: #1f8a3b; }
+.row-status.closed { color: #c0392b; }
+.place-list row:selected .row-status { color: alpha(white, 0.92); }
+.row-dist { font-size: 11.5px; font-weight: 600; color: alpha(black, 0.5); font-feature-settings: "tnum"; }
+.place-list row:selected .row-dist { color: alpha(white, 0.85); }
+.sort-note { margin: -4px 16px 6px 16px; font-size: 11.5px; color: alpha(black, 0.45); }
 .place-list row:selected .row-dot { opacity: 0.9; }
 .empty { margin: 36px 24px; color: alpha(black, 0.5); font-size: 13.5px; }
 .empty-title { font-weight: 700; font-size: 15px; color: alpha(black, 0.65); }

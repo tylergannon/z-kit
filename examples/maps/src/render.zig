@@ -202,18 +202,26 @@ pub const TripOverlay = struct {
     inspected: ?trip.VisitId = null,
 };
 
-pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View, overlay: ?TripOverlay) void {
-    const map = scene.map;
-    const view: View = .{ .cam = scene.cam, .size = scene.size, .world = scene.cam.viewport(scene.size).grow(30 / scene.cam.zoom) };
-    const zoom = scene.cam.zoom;
-
+/// The base map: land, parks, water, buildings and streets, with no names or pins.
+/// It depends only on the camera, so `tiles.zig` can keep it as images.
+pub fn drawBase(cr: *c.cairo_t, map: *const Map, cam: Camera, size: geo.Size) void {
+    const view: View = .{ .cam = cam, .size = size, .world = cam.viewport(size).grow(30 / cam.zoom) };
     color(cr, palette.land, 1);
     c.cairo_paint(cr);
     c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
     c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
+    drawAreas(cr, view, map, cam.zoom, false);
+    drawRoads(cr, view, map, cam.zoom, false);
+}
 
-    drawAreas(cr, view, map, zoom, false);
-    drawRoads(cr, view, map, zoom, false);
+/// Draws one map view. With `base_done` the caller has already painted the base map.
+pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View, overlay: ?TripOverlay, base_done: bool) void {
+    const map = scene.map;
+    const view: View = .{ .cam = scene.cam, .size = scene.size, .world = scene.cam.viewport(scene.size).grow(30 / scene.cam.zoom) };
+
+    if (!base_done) drawBase(cr, map, scene.cam, scene.size);
+    c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
+    c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
     if (overlay) |planned| drawTripRoute(cr, view, map, planned);
 
     const layout: *c.PangoLayout = c.pango_cairo_create_layout(cr).?;
@@ -233,10 +241,12 @@ pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View, overlay: ?
     // Room is handed out in order of importance: the selected and hovered places,
     // main street names, the other places, then side streets and parks.
     var pin_labels: [mapdata.max_places]?Rect = @splat(null);
-    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, true);
+    // Streets keep a share: side streets are named before the lesser-known places.
+    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, .strong);
     drawRoadLabels(cr, layout, fonts, view, map, &taken, true);
-    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, false);
+    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, .well_known);
     drawRoadLabels(cr, layout, fonts, view, map, &taken, false);
+    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, .rest);
     drawAreaLabels(cr, layout, fonts, view, map, &taken);
     drawPins(cr, layout, fonts, scene, &pin_layout, &pin_labels);
     if (overlay) |planned| drawTripMarkers(cr, layout, fonts, view, map, planned);
@@ -423,12 +433,18 @@ fn along(points: []const Point, distance: f32) Point {
     return points[points.len - 1];
 }
 
+/// Text with a white rim so it reads over streets and buildings. The rim is the
+/// same text stamped in a ring around the spot: glyph stamps come from a cache,
+/// where outlining every letter as a path cost most of a frame.
 fn haloText(cr: *c.cairo_t, layout: *c.PangoLayout, x: f64, y: f64, rgb: Rgb, halo: f64) void {
-    c.cairo_move_to(cr, x, y);
-    c.pango_cairo_layout_path(cr, layout);
-    c.cairo_set_source_rgba(cr, 1, 1, 1, 0.92);
-    c.cairo_set_line_width(cr, halo);
-    c.cairo_stroke(cr);
+    const r = halo * 0.45;
+    const d = r * 0.7071;
+    const ring = [_][2]f64{ .{ r, 0 }, .{ -r, 0 }, .{ 0, r }, .{ 0, -r }, .{ d, d }, .{ -d, d }, .{ d, -d }, .{ -d, -d } };
+    c.cairo_set_source_rgba(cr, 1, 1, 1, 0.9);
+    for (ring) |offset| {
+        c.cairo_move_to(cr, x + offset[0], y + offset[1]);
+        c.pango_cairo_show_layout(cr, layout);
+    }
     c.cairo_move_to(cr, x, y);
     color(cr, rgb, 1);
     c.pango_cairo_show_layout(cr, layout);
@@ -552,12 +568,16 @@ fn isStrong(scene: pins.View, kind: pins.Kind, i: usize) bool {
     return kind == .balloon or (scene.hovered != null and scene.hovered.? == i);
 }
 
-fn placePinLabels(layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, taken: *Taken, out: *[mapdata.max_places]?Rect, strong_pass: bool) void {
+const LabelPass = enum { strong, well_known, rest };
+
+fn placePinLabels(layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, taken: *Taken, out: *[mapdata.max_places]?Rect, pass: LabelPass) void {
+    const strong_pass = pass == .strong;
     const screen: Rect = .{ .x0 = 2, .y0 = 2, .x1 = scene.size.w - 2, .y1 = scene.size.h - 2 };
     // Better-known places ask for label room first, so zooming in adds names
     // instead of swapping them.
     for (0..4) |rank| for (scene.map.places, 0..) |place, i| {
         if (@min(place.rank, 3) != rank) continue;
+        if (!strong_pass and (rank <= 1) != (pass == .well_known)) continue;
         const kind = pin_layout.kind[i];
         // The selected and hovered places always get their name; the rest take what room is left.
         const strong = isStrong(scene, kind, i);
