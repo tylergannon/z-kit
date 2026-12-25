@@ -207,15 +207,15 @@ pub const PrefsDialog = struct {
     fn showUsage(self: *PrefsDialog) anyerror!void {
         const used = try self.app.cache_used.get();
         const cap = try self.app.prefs.cache_cap_mb.get();
+        const limit = try self.app.cache_limit.get();
         const has_store = self.app.net != null;
         c.gtk_widget_set_sensitive(self.clear, @intFromBool(has_store and used != 0));
         c.gtk_widget_set_sensitive(self.cap, @intFromBool(has_store));
         if (!has_store) return ui.setText(self.usage, "No cache folder is open; the map is not kept on disk.");
         const mb = @as(f64, @floatFromInt(used)) / (1024.0 * 1024.0);
         if (try self.app.cache_problem.get()) {
-            const net = self.app.net.?;
             // Say the limit that really applies, not the one that was asked for.
-            if (net.cap_refused != null and net.cap_mb != 0) return ui.setTextFmt(self.usage, "A limit of {d} MB could not be set; {d} MB still applies. Using {d:.1} MB.", .{ net.cap_refused.?, net.cap_mb, mb });
+            if (limit.refused_mb != null and limit.in_force_mb != 0) return ui.setTextFmt(self.usage, "A limit of {d} MB could not be set; {d} MB still applies. Using {d:.1} MB.", .{ limit.refused_mb.?, limit.in_force_mb, mb });
             return ui.setTextFmt(self.usage, "The cache could not be changed; the limit is not in force. Using {d:.1} MB.", .{mb});
         }
         ui.setTextFmt(self.usage, "Using {d:.1} MB of {d} MB. Saved offline regions are kept apart.", .{ mb, cap });
