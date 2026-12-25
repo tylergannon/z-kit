@@ -73,6 +73,8 @@ pub const Place = struct {
     /// Where it is, widest last: "Minato, Tokyo, Japan".
     where: Str(120) = .{},
     address: Str(160) = .{},
+    /// The neighbourhood, when the search gave one: what tells two branches in one district apart.
+    quarter: Str(64) = .{},
     /// The zoom level that shows it well.
     level: f32 = 16,
 
@@ -1043,6 +1045,48 @@ pub fn nearestParts(where: []const u8, count: usize) []const u8 {
     return where;
 }
 
+/// Where a row says its place is. Two rows of one name in one district would
+/// read alike, so each of those says its neighbourhood, or else its street,
+/// instead of the wider part.
+pub fn rowWhere(found: *const Found, index: usize, buf: []u8) []const u8 {
+    const place = &found.items[index];
+    const usual = nearestParts(place.where.text(), 2);
+    if (place.address.len == 0 and place.quarter.len == 0) return usual;
+    const alike = for (found.list(), 0..) |*other, i| {
+        if (i == index) continue;
+        if (!std.ascii.eqlIgnoreCase(other.name.text(), place.name.text())) continue;
+        if (std.mem.eql(u8, nearestParts(other.where.text(), 2), usual)) break true;
+    } else false;
+    if (!alike) return usual;
+    // A street line of numbers alone ("17 6") says nothing to a reader; a named quarter does.
+    const street = if (place.quarter.len != 0) place.quarter.text() else nearestParts(place.address.text(), 1);
+    const near = nearestParts(place.where.text(), 1);
+    if (near.len == 0 or std.mem.eql(u8, street, near)) return street;
+    return std.fmt.bufPrint(buf, "{s}, {s}", .{ street, near }) catch street;
+}
+
+test "rows of one name in one district say their streets" {
+    var found: Found = .{};
+    const names = [_][]const u8{ "Tully's Coffee", "Tully's Coffee", "Tully's Coffee", "Kiko" };
+    const quarters = [_][]const u8{ "Nihonbashi-Kayabacho 1-chome", "", "", "Ginza 4" };
+    const addresses = [_][]const u8{ "17 6, Chuo, Nihonbashi-Kayabacho 1-chome, Tokyo, Japan", "5 Harumi-dori, Chuo, Tokyo, Japan", "", "" };
+    for (names, quarters, addresses) |name, quarter, address| {
+        var place: Place = .{ .lat = 35, .lon = 139 };
+        place.name.set(name);
+        place.where.set("Chuo, Tokyo, Japan");
+        place.quarter.set(quarter);
+        place.address.set(address);
+        found.items[found.len] = place;
+        found.len += 1;
+    }
+    var buf: [200]u8 = undefined;
+    try t.expectEqualStrings("Nihonbashi-Kayabacho 1-chome, Chuo", rowWhere(&found, 0, &buf));
+    try t.expectEqualStrings("5 Harumi-dori, Chuo", rowWhere(&found, 1, &buf));
+    // Nothing narrower is known of the third; the fourth has no namesake.
+    try t.expectEqualStrings("Chuo, Tokyo", rowWhere(&found, 2, &buf));
+    try t.expectEqualStrings("Chuo, Tokyo", rowWhere(&found, 3, &buf));
+}
+
 test "a row names the nearest parts of where a place is" {
     try t.expectEqualStrings("Le Marais, Paris", nearestParts("Le Marais, Paris, Île-de-France, France", 2));
     try t.expectEqualStrings("Illinois, United States", nearestParts("Illinois, United States", 2));
@@ -1143,6 +1187,7 @@ pub fn placeOf(from: ws.geocode.Place) Place {
     p.kind.set(kindText(from.osm_key, from.osm_value, &buf));
     // A street address when there is one. A city's "address" would only repeat where it is.
     if (from.street.len != 0) p.address.set(from.formatted_address);
+    if (!std.mem.eql(u8, from.locality, from.name)) p.quarter.set(from.locality);
     p.level = levelOf(from);
 
     // Where: the parts that say more than the name does, narrowest first.

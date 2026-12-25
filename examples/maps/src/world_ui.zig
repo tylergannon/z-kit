@@ -255,7 +255,8 @@ pub const Panel = struct {
             var buf: [200]u8 = undefined;
             const sep: []const u8 = if (place.kind.len != 0 and place.where.len != 0) " \u{00B7} " else "";
             // The two nearest parts of where it is: the rest is on the card, and a row has no room for it.
-            ui.setText(row.sub, std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ place.kind.text(), sep, world.nearestParts(place.where.text(), 2) }) catch "");
+            var where_buf: [200]u8 = undefined;
+            ui.setText(row.sub, std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ place.kind.text(), sep, world.rowWhere(&found, i, &where_buf) }) catch "");
             c.gtk_widget_set_visible(row.dist, @intFromBool(from != null));
             if (from) |at| ui.setText(row.dist, prefs.distanceText(&buf, world.metres(at.lat, at.lon, place.lat, place.lon), units));
         }
