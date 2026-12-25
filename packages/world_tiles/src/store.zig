@@ -1347,3 +1347,51 @@ test "shared refresh and repair cannot push an overlapping area over its byte li
     try testing.expect((try s.downloadRegion(b, .{})).complete());
     try testing.expectEqual(@embedFile("paris.pbf").len, try s.protectedUsageBytes());
 }
+
+test "refused repair manifest keeps shared coverage failed and retryable across restart" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var a: u64 = undefined;
+    var b: u64 = undefined;
+    {
+        var r = try Replay.init(&tmp);
+        defer r.store.deinit();
+        const s = &r.store;
+        a = try s.saveRegion("A", paris_spec);
+        b = try s.saveRegion("B", paris_spec);
+        try s.cache.put(paris, @embedFile("tokyo.pbf"));
+        _ = try s.downloadRegion(a, .{});
+        _ = try s.downloadRegion(b, .{});
+        var buf: [48]u8 = undefined;
+        const dir = s.cache.protected;
+        try dir.writeFile(s.io, .{ .sub_path = Cache.protectedName(&buf, paris, a), .data = "bad" });
+        try testing.expectError(error.Offline, s.loadCached(paris));
+        try testing.expect(!s.regionCovers(a, paris) and !s.regionCovers(b, paris));
+        const name = "areas-v1.json";
+        try dir.rename(name, dir, "untouched", testing.io);
+        try dir.createDirPath(testing.io, name);
+        s.setOffline(false);
+        r.proceed.set(testing.io);
+        var tile = try s.load(paris, null);
+        defer tile.deinit();
+        try testing.expect(tile.layer("park") != null);
+        const visible = try s.listRegions(testing.allocator);
+        defer testing.allocator.free(visible);
+        try testing.expect(!s.regionCovers(a, paris) and !s.regionCovers(b, paris));
+        for (visible) |area| try testing.expectEqual(regions.State.failed, area.state);
+        try dir.deleteDir(testing.io, name);
+        try dir.rename("untouched", dir, name, testing.io);
+    }
+    var r = try Replay.init(&tmp);
+    defer r.store.deinit();
+    const s = &r.store;
+    const visible = try s.listRegions(testing.allocator);
+    defer testing.allocator.free(visible);
+    for (visible) |area| try testing.expectEqual(regions.State.failed, area.state);
+    try testing.expectError(error.Offline, s.loadCached(paris));
+    s.setOffline(false);
+    r.proceed.set(testing.io);
+    const p = try s.downloadRegion(b, .{ .max_tiles = 1 });
+    try testing.expectEqual(1, r.requests.load(.monotonic));
+    try testing.expect(p.complete() and s.regionCovers(a, paris) and s.regionCovers(b, paris));
+}
