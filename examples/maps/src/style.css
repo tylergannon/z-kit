@@ -123,7 +123,7 @@ button.step-row.arrive .step-text { font-weight: 600; }
 .trip-source { margin: -4px 16px 8px 16px; font-size: 11.5px; color: alpha(var(--ink), 0.5); }
 .trip-trouble { margin: 0 12px 8px 12px; padding: 9px 11px; border-radius: 9px; background: alpha(#ff9f0a, 0.16); font-size: 12.5px; }
 button.step-row.lit { background: alpha(#0a84ff, 0.16); }
-button.trip-reverse { margin: 2px 12px 0 14px; padding: 2px 8px; min-height: 22px; font-size: 12px; font-weight: 500; border: none; box-shadow: none; background: none; color: #2F7BF5; }
+button.trip-reverse { margin: 2px 0 0 14px; padding: 2px 8px; min-height: 22px; font-size: 12px; font-weight: 500; border: none; box-shadow: none; background: none; color: #2F7BF5; }
 button.trip-reverse:hover { background: alpha(var(--ink), 0.06); }
 .visit:drop(active) { box-shadow: inset 0 2px 0 0 #0a84ff; }
 .step-length { font-size: 11.5px; color: alpha(var(--ink), 0.5); margin-left: 4px; }

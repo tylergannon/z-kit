@@ -215,6 +215,8 @@ pub const PinCard = struct {
     move: *c.GtkWidget,
     remove: *c.GtkWidget,
     copy: *c.GtkWidget,
+    to: *c.GtkWidget,
+    from: *c.GtkWidget,
     hint: *c.GtkWidget,
     /// The pin whose name and note are in the boxes: they are filled when the
     /// card changes pin, and after that only the user writes in them.
@@ -236,6 +238,8 @@ pub const PinCard = struct {
             .move = ui.widget(c.gtk_button_new_with_label("Move")),
             .remove = ui.widget(c.gtk_button_new_with_label("Remove")),
             .copy = ui.widget(c.gtk_button_new_with_label("Copy Coordinates")),
+            .to = ui.widget(c.gtk_button_new_with_label("Directions To")),
+            .from = ui.widget(c.gtk_button_new_with_label("Directions From")),
             .hint = ui.label("", "world-note"),
         };
         const root = self.root;
@@ -289,6 +293,17 @@ pub const PinCard = struct {
         ui.connect(self.copy, "clicked", onCopy, self);
         ui.append(second, self.copy);
         ui.append(root, second);
+        const third = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
+        ui.addClass(third, "actions");
+        ui.addClass(third, "world-actions");
+        c.gtk_box_set_homogeneous(@ptrCast(third), 1);
+        c.gtk_widget_set_tooltip_text(self.to, "Make this pin the last visit of the trip");
+        c.gtk_widget_set_tooltip_text(self.from, "Make this pin the first visit of the trip");
+        ui.connect(self.to, "clicked", onDirectionsTo, self);
+        ui.connect(self.from, "clicked", onDirectionsFrom, self);
+        ui.append(third, self.to);
+        ui.append(third, self.from);
+        ui.append(root, third);
         wrapped(self.hint);
         ui.append(root, self.hint);
 
@@ -405,6 +420,20 @@ pub const PinCard = struct {
         const self = of(data);
         const card = self.open() orelse return;
         ui.report(self.app.tools.remove(card.id));
+    }
+
+    fn onDirectionsTo(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        of(data).directions(.end);
+    }
+
+    fn onDirectionsFrom(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        of(data).directions(.start);
+    }
+
+    fn directions(self: *PinCard, end: @import("trip.zig").Trips.End) void {
+        const card = self.open() orelse return;
+        const pin = (self.app.tools.pinById(card.id) catch null) orelse return;
+        ui.report(self.app.directions(end, pin.lat, pin.lon, pin.title()));
     }
 
     fn onCopy(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {

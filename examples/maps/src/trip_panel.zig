@@ -257,6 +257,10 @@ pub const TripPanel = struct {
                     if (n == 1) "this visit" else "these visits", if (n == 1) "it" else "them",
                 });
             },
+            .full => {
+                c.gtk_widget_add_css_class(self.notice, "problem");
+                ui.setTextFmt(self.notice, "This trip has {d} visits, as many as a trip holds. Nothing was added. Remove a visit to add another.", .{trip.max_stops});
+            },
             .no_file, .unreadable, .not_a_trip, .failed => {
                 c.gtk_widget_add_css_class(self.notice, "problem");
                 ui.setText(self.notice, switch (notice) {
@@ -410,6 +414,8 @@ const DocView = struct {
     trouble_text: *c.GtkWidget,
     retry: *c.GtkWidget,
     reverse: *c.GtkWidget,
+    swap: *c.GtkWidget,
+    reorder: *c.GtkWidget,
     list: *c.GtkWidget,
     scroller: *c.GtkWidget,
     empty: *c.GtkWidget,
@@ -501,6 +507,8 @@ const DocView = struct {
             .trouble_text = ui.label("", null),
             .retry = ui.widget(c.gtk_button_new_with_label("Try Again")),
             .reverse = ui.widget(c.gtk_button_new_with_label("\u{21C5} Reverse")),
+            .swap = ui.widget(c.gtk_button_new_with_label("Swap Start and End")),
+            .reorder = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0),
             .spinner = ui.widget(c.gtk_spinner_new()),
             .show_all = ui.widget(c.gtk_button_new_with_label("Show All")),
             .routes = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0),
@@ -620,10 +628,15 @@ const DocView = struct {
         const body = ui.box(c.GTK_ORIENTATION_VERTICAL, 0);
         ui.append(body, self.list);
         ui.addClass(self.reverse, "trip-reverse");
-        c.gtk_widget_set_halign(self.reverse, c.GTK_ALIGN_START);
+        ui.addClass(self.swap, "trip-reverse");
         c.gtk_widget_set_tooltip_text(self.reverse, "Make the trip the other way round: the last visit first");
+        c.gtk_widget_set_tooltip_text(self.swap, "The first visit and the last change places. The visits between stay in order.");
         self.signals.connect(self.reverse, "clicked", onReverse, self);
-        ui.append(body, self.reverse);
+        self.signals.connect(self.swap, "clicked", onSwap, self);
+        c.gtk_widget_set_halign(self.reorder, c.GTK_ALIGN_START);
+        ui.append(self.reorder, self.reverse);
+        ui.append(self.reorder, self.swap);
+        ui.append(body, self.reorder);
         ui.addClass(self.steps_head, "steps-head");
         ui.append(body, self.steps_head);
         ui.addClass(self.steps, "steps");
@@ -807,6 +820,8 @@ const DocView = struct {
             });
         }
         c.gtk_widget_set_visible(self.reverse, @intFromBool(n >= 2));
+        // With two visits Reverse is the swap.
+        c.gtk_widget_set_visible(self.swap, @intFromBool(n >= 3));
         c.gtk_widget_set_visible(self.summary, @intFromBool(n != 0));
         c.gtk_widget_set_visible(self.show_all, @intFromBool(n != 0));
         c.gtk_widget_set_visible(self.scroller, @intFromBool(n != 0));
@@ -1005,6 +1020,10 @@ const DocView = struct {
             .local => |at| at,
             .spot => |at| .{ .x = @floatCast(at.x), .y = @floatCast(at.y) },
         }));
+    }
+
+    fn onSwap(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        ui.report(of(data).trips.swapEnds());
     }
 
     fn onReverse(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
@@ -1248,7 +1267,7 @@ const DocView = struct {
         var places = saved.iterator(.{});
         while (places.next()) |index| {
             _ = self.trips.addStop(@intCast(index)) catch |err| switch (err) {
-                error.NoSpaceLeft => break,
+                error.TripFull => break,
                 else => return ui.report(err),
             };
         }

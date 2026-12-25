@@ -446,7 +446,10 @@ pub const Tools = struct {
                 switch (menu.target) {
                     // A bundled place stays itself, with its door and its hours.
                     .portland => |place| {
-                        const id = try app.trips.addPlace(place, end);
+                        const id = app.trips.addPlace(place, end) catch |err| switch (err) {
+                            error.TripFull => return app.trips.setShown(true),
+                            else => return err,
+                        };
                         try app.trips.setShown(true);
                         try app.trips.inspect(id);
                     },

@@ -639,7 +639,11 @@ pub const App = struct {
     /// Adds a point anywhere on the planet to the trip, as where it starts or
     /// where it ends, and opens the trip panel. Nothing in the trip is replaced.
     pub fn directions(app: *App, end: trip.Trips.End, lat: f64, lon: f64, name: []const u8) !void {
-        const id = try app.trips.addSpot(.{ .lat = lat, .lon = lon }, name, end);
+        const id = app.trips.addSpot(.{ .lat = lat, .lon = lon }, name, end) catch |err| switch (err) {
+            // The panel says so, by the visits there is no room among.
+            error.TripFull => return app.trips.setShown(true),
+            else => return err,
+        };
         try app.trips.setShown(true);
         try app.trips.inspect(id);
     }
@@ -711,7 +715,10 @@ pub const App = struct {
 
     /// Adds a visit to the trip, opens the trip panel and points the inspector at it.
     pub fn addToTrip(app: *App, place: PlaceIndex) !void {
-        const id = try app.trips.addStop(place);
+        const id = app.trips.addStop(place) catch |err| switch (err) {
+            error.TripFull => return app.trips.setShown(true),
+            else => return err,
+        };
         try app.trips.setShown(true);
         try app.trips.inspect(id);
     }

@@ -238,6 +238,8 @@ pub const Notice = union(enum) {
     merged: struct { kept: u8, added: u8, removed: u8 },
     /// "New" was pressed on a trip with this many visits; pressing it again discards them.
     confirm_new: u8,
+    /// A visit was asked for and the trip has as many as it holds. Stays until one is removed.
+    full,
     no_file,
     unreadable,
     not_a_trip,
@@ -665,8 +667,7 @@ pub const Trips = struct {
         // Ids are never reused, so a file that starts the counter at its ceiling
         // leaves none to give.
         next.next_id = std.math.add(VisitId, id, 1) catch return error.VisitIdsExhausted;
-        const stop: Stop = .{ .id = id, .place = trips.map.places[place].key };
-        if (end == .start) try next.stops.insert(0, stop) else try next.stops.append(stop);
+        try trips.put(&next, .{ .id = id, .place = trips.map.places[place].key }, end);
         trips.frame_next = true;
         try open_doc.store.patch(next);
         return id;
@@ -691,10 +692,29 @@ pub const Trips = struct {
         var buf: [48]u8 = undefined;
         const label = if (name.len != 0) name else coordinates(&buf, at);
         const stop: Stop = .{ .id = id, .place = Stop.no_place, .spot = true, .lat = at.lat, .lon = at.lon, .label = text(Label, label) };
-        if (end == .start) try next.stops.insert(0, stop) else try next.stops.append(stop);
+        try trips.put(&next, stop, end);
         trips.frame_next = true;
         try open_doc.store.patch(next);
         return id;
+    }
+
+    /// Puts a visit at one end. A trip that is full says so and is left as it was.
+    fn put(trips: *Trips, next: *Trip, stop: Stop, end: End) !void {
+        if (next.stops.len == max_stops) {
+            try trips.notice.set(.full);
+            return error.TripFull;
+        }
+        if (end == .start) try next.stops.insert(0, stop) else try next.stops.append(stop);
+    }
+
+    /// The first visit and the last change places; the visits between stay as they are.
+    pub fn swapEnds(trips: *Trips) !void {
+        const open_doc = try trips.active();
+        var next = try open_doc.store.getUntracked();
+        if (next.stops.len < 2) return;
+        std.mem.swap(Stop, &next.stops.items()[0], &next.stops.items()[next.stops.len - 1]);
+        trips.frame_next = true;
+        try open_doc.store.patch(next);
     }
 
     /// The whole trip the other way round.
@@ -734,6 +754,7 @@ pub const Trips = struct {
         const open_doc = try trips.active();
         var next = try open_doc.store.getUntracked();
         _ = try next.stops.orderedRemove(find(&next, id) orelse return);
+        if (try trips.notice.getUntracked() == .full) try trips.notice.set(.none);
         trips.frame_next = true;
         try open_doc.store.patch(next);
     }
@@ -1317,6 +1338,36 @@ test "a point is kept as exactly as the trip file writes it, so the trip read ba
     }
     try trips.open(back);
     try t.expectEqual(visits, (try trips.sequence.get()).visits());
+}
+
+test "a full trip says so and stays as it was; the ends swap in one step" {
+    var rig: Rig = undefined;
+    try rig.start();
+    defer rig.stop();
+    const trips = &rig.trips;
+    var first: VisitId = 0;
+    for (0..max_stops) |i| {
+        const id = try trips.addSpot(.{ .lat = 45.52 + @as(f64, @floatFromInt(i)) * 0.0001, .lon = -122.68 }, "", .end);
+        if (i == 0) first = id;
+    }
+    try t.expectError(error.TripFull, trips.addSpot(.{ .lat = 45.53, .lon = -122.68 }, "One too many", .end));
+    try t.expectError(error.TripFull, trips.addPlace(0, .start));
+    try t.expectEqual(Notice.full, try trips.notice.get());
+    var seq = try trips.sequence.get();
+    try t.expectEqual(max_stops, seq.len);
+    try t.expectEqual(first, seq.id[0]);
+    // The ends change places and the visits between keep their order.
+    const second = seq.id[1];
+    const last = seq.id[max_stops - 1];
+    try trips.swapEnds();
+    seq = try trips.sequence.get();
+    try t.expectEqual(last, seq.id[0]);
+    try t.expectEqual(second, seq.id[1]);
+    try t.expectEqual(first, seq.id[max_stops - 1]);
+    // Room again: the notice has nothing left to say.
+    try trips.removeStop(first);
+    try t.expectEqual(Notice.none, try trips.notice.get());
+    _ = try trips.addSpot(.{ .lat = 45.53, .lon = -122.68 }, "Now it fits", .end);
 }
 
 test "two roads that part between two junctions are two roads" {
