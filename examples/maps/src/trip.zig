@@ -354,6 +354,7 @@ pub const Trips = struct {
         trips.sequence = try .new(owner, trips, computeSequence);
         trips.options = try .new(owner, trips, computeOptions);
         try trips.open(.{});
+        _ = try g.ImmediateEffect.new(owner, trips, disarmOnEdit);
         trips.chosen = try .new(owner, trips, computeChosen);
         trips.names = try .new(owner, trips, computeNames);
         trips.plan = try .new(owner, setup.worker, trips, request, route.load);
@@ -361,6 +362,14 @@ pub const Trips = struct {
         _ = try g.ImmediateEffect.new(owner, trips, offlineChanged);
         _ = try g.watch(owner, trips, wanted, ask, true);
         _ = try g.watch(owner, trips, shownRoute, forgetTurn, false);
+    }
+
+    // Read the document, not the notice. Arming New must not disarm itself.
+    fn disarmOnEdit(trips: *Trips) anyerror!void {
+        const doc = try trips.current.get() orelse return;
+        var guard = try doc.store.read();
+        guard.deinit();
+        if (try trips.notice.getUntracked() == .confirm_new) try trips.notice.set(.none);
     }
 
     fn shownRoute(trips: *Trips) anyerror!u32 {
@@ -1368,6 +1377,34 @@ test "a full trip says so and stays as it was; the ends swap in one step" {
     try trips.removeStop(first);
     try t.expectEqual(Notice.none, try trips.notice.get());
     _ = try trips.addSpot(.{ .lat = 45.53, .lon = -122.68 }, "Now it fits", .end);
+}
+
+test "the warning before New is for the trip as it stood: any change to the trip takes it back" {
+    var rig: Rig = undefined;
+    try rig.start();
+    defer rig.stop();
+    const trips = &rig.trips;
+    _ = try trips.addSpot(.{ .lat = 45.521977, .lon = -122.679961 }, "One", .end);
+    // Arming does not disarm itself, and waiting changes nothing.
+    try trips.notice.set(.{ .confirm_new = 1 });
+    try rig.host.settle();
+    try t.expectEqual(1, (try trips.notice.get()).confirm_new);
+    // Another visit: the trip warned about is not this one.
+    _ = try trips.addSpot(.{ .lat = 45.519617, .lon = -122.674811 }, "Two", .end);
+    try t.expectEqual(Notice.none, try trips.notice.getUntracked());
+    // The same two visits the other way round is a change too, with the count unchanged.
+    try trips.notice.set(.{ .confirm_new = 2 });
+    try trips.reverse();
+    try t.expectEqual(Notice.none, try trips.notice.getUntracked());
+    // So is a note.
+    try trips.notice.set(.{ .confirm_new = 2 });
+    const first = (try trips.sequence.get()).id[0];
+    try (try trips.active()).stops().atKey(first).field(.note).set(text(Note, "bring a coat"));
+    try t.expectEqual(Notice.none, try trips.notice.getUntracked());
+    // Other notices are left alone.
+    try trips.notice.set(.saved);
+    try trips.setMode(.driving);
+    try t.expectEqual(Notice.saved, try trips.notice.getUntracked());
 }
 
 test "two roads that part between two junctions are two roads" {
