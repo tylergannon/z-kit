@@ -167,7 +167,7 @@ fn strokeRide(cr: *c.cairo_t, mode: Mode, w: f64, pal: *const Palette, alpha: f6
     if (mode == .ferry) {
         const dash = [_]f64{ w * 4.5, w * 1.8, w, w * 1.8 };
         c.cairo_set_dash(cr, &dash, dash.len, 0);
-        set(cr, pal.lines.ferry, alpha);
+        set(cr, mode.rgb(pal), alpha);
         c.cairo_set_line_width(cr, w);
         return c.cairo_stroke(cr);
     }
@@ -276,6 +276,89 @@ const Shot = carto.Shot;
 const labels = carto.labels;
 const Labels = carto.Labels;
 const LabelKind = carto.LabelKind;
+
+// A single horizontal segment with room to probe both ends and the six-percent reach.
+fn testTrack(comptime class: []const u8, comptime subclass: []const u8, comptime service: []const u8) mvt.Layer {
+    const feature: mvt.Feature = .{
+        .id = 1,
+        .kind = .linestring,
+        .paths = &.{&.{ .{ .x = 100, .y = 100 }, .{ .x = 900, .y = 100 } }},
+        .dictionary = &.{
+            .keys = &.{ "class", "subclass", "service" },
+            .values = &.{ .{ .string = class }, .{ .string = subclass }, .{ .string = service } },
+        },
+        .tags = &.{ .{ .key = 0, .value = 0 }, .{ .key = 1, .value = 1 }, .{ .key = 2, .value = 2 } },
+    };
+    return .{ .name = "transportation", .extent = 1000, .features = &.{feature}, .storage = &.{} };
+}
+
+test "transit class and subclass select a mode, service tracks stay minor" {
+    const Case = struct { layer: mvt.Layer, ride: ?Ride };
+    for ([_]Case{
+        .{ .layer = testTrack("rail", "", ""), .ride = .{ .mode = .rail, .minor = false } },
+        .{ .layer = testTrack("transit", "subway", ""), .ride = .{ .mode = .metro, .minor = false } },
+        .{ .layer = testTrack("transit", "light_rail", ""), .ride = .{ .mode = .light_rail, .minor = false } },
+        .{ .layer = testTrack("transit", "", ""), .ride = .{ .mode = .light_rail, .minor = false } },
+        .{ .layer = testTrack("transit", "tram", ""), .ride = .{ .mode = .tram, .minor = false } },
+        .{ .layer = testTrack("rail", "", "yard"), .ride = .{ .mode = .rail, .minor = true } },
+        .{ .layer = testTrack("transit", "tram", "siding"), .ride = .{ .mode = .tram, .minor = true } },
+        .{ .layer = testTrack("ferry", "", "regular"), .ride = .{ .mode = .ferry, .minor = false } },
+        .{ .layer = testTrack("busway", "", ""), .ride = null },
+    }) |case| try testing.expectEqual(case.ride, rideOf(case.layer.features[0]));
+}
+
+test "transit line ink follows the light and dark palettes" {
+    const light = Palette.of(.{ .style = .transit });
+    const dark = Palette.of(.{ .style = .transit, .dark = true });
+    const Ink = struct { mode: Mode, day: Rgb, night: Rgb };
+    for ([_]Ink{
+        .{ .mode = .rail, .day = .hex(0x3D4760), .night = .hex(0xC9D1E3) },
+        .{ .mode = .metro, .day = .hex(0x2458C8), .night = .hex(0x7FA8FF) },
+        .{ .mode = .light_rail, .day = .hex(0x0A8A72), .night = .hex(0x45C9AC) },
+        .{ .mode = .tram, .day = .hex(0x9A4BC4), .night = .hex(0xC79BF2) },
+        .{ .mode = .ferry, .day = .hex(0x2A86B0), .night = .hex(0x7CC4E6) },
+    }) |ink| {
+        try testing.expectEqual(ink.day, ink.mode.rgb(light));
+        try testing.expectEqual(ink.night, ink.mode.rgb(dark));
+    }
+}
+
+test "ridden includes six percent of the tile extent up to and around a segment end" {
+    var tracks = testTrack("transit", "subway", "");
+    try testing.expect(ridden(tracks, .{ .x = 500, .y = 160 }, true));
+    try testing.expect(!ridden(tracks, .{ .x = 500, .y = 161 }, true));
+    try testing.expect(ridden(tracks, .{ .x = 936, .y = 148 }, true));
+    try testing.expect(!ridden(tracks, .{ .x = 937, .y = 148 }, true));
+    tracks.extent = 2000;
+    try testing.expect(ridden(tracks, .{ .x = 500, .y = 220 }, true));
+    try testing.expect(!ridden(tracks, .{ .x = 500, .y = 221 }, true));
+}
+
+test "station ranks and nearby passenger tracks set the first zoom for each stop" {
+    const metro = testTrack("transit", "subway", "");
+    const rail = testTrack("rail", "", "");
+    const at: mvt.Point = .{ .x = 500, .y = 160 };
+    const Stop = struct { subclass: []const u8, rank: f64, tracks: ?mvt.Layer, normal: f32, transit: f32 };
+    for ([_]Stop{
+        .{ .subclass = "station", .rank = 4, .tracks = null, .normal = 13, .transit = 12 },
+        .{ .subclass = "subway", .rank = 12, .tracks = metro, .normal = 14, .transit = 13 },
+        .{ .subclass = "light_rail", .rank = 13, .tracks = metro, .normal = 15, .transit = 14 },
+        .{ .subclass = "tram_stop", .rank = 1, .tracks = metro, .normal = 16, .transit = 15 },
+        .{ .subclass = "halt", .rank = 1, .tracks = rail, .normal = 16, .transit = 15 },
+        .{ .subclass = "subway", .rank = 1, .tracks = rail, .normal = 14, .transit = 14 },
+        .{ .subclass = "tram_stop", .rank = 1, .tracks = null, .normal = 16, .transit = 16 },
+    }) |stop| {
+        for ([_]bool{ false, true }) |transit_style| {
+            const z = if (transit_style) stop.transit else stop.normal;
+            try testing.expect(!namesStation(stop.tracks, at, stop.subclass, stop.rank, z - 0.01, transit_style));
+            try testing.expect(namesStation(stop.tracks, at, stop.subclass, stop.rank, z, transit_style));
+        }
+    }
+    try testing.expect(namesStation(null, at, "station", 3, 12, false));
+    try testing.expect(!namesStation(metro, .{ .x = 500, .y = 161 }, "subway", 1, 13, true));
+    try testing.expect(!namesStation(testTrack("transit", "subway", "spur"), at, "subway", 1, 13, true));
+    try testing.expect(!namesStation(testTrack("ferry", "", ""), at, "halt", 1, 15, true));
+}
 
 test "transit: rail, metro, light rail, tram and ferry are told apart, yards are not passenger lines, and the key is drawn as the map is" {
     // What the three cities hold, by kind.
