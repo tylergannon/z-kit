@@ -262,6 +262,58 @@ test "scoped cancellation expires before delivery and cannot target reused slots
     s.token.cancel();
 }
 
+test "cancelAndSuppress retires a queued submission before the same key is reused" {
+    var h: Host = undefined;
+    var gate = Gate.init(false);
+    var blocker = ScopedSink{};
+    var tile = ScopedSink{};
+    try h.init(1, .unlimited);
+    defer h.deinit();
+    try blocker.submit(&h, h.root, &gate);
+    try tile.submit(&h, h.root, null);
+    const old = tile.token;
+    const high_water = h.rt.arena.slots.items.len;
+    old.cancelAndSuppress();
+    try t.expect(h.worker.head == null);
+
+    // Reuse the callback context and arena slot before draining the old job.
+    try tile.submit(&h, h.root, null);
+    try t.expectEqual(high_water, h.rt.arena.slots.items.len);
+    old.cancelAndSuppress();
+    old.cancel();
+    try h.rt.executor.drain();
+    try t.expectEqual(2, h.worker.count);
+    try t.expectEqual(0, tile.canceled);
+    try t.expectEqual(0, tile.completed);
+
+    // A running job must also see the cancel flag to release the lane.
+    blocker.token.cancelAndSuppress();
+    try h.settle();
+    try t.expectEqual(0, blocker.canceled);
+    try t.expectEqual(0, blocker.completed);
+    try t.expectEqual(0, tile.canceled);
+    try t.expectEqual(1, tile.completed);
+}
+
+test "cancelAndSuppress drops completed owned output even after ordinary cancellation" {
+    var h: Host = undefined;
+    var tile = ScopedSink{};
+    try h.init(1, .unlimited);
+    defer h.deinit();
+    for ([_]bool{ false, true }) |cancel_first| {
+        try tile.submit(&h, h.root, null);
+        try h.pumpOne(); // The executor now holds an allocated Text.
+        const old = tile.token;
+        if (cancel_first) old.cancel();
+        old.cancelAndSuppress();
+        old.cancelAndSuppress();
+        try h.settle();
+        old.cancelAndSuppress();
+        try t.expectEqual(0, tile.completed);
+        try t.expectEqual(0, tile.canceled);
+    }
+}
+
 test "scoped jobs cancel at owner cleanup and never call a retired context" {
     var h: Host = undefined;
     var s = ScopedSink{};

@@ -83,8 +83,8 @@ pub const Job = struct {
     }
 };
 
-/// Copyable UI-thread handle. Copies expire together when delivery starts
-/// or the owner cleans up. The runtime must outlive calls to cancel.
+/// Copyable UI-thread handle. Copies expire together on suppression,
+/// delivery start or owner cleanup. The runtime must outlive all calls.
 pub const CancelToken = struct {
     const Slot = g.ArenaItem(?*Job);
     slot: Slot,
@@ -97,6 +97,15 @@ pub const CancelToken = struct {
     pub fn cancel(self: CancelToken) void {
         const ptr = self.slot.get() orelse return;
         release(ptr);
+    }
+
+    /// Cancel this submission and skip its callback, even if the result
+    /// is waiting for delivery. Idempotent. Once delivery starts this
+    /// has no effect. The worker still owns the input and any output.
+    pub fn cancelAndSuppress(self: CancelToken) void {
+        // Removing the registration invalidates delivery before release
+        // requests cancellation, just as it does during owner cleanup.
+        self.slot.dispose();
     }
 };
 

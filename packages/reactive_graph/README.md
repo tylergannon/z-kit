@@ -174,12 +174,18 @@ defer root.deinit();
 - For a view or bounded cache, use
   `const token = try worker.submitScoped(owner, I, O, input, ctx, work, done);`.
   The owner and worker share a runtime. The UI can copy the `CancelToken`
-  and call `token.cancel()` repeatedly while the runtime lives. After
-  delivery starts, stale copies do nothing, even if the slot is reused.
-  Explicit cancellation delivers `error.Canceled` while the owner is active.
-  Owner cleanup cancels outstanding jobs, skips callbacks and drops late
-  outputs. The context is borrowed and must stay valid until cleanup or
-  delivery. A borrowed UI pointer is safe only within that lifetime.
+  and call either method repeatedly while the runtime lives.
+  - Use `token.cancel()` when an active owner still needs to receive
+    `error.Canceled` in `done`.
+  - Use `token.cancelAndSuppress()` before removing a request and reusing
+    its key. This cancels the job and skips `done`, even after `cancel()`
+    or when the result is waiting in the executor. The worker drops any
+    owned result and releases the job when it drains.
+
+  Owner cleanup cancels and suppresses all its outstanding jobs. Token
+  copies expire as soon as delivery starts or is suppressed. Stale copies
+  do nothing, even if the slot is reused. Keep the borrowed context valid
+  until the callback returns or delivery is suppressed.
   If submission fails, the caller still owns the input. On success the
   job owns it, so worker code must remain safe after the view closes.
   No completed-job history is retained.
