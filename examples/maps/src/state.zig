@@ -9,6 +9,7 @@ const mapdata = @import("mapdata.zig");
 const trip = @import("trip.zig");
 const search = @import("search.zig");
 const route = @import("route.zig");
+const Trail = @import("trail.zig").Trail;
 const regions = @import("regions.zig");
 const testing = @import("testing.zig");
 const pins = @import("pins.zig");
@@ -176,6 +177,8 @@ pub const App = struct {
     /// A spot on the map (a street, a turn) asked to be brought into view. Each write is a new request.
     look_at: g.RwSignal(?geo.Point),
 
+    /// The simulated GPS trail along the trip's route.
+    trail: Trail,
     /// Offline region packs.
     regions: regions.Regions,
 
@@ -236,6 +239,7 @@ pub const App = struct {
             .searching = undefined,
             .trips = undefined,
             .regions = undefined,
+            .trail = undefined,
             .hovered = undefined,
             .anchor = undefined,
             .matching = undefined,
@@ -252,12 +256,14 @@ pub const App = struct {
         app.listed = try .new(owner, app, computeListed);
         try app.regions.init(owner, worker, map, config.region_delay_ms);
         try app.trips.init(rt.allocator, owner, map, .{ .worker = worker, .box = box, .route_delay_ms = config.route_delay_ms });
+        try app.trail.init(rt.allocator, owner, map, &app.trips);
         app.anchor = try .new(owner, app, computeAnchor);
     }
 
     pub fn deinit(app: *App) void {
         app.trips.deinit();
         app.owner.deinit();
+        app.trail.deinit();
     }
 
     /// While a trip is being planned the list is ranked from its last visit, so

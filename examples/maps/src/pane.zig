@@ -239,6 +239,7 @@ pub const MapPane = struct {
         _ = try self.app.saved.get();
         _ = try self.app.trips.legs.get();
         _ = try self.app.trips.sequence.get();
+        _ = try self.app.trail.count.get();
         _ = try self.app.trips.inspected.get();
         _ = try self.isMarked();
         c.gtk_widget_queue_draw(self.area);
@@ -422,6 +423,7 @@ pub const MapPane = struct {
                 .legs = &found.choice(!legs.alternate).legs,
                 .line = found.choice(!legs.alternate).line,
             } else null else null,
+            .trail = self.app.trail.points.items,
             .inspected = trips.inspected.getUntracked() catch null,
         }, based);
         const marked = (self.app.show_compare.getUntracked() catch false) and (self.app.active_pane.getUntracked() catch 0) == self.state.index;

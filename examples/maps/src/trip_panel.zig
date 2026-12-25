@@ -31,6 +31,9 @@ pub const TripPanel = struct {
     /// Where the open trip's view sits.
     holder: *c.GtkWidget,
     notice: *c.GtkWidget,
+    trail_status: *c.GtkWidget,
+    trail_record: *c.GtkWidget,
+    trail_export: *c.GtkWidget,
     view: ?*DocView = null,
     file: ?[*:0]u8,
     notice_timer: c.guint = 0,
@@ -54,6 +57,9 @@ pub const TripPanel = struct {
             .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
             .holder = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
             .notice = ui.label("", "trip-notice"),
+            .trail_status = ui.label("", "dim"),
+            .trail_record = ui.widget(c.gtk_button_new_with_label("Record")),
+            .trail_export = ui.widget(c.gtk_button_new_with_label("Export\u{2026}")),
             .file = trip_file.defaultPath(),
         };
         errdefer if (self.file) |path| c.g_free(path);
@@ -70,6 +76,7 @@ pub const TripPanel = struct {
         c.gtk_label_set_wrap(@ptrCast(self.notice), 1);
         c.gtk_label_set_max_width_chars(@ptrCast(self.notice), 36);
         ui.append(self.root, self.notice);
+        self.buildTrail();
         const files = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
         ui.addClass(files, "trip-files");
         c.gtk_box_set_homogeneous(@ptrCast(files), 1);
@@ -90,6 +97,7 @@ pub const TripPanel = struct {
         errdefer if (self.view) |view| view.owner.deinit();
         _ = try g.RenderEffect.new(owner, self, showDoc);
         _ = try g.RenderEffect.new(owner, self, showNotice);
+        _ = try g.RenderEffect.new(owner, self, showTrail);
         return self;
     }
 
@@ -105,6 +113,111 @@ pub const TripPanel = struct {
         if (self.file) |path| c.g_free(path);
         c.g_object_unref(self.root);
         self.gpa.destroy(self);
+    }
+
+    /// The trail strip: record a simulated walk along the route, then export it.
+    fn buildTrail(self: *TripPanel) void {
+        const strip = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
+        ui.addClass(strip, "trail");
+        const text = ui.box(c.GTK_ORIENTATION_VERTICAL, 1);
+        c.gtk_widget_set_hexpand(text, 1);
+        c.gtk_widget_set_valign(text, c.GTK_ALIGN_CENTER);
+        ui.append(text, ui.label("Simulated GPS trail", "trail-title"));
+        c.gtk_label_set_ellipsize(@ptrCast(self.trail_status), c.PANGO_ELLIPSIZE_END);
+        c.gtk_label_set_max_width_chars(@ptrCast(self.trail_status), 8);
+        c.gtk_label_set_xalign(@ptrCast(self.trail_status), 0);
+        c.gtk_widget_set_halign(self.trail_status, c.GTK_ALIGN_FILL);
+        ui.append(text, self.trail_status);
+        ui.append(strip, text);
+        c.gtk_widget_set_valign(self.trail_record, c.GTK_ALIGN_CENTER);
+        self.signals.connect(self.trail_record, "clicked", onTrailRecord, self);
+        ui.append(strip, self.trail_record);
+        c.gtk_widget_set_valign(self.trail_export, c.GTK_ALIGN_CENTER);
+        c.gtk_widget_set_tooltip_text(self.trail_export, "Save the recorded trail as a GPX file");
+        self.signals.connect(self.trail_export, "clicked", onTrailExport, self);
+        ui.append(strip, self.trail_export);
+        ui.append(self.root, strip);
+    }
+
+    fn showTrail(self: *TripPanel) anyerror!void {
+        const trail = &self.app.trail;
+        const status = try trail.status.get();
+        const count = try trail.count.get();
+        const legs = try self.trips.legs.get();
+        const routed = !legs.none and !legs.stale and legs.total().routed != 0;
+        c.gtk_button_set_label(@ptrCast(self.trail_record), if (status == .recording) "Stop" else "Record");
+        c.gtk_widget_set_tooltip_text(self.trail_record, if (status == .recording) "Stop recording" else "Walk the route on show and record where the simulated GPS goes");
+        c.gtk_widget_set_sensitive(self.trail_record, @intFromBool(status == .recording or routed));
+        c.gtk_widget_set_sensitive(self.trail_export, @intFromBool(status == .finished and count > 1));
+        switch (status) {
+            .idle => ui.setText(self.trail_status, if (routed) "Plays at 30\u{00D7} speed" else "Needs a route"),
+            .recording => ui.setTextFmt(self.trail_status, "Recording \u{00B7} {d} points", .{count}),
+            .finished => ui.setTextFmt(self.trail_status, "{d} points recorded", .{count}),
+        }
+    }
+
+    fn onTrailRecord(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const trail = &of(data).app.trail;
+        const recording = (trail.status.getUntracked() catch return) == .recording;
+        ui.report(trail.record(!recording));
+    }
+
+    fn onTrailExport(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        if (self.choosing != null) return;
+        const dialog = c.gtk_file_dialog_new();
+        defer c.g_object_unref(dialog);
+        c.gtk_file_dialog_set_title(dialog, "Export the Trail as GPX");
+        c.gtk_file_dialog_set_modal(dialog, 1);
+        c.gtk_file_dialog_set_initial_name(dialog, "trail.gpx");
+        if (self.file) |path| {
+            const dir = c.g_path_get_dirname(path);
+            defer c.g_free(dir);
+            const folder = c.g_file_new_for_path(dir);
+            defer c.g_object_unref(folder);
+            c.gtk_file_dialog_set_initial_folder(dialog, folder);
+        }
+        self.choosing = c.g_cancellable_new();
+        c.gtk_file_dialog_save(dialog, @ptrCast(self.window), self.choosing, onTrailChosen, self);
+    }
+
+    fn onTrailChosen(source: [*c]c.GObject, result: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+        var err: [*c]c.GError = null;
+        const file = c.gtk_file_dialog_save_finish(@ptrCast(source), result, &err);
+        if (file == null) {
+            defer c.g_error_free(err);
+            // Cancelled by `destroy`: the panel is gone, so `data` must not be touched.
+            if (c.g_error_matches(err, c.g_io_error_quark(), c.G_IO_ERROR_CANCELLED) != 0) return;
+            const self = of(data);
+            if (self.choosing) |cancel| c.g_object_unref(cancel);
+            self.choosing = null;
+            return;
+        }
+        defer c.g_object_unref(file);
+        const self = of(data);
+        if (self.choosing) |cancel| c.g_object_unref(cancel);
+        self.choosing = null;
+        const path = c.g_file_get_path(file) orelse return self.say(.failed);
+        defer c.g_free(path);
+        self.exportTrail(path);
+    }
+
+    /// Writes the recorded trail to `path` as GPX.
+    pub fn exportTrail(self: *TripPanel, path: [*:0]const u8) void {
+        var name_buf: [64]u8 = undefined;
+        const name = self.tripName(&name_buf);
+        const bytes = self.app.trail.gpx(self.gpa, if (name.len != 0) name else "Simulated GPS trail") catch return self.say(.failed);
+        defer self.gpa.free(bytes);
+        if (c.g_file_set_contents(path, bytes.ptr, @intCast(bytes.len), null) == 0) return self.say(.failed);
+        self.say(.exported);
+    }
+
+    fn tripName(self: *TripPanel, buf: []u8) []const u8 {
+        const doc = self.trips.active() catch return "";
+        const name = doc.store.field(.name).getUntracked() catch return "";
+        const len = @min(name.slice().len, buf.len);
+        @memcpy(buf[0..len], name.slice()[0..len]);
+        return buf[0..len];
     }
 
     fn of(data: ?*anyopaque) *TripPanel {
@@ -130,6 +243,7 @@ pub const TripPanel = struct {
         switch (notice) {
             .none => {},
             .saved => ui.setText(self.notice, "Saved"),
+            .exported => ui.setText(self.notice, "Trail exported"),
             .reopened => ui.setText(self.notice, "Reopened the saved trip"),
             .merged => |n| ui.setTextFmt(self.notice, "Merged: {d} kept, {d} added, {d} removed", .{ n.kept, n.added, n.removed }),
             .confirm_new => |n| {

@@ -98,7 +98,8 @@ pub const Regions = struct {
             status.* = try .new(owner, slot, computeStatus);
         }
         regions.any_finished = try .new(owner, regions, computeAnyFinished);
-        _ = try g.watch(owner, regions, wantedOf, sync, false);
+        // Immediate, so a request made before the first turn of the loop is not missed.
+        _ = try g.watch(owner, regions, wantedOf, sync, true);
     }
 
     fn wantedOf(regions: *Regions) anyerror![count]Want {

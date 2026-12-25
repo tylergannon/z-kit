@@ -123,5 +123,6 @@ test {
     _ = @import("search.zig");
     _ = @import("regions.zig");
     _ = @import("route.zig");
+    _ = @import("trail.zig");
     _ = g;
 }

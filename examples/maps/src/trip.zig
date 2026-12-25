@@ -184,6 +184,7 @@ pub const Legs = struct {
 pub const Notice = union(enum) {
     none,
     saved,
+    exported,
     reopened,
     merged: struct { kept: u8, added: u8, removed: u8 },
     /// "New" was pressed on a trip with this many visits; pressing it again discards them.
