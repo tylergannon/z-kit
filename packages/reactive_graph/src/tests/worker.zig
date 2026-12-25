@@ -1,131 +1,13 @@
+//! Checks off-thread submission through cancellation or delivery.
 const std = @import("std");
-const g = @import("root.zig");
+const g = @import("../root.zig");
 const t = std.testing;
-const Io = std.Io;
-
-pub const Gate = std.atomic.Value(bool);
-
-/// Owned text, the shape a route or decoded tile has.
-pub const Text = struct {
-    gpa: std.mem.Allocator,
-    s: []u8,
-    pub fn init(gpa: std.mem.Allocator, s: []const u8) !Text {
-        return .{ .gpa = gpa, .s = try gpa.dupe(u8, s) };
-    }
-    pub fn clone(self: *const Text) !Text {
-        return init(self.gpa, self.s);
-    }
-    pub fn deinit(self: *Text) void {
-        self.gpa.free(self.s);
-    }
-};
-
-pub const Host = struct {
-    threaded: Io.Threaded,
-    rt: g.Runtime,
-    worker: g.Worker,
-    root: g.Owner,
-    wakes: std.atomic.Value(usize) = .init(0),
-
-    pub fn init(h: *Host, limit: usize, pool: Io.Limit) !void {
-        h.wakes = .init(0);
-        h.threaded = .init(t.allocator, .{ .concurrent_limit = pool });
-        errdefer h.threaded.deinit();
-        h.rt = .init(t.allocator);
-        errdefer h.rt.deinit();
-        h.worker = .{ .rt = &h.rt, .io = h.threaded.io(), .gpa = t.allocator, .limit = limit, .host = h, .wake = wake };
-        h.root = try g.Owner.new(&h.rt);
-    }
-    fn wake(p: *anyopaque) void {
-        const h: *Host = @ptrCast(@alignCast(p));
-        _ = h.wakes.fetchAdd(1, .monotonic);
-    }
-    pub fn turn(h: *Host) !void {
-        h.worker.pump();
-        try h.rt.executor.drain();
-    }
-    fn pumpOne(h: *Host) !void {
-        for (0..5000) |_| {
-            if (h.worker.hasWork()) return h.worker.pump();
-            h.ms(1);
-        }
-        return error.Timeout;
-    }
-    pub fn ms(h: *Host, n: i64) void {
-        h.worker.io.sleep(.fromMilliseconds(n), .awake) catch {};
-    }
-    pub fn settle(h: *Host) !void {
-        for (0..5000) |_| {
-            try h.turn();
-            if (h.worker.count == 0 and !h.rt.executor.hasWork()) return;
-            h.ms(1);
-        }
-        return error.Timeout;
-    }
-    pub fn deinit(h: *Host) void {
-        h.root.deinit();
-        h.worker.deinit();
-        h.rt.deinit();
-        h.threaded.deinit();
-    }
-};
-
-pub const Q = struct {
-    text: Text,
-    gate: ?*Gate = null,
-    pub fn clone(self: *const Q) !Q {
-        return .{ .text = try self.text.clone(), .gate = self.gate };
-    }
-    pub fn deinit(self: *Q) void {
-        self.text.deinit();
-    }
-};
-pub fn q(s: []const u8, gate: ?*Gate) !Q {
-    return .{ .text = try Text.init(t.allocator, s), .gate = gate };
-}
-/// Waits for its gate or its cancel flag, then upper-cases.
-pub fn shout(c: g.Control, in: *const Q) anyerror!Text {
-    if (in.gate) |gate| while (!gate.load(.acquire)) {
-        try c.check();
-        try c.io.sleep(.fromMilliseconds(1), .awake);
-    };
-    if (in.text.s.len == 0) return error.Empty;
-    const out = try Text.init(c.gpa, in.text.s);
-    for (out.s) |*b| b.* = std.ascii.toUpper(b.*);
-    return out;
-}
-
-fn ownedSignals(a: std.mem.Allocator) !void {
-    var rt = g.Runtime.init(a);
-    defer rt.deinit();
-    const root = try g.Owner.new(&rt);
-    defer root.deinit();
-    var first = try Text.init(a, "first");
-    const s = g.RwSignal(Text).newWithDrop(root, first, Text.deinit) catch |err| {
-        first.deinit();
-        return err;
-    };
-    try s.set(try Text.init(a, "second"));
-    var w = try s.write();
-    defer w.deinit();
-    w.replace(try Text.init(a, "third"));
-    try w.commit();
-    var shared = try Text.init(a, "shared");
-    const arc = g.ArcRwSignal(Text).newWithDrop(&rt, shared, Text.deinit) catch |err| {
-        shared.deinit();
-        return err;
-    };
-    defer arc.deinit();
-    try arc.set(try Text.init(a, "updated"));
-    var r = try s.readUntracked();
-    defer r.deinit();
-    root.deinit();
-    try t.expectEqualStrings("third", r.value.s);
-}
-
-test "owned signals transfer on success, replace exactly once and pin through teardown" {
-    try t.checkAllAllocationFailures(t.allocator, ownedSignals, .{});
-}
+const Host = @import("../testing/worker_host.zig").Host;
+const Gate = @import("../testing/worker_host.zig").Gate;
+const Text = @import("../testing/payload.zig").Text;
+const Q = @import("../testing/payload.zig").Q;
+const q = @import("../testing/payload.zig").q;
+const shout = @import("../testing/payload.zig").shout;
 
 test "worker lanes overlap off the UI, cancellation never runs waiting work, delivery runs on UI" {
     const Input = struct {

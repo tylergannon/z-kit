@@ -1,5 +1,6 @@
-//! UI-thread stores on reactive_graph. Projections are copyable descriptions,
-//! never retained interior pointers. See README.md for lifetime conventions.
+//! Exposes the UI-thread store API on reactive_graph with a fixed test roster.
+//! Projections are copyable descriptions, never retained interior pointers.
+//! See README.md for lifetime conventions.
 pub const Vec = @import("vec.zig").Vec;
 pub const ReadGuard = @import("store_field.zig").ReadGuard;
 pub const WriteGuard = @import("store_field.zig").WriteGuard;
@@ -13,5 +14,9 @@ pub const AtIndex = view.AtIndex;
 pub const AtKeyed = view.AtKeyed;
 
 test {
-    _ = @import("tests.zig");
+    _ = @import("tests/projection.zig");
+    _ = @import("tests/keyed.zig");
+    _ = @import("tests/attachment.zig");
+    _ = @import("tests/patch.zig");
+    _ = @import("tests/guards.zig");
 }
