@@ -6,6 +6,7 @@ const std = @import("std");
 const g = @import("reactive_graph");
 const geo = @import("geo.zig");
 const mapdata = @import("mapdata.zig");
+const trip = @import("trip.zig");
 const pins = @import("pins.zig");
 const Map = mapdata.Map;
 const hours = @import("hours.zig");
@@ -68,15 +69,27 @@ pub const Pane = struct {
         };
         pane.viewport = try .new(owner, pane, computeViewport);
         pane.pin_hover = try .new(owner, pane, computePinHover);
-        try app.panes[index].set(pane);
+        // A set can publish and still return an error left by some earlier effect.
+        // The caller then frees this pane, so the slot must not keep its address.
+        app.panes[index].set(pane) catch |err| {
+            pane.unpublish();
+            return err;
+        };
+    }
+
+    /// Takes this pane's address out of the app. What matters is the fact, not
+    /// what `set` returned: the slot must be empty before the pane is freed.
+    fn unpublish(pane: *Pane) void {
+        const slot = pane.app.panes[pane.index];
+        slot.set(null) catch |err| std.log.warn("unpublishing map pane {d}: {t}", .{ pane.index, err });
+        const left = slot.getUntracked() catch |err| std.debug.panic("map pane {d} slot unreadable: {t}", .{ pane.index, err });
+        if (left != null) std.debug.panic("map pane {d} is still published", .{pane.index});
     }
 
     /// Unpublishes the pane, then disposes everything created under its owner.
     pub fn deinit(pane: *Pane) void {
         const app = pane.app;
-        // Nothing may still hold this pane's address once it is freed, so a failed
-        // unpublish is fatal rather than ignored.
-        app.panes[pane.index].set(null) catch |err| std.debug.panic("could not unpublish map pane {d}: {t}", .{ pane.index, err });
+        pane.unpublish();
         if ((app.active_pane.getUntracked() catch 0) == pane.index) app.active_pane.set(0) catch {};
         pane.owner.deinit();
     }
@@ -97,6 +110,7 @@ pub const Pane = struct {
             .focused = try app.focused.get(),
             .selected = try app.selected.get(),
             .saved = try app.saved.get(),
+            .in_trip = (try app.trips.sequence.get()).places(),
         });
         return layout.hit(pointer);
     }
@@ -144,6 +158,9 @@ pub const App = struct {
     /// The place most recently asked to be brought into view. Each write is a new request.
     goto: g.RwSignal(?PlaceIndex),
 
+    /// The trip being planned, its panel switch and its directions.
+    trips: trip.Trips,
+
     /// A search or a category chip is narrowing the map.
     focused: g.Memo(bool),
     /// The place to highlight everywhere: the hovered row, else the pin under the pointer.
@@ -183,6 +200,7 @@ pub const App = struct {
             .active_pane = try .new(owner, 0),
             .panes = .{ try .new(owner, null), try .new(owner, null) },
             .goto = try .new(owner, null),
+            .trips = undefined,
             .hovered = undefined,
             .matching = undefined,
             .in_view = undefined,
@@ -193,9 +211,11 @@ pub const App = struct {
         app.matching = try .new(owner, app, computeMatching);
         app.in_view = try .new(owner, app, computeInView);
         app.listed = try .new(owner, app, computeListed);
+        try app.trips.init(rt.allocator, owner, map);
     }
 
     pub fn deinit(app: *App) void {
+        app.trips.deinit();
         app.owner.deinit();
     }
 
@@ -237,7 +257,17 @@ pub const App = struct {
     }
 
     fn computeListed(app: *App) anyerror!PlaceSet {
-        if (try app.list_mode.get() == .saved) return (try app.saved.get()).intersectWith(try app.matching.get());
+        if (try app.list_mode.get() == .saved) {
+            // Everything you saved, whatever the category chips say; only the search narrows it.
+            var set = try app.saved.get();
+            const query = try app.query.get();
+            if (query.len == 0) return set;
+            var saved = set.iterator(.{});
+            while (saved.next()) |i| {
+                if (i >= app.map.places.len or !matches(app.map.places[i], query.text())) set.unset(i);
+            }
+            return set;
+        }
         // A search lists every match, wherever it is.
         if ((try app.query.get()).len != 0) return try app.matching.get();
         const in_view = try app.in_view.get();
@@ -289,6 +319,13 @@ pub const App = struct {
         defer guard.deinit();
         guard.value.toggle(category);
         try guard.commit();
+    }
+
+    /// Adds a visit to the trip, opens the trip panel and points the inspector at it.
+    pub fn addToTrip(app: *App, place: PlaceIndex) !void {
+        const id = try app.trips.addStop(place);
+        try app.trips.setShown(true);
+        try app.trips.inspect(id);
     }
 
     pub fn setCategory(app: *App, category: Category, on: bool) !void {

@@ -271,6 +271,16 @@ pub const Map = struct {
             .lon = map.lon0 + std.math.radiansToDegrees(@as(f64, p.x) / (radius * @cos(lat0))),
         };
     }
+
+    /// The inverse of `latLon`.
+    pub fn fromLatLon(map: *const Map, at: LatLon) Point {
+        const radius = 6378137.0;
+        const lat0 = std.math.degreesToRadians(map.lat0);
+        return .{
+            .x = @floatCast(std.math.degreesToRadians(at.lon - map.lon0) * radius * @cos(lat0)),
+            .y = @floatCast(std.math.degreesToRadians(map.lat0 - at.lat) * radius),
+        };
+    }
 };
 
 fn boundsOf(points: []const Point) Rect {

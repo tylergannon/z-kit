@@ -1,4 +1,5 @@
-window { background: #f6f5f2; color: #1d1d1f; }
+/* A fixed icon palette: without it GTK recomputes one from settings and keeps the colours. */
+window { background: #f6f5f2; color: #1d1d1f; -gtk-icon-palette: success #2ec27e, warning #e5a50a, error #e01b24; }
 label { color: inherit; }
 headerbar { min-height: 44px; }
 .sidebar { background: #f7f6f3; border-right: 1px solid alpha(black, 0.10); }
@@ -20,6 +21,13 @@ headerbar { min-height: 44px; }
 .dim { color: alpha(black, 0.55); font-size: 12.5px; }
 .star { color: #d6336c; font-size: 15px; }
 .row-dot { font-size: 11px; margin-top: 3px; }
+.row-status { font-size: 12px; font-weight: 600; }
+.row-status.open { color: #1f8a3b; }
+.row-status.closed { color: #c0392b; }
+.place-list row:selected .row-status { color: alpha(white, 0.92); }
+.row-dist { font-size: 11.5px; font-weight: 600; color: alpha(black, 0.5); font-feature-settings: "tnum"; }
+.place-list row:selected .row-dist { color: alpha(white, 0.85); }
+.sort-note { margin: -4px 16px 6px 16px; font-size: 11.5px; color: alpha(black, 0.45); }
 .place-list row:selected .row-dot { opacity: 0.9; }
 .empty { margin: 36px 24px; color: alpha(black, 0.5); font-size: 13.5px; }
 .empty-title { font-weight: 700; font-size: 15px; color: alpha(black, 0.65); }
@@ -62,3 +70,34 @@ headerbar { min-height: 44px; }
 
 .overview { margin: 6px 12px 12px 12px; padding: 0; }
 .overview button { margin: 4px; background: alpha(white, 0.85); }
+
+.trip-panel { background: #f7f6f3; border-left: 1px solid alpha(black, 0.10); }
+.trip-panel .trip-name { margin: 12px 12px 8px 12px; min-height: 34px; border-radius: 9px; font-weight: 600; font-size: 15px; }
+.trip-panel .trip-option { margin: 0 12px 6px 12px; font-size: 12.5px; }
+.trip-summary { margin: 2px 16px 8px 16px; font-size: 12.5px; font-weight: 600; color: alpha(black, 0.6); }
+.trip-list { margin: 0 6px; }
+.visit .visit-line { padding: 7px 6px 7px 8px; border-radius: 9px; }
+.visit .visit-line:hover { background: alpha(black, 0.055); }
+.visit.inspected .visit-line { background: alpha(#0a84ff, 0.14); }
+.visit-number { min-width: 20px; min-height: 20px; border-radius: 10px; background: #1d2b4f; color: white;
+  font-size: 11.5px; font-weight: 700; margin-top: 1px; }
+.visit.inspected .visit-number { background: #0a84ff; }
+.visit .leg { margin: 1px 0 1px 36px; font-size: 11.5px; color: #2f6fd6; font-weight: 600; }
+.visit-tool { min-width: 24px; min-height: 24px; padding: 0; border-radius: 12px; border: none; box-shadow: none;
+  background: transparent; font-size: 13px; }
+.visit-tool:hover { background: alpha(black, 0.10); }
+.inspector { margin: 6px 12px 4px 12px; padding: 10px 12px 12px 12px; background: white; border-radius: 12px;
+  border: 1px solid alpha(black, 0.10); }
+.inspector .section { font-size: 11px; font-weight: 700; color: alpha(black, 0.45); }
+.inspector .insp-title { font-size: 15px; font-weight: 700; margin-bottom: 4px; }
+.inspector entry { min-height: 30px; border-radius: 8px; font-size: 13px; }
+.inspector .arrival-time { font-size: 13px; font-weight: 600; font-feature-settings: "tnum"; }
+.inspector .step { min-width: 28px; min-height: 28px; padding: 0; border-radius: 8px; font-size: 15px; }
+.trip-notice { margin: 4px 16px 0 16px; font-size: 12px; font-weight: 600; color: #1f8a3b; }
+.trip-notice.problem { color: #c0392b; }
+.trip-files { margin: 8px 12px 12px 12px; }
+.trip-files button { min-height: 28px; padding: 0 4px; border-radius: 8px; font-size: 12.5px; }
+.details .add-to-trip { margin-top: 6px; min-height: 30px; border-radius: 9px; font-weight: 600;
+  background: #0a84ff; color: white; border-color: #0a6fd6; }
+.details .add-to-trip:hover { background: #2a94ff; }
+.details .add-to-trip:disabled { background: alpha(black, 0.08); color: alpha(black, 0.4); border-color: transparent; }

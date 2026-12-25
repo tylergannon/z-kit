@@ -9,6 +9,7 @@ const geo = @import("geo.zig");
 const mapdata = @import("mapdata.zig");
 const pins = @import("pins.zig");
 const render = @import("render.zig");
+const tiles = @import("tiles.zig");
 const state = @import("state.zig");
 const ui = @import("ui.zig");
 const Camera = geo.Camera;
@@ -44,6 +45,9 @@ pub const MapPane = struct {
     tick_time: i64 = 0,
     draws: u64 = 0,
     draw_micros: i64 = 0,
+    /// The base map as cached tiles. Only the draw callback touches it.
+    tiles: tiles.Cache = .{},
+    use_tiles: bool = true,
     /// Screen width on the left that a floating card covers; fly-to aims clear of it.
     covered_left: f32 = 0,
 
@@ -63,6 +67,8 @@ pub const MapPane = struct {
         };
         _ = c.g_object_ref_sink(self.root);
         errdefer c.g_object_unref(self.root);
+        const tiles_wanted = c.g_getenv("ZKIT_MAPS_TILES");
+        self.use_tiles = tiles_wanted == null or !std.mem.eql(u8, std.mem.span(tiles_wanted), "off");
         self.build(index);
         errdefer self.signals.disconnectAll();
         try self.state.init(app, index, camera.clamped(app.map.bounds, .{}));
@@ -83,6 +89,7 @@ pub const MapPane = struct {
         if (self.tick != 0) c.gtk_widget_remove_tick_callback(self.area, self.tick);
         self.state.deinit();
         self.signals.disconnectAll();
+        self.tiles.deinit();
         c.gtk_drawing_area_set_draw_func(@ptrCast(self.area), null, null, null);
         c.gtk_drawing_area_set_draw_func(@ptrCast(self.scale_area), null, null, null);
         c.g_object_unref(self.root);
@@ -184,6 +191,7 @@ pub const MapPane = struct {
             .selected = try self.app.selected.getUntracked(),
             .hovered = try self.app.hovered.getUntracked(),
             .saved = try self.app.saved.getUntracked(),
+            .in_trip = (try self.app.trips.sequence.getUntracked()).places(),
         };
     }
 
@@ -195,6 +203,8 @@ pub const MapPane = struct {
         _ = try self.app.selected.get();
         _ = try self.app.hovered.get();
         _ = try self.app.saved.get();
+        _ = try self.app.trips.legs.get();
+        _ = try self.app.trips.inspected.get();
         _ = try self.isMarked();
         c.gtk_widget_queue_draw(self.area);
     }
@@ -340,9 +350,25 @@ pub const MapPane = struct {
             self.draw_micros += c.g_get_monotonic_time() - began;
         }
         const view = self.scene() catch return;
-        render.drawMap(cr.?, self.fonts, view);
+        // Read the memo first: it is what fills the route line it describes.
+        const trips = &self.app.trips;
+        const legs = trips.legs.getUntracked() catch return;
+        // ZKIT_MAPS_TILES=off draws the base map afresh every frame, for comparing speed.
+        const based = self.use_tiles and self.tiles.paint(cr.?, self.app.map, view.cam, view.size, self.displayScale());
+        render.drawMap(cr.?, self.fonts, view, .{
+            .legs = &legs,
+            .line = trips.line.items,
+            .inspected = trips.inspected.getUntracked() catch null,
+        }, based);
         const marked = (self.app.show_compare.getUntracked() catch false) and (self.app.active_pane.getUntracked() catch 0) == self.state.index;
         if (marked) render.drawActiveFrame(cr.?, view.size, self.state.index);
+    }
+
+    /// Device pixels per window unit, so cached tiles are as sharp as direct drawing.
+    fn displayScale(self: *MapPane) f64 {
+        const native = c.gtk_widget_get_native(self.area) orelse return 1;
+        const surface = c.gtk_native_get_surface(native) orelse return 1;
+        return c.gdk_surface_get_scale(surface);
     }
 
     fn onDrawScale(_: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, _: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {

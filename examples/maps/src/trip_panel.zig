@@ -1,0 +1,858 @@
+//! The trip panel: name, travel mode, the ordered visits, the visit inspector
+//! and the file buttons.
+//!
+//! Everything shown here follows the trip Store through effects. Handlers only
+//! call `Trips` input methods or set one store field. The part that shows one
+//! trip (`DocView`) is created under that trip's Owner, so replacing the trip
+//! takes its rows, editors and effects down with it.
+const std = @import("std");
+const c = @import("c");
+const g = @import("reactive_graph");
+const s = @import("reactive_stores");
+const mapdata = @import("mapdata.zig");
+const state = @import("state.zig");
+const trip = @import("trip.zig");
+const trip_file = @import("trip_file.zig");
+const ui = @import("ui.zig");
+const App = state.App;
+const Trips = trip.Trips;
+const VisitId = trip.VisitId;
+const PlaceIndex = mapdata.PlaceIndex;
+
+pub const TripPanel = struct {
+    gpa: std.mem.Allocator,
+    app: *App,
+    trips: *Trips,
+    owner: g.Owner,
+    window: *c.GtkWidget,
+    root: *c.GtkWidget,
+    /// Where the open trip's view sits.
+    holder: *c.GtkWidget,
+    notice: *c.GtkWidget,
+    view: ?*DocView = null,
+    file: ?[*:0]u8,
+    notice_timer: c.guint = 0,
+    /// Cancels a file dialog that is still open when the panel closes.
+    choosing: ?*c.GCancellable = null,
+    signals: ui.Connections = .{},
+
+    pub const width = 316;
+
+    pub fn create(gpa: std.mem.Allocator, app: *App, window: *c.GtkWidget) !*TripPanel {
+        const self = try gpa.create(TripPanel);
+        errdefer gpa.destroy(self);
+        const owner = try app.owner.child();
+        errdefer owner.deinit();
+        self.* = .{
+            .gpa = gpa,
+            .app = app,
+            .trips = &app.trips,
+            .owner = owner,
+            .window = window,
+            .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
+            .holder = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
+            .notice = ui.label("", "trip-notice"),
+            .file = trip_file.defaultPath(),
+        };
+        errdefer if (self.file) |path| c.g_free(path);
+        _ = c.g_object_ref_sink(self.root);
+        errdefer c.g_object_unref(self.root);
+        ui.addClass(self.root, "trip-panel");
+        c.gtk_widget_set_size_request(self.root, width, -1);
+        // Entries inside would otherwise make the whole panel claim spare width from the map.
+        c.gtk_widget_set_hexpand(self.root, 0);
+        c.gtk_widget_set_vexpand(self.holder, 1);
+        ui.append(self.root, self.holder);
+
+        errdefer self.signals.disconnectAll();
+        c.gtk_label_set_wrap(@ptrCast(self.notice), 1);
+        c.gtk_label_set_max_width_chars(@ptrCast(self.notice), 36);
+        ui.append(self.root, self.notice);
+        const files = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
+        ui.addClass(files, "trip-files");
+        c.gtk_box_set_homogeneous(@ptrCast(files), 1);
+        const buttons = [_]struct { [*:0]const u8, [*:0]const u8, *const fn (?*c.GtkButton, ?*anyopaque) callconv(.c) void }{
+            .{ "New", "Start an empty trip", onNew },
+            .{ "Save", "Write this trip to its file", onSave },
+            .{ "Reopen", "Drop unsaved changes and load the saved trip again", onReopen },
+            .{ "Merge\u{2026}", "Fold another copy of this trip into the open one, keeping what you have open", onMerge },
+        };
+        for (buttons) |spec| {
+            const button = ui.widget(c.gtk_button_new_with_label(spec[0]));
+            c.gtk_widget_set_tooltip_text(button, spec[1]);
+            self.signals.connect(button, "clicked", spec[2], self);
+            ui.append(files, button);
+        }
+        ui.append(self.root, files);
+
+        errdefer if (self.view) |view| view.owner.deinit();
+        _ = try g.RenderEffect.new(owner, self, showDoc);
+        _ = try g.RenderEffect.new(owner, self, showNotice);
+        return self;
+    }
+
+    pub fn destroy(self: *TripPanel) void {
+        if (self.view) |view| view.owner.deinit();
+        self.owner.deinit();
+        self.signals.disconnectAll();
+        if (self.notice_timer != 0) _ = c.g_source_remove(self.notice_timer);
+        if (self.choosing) |cancel| {
+            c.g_cancellable_cancel(cancel);
+            c.g_object_unref(cancel);
+        }
+        if (self.file) |path| c.g_free(path);
+        c.g_object_unref(self.root);
+        self.gpa.destroy(self);
+    }
+
+    fn of(data: ?*anyopaque) *TripPanel {
+        return @ptrCast(@alignCast(data.?));
+    }
+
+    // ---- effects ----
+
+    /// Shows the open trip. A different trip gets a wholly new view.
+    fn showDoc(self: *TripPanel) anyerror!void {
+        const doc = try self.trips.current.get();
+        if (self.view) |view| {
+            if (view.doc == doc) return;
+            view.owner.deinit();
+        }
+        if (doc) |open| try DocView.create(self, open);
+    }
+
+    fn showNotice(self: *TripPanel) anyerror!void {
+        const notice = try self.trips.notice.get();
+        c.gtk_widget_set_visible(self.notice, @intFromBool(notice != .none));
+        c.gtk_widget_remove_css_class(self.notice, "problem");
+        switch (notice) {
+            .none => {},
+            .saved => ui.setText(self.notice, "Saved"),
+            .reopened => ui.setText(self.notice, "Reopened the saved trip"),
+            .merged => |n| ui.setTextFmt(self.notice, "Merged: {d} kept, {d} added, {d} removed", .{ n.kept, n.added, n.removed }),
+            .no_file, .unreadable, .not_a_trip, .failed => {
+                c.gtk_widget_add_css_class(self.notice, "problem");
+                ui.setText(self.notice, switch (notice) {
+                    .no_file => "There is no saved trip yet",
+                    .unreadable => "That file could not be read",
+                    .not_a_trip => "That file is not a trip, so nothing was changed",
+                    else => "The trip could not be saved",
+                });
+            },
+        }
+    }
+
+    // ---- handlers ----
+
+    /// Writes the notice input and arms the timer that clears it.
+    fn say(self: *TripPanel, notice: trip.Notice) void {
+        ui.report(self.trips.notice.set(notice));
+        if (self.notice_timer != 0) _ = c.g_source_remove(self.notice_timer);
+        self.notice_timer = c.g_timeout_add(5000, onNoticeDone, self);
+    }
+
+    fn onNoticeDone(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = of(data);
+        self.notice_timer = 0;
+        ui.report(self.trips.notice.set(.none));
+        return 0;
+    }
+
+    fn problem(err: anyerror) trip.Notice {
+        return switch (err) {
+            error.NoFile => .no_file,
+            error.Unreadable => .unreadable,
+            error.NotATrip => .not_a_trip,
+            else => .failed,
+        };
+    }
+
+    fn onNew(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        ui.report(of(data).trips.open(.{}));
+    }
+
+    fn onSave(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        const path = self.file orelse return self.say(.failed);
+        const doc = self.trips.active() catch return;
+        const value = doc.store.getUntracked() catch |err| return ui.report(err);
+        if (trip_file.save(path, &value)) self.say(.saved) else |err| self.say(problem(err));
+    }
+
+    fn onReopen(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        const path = self.file orelse return self.say(.no_file);
+        const saved = trip_file.load(path) catch |err| return self.say(problem(err));
+        self.trips.open(saved) catch |err| return ui.report(err);
+        self.say(.reopened);
+    }
+
+    fn onMerge(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        if (self.choosing != null) return;
+        const dialog = c.gtk_file_dialog_new();
+        defer c.g_object_unref(dialog);
+        c.gtk_file_dialog_set_title(dialog, "Merge a Copy of This Trip");
+        c.gtk_file_dialog_set_modal(dialog, 1);
+        if (self.file) |path| {
+            const dir = c.g_path_get_dirname(path);
+            defer c.g_free(dir);
+            const folder = c.g_file_new_for_path(dir);
+            defer c.g_object_unref(folder);
+            c.gtk_file_dialog_set_initial_folder(dialog, folder);
+        }
+        self.choosing = c.g_cancellable_new();
+        c.gtk_file_dialog_open(dialog, @ptrCast(self.window), self.choosing, onMergeChosen, self);
+    }
+
+    fn onMergeChosen(source: [*c]c.GObject, result: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+        var err: [*c]c.GError = null;
+        const file = c.gtk_file_dialog_open_finish(@ptrCast(source), result, &err);
+        if (file == null) {
+            defer c.g_error_free(err);
+            // Cancelled by `destroy`: the panel is gone, so `data` must not be touched.
+            if (c.g_error_matches(err, c.g_io_error_quark(), c.G_IO_ERROR_CANCELLED) != 0) return;
+            const self = of(data);
+            if (self.choosing) |cancel| c.g_object_unref(cancel);
+            self.choosing = null;
+            return;
+        }
+        defer c.g_object_unref(file);
+        const self = of(data);
+        if (self.choosing) |cancel| c.g_object_unref(cancel);
+        self.choosing = null;
+        const path = c.g_file_get_path(file) orelse return self.say(.unreadable);
+        defer c.g_free(path);
+        self.mergeFrom(path);
+    }
+
+    /// Reads a trip file and folds it into the open trip in place.
+    pub fn mergeFrom(self: *TripPanel, path: [*:0]const u8) void {
+        const revision = trip_file.load(path) catch |err| return self.say(problem(err));
+        const outcome = self.trips.merge(revision) catch |err| {
+            // A patch can report an error after it has already changed the trip.
+            ui.report(err);
+            return self.say(.failed);
+        };
+        self.say(outcome);
+    }
+};
+
+// ---------------------------------------------------------------------------
+
+/// The view of one open trip. Lives under that trip's Owner.
+const DocView = struct {
+    panel: *TripPanel,
+    trips: *Trips,
+    doc: *trip.Doc,
+    owner: g.Owner,
+    root: *c.GtkWidget,
+    name: *c.GtkWidget,
+    modes: [3]*c.GtkWidget,
+    option: *c.GtkWidget,
+    summary: *c.GtkWidget,
+    list: *c.GtkWidget,
+    scroller: *c.GtkWidget,
+    empty: *c.GtkWidget,
+    from_saved: *c.GtkWidget,
+
+    inspector: *c.GtkWidget,
+    insp_head: *c.GtkWidget,
+    insp_title: *c.GtkWidget,
+    insp_gone: *c.GtkWidget,
+    insp_form: *c.GtkWidget,
+    note: *c.GtkWidget,
+    arrive: *c.GtkWidget,
+    time: *c.GtkWidget,
+    earlier: *c.GtkWidget,
+    later: *c.GtkWidget,
+
+    rows: [trip.max_stops]Row = undefined,
+    rows_len: usize = 0,
+    rows_owner: ?g.Owner = null,
+    editor: ?Editor = null,
+    /// True while an effect is writing a widget, so its change handler stays quiet.
+    syncing: bool = false,
+    signals: ui.Connections = .{},
+    row_signals: ui.ConnectionsOf(trip.max_stops * 5) = .{},
+
+    const mode_tags = [3]trip.Mode.Tag{ .walking, .cycling, .driving };
+    const mode_labels = [3][*:0]const u8{ "Walk", "Cycle", "Drive" };
+
+    /// The inspector's editor for one visit. Its two fields are bound to that
+    /// visit's present stay in the trip and scoped to `owner`.
+    const Editor = struct {
+        owner: g.Owner,
+        id: VisitId,
+        note: s.Field(trip.Note),
+        arrival: s.Field(?trip.Arrival),
+    };
+
+    const Row = struct {
+        view: *DocView,
+        id: VisitId,
+        place: ?PlaceIndex,
+        root: *c.GtkWidget,
+        leg: *c.GtkWidget,
+        sub: *c.GtkWidget,
+
+        const showText = rowShowText;
+        const showLeg = rowShowLeg;
+        const showInspected = rowShowInspected;
+    };
+
+    fn create(panel: *TripPanel, doc: *trip.Doc) !void {
+        const self = try panel.gpa.create(DocView);
+        const owner = doc.owner.child() catch |err| {
+            panel.gpa.destroy(self);
+            return err;
+        };
+        self.* = .{
+            .panel = panel,
+            .trips = panel.trips,
+            .doc = doc,
+            .owner = owner,
+            .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
+            .name = ui.widget(c.gtk_entry_new()),
+            .modes = undefined,
+            .option = ui.widget(c.gtk_check_button_new()),
+            .summary = ui.label("", "trip-summary"),
+            .list = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
+            .scroller = ui.widget(c.gtk_scrolled_window_new()),
+            .empty = ui.box(c.GTK_ORIENTATION_VERTICAL, 6),
+            .from_saved = ui.widget(c.gtk_button_new_with_label("Start from Saved")),
+            .inspector = ui.box(c.GTK_ORIENTATION_VERTICAL, 4),
+            .insp_head = ui.label("", "section"),
+            .insp_title = ui.label("", "insp-title"),
+            .insp_gone = ui.label("This visit is no longer in the trip. It will show again here if a merge brings it back.", "dim"),
+            .insp_form = ui.box(c.GTK_ORIENTATION_VERTICAL, 6),
+            .note = ui.widget(c.gtk_entry_new()),
+            .arrive = ui.widget(c.gtk_check_button_new_with_label("Arrive by")),
+            .time = ui.label("", "arrival-time"),
+            .earlier = ui.widget(c.gtk_button_new_with_label("\u{2212}")),
+            .later = ui.widget(c.gtk_button_new_with_label("+")),
+        };
+        self.build();
+        ui.append(panel.holder, self.root);
+        panel.view = self;
+        // From here on the owner's cleanup is what takes this view down.
+        owner.onCleanup(self, gone) catch |err| {
+            self.gone();
+            owner.deinit();
+            return err;
+        };
+        self.watch() catch |err| {
+            owner.deinit();
+            return err;
+        };
+    }
+
+    /// Runs when the view's Owner is disposed: by the panel closing, or by the
+    /// trip itself being replaced.
+    fn gone(self: *DocView) void {
+        self.row_signals.disconnectAll();
+        self.signals.disconnectAll();
+        c.gtk_box_remove(@ptrCast(self.panel.holder), self.root);
+        if (self.panel.view == self) self.panel.view = null;
+        self.panel.gpa.destroy(self);
+    }
+
+    fn build(self: *DocView) void {
+        const root = self.root;
+        c.gtk_widget_set_vexpand(root, 1);
+
+        ui.addClass(self.name, "trip-name");
+        c.gtk_entry_set_placeholder_text(@ptrCast(self.name), "Name this trip");
+        c.gtk_entry_set_max_length(@ptrCast(self.name), 40);
+        ui.a11yName(self.name, "Trip name");
+        self.signals.connect(self.name, "changed", onName, self);
+        ui.append(root, self.name);
+
+        const modes = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0);
+        ui.addClass(modes, "linked");
+        ui.addClass(modes, "mode-switch");
+        c.gtk_box_set_homogeneous(@ptrCast(modes), 1);
+        for (&self.modes, mode_labels, 0..) |*button, text, i| {
+            button.* = ui.widget(c.gtk_toggle_button_new_with_label(text));
+            if (i != 0) c.gtk_toggle_button_set_group(@ptrCast(button.*), @ptrCast(self.modes[0]));
+            self.signals.connect(button.*, "toggled", onMode, self);
+            ui.append(modes, button.*);
+        }
+        ui.append(root, modes);
+        ui.addClass(self.option, "trip-option");
+        self.signals.connect(self.option, "toggled", onOption, self);
+        ui.append(root, self.option);
+        c.gtk_label_set_wrap(@ptrCast(self.summary), 1);
+        c.gtk_label_set_max_width_chars(@ptrCast(self.summary), 36);
+        ui.append(root, self.summary);
+
+        ui.addClass(self.list, "trip-list");
+        c.gtk_scrolled_window_set_policy(@ptrCast(self.scroller), c.GTK_POLICY_NEVER, c.GTK_POLICY_AUTOMATIC);
+        c.gtk_scrolled_window_set_child(@ptrCast(self.scroller), self.list);
+        c.gtk_widget_set_vexpand(self.scroller, 1);
+        ui.append(root, self.scroller);
+
+        ui.addClass(self.empty, "empty");
+        const empty_title = ui.label("No visits yet", "empty-title");
+        const empty_hint = ui.label("Open a place on the map and choose Add to Trip. The same place can be visited more than once.", null);
+        c.gtk_label_set_wrap(@ptrCast(empty_hint), 1);
+        c.gtk_label_set_max_width_chars(@ptrCast(empty_hint), 28);
+        ui.append(self.empty, empty_title);
+        ui.append(self.empty, empty_hint);
+        c.gtk_widget_set_halign(self.from_saved, c.GTK_ALIGN_START);
+        c.gtk_widget_set_margin_top(self.from_saved, 6);
+        c.gtk_widget_set_tooltip_text(self.from_saved, "Add every place you saved as a visit");
+        self.signals.connect(self.from_saved, "clicked", onFromSaved, self);
+        ui.append(self.empty, self.from_saved);
+        c.gtk_widget_set_vexpand(self.empty, 1);
+        ui.append(root, self.empty);
+
+        ui.addClass(self.inspector, "inspector");
+        ui.append(self.inspector, self.insp_head);
+        c.gtk_label_set_ellipsize(@ptrCast(self.insp_title), c.PANGO_ELLIPSIZE_END);
+        ui.append(self.inspector, self.insp_title);
+        c.gtk_label_set_wrap(@ptrCast(self.insp_gone), 1);
+        c.gtk_label_set_max_width_chars(@ptrCast(self.insp_gone), 34);
+        ui.append(self.inspector, self.insp_gone);
+        c.gtk_entry_set_placeholder_text(@ptrCast(self.note), "Add a note for this visit");
+        c.gtk_entry_set_max_length(@ptrCast(self.note), 72);
+        ui.a11yName(self.note, "Note for this visit");
+        self.signals.connect(self.note, "changed", onNote, self);
+        ui.append(self.insp_form, self.note);
+        const when = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
+        self.signals.connect(self.arrive, "toggled", onArrive, self);
+        ui.append(when, self.arrive);
+        c.gtk_widget_set_hexpand(self.time, 1);
+        ui.append(when, self.time);
+        c.gtk_widget_set_tooltip_text(self.earlier, "15 minutes earlier");
+        c.gtk_widget_set_tooltip_text(self.later, "15 minutes later");
+        ui.a11yName(self.earlier, "Arrive 15 minutes earlier");
+        ui.a11yName(self.later, "Arrive 15 minutes later");
+        self.signals.connect(self.earlier, "clicked", onEarlier, self);
+        self.signals.connect(self.later, "clicked", onLater, self);
+        ui.addClass(self.earlier, "step");
+        ui.addClass(self.later, "step");
+        ui.append(when, self.earlier);
+        ui.append(when, self.later);
+        ui.append(self.insp_form, when);
+        ui.append(self.inspector, self.insp_form);
+        ui.append(root, self.inspector);
+    }
+
+    fn watch(self: *DocView) !void {
+        const owner = self.owner;
+        _ = try g.RenderEffect.new(owner, self, showName);
+        _ = try g.RenderEffect.new(owner, self, showMode);
+        _ = try g.RenderEffect.new(owner, self, showOption);
+        _ = try g.RenderEffect.new(owner, self, showSummary);
+        _ = try g.RenderEffect.new(owner, self, showRows);
+        _ = try g.RenderEffect.new(owner, self, showFromSaved);
+        _ = try g.RenderEffect.new(owner, self, showInspector);
+    }
+
+    fn of(data: ?*anyopaque) *DocView {
+        return @ptrCast(@alignCast(data.?));
+    }
+
+    fn stops(self: *DocView) @TypeOf(self.doc.stops()) {
+        return self.doc.stops();
+    }
+
+    // ---- effects ----
+
+    fn showName(self: *DocView) anyerror!void {
+        const name = try self.doc.store.field(.name).get();
+        self.setEntry(self.name, name.slice());
+    }
+
+    /// Writes an entry from an effect, leaving it alone when it already agrees so
+    /// the cursor does not jump while typing.
+    fn setEntry(self: *DocView, entry: *c.GtkWidget, text: []const u8) void {
+        const shown = std.mem.span(c.gtk_editable_get_text(@ptrCast(entry)));
+        if (std.mem.eql(u8, shown, text)) return;
+        var buf: [128]u8 = undefined;
+        const z = std.mem.printSentinel(&buf, "{s}", .{text}, 0) catch return;
+        self.syncing = true;
+        defer self.syncing = false;
+        c.gtk_editable_set_text(@ptrCast(entry), z.ptr);
+    }
+
+    fn showMode(self: *DocView) anyerror!void {
+        const mode = self.doc.store.field(.mode);
+        const on = [3]bool{ try mode.is(.walking), try mode.is(.cycling), try mode.is(.driving) };
+        self.syncing = true;
+        defer self.syncing = false;
+        for (self.modes, on) |button, active| {
+            if (active) c.gtk_toggle_button_set_active(@ptrCast(button), 1);
+        }
+    }
+
+    /// The one option the chosen mode has. Each mode keeps its own.
+    fn showOption(self: *DocView) anyerror!void {
+        const mode = self.doc.store.field(.mode);
+        var label: [*:0]const u8 = undefined;
+        var on: bool = undefined;
+        if (try mode.is(.walking)) {
+            label = "Prefer quieter streets";
+            on = try mode.variantField(.walking, .quiet_streets).get();
+        } else if (try mode.is(.cycling)) {
+            label = "Prefer greenways and bike lanes";
+            on = try mode.variantField(.cycling, .prefer_greenways).get();
+        } else {
+            label = "Avoid highways and main roads";
+            on = try mode.variantField(.driving, .avoid_highways).get();
+        }
+        self.syncing = true;
+        defer self.syncing = false;
+        c.gtk_check_button_set_label(@ptrCast(self.option), label);
+        c.gtk_check_button_set_active(@ptrCast(self.option), @intFromBool(on));
+    }
+
+    fn showSummary(self: *DocView) anyerror!void {
+        const legs = try self.trips.legs.get();
+        const total = legs.total();
+        const n = legs.seq.len;
+        var dist: [32]u8 = undefined;
+        var time: [32]u8 = undefined;
+        const how: []const u8 = switch (legs.mode) {
+            .walking => "on foot",
+            .cycling => "by bike",
+            .driving => "by car",
+        };
+        if (n == 0) {
+            ui.setText(self.summary, "");
+        } else if (n == 1) {
+            ui.setText(self.summary, "1 visit \u{00B7} add another for directions");
+        } else if (total.missing == 0) {
+            ui.setTextFmt(self.summary, "{d} visits \u{00B7} {s} \u{00B7} {s} {s}", .{ n, distance(&dist, total.metres), duration(&time, total.seconds), how });
+        } else if (total.routed == 0) {
+            ui.setTextFmt(self.summary, "{d} visits \u{00B7} no directions found {s}", .{ n, how });
+        } else {
+            ui.setTextFmt(self.summary, "{d} visits \u{00B7} {s} \u{00B7} {s} {s}, not counting {d} {s} without directions", .{
+                n, distance(&dist, total.metres), duration(&time, total.seconds), how, total.missing, if (total.missing == 1) "leg" else "legs",
+            });
+        }
+        c.gtk_widget_set_visible(self.summary, @intFromBool(n != 0));
+        c.gtk_widget_set_visible(self.scroller, @intFromBool(n != 0));
+        c.gtk_widget_set_visible(self.empty, @intFromBool(n == 0));
+    }
+
+    fn showFromSaved(self: *DocView) anyerror!void {
+        const saved = (try self.panel.app.saved.get()).count();
+        c.gtk_widget_set_visible(self.from_saved, @intFromBool(saved != 0));
+        var buf: [48]u8 = undefined;
+        const text = try std.mem.printSentinel(&buf, "Start from Saved ({d})", .{@min(saved, trip.max_stops)}, 0);
+        c.gtk_button_set_label(@ptrCast(self.from_saved), text.ptr);
+    }
+
+    /// Rebuilds the rows when visits are added, removed or reordered. Editing a
+    /// note or a time does not come through here: each row follows its own visit.
+    fn showRows(self: *DocView) anyerror!void {
+        const seq = try self.trips.sequence.get();
+        if (self.rows_owner) |old| old.deinit();
+        self.rows_owner = null;
+        self.row_signals.disconnectAll();
+        for (self.rows[0..self.rows_len]) |row| c.gtk_box_remove(@ptrCast(self.list), row.root);
+        self.rows_len = 0;
+        const rows_owner = try self.owner.child();
+        self.rows_owner = rows_owner;
+        const map = self.trips.map;
+        for (seq.id[0..seq.len], seq.place[0..seq.len], 0..) |id, place, i| {
+            const row = &self.rows[i];
+            row.* = .{
+                .view = self,
+                .id = id,
+                .place = place,
+                .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
+                .leg = ui.label("", "leg"),
+                .sub = ui.label("", "dim"),
+            };
+            self.rows_len = i + 1;
+            ui.addClass(row.root, "visit");
+            ui.append(row.root, row.leg);
+            const line = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
+            ui.addClass(line, "visit-line");
+            var num: [8]u8 = undefined;
+            const number = ui.label((std.mem.printSentinel(&num, "{d}", .{i + 1}, 0) catch unreachable).ptr, "visit-number");
+            c.gtk_widget_set_valign(number, c.GTK_ALIGN_START);
+            c.gtk_label_set_xalign(@ptrCast(number), 0.5);
+            ui.append(line, number);
+            const text = ui.box(c.GTK_ORIENTATION_VERTICAL, 1);
+            c.gtk_widget_set_hexpand(text, 1);
+            const title = ui.label("", "row-name");
+            if (place) |index| ui.setText(title, map.places[index].name) else ui.setText(title, "A place not on this map");
+            c.gtk_label_set_ellipsize(@ptrCast(title), c.PANGO_ELLIPSIZE_END);
+            ui.append(text, title);
+            c.gtk_label_set_ellipsize(@ptrCast(row.sub), c.PANGO_ELLIPSIZE_END);
+            ui.append(text, row.sub);
+            ui.append(line, text);
+            const tools = [_]struct { [*:0]const u8, [*:0]const u8, *const fn (?*c.GtkButton, ?*anyopaque) callconv(.c) void, bool }{
+                .{ "\u{2191}", "Visit earlier", onRowUp, i != 0 },
+                .{ "\u{2193}", "Visit later", onRowDown, i + 1 != seq.len },
+                .{ "\u{2715}", "Remove this visit", onRowRemove, true },
+            };
+            for (tools) |tool| {
+                const button = ui.widget(c.gtk_button_new_with_label(tool[0]));
+                ui.addClass(button, "visit-tool");
+                c.gtk_widget_set_valign(button, c.GTK_ALIGN_CENTER);
+                c.gtk_widget_set_tooltip_text(button, tool[1]);
+                ui.a11yName(button, tool[1]);
+                c.gtk_widget_set_sensitive(button, @intFromBool(tool[3]));
+                self.row_signals.connect(button, "clicked", tool[2], row);
+                ui.append(line, button);
+            }
+            ui.append(row.root, line);
+            const click = c.gtk_gesture_click_new();
+            self.row_signals.connect(click, "released", onRowClick, row);
+            c.gtk_widget_add_controller(line, @ptrCast(click));
+            ui.append(self.list, row.root);
+            _ = try g.RenderEffect.new(rows_owner, row, Row.showText);
+            _ = try g.RenderEffect.new(rows_owner, row, Row.showLeg);
+            _ = try g.RenderEffect.new(rows_owner, row, Row.showInspected);
+        }
+    }
+
+    /// The inspector follows one visit id for as long as it is set: through
+    /// reorders, through the visit leaving the trip, and through it coming back.
+    fn showInspector(self: *DocView) anyerror!void {
+        const wanted = try self.trips.inspected.get();
+        c.gtk_widget_set_visible(self.inspector, @intFromBool(wanted != null));
+        const id = wanted orelse return self.dropEditor();
+        const list = self.stops();
+        try list.trackMembership();
+        const present = try list.atKey(id).tryGet();
+        c.gtk_widget_set_visible(self.insp_gone, @intFromBool(present == null));
+        c.gtk_widget_set_visible(self.insp_form, @intFromBool(present != null));
+        const stop = present orelse {
+            self.dropEditor();
+            ui.setText(self.insp_head, "VISIT REMOVED");
+            c.gtk_widget_set_visible(self.insp_title, 0);
+            return;
+        };
+        c.gtk_widget_set_visible(self.insp_title, 1);
+        var at: usize = 0;
+        var count: usize = 0;
+        {
+            var guard = try list.readUntracked();
+            defer guard.deinit();
+            count = guard.value.len;
+            for (guard.value.slice(), 0..) |other, i| if (other.id == id) {
+                at = i;
+            };
+        }
+        ui.setTextFmt(self.insp_head, "VISIT {d} OF {d}", .{ at + 1, count });
+        if (self.trips.map.find(stop.place)) |index| ui.setText(self.insp_title, self.trips.map.places[index].name) else ui.setText(self.insp_title, "A place not on this map");
+        if (self.editor) |editor| if (editor.id == id) return;
+        self.dropEditor();
+        try self.bindEditor(id);
+    }
+
+    fn bindEditor(self: *DocView, id: VisitId) !void {
+        const editor_owner = try self.owner.child();
+        errdefer editor_owner.deinit();
+        const row = try self.stops().atKey(id).attached();
+        self.editor = .{
+            .owner = editor_owner,
+            .id = id,
+            .note = try row.field(.note).erase(editor_owner),
+            .arrival = try row.field(.arrival).erase(editor_owner),
+        };
+        errdefer self.editor = null;
+        _ = try g.RenderEffect.new(editor_owner, self, showNote);
+        _ = try g.RenderEffect.new(editor_owner, self, showArrival);
+    }
+
+    fn dropEditor(self: *DocView) void {
+        if (self.editor) |editor| editor.owner.deinit();
+        self.editor = null;
+    }
+
+    fn showNote(self: *DocView) anyerror!void {
+        const editor = self.editor orelse return;
+        const note = try editor.note.tryGet() orelse return;
+        self.setEntry(self.note, note.slice());
+    }
+
+    fn showArrival(self: *DocView) anyerror!void {
+        const editor = self.editor orelse return;
+        const arrival = try editor.arrival.tryGet() orelse return;
+        self.syncing = true;
+        defer self.syncing = false;
+        c.gtk_check_button_set_active(@ptrCast(self.arrive), @intFromBool(arrival != null));
+        c.gtk_widget_set_sensitive(self.earlier, @intFromBool(arrival != null));
+        c.gtk_widget_set_sensitive(self.later, @intFromBool(arrival != null));
+        var buf: [16]u8 = undefined;
+        ui.setText(self.time, if (arrival) |when| when.write(&buf) else "any time");
+    }
+
+    // ---- handlers: write inputs, nothing else ----
+
+    /// A visit that left the trip, or a trip that was replaced, can still have a
+    /// click on its way. Those writes find nothing and are dropped.
+    fn settle(result: anyerror!void) void {
+        result catch |err| switch (err) {
+            error.Absent, error.Disposed => {},
+            else => ui.report(err),
+        };
+    }
+
+    fn onName(entry: ?*c.GtkEditable, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        if (self.syncing) return;
+        ui.report(self.trips.setName(std.mem.span(c.gtk_editable_get_text(entry))));
+    }
+
+    fn onMode(button: ?*c.GtkToggleButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        if (self.syncing or c.gtk_toggle_button_get_active(button) == 0) return;
+        for (self.modes, mode_tags) |candidate, tag| {
+            if (candidate == ui.widget(button)) ui.report(self.trips.setMode(tag));
+        }
+    }
+
+    fn onOption(button: ?*c.GtkCheckButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        if (self.syncing) return;
+        const on = c.gtk_check_button_get_active(button) != 0;
+        const mode = self.doc.store.field(.mode);
+        settle(switch (mode.getUntracked() catch return) {
+            .walking => mode.variantField(.walking, .quiet_streets).set(on),
+            .cycling => mode.variantField(.cycling, .prefer_greenways).set(on),
+            .driving => mode.variantField(.driving, .avoid_highways).set(on),
+        });
+    }
+
+    fn onFromSaved(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        const saved = self.panel.app.saved.getUntracked() catch return;
+        var places = saved.iterator(.{});
+        while (places.next()) |index| {
+            _ = self.trips.addStop(@intCast(index)) catch |err| switch (err) {
+                error.NoSpaceLeft => break,
+                else => return ui.report(err),
+            };
+        }
+    }
+
+    fn onNote(entry: ?*c.GtkEditable, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        if (self.syncing) return;
+        const editor = self.editor orelse return;
+        settle(editor.note.set(trip.text(trip.Note, std.mem.span(c.gtk_editable_get_text(entry)))));
+    }
+
+    fn onArrive(button: ?*c.GtkCheckButton, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        if (self.syncing) return;
+        const editor = self.editor orelse return;
+        if (c.gtk_check_button_get_active(button) == 0) return settle(editor.arrival.set(null));
+        // Start from the next quarter hour in Portland, or noon when the time is unknown.
+        const now = self.panel.app.now.getUntracked() catch null;
+        const minute: u16 = if (now) |moment| (moment.minute / trip.Arrival.step + 1) * trip.Arrival.step % (24 * 60) else 12 * 60;
+        settle(editor.arrival.set(.{ .minute = minute }));
+    }
+
+    fn shift(self: *DocView, by: i32) void {
+        const editor = self.editor orelse return;
+        const current = (editor.arrival.getUntracked() catch return) orelse return;
+        settle(editor.arrival.set(current.shifted(by)));
+    }
+
+    fn onEarlier(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        of(data).shift(-trip.Arrival.step);
+    }
+
+    fn onLater(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        of(data).shift(trip.Arrival.step);
+    }
+
+    fn rowOf(data: ?*anyopaque) *Row {
+        return @ptrCast(@alignCast(data.?));
+    }
+
+    fn onRowUp(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const row = rowOf(data);
+        ui.report(row.view.trips.moveStop(row.id, -1));
+    }
+
+    fn onRowDown(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const row = rowOf(data);
+        ui.report(row.view.trips.moveStop(row.id, 1));
+    }
+
+    fn onRowRemove(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        const row = rowOf(data);
+        ui.report(row.view.trips.removeStop(row.id));
+    }
+
+    fn onRowClick(_: ?*c.GtkGestureClick, _: c_int, _: f64, _: f64, data: ?*anyopaque) callconv(.c) void {
+        const row = rowOf(data);
+        const view = row.view;
+        ui.report(view.trips.inspect(row.id));
+        if (row.place) |place| ui.report(view.panel.app.showOnMap(place));
+    }
+};
+
+// ---- row effects ----
+
+fn rowShowText(row: *DocView.Row) anyerror!void {
+    const stop = try row.view.stops().atKey(row.id).tryGet() orelse return;
+    var buf: [160]u8 = undefined;
+    var when: [16]u8 = undefined;
+    var len: usize = 0;
+    const kind: []const u8 = if (row.place) |index| row.view.trips.map.places[index].kind else "";
+    const parts = [_][]const u8{ kind, if (stop.arrival) |arrival| arrival.write(&when) else "", stop.note.slice() };
+    for (parts) |part| {
+        if (part.len == 0) continue;
+        const sep: []const u8 = if (len == 0) "" else " \u{00B7} ";
+        len += (std.mem.print(buf[len..], "{s}{s}", .{ sep, part }) catch break).len;
+    }
+    ui.setText(row.sub, buf[0..len]);
+    c.gtk_widget_set_visible(row.sub, @intFromBool(len != 0));
+}
+
+/// How you get here from the visit before.
+fn rowShowLeg(row: *DocView.Row) anyerror!void {
+    const legs = try row.view.trips.legs.get();
+    const at = legs.seq.indexOf(row.id) orelse 0;
+    c.gtk_widget_set_visible(row.leg, @intFromBool(at != 0));
+    if (at == 0) return;
+    const leg = legs.leg[at - 1];
+    var dist: [32]u8 = undefined;
+    var time: [32]u8 = undefined;
+    switch (leg.state) {
+        .routed => if (leg.metres < 1)
+            ui.setText(row.leg, "\u{2193} same place")
+        else
+            ui.setTextFmt(row.leg, "\u{2193} {s} \u{00B7} {s}", .{ distance(&dist, leg.metres), duration(&time, leg.seconds) }),
+        .no_route => ui.setText(row.leg, "\u{2193} no directions found for this leg"),
+        .unknown_place, .none => ui.setText(row.leg, "\u{2193} no directions: a place is not on this map"),
+    }
+}
+
+fn rowShowInspected(row: *DocView.Row) anyerror!void {
+    const on = try row.view.trips.inspected.get() == row.id;
+    if (on) c.gtk_widget_add_css_class(row.root, "inspected") else c.gtk_widget_remove_css_class(row.root, "inspected");
+}
+
+/// "450 m", "1.8 km"
+pub fn distance(buf: []u8, metres: f32) []const u8 {
+    if (metres < 995) return std.mem.print(buf, "{d} m", .{@as(u32, @intFromFloat(@round(metres / 10) * 10))}) catch "";
+    return std.mem.print(buf, "{d:.1} km", .{metres / 1000}) catch "";
+}
+
+/// "6 min", "1 h 5 min". Never less than a minute.
+pub fn duration(buf: []u8, seconds: f32) []const u8 {
+    const minutes: u32 = @max(1, @as(u32, @intFromFloat(@ceil(seconds / 60))));
+    if (minutes < 60) return std.mem.print(buf, "{d} min", .{minutes}) catch "";
+    return std.mem.print(buf, "{d} h {d} min", .{ minutes / 60, minutes % 60 }) catch "";
+}
+
+test "distances and times read plainly" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("450 m", distance(&buf, 447));
+    try std.testing.expectEqualStrings("1.8 km", distance(&buf, 1840));
+    try std.testing.expectEqualStrings("1 min", duration(&buf, 12));
+    try std.testing.expectEqualStrings("7 min", duration(&buf, 361));
+    try std.testing.expectEqualStrings("1 h 5 min", duration(&buf, 65 * 60));
+}

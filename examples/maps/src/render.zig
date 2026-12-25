@@ -4,6 +4,7 @@ const std = @import("std");
 const c = @import("c");
 const geo = @import("geo.zig");
 const mapdata = @import("mapdata.zig");
+const trip = @import("trip.zig");
 const pins = @import("pins.zig");
 const Point = geo.Point;
 const Rect = geo.Rect;
@@ -50,6 +51,8 @@ const palette = struct {
     const saved: Rgb = .hex(0xD6336C);
     const saved_text: Rgb = .hex(0xA81F50);
     const accent: Rgb = .hex(0x0A84FF);
+    const route: Rgb = .hex(0x2F7BF5);
+    const route_marker: Rgb = .hex(0x1D2B4F);
     const compare: Rgb = .hex(0xAF52DE);
 };
 
@@ -190,18 +193,36 @@ const View = struct {
 };
 
 /// Paints one full map view.
-pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View) void {
-    const map = scene.map;
-    const view: View = .{ .cam = scene.cam, .size = scene.size, .world = scene.cam.viewport(scene.size).grow(30 / scene.cam.zoom) };
-    const zoom = scene.cam.zoom;
+/// The planned trip as the map draws it.
+pub const TripOverlay = struct {
+    legs: *const trip.Legs,
+    /// Route polylines in map metres; each leg names its slice.
+    line: []const Point,
+    /// The visit the inspector is on, to ring its marker.
+    inspected: ?trip.VisitId = null,
+};
 
+/// The base map: land, parks, water, buildings and streets, with no names or pins.
+/// It depends only on the camera, so `tiles.zig` can keep it as images.
+pub fn drawBase(cr: *c.cairo_t, map: *const Map, cam: Camera, size: geo.Size) void {
+    const view: View = .{ .cam = cam, .size = size, .world = cam.viewport(size).grow(30 / cam.zoom) };
     color(cr, palette.land, 1);
     c.cairo_paint(cr);
     c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
     c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
+    drawAreas(cr, view, map, cam.zoom, false);
+    drawRoads(cr, view, map, cam.zoom, false);
+}
 
-    drawAreas(cr, view, map, zoom, false);
-    drawRoads(cr, view, map, zoom, false);
+/// Draws one map view. With `base_done` the caller has already painted the base map.
+pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View, overlay: ?TripOverlay, base_done: bool) void {
+    const map = scene.map;
+    const view: View = .{ .cam = scene.cam, .size = scene.size, .world = scene.cam.viewport(scene.size).grow(30 / scene.cam.zoom) };
+
+    if (!base_done) drawBase(cr, map, scene.cam, scene.size);
+    c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
+    c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
+    if (overlay) |planned| drawTripRoute(cr, view, map, planned);
 
     const layout: *c.PangoLayout = c.pango_cairo_create_layout(cr).?;
     defer c.g_object_unref(layout);
@@ -220,12 +241,92 @@ pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View) void {
     // Room is handed out in order of importance: the selected and hovered places,
     // main street names, the other places, then side streets and parks.
     var pin_labels: [mapdata.max_places]?Rect = @splat(null);
-    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, true);
+    // Streets keep a share: side streets are named before the lesser-known places.
+    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, .strong);
     drawRoadLabels(cr, layout, fonts, view, map, &taken, true);
-    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, false);
+    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, .well_known);
     drawRoadLabels(cr, layout, fonts, view, map, &taken, false);
+    placePinLabels(layout, fonts, scene, &pin_layout, &taken, &pin_labels, .rest);
     drawAreaLabels(cr, layout, fonts, view, map, &taken);
     drawPins(cr, layout, fonts, scene, &pin_layout, &pin_labels);
+    if (overlay) |planned| drawTripMarkers(cr, layout, fonts, view, map, planned);
+}
+
+/// The directions between visits: a blue line along the streets, dotted when on
+/// foot. A leg with no directions is a thin grey dashed straight line, so it is
+/// never mistaken for a route.
+fn drawTripRoute(cr: *c.cairo_t, view: View, map: *const Map, planned: TripOverlay) void {
+    const legs = planned.legs;
+    if (legs.seq.len < 2) return;
+    c.cairo_save(cr);
+    defer c.cairo_restore(cr);
+    for (legs.leg[0 .. legs.seq.len - 1], 0..) |leg, i| {
+        c.cairo_new_path(cr);
+        if (leg.state == .routed) {
+            if (leg.count < 2 or leg.first + leg.count > planned.line.len) continue;
+            for (planned.line[leg.first..][0..leg.count], 0..) |world, n| {
+                const p = view.cam.toScreen(view.size, world);
+                if (n == 0) c.cairo_move_to(cr, p.x, p.y) else c.cairo_line_to(cr, p.x, p.y);
+            }
+            c.cairo_set_dash(cr, null, 0, 0);
+            c.cairo_set_line_width(cr, 8);
+            c.cairo_set_source_rgba(cr, 1, 1, 1, 0.9);
+            c.cairo_stroke_preserve(cr);
+            if (legs.mode == .walking) {
+                const dots = [_]f64{ 0.1, 8.5 };
+                c.cairo_set_dash(cr, &dots, dots.len, 0);
+                c.cairo_set_line_width(cr, 5);
+            } else c.cairo_set_line_width(cr, 4.5);
+            color(cr, palette.route, 1);
+            c.cairo_stroke(cr);
+        } else {
+            const from = legs.seq.place[i] orelse continue;
+            const to = legs.seq.place[i + 1] orelse continue;
+            const a = view.cam.toScreen(view.size, map.places[from].at);
+            const b = view.cam.toScreen(view.size, map.places[to].at);
+            c.cairo_move_to(cr, a.x, a.y);
+            c.cairo_line_to(cr, b.x, b.y);
+            const dashes = [_]f64{ 5, 6 };
+            c.cairo_set_dash(cr, &dashes, dashes.len, 0);
+            c.cairo_set_line_width(cr, 2);
+            c.cairo_set_source_rgba(cr, 0.35, 0.35, 0.38, 0.8);
+            c.cairo_stroke(cr);
+        }
+    }
+}
+
+/// A numbered disc beside each visit's place. Two visits to one place sit side by side.
+fn drawTripMarkers(cr: *c.cairo_t, layout: *c.PangoLayout, fonts: *const Fonts, view: View, map: *const Map, planned: TripOverlay) void {
+    const seq = &planned.legs.seq;
+    for (seq.place[0..seq.len], 0..) |maybe, i| {
+        const place = maybe orelse continue;
+        var earlier: f64 = 0;
+        for (seq.place[0..i]) |before| {
+            if (before == place) earlier += 1;
+        }
+        const at = view.cam.toScreen(view.size, map.places[place].at);
+        const x = at.x + 11 + earlier * 19;
+        const y = at.y - 12;
+        if (x < -20 or y < -20 or x > view.size.w + 20 or y > view.size.h + 20) continue;
+        const r: f64 = 9;
+        const inspected = planned.inspected != null and planned.inspected.? == seq.id[i];
+        c.cairo_new_path(cr);
+        c.cairo_arc(cr, x, y + 1, r + 1.5, 0, 2 * std.math.pi);
+        c.cairo_set_source_rgba(cr, 0, 0, 0, 0.18);
+        c.cairo_fill(cr);
+        c.cairo_arc(cr, x, y, r + 1.5, 0, 2 * std.math.pi);
+        c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
+        c.cairo_fill(cr);
+        c.cairo_arc(cr, x, y, r, 0, 2 * std.math.pi);
+        color(cr, if (inspected) palette.accent else palette.route_marker, 1);
+        c.cairo_fill(cr);
+        var buf: [8]u8 = undefined;
+        const text = measure(layout, fonts.pin_small, std.mem.print(&buf, "{d}", .{i + 1}) catch "");
+        c.cairo_move_to(cr, x - text.w / 2, y - text.h / 2);
+        c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
+        c.pango_cairo_show_layout(cr, layout);
+        c.cairo_new_path(cr);
+    }
 }
 
 fn square(p: Point, r: f32) Rect {
@@ -332,12 +433,18 @@ fn along(points: []const Point, distance: f32) Point {
     return points[points.len - 1];
 }
 
+/// Text with a white rim so it reads over streets and buildings. The rim is the
+/// same text stamped in a ring around the spot: glyph stamps come from a cache,
+/// where outlining every letter as a path cost most of a frame.
 fn haloText(cr: *c.cairo_t, layout: *c.PangoLayout, x: f64, y: f64, rgb: Rgb, halo: f64) void {
-    c.cairo_move_to(cr, x, y);
-    c.pango_cairo_layout_path(cr, layout);
-    c.cairo_set_source_rgba(cr, 1, 1, 1, 0.92);
-    c.cairo_set_line_width(cr, halo);
-    c.cairo_stroke(cr);
+    const r = halo * 0.45;
+    const d = r * 0.7071;
+    const ring = [_][2]f64{ .{ r, 0 }, .{ -r, 0 }, .{ 0, r }, .{ 0, -r }, .{ d, d }, .{ -d, d }, .{ d, -d }, .{ -d, -d } };
+    c.cairo_set_source_rgba(cr, 1, 1, 1, 0.9);
+    for (ring) |offset| {
+        c.cairo_move_to(cr, x + offset[0], y + offset[1]);
+        c.pango_cairo_show_layout(cr, layout);
+    }
     c.cairo_move_to(cr, x, y);
     color(cr, rgb, 1);
     c.pango_cairo_show_layout(cr, layout);
@@ -461,12 +568,16 @@ fn isStrong(scene: pins.View, kind: pins.Kind, i: usize) bool {
     return kind == .balloon or (scene.hovered != null and scene.hovered.? == i);
 }
 
-fn placePinLabels(layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, taken: *Taken, out: *[mapdata.max_places]?Rect, strong_pass: bool) void {
+const LabelPass = enum { strong, well_known, rest };
+
+fn placePinLabels(layout: *c.PangoLayout, fonts: *const Fonts, scene: pins.View, pin_layout: *const pins.Layout, taken: *Taken, out: *[mapdata.max_places]?Rect, pass: LabelPass) void {
+    const strong_pass = pass == .strong;
     const screen: Rect = .{ .x0 = 2, .y0 = 2, .x1 = scene.size.w - 2, .y1 = scene.size.h - 2 };
     // Better-known places ask for label room first, so zooming in adds names
     // instead of swapping them.
     for (0..4) |rank| for (scene.map.places, 0..) |place, i| {
         if (@min(place.rank, 3) != rank) continue;
+        if (!strong_pass and (rank <= 1) != (pass == .well_known)) continue;
         const kind = pin_layout.kind[i];
         // The selected and hovered places always get their name; the rest take what room is left.
         const strong = isStrong(scene, kind, i);

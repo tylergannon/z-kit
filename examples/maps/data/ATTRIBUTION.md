@@ -31,6 +31,7 @@ This is a derived database under ODbL: share-alike applies to the fixture itself
   categories (Coffee, Food, Bars, Shops, Hotels, Culture, Parks, Transit) with a plain
   word for the kind ("Bookshop"), and a 0 to 3 prominence rank that decides how far out
   a pin is drawn. The rank is a rule of thumb from which tags are present (for example a
-  Wikidata link or a website); it is not a rating.
+  Wikidata link of its own, a website, opening hours); a branch of a chain is ranked
+  lower, not higher. It is not a rating.
 
 The Maps window shows "© OpenStreetMap contributors" on every map view.
