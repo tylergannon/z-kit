@@ -699,7 +699,13 @@ const Sidebar = struct {
             ui.setTextFmt(self.empty_title, "No places match \u{201C}{s}\u{201D}", .{query.text()});
             ui.setText(self.empty_hint, "Streets with that name are listed above.");
         } else if ((try app.matching.get()).count() == 0) {
-            if (query.len != 0) {
+            var jump_buf: [64]u8 = undefined;
+            var jump_hits: [jump.max_hits]jump.Hit = undefined;
+            const cities = jump.find(query.text(), &jump_buf, &jump_hits);
+            if (cities.len != 0) {
+                ui.setText(self.empty_title, "No places with that name");
+                ui.setTextFmt(self.empty_hint, "Press Enter to go to {s}.", .{cities[0].title});
+            } else if (query.len != 0) {
                 ui.setTextFmt(self.empty_title, "Nothing matches \u{201C}{s}\u{201D}", .{query.text()});
                 ui.setText(self.empty_hint, "Try a name, a street, or a word like \u{201C}pizza\u{201D} or \u{201C}outdoor\u{201D}.");
             } else {

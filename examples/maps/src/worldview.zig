@@ -508,9 +508,13 @@ pub const Layer = struct {
                 to_range = there.range(r);
             }
             wanted[0] = to_range;
-            // On the way, only the far-out pictures of the ground passing under are worth
-            // asking for: they are few, and the next flight will want them again.
-            if (rank <= passing_rank and rank != r) wanted[1] = range;
+            // On the way, the ground passing under is asked for coarsely: far out, as it
+            // is; closer in, a few steps coarser and in steps of three, so that an order
+            // stays wanted long enough to arrive and a handful of pictures fill the window.
+            if (rank != r) {
+                const under: u8 = if (rank <= passing_rank) rank else @max(base_rank + 1, (rank - 2) / 3 * 3);
+                wanted[1] = sight.range(under);
+            }
         } else if (missing == 0) {
             for ([_]u8{ 3, 6 }, 2..) |up, i| {
                 if (rank > base_rank + up) wanted[i] = sight.range(rank - up).grown(1);

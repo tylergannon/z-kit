@@ -161,3 +161,5 @@ headerbar button.flat-tool { min-width: 34px; min-height: 30px; padding: 0 8px; 
 .jump-row button { border: none; box-shadow: none; background: none; padding: 7px 10px; border-radius: 9px; min-height: 0; }
 .jump-row button:hover { background: alpha(var(--ink), 0.06); }
 .jump-title { font-weight: 600; font-size: 14px; }
+.map-notice { margin-bottom: 26px; padding: 6px 8px 6px 14px; font-size: 12.5px; font-weight: 600; }
+.map-notice button { min-height: 24px; padding: 0 10px; border-radius: 8px; font-size: 12.5px; }

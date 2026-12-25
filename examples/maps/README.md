@@ -1,7 +1,13 @@
 # Maps
 
-An offline map of downtown Portland, Oregon for GTK 4, written in Zig. It exists to
-prove the `reactive_graph` and `reactive_stores` packages with a real desktop app.
+A map of the whole world for GTK 4, written in Zig, with places to browse, save and
+plan trips between in downtown Portland, Oregon. It exists to prove the `reactive_graph`
+and `reactive_stores` packages with a real desktop app.
+
+The world's ground comes from [OpenFreeMap](https://openfreemap.org) vector tiles,
+fetched as you look and kept on disk by [`packages/world_tiles`](../../packages/world_tiles).
+Portland's places, streets for directions and a base map ship inside the app, so those
+work with no network at all.
 
 ```sh
 cd examples/maps
@@ -15,27 +21,46 @@ Needs Zig 0.17.1 and GTK 4 development files (`pkg-config gtk4`).
 
 | Do this | To |
 | --- | --- |
-| Drag the map | Pan. A flick keeps coasting. |
-| Scroll, double-click, `+` / `−` | Zoom about the pointer |
+| Drag the map | Pan, anywhere on the planet and round the date line. A flick keeps coasting. |
+| Mouse wheel, double-click, `+` / `−` | Zoom about the pointer, levels 2 to 19 |
+| Two fingers on a trackpad; pinch | Move the map; zoom about the fingers |
+| Type a city or `48.8566, 2.3522` in the search box, then Enter or click the row | Fly there |
 | Arrow keys, `0` | Nudge the map, go back to the start |
 | Click a pin or a sidebar row | Open the place's details. A row also brings it into view. |
 | Type in the search box (`/` or Ctrl+F) | Filter pins and list by name, street, kind, cuisine or amenity. Matching street names are listed first; clicking one goes to that street and highlights it for a few seconds. |
-| **Regions** | Make offline packs of four neighbourhoods, several at once, each with its own progress, Cancel and Remove. With the list closed, the button shows a spinner and how many are packing, then names a pack when it is ready. |
+| **Map Style** | Explore, Muted or Transit colours, and Light, Dark or Match the System. The window's own colours follow. |
+| **Directions** | Show or hide the trip panel |
+| Share button | Copy a link to this view (it opens in a browser), or its coordinates |
+| Menu button (☰) | Show or hide Compare Two Maps, Overview Map, Coordinates Readout and the Offline Regions button; open Preferences |
+| Ctrl+, | Preferences: theme, map style, kilometres or miles, what the mouse wheel does, reduce motion, **Offline only**, the map cache's size limit, how full it is and **Clear Cache**, and the list of data services the app can contact |
+| **Regions** (after switching it on in the menu) | Make offline packs of four neighbourhoods, several at once, each with its own progress, Cancel and Remove. With the list closed, the button shows a spinner and how many are packing, then names a pack when it is ready. |
 | Category chips (Coffee, Food, Bars, …) | Show only those categories. Several chips combine. Typed words search every category, and the chips fade while they do. |
 | **Saved** | List every place you saved from a details card. Only the search narrows it. |
 | **Copy Address**, **Copy Coordinates** | Put that text on the clipboard |
 | **Add to Trip** on a details card | Add a visit to that place at the end of the trip. Adding again makes a second visit. |
-| **Trip** | Show or hide the trip panel |
-| **Coordinates**, **Overview**, **Compare** | Show or hide the readout, the overview map, a second map |
 | Esc | Close the details card; with none open, clear the search |
 | Ctrl+Q | Quit |
 
-Saved places, the map position and the panel switches are kept in
+With **Offline only** on, nothing is fetched: the map shows what is already on this
+computer, and over Portland the bundled base map. The same happens by itself when the
+tile server cannot be reached, with a **Try Again** button.
+
+Saved places, the map position, the panel switches and every preference are kept in
 `$XDG_STATE_HOME/z-kit-maps/session.ini`. Set `ZKIT_MAPS_STATE=<path>` to move it or
 `ZKIT_MAPS_STATE=none` to turn it off. `ZKIT_MAPS_STATS=1` prints the live reactive
-node counts at exit; all zero means nothing leaked.
+node counts at exit; all zero means nothing leaked, and frame timings for each map.
+Map tiles are cached in `$XDG_CACHE_HOME/z-kit-maps/tiles`; `ZKIT_MAPS_CACHE=<dir>` moves
+that and `ZKIT_MAPS_CACHE=none` runs with no cache and no network. `ZKIT_MAPS_AT="lat,lon,zoom"`
+opens the map at a place.
 
-The base map (land, buildings, streets) is drawn once into 256-pixel tiles per zoom and
+The world is drawn by worker threads into 256-pixel pictures, each handed to GTK once as
+a GPU texture and only moved after that, so a pan or zoom draws nothing new on the
+window's thread. Ground that has not arrived is shown from a coarser picture, stretched;
+four pictures of the whole planet are kept for good so there is always one. Names are a
+separate layer of small textures laid over the ground: upright, never overlapping, and
+kept in place while the map moves. One view holds at most 64 MiB of ground and 16 MiB of names.
+
+The bundled Portland base map, used offline, is drawn once into 256-pixel tiles per zoom and
 reused while you pan, so a drag repaints only names and pins. The tiles are drawn on
 background threads. Until one arrives, that ground is shown from the previous zoom's
 tiles, stretched, over a small picture of the whole map, so zooming shows a softer map
@@ -61,9 +86,10 @@ straight-line distance on each row, and rows say "Open" or "Closed" when the hou
 understood. The open place, your saved places and your trip's visits stay on the map
 whatever the search and chips say.
 
-Pins are coloured by category and saved places are always magenta with a star. Zoomed
-out, only the best-known places are drawn; zooming in, searching or picking a category
-brings in the rest.
+Pins are coloured by category and saved places are always magenta with a star. A plain
+view shows at most 25 of the best-known places as named badges, and bare dots only from
+about zoom level 17; searching or picking a category brings in every match. Where the
+pins stand, the app names the streets itself, so pins and street names never overlap.
 
 ## Planning a trip
 
@@ -115,6 +141,10 @@ These make background work slow enough to watch. All are milliseconds.
 
 ## Map data
 
+The world map is © OpenStreetMap contributors (ODbL), served as tiles by OpenFreeMap in
+the OpenMapTiles layout; the credit line is always on the map. The city list for quick
+jumps is built into `src/jump.zig`.
+
 `data/portland.zkmap` is a small binary extract of OpenStreetMap, © OpenStreetMap
 contributors, ODbL. See [`data/ATTRIBUTION.md`](data/ATTRIBUTION.md) for the source,
 the query and what was changed. Place details are copied from OSM tags; nothing is invented.
@@ -126,8 +156,14 @@ the query and what was changed. Place details are copied from OSM tags; nothing 
 | `src/state.zig` | All app state as signals and memos. No GTK. |
 | `src/pane.zig` | One map view: pointer and key handlers, animation, its effects |
 | `src/shell.zig` | Window, sidebar, details card, overview, comparison pane |
+| `src/header.zig`, `src/prefs_dialog.zig` | Header buttons and menus; the Preferences window |
+| `src/prefs.zig`, `src/netctl.zig` | Preferences as signals; carrying the offline switch and cache limit to the tile store on a worker |
+| `src/geo.zig` | The planet as one Web Mercator square, the camera, and the rise-travel-descend flight path |
+| `src/carto.zig` | Draws one vector tile in a map style, and picks out its names |
+| `src/worldview.zig`, `src/canvas.zig` | The world under a view: pictures as GPU textures, stand-ins, names; the widget they are drawn in |
+| `src/jump.zig` | Cities and typed coordinates for the search box |
 | `src/render.zig`, `src/pins.zig` | Cairo and Pango drawing; pin layout and hit-testing |
-| `src/tiles.zig` | The base map as image tiles drawn by worker threads |
+| `src/tiles.zig` | The bundled Portland base map as image tiles drawn by worker threads |
 | `src/sprites.zig` | Ready-drawn pictures of labels and pins, bounded in memory |
 | `src/bridge.zig` | Runs the reactive executor and delivers finished background work from a GLib main-loop source |
 | `src/search.zig` | Search for places and streets, as background work |
@@ -158,6 +194,8 @@ Background work uses the package's own pieces, each where upstream Leptos uses i
 | Directions | `AsyncDerived` + `Suspense` | A value that follows the trip, keeps the old answer while reloading, and tells each view it is waiting |
 | GPS trail | `Stream` | Points arrive one by one until the recording closes |
 | Map tiles | raw `Worker.submit` | Hundreds of small jobs whose results are pixels, not state |
+| World pictures | `Worker.submitScoped` | The same, tied to the view's Owner: closing the view cancels its orders and nothing arrives late |
+| Offline switch, cache limit, Clear | `Worker.submitScoped`, one at a time | The store's calls can wait, so they never run on the window's thread |
 
 The tile path is this app's own design, not an upstream one. Finished tiles come back to a
 hub in `main` that outlives the worker, and name their view by a seat number and generation,

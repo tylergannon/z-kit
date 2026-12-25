@@ -26,6 +26,10 @@ const Anim = union(enum) {
     fly: struct { flight: geo.Flight, t: f32 = 0 },
     /// Coasting after a flick, in screen pixels per second.
     fling: Point,
+    /// With animations off: stay put while the pictures for `to` are fetched,
+    /// then cut to it, so the cut never lands on empty ground. `left` is the
+    /// longest it waits, in seconds.
+    wait: struct { to: Camera, left: f32 },
 };
 
 pub const MapPane = struct {
@@ -498,11 +502,15 @@ pub const MapPane = struct {
         const from = self.state.camera.getUntracked() catch return;
         const size = self.state.size.getUntracked() catch return;
         var to = self.state.limit(wanted) catch return;
-        if (self.calm()) {
-            self.halt();
-            return ui.report(self.state.moveTo(to));
-        }
         to.x = self.app.map.world.nearest(from.x, to.x);
+        if (self.calm()) {
+            // A short hop over ground already on show can cut at once.
+            if (self.world.whole(to, size, self.displayScale())) {
+                self.halt();
+                return ui.report(self.state.moveTo(to));
+            }
+            return self.start(.{ .wait = .{ .to = to, .left = calm_wait } });
+        }
         self.start(.{ .fly = .{ .flight = .plan(from, to, size) } });
     }
 
@@ -511,6 +519,7 @@ pub const MapPane = struct {
         const cam = self.state.camera.getUntracked() catch Camera{};
         return switch (self.anim orelse return cam) {
             .fly => |f| f.flight.to,
+            .wait => |w| w.to,
             else => cam,
         };
     }
@@ -550,6 +559,17 @@ pub const MapPane = struct {
                 self.anim = .{ .fly = .{ .flight = f.flight, .t = t } };
                 return t >= 1;
             },
+            .wait => |w| {
+                const left = w.left - dt;
+                if (left <= 0 or self.world.whole(w.to, size, self.displayScale())) {
+                    try self.state.moveTo(w.to);
+                    return true;
+                }
+                self.anim = .{ .wait = .{ .to = w.to, .left = left } };
+                // Each frame orders what is still missing over there.
+                c.gtk_widget_queue_draw(self.area);
+                return false;
+            },
             .fling => |v| {
                 // Coasts on, losing speed evenly, the way a thrown thing slides to rest.
                 const decay = @exp(-dt * fling_drag);
@@ -564,6 +584,8 @@ pub const MapPane = struct {
     /// How fast a coasting map loses speed, per second. A flick travels its
     /// speed divided by this: 1500 px/s carries about 430 px.
     const fling_drag = 3.5;
+    /// The longest a cut waits for its destination's pictures, in seconds.
+    const calm_wait = 1.5;
 
     fn fling(self: *MapPane, v: Point) void {
         if (self.calm()) return;
@@ -612,6 +634,7 @@ pub const MapPane = struct {
         const ahead: ?Camera = if (self.anim) |anim| switch (anim) {
             .zoom => |z| self.state.limit(view.cam.zoomedAbout(view.size, z.anchor, z.zoom)) catch null,
             .fly => |f| f.flight.to,
+            .wait => |w| w.to,
             .fling => null,
         } else null;
         const moving = self.anim != null or (self.state.dragging.getUntracked() catch false);
