@@ -115,7 +115,7 @@ pub const PrefsDialog = struct {
         errdefer self.window = null;
         _ = try g.RenderEffect.new(owner, self, showChoices);
         _ = try g.RenderEffect.new(owner, self, showUsage);
-        _ = try g.RenderEffect.new(owner, self, showDark);
+        self.dress((self.app.look_shown.getUntracked() catch prefs.Look{}).dark);
         _ = try g.watch(owner, self, touched, onTouched, false);
         if (self.app.net) |net| ui.report(net.measure());
         c.gtk_window_present(@ptrCast(window));
@@ -212,13 +212,20 @@ pub const PrefsDialog = struct {
         c.gtk_widget_set_sensitive(self.cap, @intFromBool(has_store));
         if (!has_store) return ui.setText(self.usage, "No cache folder is open; the map is not kept on disk.");
         const mb = @as(f64, @floatFromInt(used)) / (1024.0 * 1024.0);
-        if (try self.app.cache_problem.get()) return ui.setTextFmt(self.usage, "The cache could not be changed; the limit is not in force. Using {d:.1} MB.", .{mb});
+        if (try self.app.cache_problem.get()) {
+            const net = self.app.net.?;
+            // Say the limit that really applies, not the one that was asked for.
+            if (net.cap_refused != null and net.cap_mb != 0) return ui.setTextFmt(self.usage, "A limit of {d} MB could not be set; {d} MB still applies. Using {d:.1} MB.", .{ net.cap_refused.?, net.cap_mb, mb });
+            return ui.setTextFmt(self.usage, "The cache could not be changed; the limit is not in force. Using {d:.1} MB.", .{mb});
+        }
         ui.setTextFmt(self.usage, "Using {d:.1} MB of {d} MB. Saved offline regions are kept apart.", .{ mb, cap });
     }
 
-    fn showDark(self: *PrefsDialog) anyerror!void {
+    /// Wears the look on show. The main window says when, so that this window
+    /// never repaints in a new look before the map has. Safe when closed.
+    pub fn dress(self: *PrefsDialog, dark: bool) void {
         const window = self.window orelse return;
-        if (try self.app.prefs.dark.get()) c.gtk_widget_add_css_class(window, "dark") else c.gtk_widget_remove_css_class(window, "dark");
+        if (dark) c.gtk_widget_add_css_class(window, "dark") else c.gtk_widget_remove_css_class(window, "dark");
     }
 
     // ---- handlers ----
@@ -262,7 +269,10 @@ pub const PrefsDialog = struct {
     fn onOffline(toggle: ?*c.GtkSwitch, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         if (self.window == null) return;
-        ui.report(Prefs.choose(self.app.prefs.offline_only, c.gtk_switch_get_active(toggle) != 0));
+        const on = c.gtk_switch_get_active(toggle) != 0;
+        // The store first, here and now; the preference then tells everything else.
+        if (self.app.net) |net| ui.report(net.setOffline(on));
+        ui.report(Prefs.choose(self.app.prefs.offline_only, on));
     }
 
     fn onCap(spin: ?*c.GtkSpinButton, data: ?*anyopaque) callconv(.c) void {

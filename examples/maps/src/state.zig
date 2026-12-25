@@ -221,6 +221,11 @@ pub const App = struct {
     /// Counts each time a map view has had a picture arrive, which is when
     /// the cache on disk may have grown.
     cache_touched: g.RwSignal(u32),
+    /// The look on screen: what the window, the Overview and every map are
+    /// drawn in. It trails `prefs.look`, the look chosen, by the moment the
+    /// maps need to have the new one whole. See `lookgate.zig`.
+    look_shown: g.RwSignal(prefs_mod.Look),
+    gate: @import("lookgate.zig").Gate = undefined,
     /// Counts each time the tile store has finished going online or offline.
     net_epoch: g.RwSignal(u32),
     /// Somewhere on the planet to fly the active map to: a typed city or coordinates.
@@ -297,6 +302,7 @@ pub const App = struct {
             .net_epoch = try .new(owner, 0),
             .cache_problem = try .new(owner, false),
             .cache_touched = try .new(owner, 0),
+            .look_shown = try .new(owner, .{}),
             .jump = try .new(owner, null),
             .show_regions = try .new(owner, false),
             .show_sidebar = try .new(owner, true),
@@ -323,6 +329,7 @@ pub const App = struct {
             .listed = undefined,
         };
         try app.prefs.init(owner);
+        try app.gate.start(owner, app.prefs.look, app.look_shown);
         app.focused = try .new(owner, app, computeFocused);
         app.hovered = try .new(owner, app, computeHovered);
         app.matching = try .new(owner, app, computeMatching);
@@ -339,6 +346,7 @@ pub const App = struct {
     }
 
     pub fn deinit(app: *App) void {
+        app.gate.deinit();
         app.trips.deinit();
         app.owner.deinit();
         app.trail.deinit();

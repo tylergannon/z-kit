@@ -35,6 +35,11 @@ pub const Shell = struct {
     main: *MapPane,
     compare: ?*MapPane = null,
     overview: ?*Overview = null,
+    /// Whether the app, not the desktop, is setting GTK's colour scheme just now. See `readSystem`.
+    scheme_held: bool = false,
+    /// The pending call to `onDress`, if a change of look is waiting for the next frame.
+    dress_tick: c.guint = 0,
+    reading: bool = false,
     trip: ?*TripPanel = null,
     body: *c.GtkWidget,
     header: Header = undefined,
@@ -124,6 +129,8 @@ pub const Shell = struct {
             c.g_signal_handler_disconnect(surface, self.surface_layout);
         };
         self.surface_layout = 0;
+        if (self.dress_tick != 0) c.gtk_widget_remove_tick_callback(self.window, self.dress_tick);
+        self.dress_tick = 0;
         const settings = c.gtk_settings_get_default();
         _ = c.g_signal_handlers_disconnect_matched(settings, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
         self.details.deinit();
@@ -154,7 +161,7 @@ pub const Shell = struct {
 
     fn loadStyle() void {
         // One plain theme everywhere, so the window looks the same on every desktop;
-        // light or dark is chosen in `applyTheme`.
+        // light or dark is chosen in `readSystem`.
         c.g_object_set(c.gtk_settings_get_default(), "gtk-theme-name", "Default", @as(?*anyopaque, null));
         const provider = c.gtk_css_provider_new();
         defer c.g_object_unref(provider);
@@ -174,30 +181,44 @@ pub const Shell = struct {
         return self.app.prefs.theme.get();
     }
 
-    /// Tells GTK which colours its own widgets wear. Under "System" the setting
-    /// is handed back to the desktop, and what it says is read into the app.
-    fn applyTheme(self: *Shell, theme: prefs.Theme, _: ?prefs.Theme) anyerror!void {
-        const settings = c.gtk_settings_get_default();
-        switch (theme) {
-            .system => c.gtk_settings_reset_property(settings, "gtk-interface-color-scheme"),
-            .light => c.g_object_set(settings, "gtk-interface-color-scheme", @as(c_int, c.GTK_INTERFACE_COLOR_SCHEME_LIGHT), @as(?*anyopaque, null)),
-            .dark => c.g_object_set(settings, "gtk-interface-color-scheme", @as(c_int, c.GTK_INTERFACE_COLOR_SCHEME_DARK), @as(?*anyopaque, null)),
-        }
+    /// The theme chosen changed: whose word the colour setting is may have too.
+    /// What the window wears does not change here; see `showDark`.
+    fn applyTheme(self: *Shell, _: prefs.Theme, _: ?prefs.Theme) anyerror!void {
         self.readSystem();
     }
 
-    /// What the desktop asks for: dark colours, and no animations. The colour
-    /// scheme is only the desktop's while the app's theme is "System".
+    /// Reads what the desktop asks for (dark colours, no animations) and tells
+    /// GTK which colours its own widgets wear: those of the look on show, like
+    /// the rest of the window, not those of a look still on its way in.
+    ///
+    /// Under "System" the colour setting is the desktop's and is left alone
+    /// while the desktop and the look on show agree. While they differ (the
+    /// desktop went dark and the maps are still getting there) the app holds
+    /// the setting at what is shown; each time through, it lets go for long
+    /// enough to read the desktop's word, all before the next frame.
     fn readSystem(self: *Shell) void {
+        // Letting go of the setting and taking it again both come back here.
+        if (self.reading) return;
+        self.reading = true;
+        defer self.reading = false;
         const settings = c.gtk_settings_get_default();
         const p = &self.app.prefs;
         var animate: c.gboolean = 1;
         c.g_object_get(settings, "gtk-enable-animations", &animate, @as(?*anyopaque, null));
         ui.report(prefs.Prefs.choose(p.system_calm, animate == 0));
-        if ((p.theme.getUntracked() catch .system) != .system) return;
-        var scheme: c_int = 0;
-        c.g_object_get(settings, "gtk-interface-color-scheme", &scheme, @as(?*anyopaque, null));
-        ui.report(prefs.Prefs.choose(p.system_dark, scheme == c.GTK_INTERFACE_COLOR_SCHEME_DARK));
+        const shown = (self.app.look_shown.getUntracked() catch prefs.Look{}).dark;
+        if ((p.theme.getUntracked() catch .system) == .system) {
+            if (self.scheme_held) c.gtk_settings_reset_property(settings, "gtk-interface-color-scheme");
+            self.scheme_held = false;
+            var scheme: c_int = 0;
+            c.g_object_get(settings, "gtk-interface-color-scheme", &scheme, @as(?*anyopaque, null));
+            const desktop = scheme == c.GTK_INTERFACE_COLOR_SCHEME_DARK;
+            ui.report(prefs.Prefs.choose(p.system_dark, desktop));
+            if (desktop == shown) return;
+        }
+        const wear: c_int = if (shown) c.GTK_INTERFACE_COLOR_SCHEME_DARK else c.GTK_INTERFACE_COLOR_SCHEME_LIGHT;
+        c.g_object_set(settings, "gtk-interface-color-scheme", wear, @as(?*anyopaque, null));
+        self.scheme_held = true;
     }
 
     fn onSystemChanged(_: ?*c.GtkSettings, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
@@ -250,8 +271,32 @@ pub const Shell = struct {
     }
 
     /// The window's own colours follow the map's: `style.css` keys them on this class.
+    ///
+    /// The look on show changed. The maps draw it in the main window's next
+    /// frame, so the colours change at the start of that same frame, not here:
+    /// changed here, another window of the app (Preferences, which has its own
+    /// frames) could repaint in the new colours before the map has.
     fn showDark(self: *Shell) anyerror!void {
-        if (try self.app.prefs.dark.get()) c.gtk_widget_add_css_class(self.window, "dark") else c.gtk_widget_remove_css_class(self.window, "dark");
+        _ = try self.app.look_shown.get();
+        if (c.gtk_widget_get_mapped(self.window) == 0) return self.dress();
+        if (self.dress_tick == 0) self.dress_tick = c.gtk_widget_add_tick_callback(self.window, onDress, self, null);
+    }
+
+    /// At the start of a frame of the main window, before it is laid out and painted.
+    fn onDress(_: ?*c.GtkWidget, _: ?*c.GdkFrameClock, data: c.gpointer) callconv(.c) c.gboolean {
+        const self = of(data);
+        self.dress_tick = 0;
+        self.dress();
+        return 0;
+    }
+
+    /// Puts the look on show on everything GTK draws: its own widgets' colour
+    /// scheme, this window's colours, and the Preferences window's.
+    fn dress(self: *Shell) void {
+        self.readSystem();
+        const dark = (self.app.look_shown.getUntracked() catch prefs.Look{}).dark;
+        if (dark) c.gtk_widget_add_css_class(self.window, "dark") else c.gtk_widget_remove_css_class(self.window, "dark");
+        self.prefs_dialog.dress(dark);
     }
 
     fn showRegions(self: *Shell) anyerror!void {
@@ -1464,7 +1509,7 @@ const Overview = struct {
 
     fn repaint(self: *Overview) anyerror!void {
         _ = try self.app.active_pane.get();
-        _ = try self.app.prefs.look.get();
+        _ = try self.app.look_shown.get();
         for (self.app.panes) |slot| if (try slot.get()) |pane| {
             _ = try pane.viewport.get();
         };
@@ -1485,7 +1530,7 @@ const Overview = struct {
     fn onDraw(_: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, w: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         const size: geo.Size = .{ .w = @floatFromInt(w), .h = @floatFromInt(h) };
-        const look = self.app.prefs.look.getUntracked() catch prefs.Look{};
+        const look = self.app.look_shown.getUntracked() catch prefs.Look{};
         if (self.base == null or !std.meta.eql(self.base_size, size) or !std.meta.eql(self.base_look, look)) {
             if (self.base) |old| c.cairo_surface_destroy(old);
             // Match the window's pixel density so the cached map stays sharp.

@@ -124,6 +124,9 @@ pub const MapPane = struct {
         const owner = self.state.owner;
         try self.world.init(gpa, owner, app.world_hub, app.map.world);
         errdefer self.world.deinit();
+        // This map is one of those a change of look waits for.
+        app.gate.join(.{ .ctx = self, .ready = readyFor });
+        errdefer app.gate.leave(self);
         _ = try g.RenderEffect.new(owner, self, showNotice);
         _ = try g.watch(owner, self, offlineWanted, offlineChanged, false);
         // This pane's own count of loads it is waiting for. It goes with the pane.
@@ -146,6 +149,7 @@ pub const MapPane = struct {
     /// widgets and frees it. The caller has already taken `root` out of its parent.
     pub fn destroy(self: *MapPane) void {
         if (self.tick != 0) c.gtk_widget_remove_tick_callback(self.area, self.tick);
+        self.app.gate.leave(self);
         self.state.deinit();
         self.signals.disconnectAll();
         canvas.detach(self.area);
@@ -318,7 +322,9 @@ pub const MapPane = struct {
         _ = try self.app.trips.inspected.get();
         _ = try self.isMarked();
         try self.world.arrived.track();
+        // The look chosen sets the workers going; the look on show is what is drawn.
         _ = try self.app.prefs.look.get();
+        _ = try self.app.look_shown.get();
         c.gtk_widget_queue_draw(self.area);
     }
 
@@ -490,8 +496,16 @@ pub const MapPane = struct {
         return self.world.announced;
     }
 
+    /// Whether this map can show `look` whole now. Asked by the gate, never from a frame.
+    fn readyFor(ctx: *anyopaque, look: prefs.Look, now: i64) bool {
+        const self: *MapPane = @ptrCast(@alignCast(ctx));
+        return self.world.ready(look, now);
+    }
+
     /// Pictures came in, so the disk cache may have grown: whoever shows its size is told.
+    /// And a chosen look that was waiting for them may now be ready to show.
     fn onArrival(self: *MapPane, _: u64, _: ?u64) anyerror!void {
+        try self.app.gate.check();
         try self.app.cache_touched.set(try self.app.cache_touched.getUntracked() +% 1);
     }
 
@@ -646,7 +660,8 @@ pub const MapPane = struct {
         const view = self.scene() catch return;
         if (view.size.w < 1 or view.size.h < 1) return;
         const sharp = self.displayScale();
-        const look = self.app.prefs.look.getUntracked() catch prefs.Look{};
+        const chosen = self.app.prefs.look.getUntracked() catch prefs.Look{};
+        const shown = self.app.look_shown.getUntracked() catch chosen;
         // Where the map will be when the running animation ends: pictures are ordered for there.
         const ahead: ?Camera = if (self.anim) |anim| switch (anim) {
             .zoom => |z| self.state.limit(view.cam.zoomedAbout(view.size, z.anchor, z.zoom)) catch null,
@@ -666,7 +681,7 @@ pub const MapPane = struct {
             .y = @floatCast(@round(corner[1] * sharp) - corner[1] * sharp),
         };
         c.gtk_snapshot_translate(snapshot, &nudge);
-        self.world.paint(snapshot, view.cam, view.size, sharp, look, ahead);
+        self.world.paintAs(snapshot, view.cam, view.size, sharp, shown, chosen, ahead);
         // Where the app's own pins stand, it names the ground too, so pins and
         // street names share one claim on room; the world's names stop at its edge.
         const own_places: ?geo.Rect = if (self.ownNames(view.cam)) self.app.map.bounds else null;
