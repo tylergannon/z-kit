@@ -75,6 +75,18 @@ const paris = [_]osrm.Stop{
     .{ .position = .{ .lat = 48.860611, .lon = 2.337644 }, .name = "Louvre Museum" },
 };
 
+test "public services accept the reactive worker's atomic cancellation flag" {
+    var client = services.Client.init(a, testing.io, .{ .offline_only = true });
+    defer client.deinit();
+    const flag = std.atomic.Value(bool).init(true);
+    const point = paris[0].position;
+    try testing.expectError(error.Canceled, geocode.search(&client, "35.6812, 139.7671", null, &flag));
+    try testing.expectError(error.Canceled, geocode.reverse(&client, point, &flag));
+    try testing.expectError(error.Canceled, osrm.route(&client, .driving, &paris, &flag));
+    try testing.expectError(error.Canceled, overpass.lookup(&client, .{ .type = .way, .id = 5013364 }, &flag));
+    try testing.expectError(error.Canceled, overpass.nearby(&client, .{ .south = 48.82, .west = 2.27, .north = 48.88, .east = 2.35 }, &flag));
+}
+
 test "Paris routes provide honest estimates and mode-specific alternatives" {
     const fixtures = [_][]const u8{ @embedFile("osrm_paris"), @embedFile("osrm_paris_cycle"), @embedFile("osrm_paris_walk") };
     var previous_duration: f64 = 0;

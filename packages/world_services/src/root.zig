@@ -5,6 +5,7 @@ pub const LatLon = types.LatLon;
 pub const Bounds = types.Bounds;
 pub const OsmRef = types.OsmRef;
 pub const Client = net.Client;
+pub const CancelFlag = net.CancelFlag;
 pub const Cancellation = net.Cancellation;
 pub const Error = net.Error;
 

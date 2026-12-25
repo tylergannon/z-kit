@@ -47,7 +47,8 @@ pub const Results = struct {
 
 /// Run in a worker task. The request is cancellable and uses the session's
 /// bounded Overpass cache. An absent OSM object yields an empty list.
-pub fn lookup(client: *net.Client, osm: OsmRef, cancel: ?*const net.Cancellation) net.Error!Results {
+pub fn lookup(client: *net.Client, osm: OsmRef, cancel: ?*const net.CancelFlag) net.Error!Results {
+    try client.checkCancellation(cancel);
     if (osm.id == 0) return error.InvalidInput;
     var query: [128]u8 = undefined;
     const text = std.fmt.bufPrint(&query, "[out:json][timeout:10];{s}({d});out tags center;", .{
@@ -58,7 +59,8 @@ pub fn lookup(client: *net.Client, osm: OsmRef, cancel: ?*const net.Cancellation
 
 /// Search a small viewport for named amenities, shops, tourism and leisure.
 /// The endpoint returns at most 64 elements. The bounds can cross the date line.
-pub fn nearby(client: *net.Client, area: Bounds, cancel: ?*const net.Cancellation) net.Error!Results {
+pub fn nearby(client: *net.Client, area: Bounds, cancel: ?*const net.CancelFlag) net.Error!Results {
+    try client.checkCancellation(cancel);
     if (!area.valid() or area.south == area.north or area.west == area.east) return error.InvalidInput;
     const width = if (area.east >= area.west) area.east - area.west else 360 + area.east - area.west;
     if (width <= 0 or width > 0.15 or area.north - area.south > 0.15) return error.InvalidInput;
@@ -69,7 +71,7 @@ pub fn nearby(client: *net.Client, area: Bounds, cancel: ?*const net.Cancellatio
     return run(client, text, cancel);
 }
 
-fn run(client: *net.Client, query: []const u8, cancel: ?*const net.Cancellation) net.Error!Results {
+fn run(client: *net.Client, query: []const u8, cancel: ?*const net.CancelFlag) net.Error!Results {
     var url: std.Io.Writer.Allocating = .init(client.allocator);
     defer url.deinit();
     url.writer.writeAll("https://overpass-api.de/api/interpreter?data=") catch return error.OutOfMemory;
