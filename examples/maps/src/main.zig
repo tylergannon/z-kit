@@ -119,6 +119,7 @@ pub fn main() !void {
 test {
     _ = @import("geo.zig");
     _ = @import("prefs.zig");
+    _ = @import("carto.zig");
     _ = @import("hours.zig");
     _ = @import("clock.zig");
     _ = @import("mapdata.zig");

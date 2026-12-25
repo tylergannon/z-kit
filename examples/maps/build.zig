@@ -10,6 +10,9 @@ pub fn build(b: *std.Build) void {
     // for the same package with the same options, so the build hands back one instance.
     const stores = b.dependency("reactive_stores", .{ .target = target, .optimize = optimize }).module("reactive_stores");
     const routing = b.dependency("maps_routing", .{ .target = target, .optimize = optimize }).module("maps_routing");
+    // Worldwide vector tiles: projection, decoding, fetching and the disk cache.
+    const world_tiles_dep = b.dependency("world_tiles", .{ .target = target, .optimize = optimize });
+    const world_tiles = world_tiles_dep.module("world_tiles");
 
     const gtk = b.addTranslateC(.{
         .root_source_file = b.path("src/gtk.h"),
@@ -29,6 +32,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("reactive_graph", graph);
     exe_mod.addImport("reactive_stores", stores);
     exe_mod.addImport("maps_routing", routing);
+    exe_mod.addImport("world_tiles", world_tiles);
     exe_mod.addAnonymousImport("portland.zkmap", .{ .root_source_file = b.path("data/portland.zkmap") });
     exe_mod.linkSystemLibrary("gtk4", .{ .use_pkg_config = .yes });
 
@@ -38,6 +42,11 @@ pub fn build(b: *std.Build) void {
     run.has_side_effects = true;
     b.step("run", "Open the Maps window").dependOn(&run.step);
 
+    // Real OpenFreeMap tiles recorded by the tile package, so the tests draw real ground with no network.
+    for ([_][]const u8{ "world", "tokyo", "paris", "portland" }) |name| {
+        const file = b.fmt("{s}.pbf", .{name});
+        exe_mod.addAnonymousImport(file, .{ .root_source_file = world_tiles_dep.path(b.fmt("testdata/{s}", .{file})) });
+    }
     const tests = b.addTest(.{ .root_module = exe_mod });
     b.step("test", "Run the Maps unit tests (no display needed)").dependOn(&b.addRunArtifact(tests).step);
 }
