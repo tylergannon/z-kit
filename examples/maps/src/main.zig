@@ -10,7 +10,7 @@ const wt = @import("world_tiles");
 const ws = @import("world_services");
 const carto = @import("ground/carto.zig");
 const worldview = @import("ground/worldview.zig");
-const Bridge = @import("bridge.zig").Bridge;
+const Bridge = @import("gtk_support").Bridge;
 const Clock = @import("portland/clock.zig").Clock;
 const Session = @import("session/session.zig").Session;
 const Net = @import("offline/netctl.zig").Net;
@@ -217,7 +217,7 @@ test {
     _ = @import("state.zig");
     _ = @import("testing.zig");
     _ = @import("ui.zig");
-    _ = @import("bridge.zig");
+    _ = @import("gtk_support");
     _ = @import("ground/tests.zig");
     _ = @import("pane/tests.zig");
     _ = @import("shell/tests.zig");

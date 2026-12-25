@@ -15,6 +15,8 @@ const Options = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.Optimize,
     gtk: ?*std.Build.Step,
+    modules: ?GtkModules = null,
+    lane: ?[]const u8 = null,
     run: *std.Build.Step,
     tests: *std.Build.Step,
 };
@@ -23,7 +25,13 @@ const Options = struct {
 const Lane = enum { all, ground, pane, shell, portland, places, points, guides, trips, offline, session };
 
 pub fn addSteps(b: *std.Build, options: Options) void {
-    const lane = b.option(Lane, "lane", "Maps test directory under src/ (default all)") orelse .all;
+    const lane = if (options.lane) |name|
+        std.meta.stringToEnum(Lane, name) orelse blk: {
+            options.tests.dependOn(&b.addFail(b.fmt("Unknown Maps lane: {s}", .{name})).step);
+            break :blk Lane.all;
+        }
+    else
+        b.option(Lane, "lane", "Maps test directory under src/ (default all)") orelse .all;
     const require_gtk = options.gtk orelse {
         const missing = b.addFail("GTK targets require Linux and GTK 4 development files (pkg-config gtk4)");
         options.run.dependOn(&missing.step);
@@ -31,17 +39,10 @@ pub fn addSteps(b: *std.Build, options: Options) void {
         return;
     };
 
-    const gtk = b.addTranslateC(.{
-        .root_source_file = options.base.path(b, "src/gtk.h"),
-        .target = options.target,
-        .optimize = options.optimize,
-        .link_libc = true,
-    });
-    gtk.step.dependOn(require_gtk);
-    gtk.linkSystemLibrary("gtk4", .{ .use_pkg_config = .yes });
-    const c = gtk.createModule();
+    // The standalone Maps build has its own graph.
+    const modules = options.modules orelse gtkModules(b, b.path("../../hosts/gtk_support"), options.target, options.optimize, require_gtk);
 
-    const maps_exe = b.addExecutable(.{ .name = "z-kit-maps", .root_module = appModule(b, options, c) });
+    const maps_exe = b.addExecutable(.{ .name = "z-kit-maps", .root_module = appModule(b, options, modules) });
     b.installArtifact(maps_exe);
     const run = b.addRunArtifact(maps_exe);
     run.has_side_effects = true;
@@ -49,7 +50,7 @@ pub fn addSteps(b: *std.Build, options: Options) void {
 
     // Compile all GTK handlers even for a filtered test run.
     options.tests.dependOn(&maps_exe.step);
-    const test_mod = appModule(b, options, c);
+    const test_mod = appModule(b, options, modules);
     const tiles = b.dependency("world_tiles", .{ .target = options.target, .optimize = options.optimize });
     test_mod.addImport("tile_fixtures", tiles.module("tile_fixtures"));
     const config = b.addOptions();
@@ -66,14 +67,38 @@ pub fn addSteps(b: *std.Build, options: Options) void {
     options.tests.dependOn(&tests.step);
 }
 
-fn appModule(b: *std.Build, options: Options, c: *std.Build.Module) *std.Build.Module {
+pub const GtkModules = struct { c: *std.Build.Module, bridge: *std.Build.Module };
+
+/// Translate once per build graph so both hosts see identical C types.
+pub fn gtkModules(b: *std.Build, base: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize, prerequisite: *std.Build.Step) GtkModules {
+    const gtk = b.addTranslateC(.{
+        .root_source_file = base.path(b, "gtk.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    gtk.step.dependOn(prerequisite);
+    gtk.linkSystemLibrary("gtk4", .{ .use_pkg_config = .yes });
+    const c = gtk.createModule();
+    const bridge = b.createModule(.{
+        .root_source_file = base.path(b, "bridge.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    bridge.addImport("c", c);
+    bridge.addImport("reactive_graph", b.dependency("reactive_graph", .{ .target = target, .optimize = optimize }).module("reactive_graph"));
+    return .{ .c = c, .bridge = bridge };
+}
+
+fn appModule(b: *std.Build, options: Options, modules: GtkModules) *std.Build.Module {
     const app = b.createModule(.{
         .root_source_file = options.base.path(b, "src/main.zig"),
         .target = options.target,
         .optimize = options.optimize,
         .link_libc = true,
     });
-    app.addImport("c", c);
+    app.addImport("c", modules.c);
+    app.addImport("gtk_support", modules.bridge);
     // Identical options reuse the package instances shared with the portable suites.
     inline for (.{ "reactive_graph", "reactive_stores", "maps_routing", "world_tiles", "world_services" }) |name| {
         const dep = b.dependency(name, .{ .target = options.target, .optimize = options.optimize });

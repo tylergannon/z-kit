@@ -1,4 +1,4 @@
-//! Runs the reactive executor, and delivers finished worker jobs, from the GLib main loop.
+//! Owns GLib dispatch policy for hosts that drive the reactive worker pump.
 //!
 //! Worker threads never touch the graph. A finished job only wakes the main
 //! context; `dispatch` then pumps the worker, which queues each result as an
