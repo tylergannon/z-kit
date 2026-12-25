@@ -194,6 +194,14 @@ pub const Saving = enum {
     pub fn locks(saving: Saving) bool {
         return saving != .fine and saving != .not_written;
     }
+
+    /// What a Save button says of something saved. While nothing is written
+    /// it must not say "Saved": the thing is kept until the window closes, no longer.
+    pub fn savedLabel(saving: Saving) [*:0]const u8 {
+        return if (saving.locks()) "\u{2605} Not on disk" else "\u{2605} Saved";
+    }
+
+    pub const kept_here = "Kept for this window only: saved places are not being written to disk. Click to remove";
 };
 
 pub const App = struct {

@@ -59,7 +59,7 @@ The file is only ever written when all of it was read and understood. If it is t
 but cannot be opened, is cut short or damaged (a pin without half its coordinates, a
 gap in the list, a setting that says nothing known), was written by a newer version,
 cannot be copied aside first, or was changed by another window of the app since this
-one read it, then this window writes nothing for as long as it is open, the file stays
+one read it, then this window writes nothing to that file for as long as it is open (trips have their own files and are still saved), the file stays
 exactly as it was, and a band across the top of the window says so and where the file
 is. What could be read is still shown, and Offline Only is on if the file could not
 say. A change made just before the window closes is written. `ZKIT_MAPS_STATS=1` prints the live reactive

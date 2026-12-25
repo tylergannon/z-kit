@@ -548,8 +548,9 @@ pub const Shell = struct {
 // ---------------------------------------------------------------------------
 
 /// A band across the top of the window that says, for as long as it is so,
-/// that what the user saves is not being written to disk: why, that the file
-/// was not touched, and where the file is. A Save that seems to work while
+/// that saved places and settings are not being written to disk: why, that
+/// the file was not touched, and where the file is. Trips have their own
+/// files and are kept all the same, so it does not say "nothing". A Save that seems to work while
 /// nothing is kept would be worse than no Save.
 const SaveNotice = struct {
     app: *App,
@@ -586,7 +587,7 @@ const SaveNotice = struct {
         c.gtk_widget_set_visible(self.root, @intFromBool(saving != .fine));
         if (saving == .fine) return;
         ui.setText(self.title, if (saving.locks())
-            "Nothing you save or change in this window is being kept."
+            "Changes to saved places and settings won\u{2019}t be kept in this window. Trips are still saved."
         else
             "Your last change has not been saved yet.");
         const file_is = "The file that holds your saved places and settings ";
@@ -605,10 +606,12 @@ const SaveNotice = struct {
         });
         const path: []const u8 = if (self.app.session_file) |file| std.mem.span(file) else "";
         c.gtk_widget_set_visible(self.file, @intFromBool(path.len != 0));
-        if (saving == .no_copy) {
-            ui.setTextFmt(self.file, "File: {s}\nThe copy would be: {s}.pre-w4.bak", .{ path, path });
-        } else {
-            ui.setTextFmt(self.file, "File: {s}", .{path});
+        // What to do about it, where there is something to do.
+        const next = "To save again: close Maps, repair the file or move it aside, and open Maps again.";
+        switch (saving) {
+            .no_copy => ui.setTextFmt(self.file, "File: {s}\nThe copy would be: {s}.pre-w4.bak\nTo save again: close Maps, make room for that copy, and open Maps again.", .{ path, path }),
+            .unreadable, .damaged, .newer => ui.setTextFmt(self.file, "File: {s}\n" ++ next, .{path}),
+            else => ui.setTextFmt(self.file, "File: {s}", .{path}),
         }
     }
 };
@@ -1552,8 +1555,9 @@ const Details = struct {
             c.gtk_label_set_max_width_chars(@ptrCast(link_text), 30);
         }
 
-        c.gtk_button_set_label(@ptrCast(self.save), if (saved) "\u{2605} Saved" else "\u{2606} Save");
-        c.gtk_widget_set_tooltip_text(self.save, if (saved) "Remove from your saved places" else "Keep this place in Saved");
+        const saving = try self.app.saving.get();
+        c.gtk_button_set_label(@ptrCast(self.save), if (saved) saving.savedLabel() else "\u{2606} Save");
+        c.gtk_widget_set_tooltip_text(self.save, if (!saved) "Keep this place in Saved" else if (saving.locks()) state.Saving.kept_here else "Remove from your saved places");
         if (saved) c.gtk_widget_add_css_class(self.save, "saved") else c.gtk_widget_remove_css_class(self.save, "saved");
         ui.setTextFmt(self.osm, "OpenStreetMap {t} {d}", .{ place.key.kind, place.key.id });
     }
