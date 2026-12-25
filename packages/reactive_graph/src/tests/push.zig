@@ -279,3 +279,123 @@ test "immediate effects run depth first after every sibling memo is marked" {
     try t.expectEqual(3, v.indirect_runs);
     try t.expectEqual(3, v.direct_runs);
 }
+
+// One recursive call per memo would need far more than this at the depth below,
+// whatever stack limit the machine gives its main thread.
+const shallow_stack = 256 * 1024;
+
+test "a write invalidates a 25,000 memo chain on a shallow stack" {
+    var result: anyerror!void = {};
+    const thread = try std.Thread.spawn(.{ .stack_size = shallow_stack }, struct {
+        fn run(out: *anyerror!void) void {
+            out.* = pushThroughDeepChain(25_000);
+        }
+    }.run, .{&result});
+    thread.join();
+    try result;
+}
+
+fn pushThroughDeepChain(comptime depth: usize) anyerror!void {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    const Link = struct {
+        source: g.RwSignal(i32),
+        below: ?g.Memo(i32) = null,
+        fn compute(l: *@This()) anyerror!i32 {
+            return if (l.below) |below| below.get() else l.source.get();
+        }
+    };
+    const Tail = struct {
+        memo: g.Memo(i32),
+        shown: i32 = -1,
+        fn show(c: *@This()) anyerror!void {
+            c.shown = try c.memo.get();
+        }
+    };
+    const source = try g.RwSignal(i32).new(owner, 0);
+    const links = try t.allocator.alloc(Link, depth);
+    defer t.allocator.free(links);
+    const memos = try t.allocator.alloc(g.Memo(i32), depth);
+    defer t.allocator.free(memos);
+    // Pull is still recursive. Reading each memo as soon as it exists keeps
+    // every pull one level deep while it subscribes the memo to the one below.
+    for (links, memos, 0..) |*link, *memo, i| {
+        link.* = .{ .source = source, .below = if (i == 0) null else memos[i - 1] };
+        memo.* = try g.Memo(i32).new(owner, link, Link.compute);
+        try t.expectEqual(0, try memo.getUntracked());
+    }
+    var tail = Tail{ .memo = memos[depth - 1] };
+    _ = try g.RenderEffect.new(owner, &tail, Tail.show);
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(0, tail.shown);
+
+    // Only a walk that reaches the far end of the chain wakes the effect.
+    try source.set(1);
+    try t.expect(rt.executor.hasWork());
+    for (memos) |memo| try t.expectEqual(1, try memo.getUntracked());
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(1, tail.shown);
+
+    // Every frame was closed, so a second write walks the whole chain again.
+    try source.set(2);
+    try t.expect(rt.executor.hasWork());
+    for (memos) |memo| try t.expectEqual(2, try memo.getUntracked());
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(2, tail.shown);
+}
+
+test "a write wakes effects in depth-first subscription order across a shared memo" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    const Log = struct {
+        items: [8]u8 = undefined,
+        len: usize = 0,
+    };
+    const View = struct {
+        source: g.RwSignal(i32),
+        left: g.Memo(i32) = undefined,
+        right: g.Memo(i32) = undefined,
+        joined: g.Memo(i32) = undefined,
+
+        fn read(v: *@This()) anyerror!i32 {
+            return v.source.get();
+        }
+        fn join(v: *@This()) anyerror!i32 {
+            return try v.left.get() + try v.right.get();
+        }
+    };
+    const Watch = struct {
+        memo: g.Memo(i32),
+        log: *Log,
+        name: u8,
+        fn run(w: *@This()) anyerror!void {
+            _ = try w.memo.get();
+            w.log.items[w.log.len] = w.name;
+            w.log.len += 1;
+        }
+    };
+    var log = Log{};
+    var v = View{ .source = try .new(owner, 0) };
+    v.left = try .new(owner, &v, View.read);
+    v.right = try .new(owner, &v, View.read);
+    v.joined = try .new(owner, &v, View.join);
+    // Subscription order: left gets a, joined, c. right gets joined, d.
+    // joined gets b. The walk enters joined once, from left.
+    var a = Watch{ .memo = v.left, .log = &log, .name = 'a' };
+    _ = try g.RenderEffect.new(owner, &a, Watch.run);
+    var b = Watch{ .memo = v.joined, .log = &log, .name = 'b' };
+    _ = try g.RenderEffect.new(owner, &b, Watch.run);
+    var c = Watch{ .memo = v.left, .log = &log, .name = 'c' };
+    _ = try g.RenderEffect.new(owner, &c, Watch.run);
+    var d = Watch{ .memo = v.right, .log = &log, .name = 'd' };
+    _ = try g.RenderEffect.new(owner, &d, Watch.run);
+    try rt.executor.runUntilIdle();
+    log.len = 0;
+    try v.source.set(1);
+    try rt.executor.runUntilIdle();
+    try t.expectEqualStrings("abcd", log.items[0..log.len]);
+}
