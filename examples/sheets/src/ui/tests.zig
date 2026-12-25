@@ -682,8 +682,10 @@ const Workbook = struct {
     grid: Grid,
     history: History,
     engine: Engine,
+    closed: bool,
 
     fn init(self: *Workbook) !void {
+        self.closed = false;
         self.rt = g.Runtime.init(std.testing.allocator);
         self.owner = try g.Owner.new(&self.rt);
         self.worker = .{ .rt = &self.rt, .gpa = std.testing.allocator, .io = std.testing.io, .limit = 1, .host = &self.rt, .wake = struct {
@@ -694,11 +696,26 @@ const Workbook = struct {
         self.engine = try Engine.init(self.owner, &self.worker, &self.grid);
     }
 
-    fn deinit(self: *Workbook) void {
+    /// Closes the document and proves nothing reactive outlives it. The
+    /// engine may keep nodes of its own for as long as it lives, so the
+    /// count that must reach zero is the one taken after it has gone.
+    fn close(self: *Workbook) !void {
+        if (self.closed) return;
+        self.closed = true;
         self.engine.deinit();
         self.history.deinit();
         self.grid.deinit();
         self.owner.deinit();
+        try self.rt.executor.runUntilIdle();
+        try expectEqual(0, self.rt.stats.owners);
+        try expectEqual(0, self.rt.stats.nodes);
+        try expectEqual(0, self.rt.stats.effects);
+        try expectEqual(0, self.rt.stats.guards);
+        try expectEqual(0, self.rt.stats.tasks);
+    }
+
+    fn deinit(self: *Workbook) void {
+        self.close() catch {};
         self.worker.deinit();
         self.rt.deinit();
     }
@@ -1064,9 +1081,21 @@ test "the status bar totals count numbers only and average what they counted" {
 
 // The widget tree
 
+var gtk_state: enum { unknown, ready, absent } = .unknown;
+
+/// GTK is asked once. A second `gtk_init_check` can report success with no
+/// display behind it, so the answer is kept and a real display is required.
+fn gtkReady() bool {
+    const c = @import("c");
+    if (gtk_state == .unknown) {
+        gtk_state = if (c.gtk_init_check() != 0 and c.gdk_display_get_default() != null) .ready else .absent;
+    }
+    return gtk_state == .ready;
+}
+
 test "the whole widget tree mounts and tears down with no live reactive state" {
     const c = @import("c");
-    if (c.gtk_init_check() == 0) return error.SkipZigTest;
+    if (!gtkReady()) return error.SkipZigTest;
     var book: Workbook = undefined;
     try book.init();
     defer book.deinit();
@@ -1082,15 +1111,17 @@ test "the whole widget tree mounts and tears down with no live reactive state" {
         try expectEqual(ed.Mode.navigating, grid_view.editor.mode());
     }
     try book.rt.executor.runUntilIdle();
+    // The view's own scopes, effects and guards are gone; the engine may still hold nodes for cells the view read.
     try expectEqual(before.owners, book.rt.stats.owners);
-    try expectEqual(before.nodes, book.rt.stats.nodes);
     try expectEqual(before.effects, book.rt.stats.effects);
     try expectEqual(before.guards, book.rt.stats.guards);
+    try expectEqual(before.tasks, book.rt.stats.tasks);
+    try book.close();
 }
 
 test "a cell too long for the edit field is not opened, and an untouched edit changes nothing" {
     const c = @import("c");
-    if (c.gtk_init_check() == 0) return error.SkipZigTest;
+    if (!gtkReady()) return error.SkipZigTest;
     var book: Workbook = undefined;
     try book.init();
     defer book.deinit();
@@ -1121,11 +1152,40 @@ test "a cell too long for the edit field is not opened, and an untouched edit ch
         try expect(grid_view.commitEdit());
         try expectEqual(ed.Mode.navigating, grid_view.editor.mode());
         try expectEqual(1234567890123456, (try book.grid.read(book.at(cell(1, 0)))).content.literal.number);
+
+        // The fields count bytes. 40,000 two-byte letters would be cut short, so none of them go in.
+        const field: *c.GtkEditable = @ptrCast(grid_view.widgets.?.cell_text);
+        const wide = try std.testing.allocator.alloc(u8, 80_000);
+        defer std.testing.allocator.free(wide);
+        for (0..40_000) |i| wide[2 * i ..][0..2].* = "é".*;
+        grid_view.viewport.select(.single(cell(2, 0)));
+        grid_view.editInPlace();
+        try expectEqual(ed.Mode.editing, grid_view.editor.mode());
+        var position: c_int = 0;
+        c.gtk_editable_insert_text(field, wide.ptr, 80_000, &position);
+        try expectEqual(0, std.mem.len(@as([*:0]const u8, c.gtk_editable_get_text(field))));
+        try expect(std.mem.indexOf(u8, grid_view.notice.buf[0..grid_view.notice.len], "at most") != null);
+        // 30,000 of them fit, and every byte reaches the cell.
+        position = 0;
+        c.gtk_editable_insert_text(field, wide.ptr, 60_000, &position);
+        try expect(grid_view.commitEdit());
+        try expectEqualStrings(wide[0..60_000], try book.textAt(cell(2, 0)));
+        // A length of -1 means "to the terminator" and is measured the same way.
+        const tail = try std.testing.allocator.dupeSentinel(u8, wide[0..10_000], 0);
+        defer std.testing.allocator.free(tail);
+        grid_view.editInPlace();
+        position = -1;
+        c.gtk_editable_insert_text(field, tail.ptr, -1, &position);
+        try expectEqual(60_000, std.mem.len(@as([*:0]const u8, c.gtk_editable_get_text(field))));
+        try expect(grid_view.commitEdit());
+        try expectEqual(60_000, (try book.textAt(cell(2, 0))).len);
         try book.rt.executor.runUntilIdle();
     }
     try book.rt.executor.runUntilIdle();
+    // The view's own scopes, effects and guards are gone; the engine may still hold nodes for cells the view read.
     try expectEqual(before.owners, book.rt.stats.owners);
-    try expectEqual(before.nodes, book.rt.stats.nodes);
     try expectEqual(before.effects, book.rt.stats.effects);
     try expectEqual(before.guards, book.rt.stats.guards);
+    try expectEqual(before.tasks, book.rt.stats.tasks);
+    try book.close();
 }

@@ -34,7 +34,7 @@ const totals_cells = 100_000;
 const shown_bytes = 1024;
 /// The longest text the edit fields take. GTK's own text buffer stops a little
 /// above this and would drop the rest without a word, so the view refuses first.
-const edit_chars = 65_000;
+const edit_bytes = 65_000;
 const max_spans = 1024;
 const pad = 6;
 
@@ -1011,9 +1011,8 @@ pub const GridView = struct {
 
     /// Whether the edit fields can hold this text and hand it back unchanged.
     fn fitsField(text: []const u8) bool {
-        if (text.len > 4 * edit_chars or std.mem.indexOfScalar(u8, text, 0) != null) return false;
-        const chars = std.unicode.utf8CountCodepoints(text) catch return false;
-        return chars <= edit_chars;
+        if (text.len > edit_bytes or std.mem.indexOfScalar(u8, text, 0) != null) return false;
+        return std.unicode.utf8ValidateSlice(text);
     }
 
     /// F2: opens the active cell with its current content.
@@ -1072,7 +1071,7 @@ pub const GridView = struct {
     fn declineEdit(self: *GridView, from_bar: bool, err: anyerror) void {
         const w = self.widgets orelse return;
         if (err == error.TooLongToEdit) {
-            self.say(true, "This cell is too long to edit here (the limit is {d} characters), so it was left as it is.", .{edit_chars});
+            self.say(true, "This cell is too long to edit here (the limit is {d} bytes), so it was left as it is.", .{edit_bytes});
             c.gtk_widget_error_bell(w.area);
         } else self.refuse("Edit", err);
         // The formula bar goes back to showing the cell, and the grid takes the keys again.
@@ -1881,10 +1880,12 @@ pub const GridView = struct {
         const self: *GridView = @ptrCast(@alignCast(data));
         const w = self.widgets orelse return;
         if (self.syncing) return;
-        const have: i64 = c.gtk_text_get_text_length(@ptrCast(@alignCast(editable_field)));
-        if (have + c.g_utf8_strlen(text, length) <= edit_chars) return;
+        // The fields count bytes, not characters: 40,000 accented letters are 80,000 bytes.
+        const have = std.mem.len(@as([*:0]const u8, c.gtk_editable_get_text(editable_field)));
+        const adding = if (length < 0) std.mem.len(@as([*:0]const u8, text)) else @as(usize, @intCast(length));
+        if (have + adding <= edit_bytes) return;
         c.g_signal_stop_emission_by_name(@ptrCast(editable_field), "insert-text");
-        self.say(true, "A cell holds at most {d} characters here, so nothing was added.", .{edit_chars});
+        self.say(true, "A cell holds at most {d} bytes here, so nothing was added.", .{edit_bytes});
         c.gtk_widget_error_bell(w.area);
     }
 
