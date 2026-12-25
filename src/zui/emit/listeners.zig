@@ -8,7 +8,10 @@ pub fn event(w: *Writer, pass: output.Pass, site: plan.Site, ev: plan.Event) src
     const first = w.pos;
     const name = ev.name.text(w.source);
     if (pass == .mount) {
-        try w.print("    try zui_rt.listen(zui_owner, zui_doc, zui_{s}, .{s}, zui_state, zui_{s}_{s});\n", .{ site.name, @tagName(ev.kind), name, site.name });
+        // Register on the element itself. Document owns propagation, including target-only focus and blur.
+        try w.print("    try zui_rt.listen(zui_owner, zui_doc, zui_{s}, .{s}, zui_state, zui_{s}_{s});\n", .{
+            site.name, @tagName(ev.kind), name, site.name,
+        });
     } else {
         try w.print("fn zui_{s}_{s}(zui_state: zui_Slot, _: *zui_ui.Document, zui_event: zui_ui.Event) anyerror!void {{\n", .{ name, site.name });
         try w.write(
