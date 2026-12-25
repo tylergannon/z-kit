@@ -770,19 +770,24 @@ test "zooming away and straight back still fills every tile" {
     defer cache.deinit();
     var canvas: Canvas = .init();
     defer canvas.deinit();
+    // Let the whole-map picture arrive first, so its arrival is not what saves the day.
+    try host.settle();
+    try t.expect(hub.overview != null);
 
-    const home: geo.Camera = .{ .x = 0, .y = 0, .zoom = 2 };
-    try t.expect(cache.paint(canvas.cr, home, Canvas.size, 1, false));
+    // A window small enough to sit inside one tile: nothing else arrives to cause a repaint.
+    const small: geo.Size = .{ .w = 200, .h = 150 };
+    const home: geo.Camera = .{ .x = 60, .y = 47.5, .zoom = 2 };
+    try t.expect(cache.paint(canvas.cr, home, small, 1, false));
     try host.turn();
-    try t.expect(cache.paint(canvas.cr, .{ .x = 0, .y = 0, .zoom = 3 }, Canvas.size, 1, false));
-    try t.expect(cache.paint(canvas.cr, home, Canvas.size, 1, false));
+    try t.expect(cache.paint(canvas.cr, .{ .x = 60, .y = 47.5, .zoom = 3 }, small, 1, false));
+    try t.expect(cache.paint(canvas.cr, home, small, 1, false));
     // From here the view repaints only when told a tile is there to paint, as the app does.
     var seen = cache.announced;
     for (0..2000) |_| {
         try host.turn();
         if (cache.announced != seen) {
             seen = cache.announced;
-            try t.expect(cache.paint(canvas.cr, home, Canvas.size, 1, false));
+            try t.expect(cache.paint(canvas.cr, home, small, 1, false));
         }
         if (cache.whole_zoom == home.zoom) break;
         host.ms(1);
