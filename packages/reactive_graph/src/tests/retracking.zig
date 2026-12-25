@@ -843,6 +843,41 @@ test "a branch that drops a cascade gets fresh retries for its newly selected wr
     }
 }
 
+test "catching a nested writer failure keeps retries independent of unrelated nodes" {
+    const C = struct {
+        early: g.RwSignal(i32),
+        writer: g.Memo(i32) = undefined,
+        runs: usize = 0,
+
+        fn write(c: *@This()) !i32 {
+            try c.early.set(7);
+            return error.Transient;
+        }
+        fn read(c: *@This()) !i32 {
+            c.runs += 1;
+            const value = try c.early.get();
+            return value + (c.writer.get() catch |err| switch (err) {
+                error.Transient => 0,
+                else => return err,
+            });
+        }
+    };
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    var c = C{ .early = try .new(root, 0) };
+    c.writer = try .new(root, &c, C.write);
+    const reader = try g.Memo(i32).new(root, &c, C.read);
+    for ([_]usize{ 0, 1000 }) |extra| {
+        for (0..extra) |_| _ = try g.RwSignal(i32).new(root, 0);
+        c.runs = 0;
+        try t.expectEqual(7, try reader.get());
+        try t.expectEqual(2, c.runs);
+        try expectSettled(&rt, [_]g.Memo(i32){ c.writer, reader });
+    }
+}
+
 test "a nested writer that keeps both itself and its running reader due cannot trap a pull" {
     var rt = g.Runtime.init(t.allocator);
     defer rt.deinit();

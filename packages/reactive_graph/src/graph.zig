@@ -251,8 +251,11 @@ pub const Node = struct {
         const retry_limit = rt.stats.nodes;
         defer if (rt.observer) |observer| {
             const reader = observer.get();
-            if (reader.last_push > started and reader.state != .recheck_first_run)
-                reader.state = if (first_run) .recheck_first_run else .recheck;
+            if (reader.last_push > started and reader.state != .recheck_first_run) {
+                // A caught failure can keep the same writer uninitialized
+                // on every attempt. Only a committed first value is progress.
+                reader.state = if (first_run and handle.get().version != 0) .recheck_first_run else .recheck;
+            }
         };
         handle.get().openPull(null);
         var current = handle;
