@@ -157,7 +157,7 @@ fn expectSettled(rt: *const g.Runtime, memos: anytype) !void {
     for (memos) |memo| {
         const n = memo.ref.get().?.get();
         try t.expect(!n.checking and !n.running);
-        try t.expect(n.pull.parent == null and n.pull.index == 0 and n.pull.push_id == 0);
+        try t.expect(n.pull.parent == null and n.pull.index == 0 and n.pull.push_id == 0 and !n.pull.again);
         try t.expectEqual(0, n.source_marks);
         try t.expectEqual(0, n.next.count());
     }
@@ -728,4 +728,110 @@ test "writes during a check that leave settled inputs alone cause no extra runs"
         try t.expectEqual(1, c.reader_runs);
     }
     try expectSettled(&rt, [_]g.Memo(i32){ c.writer, c.reader });
+}
+
+test "an input written after its check still cuts off when it settles equal" {
+    const len = 10_000;
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const memos = try t.allocator.alloc(g.Memo(u64), len);
+    defer t.allocator.free(memos);
+    // The writer reaches the reader's first input through a deep chain
+    // whose lowest memo keeps only the parity of what was written.
+    var chain = Chain{ .input = try .new(root, 0), .memos = memos, .parity = true };
+    try chain.establish(root);
+    const C = struct {
+        rt: *g.Runtime,
+        chain: *Chain,
+        trigger: g.RwSignal(u64),
+        writer: g.Memo(u64) = undefined,
+        reader: g.Memo(u64) = undefined,
+        runs: [2]usize = @splat(0),
+        cleanups: usize = 0,
+
+        fn write(c: *@This()) anyerror!u64 {
+            const value = try c.trigger.get();
+            if (value > 0) try c.chain.input.set(value);
+            return 0;
+        }
+        fn read(c: *@This()) anyerror!u64 {
+            c.runs[0] += 1;
+            return try c.chain.last().get() + try c.writer.get();
+        }
+        fn show(c: *@This()) anyerror!void {
+            c.runs[1] += 1;
+            try g.Owner.current(c.rt).?.onCleanup(c, cleaned);
+            _ = try c.chain.last().get();
+            _ = try c.writer.get();
+        }
+        fn cleaned(c: *@This()) void {
+            c.cleanups += 1;
+        }
+    };
+    var c = C{ .rt = &rt, .chain = &chain, .trigger = try .new(root, 0) };
+    c.writer = try .new(root, &c, C.write);
+    c.reader = try .new(root, &c, C.read);
+    try t.expectEqual(len - 1, try c.reader.get());
+    const effect = try g.RenderEffect.new(root, &c, C.show);
+    // Whichever pulls first runs the writer, so give each a turn.
+    for ([_]u64{ 2, 4, 6, 8 }, 0..) |value, i| {
+        chain.resetCounters();
+        try c.trigger.set(value);
+        if (i % 2 == 0) try rt.executor.runUntilIdle();
+        try t.expectEqual(len - 1, try c.reader.get());
+        try rt.executor.runUntilIdle();
+        try t.expectEqual([2]usize{ 1, 1 }, c.runs);
+        try t.expectEqual(0, c.cleanups);
+        try t.expectEqual(1, chain.runs);
+    }
+    // A real change goes through once, settling the chain without nesting.
+    chain.resetCounters();
+    try c.trigger.set(3);
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(len, try c.reader.get());
+    try t.expectEqual([2]usize{ 2, 2 }, c.runs);
+    try t.expectEqual(1, c.cleanups);
+    try t.expectEqual(len, chain.runs);
+    try t.expectEqual(1, chain.deepest);
+    try expectSettled(&rt, memos);
+    effect.deinit();
+}
+
+test "inputs that keep writing to each other cannot trap a check" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const root = try g.Owner.new(&rt);
+    defer root.deinit();
+    const Peer = struct {
+        own: g.RwSignal(u64),
+        other: g.RwSignal(u64),
+        memo: g.Memo(u64) = undefined,
+        runs: usize = 0,
+
+        // Constant, and always leaves the other peer due for another run.
+        fn compute(p: *@This()) anyerror!u64 {
+            p.runs += 1;
+            try p.other.set(1 + try p.own.get());
+            return 0;
+        }
+        fn read(peers: *[2]@This()) anyerror!u64 {
+            return try peers[0].memo.get() + try peers[1].memo.get();
+        }
+    };
+    const a = try g.RwSignal(u64).new(root, 0);
+    const b = try g.RwSignal(u64).new(root, 0);
+    var peers = [2]Peer{ .{ .own = a, .other = b }, .{ .own = b, .other = a } };
+    for (&peers) |*p| p.memo = try .new(root, p, Peer.compute);
+    const reader = try g.Memo(u64).new(root, &peers, Peer.read);
+    try t.expectEqual(0, try reader.get());
+    for (0..3) |_| {
+        for (&peers) |*p| p.runs = 0;
+        try a.set(0);
+        try t.expectEqual(0, try reader.get());
+        // Two passes of the check, then one run of the reader.
+        for (peers) |p| try t.expectEqual(3, p.runs);
+        try expectSettled(&rt, [_]g.Memo(u64){ peers[0].memo, peers[1].memo, reader });
+    }
 }

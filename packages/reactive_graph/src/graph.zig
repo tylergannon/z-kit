@@ -79,9 +79,11 @@ const Pull = struct {
     /// changes when the node itself computes, so the index and the recorded
     /// version stay valid while inputs run arbitrary code.
     index: usize = 0,
-    /// The runtime's push when the frame opened. A later one means some
-    /// computation wrote a signal during this check.
+    /// The runtime's push when this pass over the inputs began. A later one
+    /// means some computation wrote a signal during the pass.
     push_id: u64 = 0,
+    /// On the second and last pass, which settles only inputs that moved.
+    again: bool = false,
     /// The node waiting on this one. Null where the pull began. Every other
     /// frame's node is held by a strong reference, released on ascent. The
     /// caller holds the node where the pull began.
@@ -240,11 +242,7 @@ pub const Node = struct {
         errdefer abandonPull(current);
         while (true) {
             const n = current.get();
-            if (n.state == .check and n.pull.index < n.sources.count()) {
-                const source = n.sources.reads.items[n.pull.index].source.upgrade() orelse {
-                    n.pull.index += 1;
-                    continue;
-                };
+            if (n.nextInput()) |source| {
                 const s = source.get();
                 const stale = s.needsPull() catch |err| {
                     source.deinit();
@@ -260,8 +258,7 @@ pub const Node = struct {
                 continue;
             }
             n.checking = false;
-            if (n.state == .check) n.state = if (n.inputMoved()) .dirty else .clean;
-            if (n.state == .dirty) try recompute(current);
+            if (n.state == .check) n.state = .clean else try recompute(current);
             n.settled_push = n.rt.push_id;
             const parent = n.pull.parent;
             n.pull = .{};
@@ -286,24 +283,53 @@ pub const Node = struct {
         n.pull = .{ .push_id = n.rt.push_id, .parent = parent };
     }
 
-    /// Whether an input changed after this check had already passed it,
-    /// because a later input's computation wrote to it or to its sources.
-    /// The push found this node already `.check` and left no other mark.
+    /// The next input to settle, as a strong reference, or null once the
+    /// check has its answer in `state`.
     ///
-    /// The caller answers with one run rather than another check. The run
-    /// reads current values, and it cannot repeat forever when an input
-    /// writes on every pull. An input that writes to its own sources was
-    /// pushed before it settled, so that alone does not count as a move.
-    fn inputMoved(n: *const Node) bool {
-        if (n.rt.push_id == n.pull.push_id) return false;
+    /// A later input's computation may write to an earlier input or to its
+    /// sources. The push finds this node already `.check` and leaves no mark
+    /// on it. So if anything was written during the first pass, a second one
+    /// settles the inputs that moved, in the same order, and an input that
+    /// comes out equal still spares this node a run. If inputs keep moving
+    /// each other through the second pass, the node runs instead. That bounds
+    /// the check at two visits per input.
+    fn nextInput(n: *Node) ?Observer {
+        while (n.state == .check) {
+            if (n.pull.index == n.sources.count()) {
+                if (n.rt.push_id == n.pull.push_id) return null;
+                if (n.pull.again) {
+                    if (n.anyInputMoved()) n.state = .dirty;
+                    return null;
+                }
+                n.pull = .{ .push_id = n.rt.push_id, .again = true, .parent = n.pull.parent };
+                continue;
+            }
+            const e = n.sources.reads.items[n.pull.index];
+            if (e.source.upgrade()) |source| {
+                if (!n.pull.again or source.get().movedSince(e.version)) return source;
+                source.deinit();
+            }
+            n.pull.index += 1;
+        }
+        return null;
+    }
+
+    fn anyInputMoved(n: *const Node) bool {
         for (n.sources.reads.items) |e| {
             const source = e.source.upgrade() orelse continue;
             defer source.deinit();
-            const s = source.get();
-            if (s.version != e.version) return true;
-            if (s.compute != null and s.state != .clean and s.last_push > s.settled_push) return true;
+            if (source.get().movedSince(e.version)) return true;
         }
         return false;
+    }
+
+    /// Whether an input a check already passed has, or may have, a new value.
+    /// A computation that writes to its own sources is pushed before it
+    /// settles, so being left `.check` by that alone does not count. Pulling
+    /// it again would only repeat the write.
+    fn movedSince(source: *const Node, version: u64) bool {
+        if (source.version != version) return true;
+        return source.compute != null and source.state != .clean and source.last_push > source.settled_push;
     }
 
     /// Accounts for the input at the frame's index once it is up to date. The
