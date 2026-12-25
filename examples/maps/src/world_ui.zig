@@ -663,15 +663,43 @@ pub const Card = struct {
         }
         const has_address = card.place.address.len != 0 or known.address.len != 0;
         c.gtk_widget_set_sensitive(self.copy_address, @intFromBool(has_address));
-        c.gtk_widget_set_tooltip_text(self.copy_address, if (has_address) "Copy the address to the clipboard" else "No address is recorded for this place");
         c.gtk_widget_set_sensitive(self.website, @intFromBool(known.website.len != 0));
-        // Said once the record has answered (or cannot): until then nobody knows.
-        const settled = facts != .loading;
         const no_site = known.website.len == 0;
-        ui.setText(self.lacking, if (!has_address and no_site) "No address or website is recorded for this place." else if (!has_address) "No address is recorded for this place." else "No website is recorded for this place.");
-        c.gtk_widget_set_visible(self.lacking, @intFromBool(settled and (no_site or !has_address)));
+        // Why a button is grey. That a place has no website or address is said
+        // only once its record has answered: a lookup that failed, or was never
+        // made, has not shown that anything is missing.
+        const offline = try self.app.prefs.offline_only.get();
+        const Why = struct { line: [:0]const u8, site: [:0]const u8, address: [:0]const u8 };
+        const answered: Why = .{
+            .line = if (!has_address and no_site) "No address or website is recorded for this place." else if (!has_address) "No address is recorded for this place." else "No website is recorded for this place.",
+            .site = "No website is recorded for this place",
+            .address = "No address is recorded for this place",
+        };
+        const why: Why = switch (facts) {
+            .ready => answered,
+            .loading => .{ .line = "", .site = "Looking for this place's website\u{2026}", .address = "Looking for this place's address\u{2026}" },
+            // The line with Retry on it says the rest.
+            .unavailable => .{ .line = "", .site = "This place's website could not be looked up. Press Retry.", .address = "This place's address could not be looked up. Press Retry." },
+            // No record to ask, nobody to ask, or a record that answered with nothing to add.
+            .none => if (card.place.osm == null) .{
+                .line = if (has_address) "A point on the map has no website." else "A point on the map has no address or website.",
+                .site = "A point on the map has no website",
+                .address = "A point on the map has no address",
+            } else if (offline) .{
+                .line = "Offline Only is on: this place's details were not looked up.",
+                .site = "Not looked up: Offline Only is on",
+                .address = "Not looked up: Offline Only is on",
+            } else if (self.app.world.backend != null) answered else .{
+                .line = "This place's details cannot be looked up here.",
+                .site = "This place's website cannot be looked up here",
+                .address = "This place's address cannot be looked up here",
+            },
+        };
+        ui.setText(self.lacking, why.line);
+        c.gtk_widget_set_visible(self.lacking, @intFromBool(why.line.len != 0 and (no_site or !has_address)));
+        c.gtk_widget_set_tooltip_text(self.copy_address, if (has_address) "Copy the address to the clipboard" else why.address.ptr);
         var site_z: [201]u8 = undefined;
-        c.gtk_widget_set_tooltip_text(self.website, if (known.website.len != 0) known.website.z(&site_z) else if (facts == .loading) "Looking for this place's website\u{2026}" else "No website is recorded for this place");
+        c.gtk_widget_set_tooltip_text(self.website, if (known.website.len != 0) known.website.z(&site_z) else why.site.ptr);
     }
 
     fn showNote(self: *Card) anyerror!void {

@@ -336,7 +336,8 @@ pub const World = struct {
         // Immediate: the switch has stopped everything by the time setting it returns.
         _ = try g.ImmediateEffect.new(owner, world, offlineChanged);
         _ = try g.watch(owner, world, arrivedDetails, keepDetails, false);
-        _ = try g.watch(owner, world, cardOrphaned, closeOrphan, false);
+        // From the first look on: a map can close before this has looked once.
+        _ = try g.watch(owner, world, cardOrphaned, closeOrphan, true);
         _ = try g.watch(owner, world, arrivedNamed, knowNamed, false);
     }
 
@@ -564,6 +565,13 @@ pub const World = struct {
     }
 
     /// One mark per place: the open card's place is drawn once, as the open one.
+    /// A saved place that is also among the results stands where the result
+    /// says it is now: its star and its row open the same spot.
+    fn current(entry: *const Saved, rows: *const Found) *const Place {
+        for (rows.list()) |*row| if (row.id() == entry.id) return row;
+        return &entry.place;
+    }
+
     fn computePins(world: *World) anyerror!Pins {
         var pins: Pins = .{};
         const map = world.app.map.world;
@@ -574,10 +582,11 @@ pub const World = struct {
         {
             var guard = try world.book.field(.saved).read();
             defer guard.deinit();
-            for (guard.value.slice(), 0..) |entry, i| {
+            for (guard.value.slice(), 0..) |*entry, i| {
                 saved_ids[i] = entry.id;
                 if (entry.id == open_id) continue;
-                const at = map.fromLatLon(.{ .lat = entry.place.lat, .lon = entry.place.lon });
+                const place = current(entry, &rows);
+                const at = map.fromLatLon(.{ .lat = place.lat, .lon = place.lon });
                 pins.items[pins.len] = .{ .x = at.x, .y = at.y, .kind = .saved, .index = @intCast(i) };
                 pins.len += 1;
             }
@@ -630,7 +639,10 @@ pub const World = struct {
             },
             .saved => {
                 const book = try world.book.getUntracked();
-                if (pin.index < book.saved.len) try world.open(book.saved.slice()[pin.index].place);
+                if (pin.index < book.saved.len) {
+                    const rows = try world.rows.getUntracked();
+                    try world.open(current(&book.saved.slice()[pin.index], &rows).*);
+                }
             },
         }
     }
@@ -1052,18 +1064,28 @@ fn findByService(control: g.Control, in: *const SearchInput) anyerror!Found {
     const client = in.backend.client orelse return error.Unavailable;
     var results = try ws.geocode.searchWithOptions(client, in.text.text(), .{ .viewport_bias = in.bias, .bbox = in.within }, control.flag);
     defer results.deinit();
-    var found: Found = .{ .serial = in.serial };
-    for (results.places) |from| {
+    return rowsOf(results.places, in.serial);
+}
+
+/// The rows for what the service found, in its order.
+fn rowsOf(places: []const ws.geocode.Place, serial: u32) Found {
+    var found: Found = .{ .serial = serial };
+    var localities: [max_results]bool = undefined;
+    for (places) |from| {
         if (found.len == max_results) break;
         const place = placeOf(from);
         if (place.name.len == 0) continue;
-        // The same thing twice (a station and its entrances) is one row.
-        const twin = for (found.list()) |other| {
+        // A station and its entrances are made one by the service. Here only a
+        // town and the district of the same name are: two shops of one name are two shops.
+        const locality = std.mem.eql(u8, from.osm_key, "place") or std.mem.eql(u8, from.osm_key, "boundary");
+        const twin = for (found.list(), 0..) |other, i| {
+            if (!locality or !localities[i]) continue;
             if (!std.ascii.eqlIgnoreCase(other.name.text(), place.name.text())) continue;
             // Or a city and the region of the same name around it.
             if (metres(other.lat, other.lon, place.lat, place.lon) < 1500 or (other.where.eql(&place.where) and metres(other.lat, other.lon, place.lat, place.lon) < 30_000)) break true;
         } else false;
         if (twin) continue;
+        localities[found.len] = locality;
         found.items[found.len] = place;
         found.len += 1;
     }
@@ -1328,6 +1350,24 @@ test "opening hours read as days and times, and say nothing about now" {
     try t.expectEqualStrings("", hoursText("", &buf));
     // Words that merely contain a day's letters are left alone.
     try t.expectEqualStrings("Mon sunset-sunrise", hoursText("Mo sunset-sunrise", &buf));
+}
+
+test "two shops of one name are two rows; a town and its district of one name are one" {
+    const shop: ws.geocode.Place = .{ .position = .{ .lat = 35.68, .lon = 139.76 }, .osm = .{ .type = .node, .id = 1 }, .name = "Tully's Coffee", .osm_key = "amenity", .osm_value = "cafe", .city = "Tokyo" };
+    var near = shop;
+    near.position.lat += 0.005;
+    near.osm.?.id = 2;
+    const town: ws.geocode.Place = .{ .position = .{ .lat = 48.85, .lon = 2.35 }, .osm = .{ .type = .relation, .id = 3 }, .name = "Paris", .osm_key = "place", .osm_value = "city", .country = "France" };
+    var district = town;
+    district.osm_key = "boundary";
+    district.osm_value = "administrative";
+    district.osm.?.id = 4;
+    district.position.lat += 0.01;
+    const rows = rowsOf(&.{ shop, near, town, district }, 7);
+    try t.expectEqual(3, rows.len);
+    try t.expectEqual(1, rows.items[0].osm.?.id);
+    try t.expectEqual(2, rows.items[1].osm.?.id);
+    try t.expectEqual(3, rows.items[2].osm.?.id);
 }
 
 test "a search result becomes a row: name, kind, where, and one id per place" {
@@ -1763,6 +1803,12 @@ test "a card closes with the map it was opened from, and its request is called b
     try rig.app.activate(1);
     Fake.held.store(0b1, .seq_cst);
     try world.open(cafe(1));
+    // The worker is at its work before anything here has had a turn: the map
+    // closes ahead of the first look at whether the card has lost its map.
+    for (0..5000) |_| {
+        if (Fake.calls.load(.seq_cst) >= 1) break;
+        rig.host.ms(1);
+    }
     try rig.reached(1);
     compare.deinit();
     try rig.host.settle();
@@ -1929,9 +1975,43 @@ test "marks on the map are one per place, told apart by which place it is" {
     try t.expect(try world.toggleSaved());
     try world.close();
     try rig.host.settle();
+    {
+        const marks = try world.pins.get();
+        try t.expectEqual(2, marks.len);
+        for (marks.list()) |pin| try t.expectEqual(.saved, pin.kind);
+    }
+
+    // The place has since been put somewhere a little else, as a later answer for it would.
+    {
+        var book = try world.book.getUntracked();
+        for (book.saved.items()) |*entry| {
+            if (entry.id == same.id()) entry.place.lat += 0.0002;
+        }
+        try world.book.patch(book);
+        try rig.host.settle();
+    }
+    same.lat += 0.0002;
+    // Its star stands where its row says the place is now, and opens that spot: one place, one position.
+    const row = (try world.rows.get()).items[0];
+    const now = rig.app.map.world.fromLatLon(.{ .lat = row.lat, .lon = row.lon });
     const pins = try world.pins.get();
-    try t.expectEqual(2, pins.len);
-    for (pins.list()) |pin| try t.expectEqual(.saved, pin.kind);
+    const star = for (pins.list()) |pin| {
+        // The second saved place; the first stands on the very same spot.
+        if (pin.index == 1 and @abs(pin.x - now.x) < 1e-12 and @abs(pin.y - now.y) < 1e-12) break pin;
+    } else return error.TestUnexpectedResult;
+    try world.openPin(star);
+    try t.expectEqual(row.lat, (try world.card.get()).?.place.lat);
+    try t.expectEqual(row.id(), (try world.card.get()).?.place.id());
+    try world.close();
+    // With the results gone, it is back where it was saved.
+    try rig.enter("");
+    try rig.host.settle();
+    const kept = try world.pins.get();
+    const was = rig.app.map.world.fromLatLon(.{ .lat = same.lat, .lon = same.lon });
+    const back = for (kept.list()) |pin| {
+        if (pin.index == 1 and @abs(pin.x - was.x) < 1e-12 and @abs(pin.y - was.y) < 1e-12) break true;
+    } else false;
+    try t.expect(back);
     try rig.stop();
 }
 

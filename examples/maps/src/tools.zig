@@ -334,7 +334,7 @@ pub const Tools = struct {
         _ = try g.ImmediateEffect.new(owner, tools, offlineChanged);
         _ = try g.watch(owner, tools, arrivedPin, keepAddress, false);
         _ = try g.watch(owner, tools, arrivedMenu, tellCard, false);
-        _ = try g.watch(owner, tools, orphaned, closeOrphans, false);
+        _ = try g.watch(owner, tools, orphaned, closeOrphans, true);
     }
 
     pub fn deinit(tools: *Tools) void {
