@@ -3,7 +3,13 @@
 //! OpenMapTiles ranks places by where they fall in a grid, not by fame, and
 //! leaves some of the most famous out altogether (the Eiffel Tower is not in
 //! its place layer), so the tiles cannot say which sights matter. This short
-//! list can. Positions are to about fifty metres.
+//! list can.
+//!
+//! The positions were written by hand and are not surveyed. A check against a
+//! public geocoder put 58 of the 82 within about 120 m of its match; the other
+//! 24 could not be matched either way (a wrong or missing match, or a large
+//! site where one point is a matter of choice). None was shown to be wrong.
+//! Good enough to name a sight at city zoom; not a source for where it is.
 const std = @import("std");
 
 pub const Landmark = struct {
