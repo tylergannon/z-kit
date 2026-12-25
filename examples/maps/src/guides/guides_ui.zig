@@ -11,7 +11,6 @@ const g = @import("reactive_graph");
 const state = @import("../state.zig");
 const ui = @import("../ui.zig");
 const guides = @import("guides.zig");
-const world = @import("../places/world.zig");
 const guide_file = @import("guide_file.zig");
 const App = state.App;
 
@@ -768,7 +767,7 @@ pub const Panel = struct {
 
     /// The tab shows the list, or one guide. A guide that is gone is not shown.
     fn showWhich(self: *Panel) anyerror!void {
-        const on = try self.app.list_mode.get() == .guides;
+        const on = try self.app.browse.list_mode.get() == .guides;
         c.gtk_widget_set_visible(self.root, @intFromBool(on));
         const open = try self.app.guides.open.get();
         var there = false;

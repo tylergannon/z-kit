@@ -4,7 +4,6 @@
 //! to the GPU afresh every frame. This widget instead lets the map view put
 //! textures straight into the frame's snapshot, so a frame costs the GPU a few
 //! rectangles and the CPU almost nothing.
-const std = @import("std");
 const c = @import("c");
 
 pub const Host = struct {

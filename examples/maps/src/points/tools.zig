@@ -1103,7 +1103,7 @@ test "one card at a time: a pin's card and a place's card close each other" {
     try rig.app.select(0);
     try t.expectEqual(null, try tools.card.get());
     try tools.openPin(id);
-    try t.expectEqual(null, try rig.app.selected.get());
+    try t.expectEqual(null, try rig.app.browse.selected.get());
     try rig.host.settle();
     try rig.stop();
 }

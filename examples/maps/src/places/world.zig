@@ -2044,7 +2044,7 @@ test "details belong to the card that asked: A, then B, then A again, and a card
     try rig.app.select(0);
     try t.expectEqual(null, try world.card.get());
     try world.open(cafe(5));
-    try t.expectEqual(null, try rig.app.selected.get());
+    try t.expectEqual(null, try rig.app.browse.selected.get());
     try rig.host.settle();
     try rig.stop();
 }

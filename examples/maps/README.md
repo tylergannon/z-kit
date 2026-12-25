@@ -462,12 +462,16 @@ the query and what was changed. Place details are copied from OSM tags; nothing 
 | --- | --- |
 | `src/state.zig` | All app state as signals and memos. No GTK. |
 | `src/pane/pane.zig` | One map view: pointer and key handlers, animation, its effects |
-| `src/shell/shell.zig` | Window, sidebar, details card, overview, comparison pane |
+| `src/shell/shell.zig` | Window, comparison pane, window keys, and the one stylesheet: `src/theme.css` and then each directory's own, in a fixed order |
+| `src/shell/sidebar.zig`, `src/shell/overview.zig`, `src/shell/save_notice.zig` | Search, chips and lists; the small world map; the message when saving stops |
+| `src/portland/browse.zig`, `src/portland/place_card.zig` | What is searched for, filtered, chosen and listed; the card of a chosen place |
 | `src/shell/header.zig`, `src/shell/prefs_dialog.zig` | Header buttons and menus; the Preferences window |
 | `src/prefs.zig`, `src/offline/netctl.zig` | Preferences as signals; carrying the offline switch (at once) and the cache limit (on a worker) to the tile store |
 | `src/geo.zig` | The planet as one Web Mercator square, the camera, and the rise-travel-descend flight path |
 | `src/ground/carto.zig` | Draws one vector tile in a map style, and picks out its names |
-| `src/ground/worldview.zig`, `src/pane/canvas.zig` | The world under a view: pictures as GPU textures, stand-ins, names; the widget they are drawn in |
+| `src/ground/transit.zig` | The transit look: line colours, stops, rails and the key |
+| `src/ground/worldview.zig`, `src/pane/canvas.zig` | The world under a view: pictures as GPU textures, stand-ins; the widget they are drawn in |
+| `src/ground/layer.zig`, `src/ground/names.zig` | Which pictures a view needs, asks for and holds; which names get a place |
 | `src/places/jump.zig` | Cities and typed coordinates for the search box |
 | `src/ground/landmarks.zig` | About eighty of the world's best-known sights, named from the city view on (the tiles do not say which sights are famous, and leave some out) |
 | `src/portland/render.zig`, `src/portland/pins.zig` | Cairo and Pango drawing; pin layout and hit-testing |
@@ -475,6 +479,7 @@ the query and what was changed. Place details are copied from OSM tags; nothing 
 | `src/bridge.zig` | Runs the reactive executor and delivers finished background work from a GLib main-loop source |
 | `src/portland/search.zig` | Search for places and streets, as background work |
 | `src/offline/areas.zig`, `src/offline/areas_ui.zig` | Offline areas: the list kept in step with the tile store, one download chain per area; the header list and the card for framing a new one |
+| `src/offline/overlay.zig` | The saved areas drawn over a map |
 | `src/trips/route.zig` | Directions for a whole trip, with an alternate and turn list, as background work |
 | `src/trips/trail.zig` | The simulated GPS trail and its GPX export |
 | `src/trips/trip.zig` | The trip as a `reactive_stores` Store, its directions, the trip file format. No GTK. |

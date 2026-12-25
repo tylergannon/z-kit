@@ -47,7 +47,7 @@ pub const Clock = struct {
 
     fn tick(clock: *Clock) !void {
         const now = clock.read();
-        if (!std.meta.eql(try clock.app.now.getUntracked(), now)) try clock.app.now.set(now);
+        if (!std.meta.eql(try clock.app.browse.now.getUntracked(), now)) try clock.app.browse.now.set(now);
     }
 
     fn onTimer(data: ?*anyopaque) callconv(.c) c.gboolean {

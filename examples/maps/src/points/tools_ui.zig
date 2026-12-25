@@ -12,7 +12,6 @@ const state = @import("../state.zig");
 const guides_ui = @import("../guides/guides_ui.zig");
 const guides_mod = @import("../guides/guides.zig");
 const ui = @import("../ui.zig");
-const prefs = @import("../prefs.zig");
 const tools = @import("tools.zig");
 const App = state.App;
 

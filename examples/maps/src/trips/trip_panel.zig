@@ -13,7 +13,6 @@ const mapdata = @import("../portland/mapdata.zig");
 const state = @import("../state.zig");
 const trip = @import("trip.zig");
 const route = @import("route.zig");
-const geo = @import("../geo.zig");
 const trip_file = @import("trip_file.zig");
 const far = @import("far.zig");
 const prefs = @import("../prefs.zig");
@@ -1144,7 +1143,7 @@ const DocView = struct {
     }
 
     fn showFromSaved(self: *DocView) anyerror!void {
-        const saved = (try self.panel.app.saved.get()).count();
+        const saved = (try self.panel.app.browse.saved.get()).count();
         c.gtk_widget_set_visible(self.from_saved, @intFromBool(saved != 0));
         var buf: [48]u8 = undefined;
         const text = try std.mem.printSentinel(&buf, "Start from Saved ({d})", .{@min(saved, trip.max_stops)}, 0);
@@ -1393,7 +1392,7 @@ const DocView = struct {
 
     fn onFromSaved(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
-        const saved = self.panel.app.saved.getUntracked() catch return;
+        const saved = self.panel.app.browse.saved.getUntracked() catch return;
         var places = saved.iterator(.{});
         while (places.next()) |index| {
             _ = self.trips.addStop(@intCast(index)) catch |err| switch (err) {
@@ -1416,7 +1415,7 @@ const DocView = struct {
         const editor = self.editor orelse return;
         if (c.gtk_check_button_get_active(button) == 0) return settle(editor.arrival.set(null));
         // Start from the next quarter hour in Portland, or noon when the time is unknown.
-        const now = self.panel.app.now.getUntracked() catch null;
+        const now = self.panel.app.browse.now.getUntracked() catch null;
         const minute: u16 = if (now) |moment| (moment.minute / trip.Arrival.step + 1) * trip.Arrival.step % (24 * 60) else 12 * 60;
         settle(editor.arrival.set(.{ .minute = minute }));
     }

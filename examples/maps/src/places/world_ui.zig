@@ -313,7 +313,7 @@ pub const Panel = struct {
     /// out, which is seldom, so the rows are simply made again.
     fn showSaved(self: *Panel) anyerror!void {
         const w = &self.app.world;
-        const on = try self.app.list_mode.get() == .saved;
+        const on = try self.app.browse.list_mode.get() == .saved;
         var guard = try w.book.field(.saved).read();
         defer guard.deinit();
         const places = guard.value.slice();

@@ -1,0 +1,54 @@
+/* The window: header, sidebar, preferences, overview and the band across the top. */
+headerbar { min-height: 44px; }
+.sidebar { background: var(--side); border-right: 1px solid alpha(var(--ink), 0.10); }
+.sidebar entry { margin: 12px 12px 8px 12px; min-height: 34px; border-radius: 9px; }
+.chips { margin: 0 12px 10px 12px; }
+.chips button.category { min-height: 26px; padding: 0 2px; border-radius: 13px; font-size: 12px; font-weight: 500;
+  background: var(--paper); border: 1px solid alpha(var(--ink), 0.12); box-shadow: none; }
+.chips.resting button.category { opacity: 0.45; }
+.chips button.category:hover { background: alpha(var(--ink), 0.04); }
+.chips button.category:checked { background: var(--text); color: var(--ground); border-color: var(--text); }
+.count { margin: 2px 16px 6px 16px; font-size: 12px; font-weight: 600; color: alpha(var(--ink), 0.5); }
+.place-list { background: transparent; }
+.place-list row { padding: 8px 12px 8px 12px; border-radius: 9px; margin: 1px 6px; }
+.place-list row:hover, .place-list row.hovered { background: alpha(var(--ink), 0.055); }
+.place-list row:selected { background: #0a84ff; color: white; }
+.place-list row:selected .dim, .place-list row:selected .star { color: alpha(white, 0.85); }
+.star { color: #d6336c; font-size: 15px; }
+.row-status { font-size: 12px; font-weight: 600; }
+.row-status.open { color: var(--good); }
+.row-status.closed { color: var(--bad); }
+.place-list row:selected .row-status { color: alpha(white, 0.92); }
+.place-list row:selected .row-dist { color: alpha(white, 0.85); }
+.sort-note { margin: -4px 16px 6px 16px; font-size: 11.5px; color: alpha(var(--ink), 0.45); }
+.place-list row:selected .row-dot { opacity: 0.9; }
+.pane-title { margin: 12px; padding: 4px 4px 4px 12px; font-size: 12.5px; font-weight: 600; }
+.streets { margin: 0 6px 6px 6px; }
+.streets .section { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.45); margin: 4px 10px 2px 10px; }
+.streets button.street { border: none; box-shadow: none; background: none; padding: 5px 10px; border-radius: 8px; min-height: 0; }
+.streets button.street:hover { background: alpha(var(--ink), 0.06); }
+.overview { margin: 6px 12px 12px 12px; padding: 0; }
+.overview button { margin: 4px; background: alpha(var(--paper), 0.85); }
+headerbar .title { font-weight: 700; font-size: 14px; }
+headerbar button.flat-tool { min-width: 34px; min-height: 30px; padding: 0 8px; border-radius: 8px; font-weight: 500; }
+.style-cards { margin: 4px 6px 6px 6px; }
+.style-cards button { padding: 6px 12px; border-radius: 9px; font-size: 13px; font-weight: 600; min-height: 30px; }
+.style-cards button:checked { background: #0a84ff; color: white; border-color: #0a6fd6; }
+.prefs { padding: 18px 22px 20px 22px; }
+.prefs .group { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.45); margin: 14px 0 4px 2px; }
+.prefs .rows { background: var(--paper); border-radius: 12px; border: 1px solid alpha(var(--ink), 0.10); }
+.prefs .row { padding: 9px 12px; min-height: 30px; }
+.prefs .row + .row { border-top: 1px solid alpha(var(--ink), 0.08); }
+.prefs .row-title { font-size: 14px; font-weight: 500; }
+.prefs .row-note { font-size: 12px; color: alpha(var(--ink), 0.55); }
+.prefs .service { font-weight: 600; font-size: 13px; }
+.jump-row { margin: 0 6px 4px 6px; }
+.jump-row button { border: none; box-shadow: none; background: none; padding: 7px 10px; border-radius: 9px; min-height: 0; }
+.jump-row button:hover { background: alpha(var(--ink), 0.06); }
+.jump-title { font-weight: 600; font-size: 14px; }
+
+/* What you save is not being kept: said across the top for as long as it is so. */
+.save-notice { padding: 8px 14px; background: #ffe9a8; color: #3a2a00; border-bottom: 1px solid #d9b64a; font-size: 13px; }
+.save-notice-title { font-weight: 700; }
+.save-notice-file { font-size: 12px; opacity: 0.85; }
+window.dark .save-notice { background: #4a3a08; color: #ffe9a8; border-bottom-color: #7a6214; }

@@ -124,7 +124,7 @@ pub const Session = struct {
         app.in_file.set(.{
             .pins = app.tools.pins.field(.next_id).getUntracked() catch return,
             .places = app.world.book.field(.next_id).getUntracked() catch return,
-            .saved = app.saved.getUntracked() catch return,
+            .saved = app.browse.saved.getUntracked() catch return,
         }) catch {};
     }
 
@@ -216,7 +216,7 @@ pub const Session = struct {
                     check.bad = true;
                 }
             }
-            try self.app.saved.set(set);
+            try self.app.browse.saved.set(set);
         } else if (check.has(group, "saved")) check.bad = true;
         {
             const book = bookFrom(&check);
@@ -936,7 +936,7 @@ pub const Session = struct {
     /// by `deinit`, which a watch waiting for the next turn would miss.
     fn edited(self: *Session) anyerror!void {
         const app = self.app;
-        _ = try app.saved.get();
+        _ = try app.browse.saved.get();
         {
             var guard = try app.world.book.read();
             guard.deinit();
@@ -1024,7 +1024,7 @@ pub const Session = struct {
         c.g_key_file_set_integer(file, group, "cache_mb", @intCast(p.cache_cap_mb.getUntracked() catch prefs.Prefs.default_cache_mb));
         c.g_key_file_set_boolean(file, group, "sidebar", @intFromBool(app.show_sidebar.getUntracked() catch true));
         c.g_key_file_set_boolean(file, group, "regions", @intFromBool(app.show_regions.getUntracked() catch false));
-        const saved = app.saved.getUntracked() catch return;
+        const saved = app.browse.saved.getUntracked() catch return;
         var buf: [mapdata.max_places * 22 + 1025]u8 = undefined;
         var len: usize = 0;
         for (app.map.places, 0..) |place, i| {

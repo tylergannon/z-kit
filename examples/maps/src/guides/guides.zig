@@ -23,7 +23,6 @@ const state = @import("../state.zig");
 const world_mod = @import("../places/world.zig");
 const tools_mod = @import("../points/tools.zig");
 const trip = @import("../trips/trip.zig");
-const geo = @import("../geo.zig");
 const guide_file = @import("guide_file.zig");
 const App = state.App;
 
@@ -589,7 +588,7 @@ pub const Guides = struct {
     pub fn createWith(self: *Guides, subject: Subject) !void {
         const id = try self.create("") orelse return;
         if (subject != .none) _ = try self.add(id, subject);
-        if (try self.app.list_mode.getUntracked() != .guides) try self.app.list_mode.set(.guides);
+        if (try self.app.browse.list_mode.getUntracked() != .guides) try self.app.browse.list_mode.set(.guides);
         if (!try self.app.show_sidebar.getUntracked()) try self.app.show_sidebar.set(true);
         try self.open.set(id);
         try self.naming.set(id);
@@ -603,7 +602,7 @@ pub const Guides = struct {
         const app = self.app;
         if (try app.tools.card.get()) |card| return .{ .pin = card.id };
         if (try app.world.card.get()) |card| return .{ .place = card.place };
-        if (try app.selected.get()) |index| return .{ .place = world_mod.World.fromBundled(app.map, index) };
+        if (try app.browse.selected.get()) |index| return .{ .place = world_mod.World.fromBundled(app.map, index) };
         return .none;
     }
 

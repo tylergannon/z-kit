@@ -14,15 +14,16 @@ const state = @import("../state.zig");
 const ui = @import("../ui.zig");
 const prefs = @import("../prefs.zig");
 const canvas = @import("canvas.zig");
-const worldview = @import("../ground/worldview.zig");
+const layer_mod = @import("../ground/layer.zig");
+const names_mod = @import("../ground/names.zig");
+const transit = @import("../ground/transit.zig");
 const carto = @import("../ground/carto.zig");
 const marks_mod = @import("marks.zig");
 const tools_mod = @import("../points/tools.zig");
 const tools_ui = @import("../points/tools_ui.zig");
 const guides_ui = @import("../guides/guides_ui.zig");
 const guides_mod = @import("../guides/guides.zig");
-const areas_mod = @import("../offline/areas.zig");
-const ws = @import("world_services");
+const Overlay = @import("../offline/overlay.zig").Overlay;
 const Camera = geo.Camera;
 const Point = geo.Point;
 
@@ -52,7 +53,7 @@ pub const MapPane = struct {
     scale_label: *c.GtkWidget,
     /// The key to the transit look's lines. There only while that look is shown.
     key: *c.GtkWidget,
-    key_rows: [carto.Mode.all.len]KeyRow = undefined,
+    key_rows: [transit.Mode.all.len]KeyRow = undefined,
 
     signals: ui.Connections = .{},
 
@@ -81,8 +82,8 @@ pub const MapPane = struct {
     star: ?*c.PangoLayout = null,
     /// The symbols of guides, shaped once each.
     badges: [guides_mod.symbols.len]?*c.PangoLayout = @splat(null),
-    /// The names of offline areas, shaped once each. Dropped whenever the list changes.
-    area_tags: [8]?*c.PangoLayout = @splat(null),
+    /// The offline areas outlined over this map.
+    areas: Overlay = undefined,
     /// The user's own marks on this map: pins, the measured line, the menu's point.
     marks: marks_mod.Marks = undefined,
     /// The menu for a point of this map.
@@ -95,7 +96,7 @@ pub const MapPane = struct {
     busy_pill: *c.GtkWidget,
     busy_spinner: *c.GtkWidget,
     /// The world's ground and names as GPU textures. Only the frame builder touches it.
-    world: worldview.Layer = undefined,
+    world: layer_mod.Layer = undefined,
     canvas_host: canvas.Host = undefined,
     /// Says when the map shown is not the newest there is: offline, or the server out of reach.
     notice: *c.GtkWidget,
@@ -166,7 +167,8 @@ pub const MapPane = struct {
         try self.menu.watch(owner);
         _ = try g.RenderEffect.new(owner, self, repaintTools);
         _ = try g.RenderEffect.new(owner, self, repaintReach);
-        _ = try g.RenderEffect.new(owner, self, repaintAreas);
+        self.areas = .{ .app = app, .area = self.area, .index = index };
+        try self.areas.watch(owner);
         _ = try g.watch(owner, self, arrivals, onArrival, false);
         _ = try g.watch(owner, self, chosenLook, onChosen, true);
         _ = try g.RenderEffect.new(owner, self, showReadout);
@@ -194,7 +196,7 @@ pub const MapPane = struct {
         self.sprites.deinit();
         if (self.star) |layout| c.g_object_unref(layout);
         for (self.badges) |badge| if (badge) |layout| c.g_object_unref(layout);
-        self.dropAreaTags();
+        self.areas.deinit();
         c.gtk_drawing_area_set_draw_func(@ptrCast(self.scale_area), null, null, null);
         for (&self.key_rows) |*row| c.gtk_drawing_area_set_draw_func(@ptrCast(row.area), null, null, null);
         c.g_object_unref(self.root);
@@ -309,7 +311,7 @@ pub const MapPane = struct {
         c.gtk_widget_set_halign(self.key, c.GTK_ALIGN_START);
         c.gtk_widget_set_visible(self.key, 0);
         ui.a11yName(self.key, "Key to the lines");
-        for (&self.key_rows, carto.Mode.all) |*row, mode| {
+        for (&self.key_rows, transit.Mode.all) |*row, mode| {
             row.* = .{ .pane = self, .mode = mode, .area = ui.widget(c.gtk_drawing_area_new()) };
             const line = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
             c.gtk_widget_set_size_request(row.area, 34, 12);
@@ -355,12 +357,12 @@ pub const MapPane = struct {
             .map = self.app.map,
             .cam = try self.state.camera.getUntracked(),
             .size = try self.state.size.getUntracked(),
-            .shown = try self.app.matching.getUntracked(),
-            .focused = try self.app.focused.getUntracked(),
+            .shown = try self.app.browse.matching.getUntracked(),
+            .focused = try self.app.browse.focused.getUntracked(),
             .riding = (try self.app.look_shown.getUntracked()).style == .transit,
-            .selected = try self.app.selected.getUntracked(),
-            .hovered = try self.app.hovered.getUntracked(),
-            .saved = try self.app.saved.getUntracked(),
+            .selected = try self.app.browse.selected.getUntracked(),
+            .hovered = try self.app.browse.hovered.getUntracked(),
+            .saved = try self.app.browse.saved.getUntracked(),
             .in_trip = (try self.app.trips.sequence.getUntracked()).places(),
         };
     }
@@ -416,114 +418,15 @@ pub const MapPane = struct {
         c.gtk_widget_queue_draw(self.area);
     }
 
-    fn dropAreaTags(self: *MapPane) void {
-        for (&self.area_tags) |*tag| {
-            if (tag.*) |layout| c.g_object_unref(layout);
-            tag.* = null;
-        }
-    }
-
-    /// Whether this map outlines the offline areas now: while their list is
-    /// open, while a new one is framed, and whenever Offline Only is on, so
-    /// that where the saved map ends can be seen.
-    fn areasShown(self: *MapPane) !bool {
-        const areas = &self.app.areas;
-        return try areas.panel_open.getUntracked() or try areas.framing.getUntracked() or try self.app.prefs.offline_only.getUntracked();
-    }
-
-    /// The offline areas, their list being open, the frame for a new one: each changes what is drawn over the map.
-    fn repaintAreas(self: *MapPane) anyerror!void {
-        const areas = &self.app.areas;
-        _ = try areas.list();
-        _ = try areas.panel_open.get();
-        _ = try areas.framing.get();
-        _ = try self.app.prefs.offline_only.get();
-        if (self.state.index == 0) _ = try areas.preview.get();
-        self.dropAreaTags();
-        c.gtk_widget_queue_draw(self.area);
-    }
-
-    fn fillRect(snapshot: *c.GtkSnapshot, rgba: *const c.GdkRGBA, x: f32, y: f32, w: f32, h: f32) void {
-        if (w <= 0 or h <= 0) return;
-        const rect: c.graphene_rect_t = .{ .origin = .{ .x = x, .y = y }, .size = .{ .width = w, .height = h } };
-        c.gtk_snapshot_append_color(snapshot, rgba, &rect);
-    }
-
-    fn outline(snapshot: *c.GtkSnapshot, rgba: *const c.GdkRGBA, r: geo.Rect, thick: f32) void {
-        fillRect(snapshot, rgba, r.x0, r.y0, r.width(), thick);
-        fillRect(snapshot, rgba, r.x0, r.y1 - thick, r.width(), thick);
-        fillRect(snapshot, rgba, r.x0, r.y0 + thick, thick, r.height() - 2 * thick);
-        fillRect(snapshot, rgba, r.x1 - thick, r.y0 + thick, thick, r.height() - 2 * thick);
-    }
-
-    /// Outlines of the offline areas, each with its name, and the frame for a new one.
-    fn snapshotAreas(self: *MapPane, snapshot: *c.GtkSnapshot, view: pins.View, dark: bool) void {
-        if (!(self.areasShown() catch false)) return;
-        const areas = &self.app.areas;
-        const world = self.app.map.world;
-        const line: c.GdkRGBA = if (dark) .{ .red = 0.45, .green = 0.72, .blue = 1.0, .alpha = 0.95 } else .{ .red = 0.05, .green = 0.42, .blue = 0.85, .alpha = 0.95 };
-        // The name on its plate: white on the deep blue of the light look, near black on the pale blue of the dark one.
-        const white: c.GdkRGBA = .{ .red = 1, .green = 1, .blue = 1, .alpha = 1 };
-        const ink: c.GdkRGBA = if (dark) .{ .red = 0.04, .green = 0.09, .blue = 0.17, .alpha = 1 } else white;
-        for (areas.infos, 0..) |*info, i| {
-            const r = areas_mod.onScreen(world, view.cam, view.size, info.spec.bounds);
-            if (r.x1 < 0 or r.y1 < 0 or r.x0 > view.size.w or r.y0 > view.size.h) continue;
-            outline(snapshot, &line, r, if (info.updated_at == 0) 1 else 2);
-            // Named where there is room for a name, at the corner that is in view.
-            if (i >= self.area_tags.len or r.width() < 96 or r.height() < 40) continue;
-            if (self.area_tags[i] == null) {
-                const layout = c.gtk_widget_create_pango_layout(self.area, null) orelse continue;
-                // An area that has never been whole says so on the map too: its outline is a promise, not yet kept.
-                var words: [areas_mod.max_name_bytes + 32]u8 = undefined;
-                const text = std.fmt.bufPrint(&words, "{s}{s}", .{ info.name(), if (info.updated_at == 0) " \u{00B7} not whole yet" else "" }) catch info.name();
-                c.pango_layout_set_text(layout, text.ptr, @intCast(text.len));
-                c.pango_layout_set_width(layout, 240 * c.PANGO_SCALE);
-                c.pango_layout_set_ellipsize(layout, c.PANGO_ELLIPSIZE_MIDDLE);
-                const attrs = c.pango_attr_list_new();
-                c.pango_attr_list_insert(attrs, c.pango_attr_weight_new(c.PANGO_WEIGHT_BOLD));
-                c.pango_attr_list_insert(attrs, c.pango_attr_size_new_absolute(11 * c.PANGO_SCALE));
-                c.pango_layout_set_attributes(layout, attrs);
-                c.pango_attr_list_unref(attrs);
-                self.area_tags[i] = layout;
-            }
-            const layout = self.area_tags[i].?;
-            var tw: c_int = 0;
-            var th: c_int = 0;
-            c.pango_layout_get_pixel_size(layout, &tw, &th);
-            const x = @max(r.x0, 0);
-            const y = @max(r.y0, 0);
-            const plate_w: f32 = @floatFromInt(tw + 12);
-            const plate_h: f32 = @floatFromInt(th + 6);
-            if (x + plate_w > r.x1 or y + plate_h > r.y1) continue;
-            fillRect(snapshot, &line, x, y, plate_w, plate_h);
-            c.gtk_snapshot_save(snapshot);
-            c.gtk_snapshot_translate(snapshot, &.{ .x = x + 6, .y = y + 3 });
-            c.gtk_snapshot_append_layout(snapshot, layout, &ink);
-            c.gtk_snapshot_restore(snapshot);
-        }
-        if (self.state.index != 0) return;
-        const preview = (areas.preview.getUntracked() catch null) orelse return;
-        const f = preview.rect;
-        // Everything outside the frame is held back, so the frame is what the eye is left with.
-        const shade: c.GdkRGBA = .{ .red = 0, .green = 0, .blue = 0, .alpha = if (dark) 0.42 else 0.26 };
-        fillRect(snapshot, &shade, 0, 0, view.size.w, f.y0);
-        fillRect(snapshot, &shade, 0, f.y1, view.size.w, view.size.h - f.y1);
-        fillRect(snapshot, &shade, 0, f.y0, f.x0, f.height());
-        fillRect(snapshot, &shade, f.x1, f.y0, view.size.w - f.x1, f.height());
-        const bad: c.GdkRGBA = .{ .red = 0.85, .green = 0.22, .blue = 0.17, .alpha = 1 };
-        outline(snapshot, if (preview.allowed) &white else &bad, f, 3);
-        outline(snapshot, if (preview.allowed) &line else &bad, f.grow(-3), 1);
-    }
-
     fn repaint(self: *MapPane) anyerror!void {
         _ = try self.state.camera.get();
-        _ = try self.app.matching.get();
+        _ = try self.app.browse.matching.get();
         // Read by `scene`: it can change while `matching` stays the same set.
-        _ = try self.app.focused.get();
-        _ = try self.app.marked_street.get();
-        _ = try self.app.selected.get();
-        _ = try self.app.hovered.get();
-        _ = try self.app.saved.get();
+        _ = try self.app.browse.focused.get();
+        _ = try self.app.browse.marked_street.get();
+        _ = try self.app.browse.selected.get();
+        _ = try self.app.browse.hovered.get();
+        _ = try self.app.browse.saved.get();
         _ = try self.app.trips.legs.get();
         _ = try self.app.trips.sequence.get();
         _ = try self.app.trail.count.get();
@@ -626,7 +529,7 @@ pub const MapPane = struct {
         for (&self.key_rows) |*row| c.gtk_widget_queue_draw(row.area);
     }
 
-    const KeyRow = struct { pane: *MapPane, mode: carto.Mode, area: *c.GtkWidget };
+    const KeyRow = struct { pane: *MapPane, mode: transit.Mode, area: *c.GtkWidget };
 
     fn onDrawKey(_: ?*c.GtkDrawingArea, cr: ?*c.cairo_t, w: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
         const row: *KeyRow = @ptrCast(@alignCast(data.?));
@@ -635,7 +538,7 @@ pub const MapPane = struct {
         const pal = carto.Palette.of(.{ .style = .transit, .dark = look.dark });
         c.cairo_set_source_rgb(cr, pal.land.r, pal.land.g, pal.land.b);
         c.cairo_paint(cr);
-        carto.drawKeyLine(cr.?, row.mode, .{ .style = .transit, .dark = look.dark }, 0, @floatFromInt(w), @as(f64, @floatFromInt(h)) / 2);
+        transit.drawKeyLine(cr.?, row.mode, .{ .style = .transit, .dark = look.dark }, 0, @floatFromInt(w), @as(f64, @floatFromInt(h)) / 2);
     }
 
     fn showCursor(self: *MapPane) anyerror!void {
@@ -683,7 +586,7 @@ pub const MapPane = struct {
         const cam = try self.state.camera.getUntracked();
         const size = try self.state.size.getUntracked();
         const zoom = @max(cam.zoom, 1.9);
-        const card_open = try self.app.selected.getUntracked() != null;
+        const card_open = try self.app.browse.selected.getUntracked() != null;
         const dx: f32 = if (card_open and self.covered_left > 0 and size.w > self.covered_left + 360) self.covered_left / 2 else 0;
         self.flyTo(.{ .x = at.x - dx / zoom, .y = at.y, .zoom = zoom });
     }
@@ -715,7 +618,7 @@ pub const MapPane = struct {
     /// How much of the left of this map a card covers now: Portland's, which is
     /// always over the main map, or the world's, which is over the map it was opened from.
     fn cardCover(self: *MapPane) !f32 {
-        if (self.state.index == 0 and try self.app.selected.getUntracked() != null) return self.covered_left;
+        if (self.state.index == 0 and try self.app.browse.selected.getUntracked() != null) return self.covered_left;
         if (try self.app.world.card.getUntracked()) |card| if (card.pane == self.state.index) return self.card_cover;
         if (try self.app.tools.card.getUntracked()) |card| if (card.pane == self.state.index) return self.card_cover;
         return 0;
@@ -972,7 +875,7 @@ pub const MapPane = struct {
         const own_places: ?geo.Rect = if (self.ownNames(view.cam)) self.app.map.bounds else null;
         // Names and pins go with the look the ground is in this frame, which trails the chosen one by a moment.
         // Where the world names Portland's ground itself, pins and names share the room: a name keeps off a pin.
-        var claims: [64]worldview.Claim = undefined;
+        var claims: [64]names_mod.Claim = undefined;
         var claimed: usize = 0;
         if (own_places == null and state.Pane.pinsVisible(self.app.map.world, view.cam)) {
             const layout: pins.Layout = .compute(view);
@@ -1017,7 +920,7 @@ pub const MapPane = struct {
         self.snapshotWorldPins(snapshot, view);
         self.marks.paint(snapshot, mine, shown.dark);
         self.marks.paintStops(snapshot, mine);
-        self.snapshotAreas(snapshot, view, shown.dark);
+        self.areas.paint(snapshot, view.cam, view.size, shown.dark);
         const marked = (self.app.show_compare.getUntracked() catch false) and (self.app.active_pane.getUntracked() catch 0) == self.state.index;
         if (marked) {
             const rgb = render.activeFrameColor(self.state.index);
@@ -1031,7 +934,7 @@ pub const MapPane = struct {
         }
     }
 
-    fn claimMarks(self: *MapPane, claims: *[64]worldview.Claim, taken: usize) usize {
+    fn claimMarks(self: *MapPane, claims: *[64]names_mod.Claim, taken: usize) usize {
         var n = taken;
         const world = self.app.map.world;
         const marks = self.app.world.pins.getUntracked() catch return n;
@@ -1239,7 +1142,7 @@ pub const MapPane = struct {
                 .line = found.choice(!legs.alternate).line,
             } else null else null,
             .trail = self.app.trail.points.items,
-            .street = self.app.marked_street.getUntracked() catch null,
+            .street = self.app.browse.marked_street.getUntracked() catch null,
             .inspected = trips.inspected.getUntracked() catch null,
         }, true, .{ .sprites = if (self.use_sprites) &self.sprites else null, .scale = scale, .base_names = base_names, .dark = self.world.shownLook().dark, .claimed = names_here });
     }
