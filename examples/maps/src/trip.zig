@@ -172,6 +172,8 @@ pub const Notice = union(enum) {
     saved,
     reopened,
     merged: struct { kept: u8, added: u8, removed: u8 },
+    /// "New" was pressed on a trip with this many visits; pressing it again discards them.
+    confirm_new: u8,
     no_file,
     unreadable,
     not_a_trip,
@@ -323,9 +325,20 @@ pub const Trips = struct {
         trips.line.appendAssumeCapacity(b);
         leg.count = @intCast(trips.line.items.len - leg.first);
         leg.state = .routed;
-        leg.metres = @floatCast(found.distance_m);
-        leg.seconds = @floatCast(found.eta_s);
+        // Count the walk between each door and the street as well, so a leg is never
+        // shorter than the straight line between its two places.
+        const line = trips.line.items[leg.first..];
+        const doors = if (found.points.len == 0) distance(a, b) else distance(a, line[1]) + distance(line[line.len - 2], b);
+        leg.metres = @as(f32, @floatCast(found.distance_m)) + doors;
+        leg.seconds = @as(f32, @floatCast(found.eta_s)) + doors / door_walk_speed;
         return leg;
+    }
+
+    /// Walking pace between a door and the street, in metres a second (4.8 km/h, the router's own).
+    const door_walk_speed = 4.8 / 3.6;
+
+    fn distance(a: geo.Point, b: geo.Point) f32 {
+        return std.math.hypot(a.x - b.x, a.y - b.y);
     }
 
     // ---- inputs: what event handlers may call ----
@@ -607,6 +620,10 @@ test "the route follows order and travel mode, not notes" {
         try t.expectEqual(.routed, leg.state);
         try t.expect(leg.metres > 20 and leg.metres < 2000 and leg.seconds > 10);
         try t.expect(leg.count >= 2 and leg.first + leg.count <= trips.line.items.len);
+    }
+    // A leg counts the walk from door to street, so it is never shorter than the straight line.
+    for (walking.leg[0..2], walking.seq.place[0..2], walking.seq.place[1..3]) |leg, from, to| {
+        try t.expect(leg.metres >= Trips.distance(rig.map.places[from.?].at, rig.map.places[to.?].at) - 0.5);
     }
 
     // A note is not part of the route: the directions are not worked out again.

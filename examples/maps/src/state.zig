@@ -165,6 +165,8 @@ pub const App = struct {
     focused: g.Memo(bool),
     /// The place to highlight everywhere: the hovered row, else the pin under the pointer.
     hovered: g.Memo(?PlaceIndex),
+    /// Where "nearest first" is measured from.
+    anchor: g.Memo(?PlaceIndex),
     /// Places matching the search text and the category chips.
     matching: g.Memo(PlaceSet),
     /// Matching places inside the active pane's viewport.
@@ -202,6 +204,7 @@ pub const App = struct {
             .goto = try .new(owner, null),
             .trips = undefined,
             .hovered = undefined,
+            .anchor = undefined,
             .matching = undefined,
             .in_view = undefined,
             .listed = undefined,
@@ -212,11 +215,26 @@ pub const App = struct {
         app.in_view = try .new(owner, app, computeInView);
         app.listed = try .new(owner, app, computeListed);
         try app.trips.init(rt.allocator, owner, map);
+        app.anchor = try .new(owner, app, computeAnchor);
     }
 
     pub fn deinit(app: *App) void {
         app.trips.deinit();
         app.owner.deinit();
+    }
+
+    /// While a trip is being planned the list is ranked from its last visit, so
+    /// opening one candidate after another does not reshuffle it. Otherwise from the open place.
+    fn computeAnchor(app: *App) anyerror!?PlaceIndex {
+        if (try app.trips.show.get()) {
+            const seq = try app.trips.sequence.get();
+            var i: usize = seq.len;
+            while (i != 0) {
+                i -= 1;
+                if (seq.place[i]) |place| return place;
+            }
+        }
+        return app.selected.get();
     }
 
     fn computeHovered(app: *App) anyerror!?PlaceIndex {
@@ -235,7 +253,8 @@ pub const App = struct {
     fn computeMatching(app: *App) anyerror!PlaceSet {
         const query = try app.query.get();
         const categories = try app.categories.get();
-        const any_category = categories.count() == 0;
+        // Typed words look in every category; the chips only narrow browsing.
+        const any_category = categories.count() == 0 or query.len != 0;
         var set: PlaceSet = .empty;
         for (app.map.places, 0..) |place, i| {
             if (!any_category and !categories.contains(place.category)) continue;

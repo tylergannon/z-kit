@@ -7,6 +7,7 @@ headerbar { min-height: 44px; }
 .chips { margin: 0 12px 10px 12px; }
 .chips button.category { min-height: 26px; padding: 0 2px; border-radius: 13px; font-size: 12px; font-weight: 500;
   background: white; border: 1px solid alpha(black, 0.12); box-shadow: none; }
+.chips.resting button.category { opacity: 0.45; }
 .chips button.category:hover { background: alpha(black, 0.04); }
 .chips button.category:checked { background: #1d1d1f; color: white; border-color: #1d1d1f; }
 .mode-switch { margin: 0 12px 8px 12px; }

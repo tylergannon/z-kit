@@ -20,7 +20,7 @@ Needs Zig 0.17.1 and GTK 4 development files (`pkg-config gtk4`).
 | Arrow keys, `0` | Nudge the map, go back to the start |
 | Click a pin or a sidebar row | Open the place's details. A row also brings it into view. |
 | Type in the search box (`/` or Ctrl+F) | Filter pins and list by name, street, kind, cuisine or amenity |
-| Category chips (Coffee, Food, Bars, …) | Show only those categories. Several chips combine, and combine with the search. |
+| Category chips (Coffee, Food, Bars, …) | Show only those categories. Several chips combine. Typed words search every category, and the chips fade while they do. |
 | **Saved** | List every place you saved from a details card. Only the search narrows it. |
 | **Copy Address**, **Copy Coordinates** | Put that text on the clipboard |
 | **Add to Trip** on a details card | Add a visit to that place at the end of the trip. Adding again makes a second visit. |
@@ -44,7 +44,7 @@ ranges, including ones that run past midnight). Anything else is shown as writte
 place with no hours says "Hours not listed". The time used is Portland's.
 `ZKIT_MAPS_NOW="Fri 19:30"` pins it for screenshots and tests.
 
-The list is A to Z. While a place is open it runs nearest first from that place, with the
+The list is A to Z. While a place is open it runs nearest first from that place (from the last visit while a trip is being planned), with the
 straight-line distance on each row, and rows say "Open" or "Closed" when the hours are
 understood. The open place, your saved places and your trip's visits stay on the map
 whatever the search and chips say.
@@ -70,7 +70,7 @@ OpenStreetMap extract of the same area. Times are estimates from typical speeds,
 | **Save** | Writes the trip to `trip.zktrip` beside the session file. It opens again next time. |
 | **Reopen** | Drops unsaved changes and loads the saved trip. |
 | **Merge…** | Folds another copy of the trip (a `.zktrip` file) into the open one. Visits are matched by their id: the copy's order, notes, times, name and travel mode win, visits missing from the copy are removed, and new ones are added. The panel and an open inspector stay where they are. |
-| **New** | Starts an empty trip. |
+| **New** | Starts an empty trip. A trip with visits in it asks for a second press first. |
 
 `ZKIT_MAPS_TRIP=<path>` moves the trip file and `ZKIT_MAPS_TRIP=none` turns saving off.
 A trip holds up to 24 visits. The file is plain text, one `stop=` line per visit.
