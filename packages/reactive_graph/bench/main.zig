@@ -38,7 +38,7 @@ fn runAll(b: Bench) !void {
         builtin.zig_version_string, mode,                   @tagName(builtin.os.tag),
         @tagName(builtin.cpu.arch), builtin.cpu.model.name,
     });
-    try b.out.writeAll("CPU model: ");
+    try b.out.writeAll("Allocator: DebugAllocator (safety=true)\nCPU model: ");
     if (!try writeCpuModel(b.io, b.out)) try b.out.writeAll("unavailable");
     try b.out.print("\nUnix timestamp (ns): {d} | {d} warmups + {d} samples per workload\n", .{
         std.Io.Clock.real.now(b.io).toNanoseconds(), warmups, runs,

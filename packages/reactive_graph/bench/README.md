@@ -22,8 +22,9 @@ zig build-exe -O ReleaseFast --dep reactive_graph \
 ```
 
 Set both module flags to `-O ReleaseSafe` to use that optimization mode. The
-header records the Zig version, mode, OS, architecture, target CPU, CPU model
-from `/proc/cpuinfo` when available, and the start time in Unix nanoseconds.
+header records the Zig version, mode, OS, architecture, target CPU, allocator,
+CPU model from `/proc/cpuinfo` when available, and the start time in Unix
+nanoseconds.
 
 Each workload uses three warmups and 21 measured iterations on one fixture.
 The report gives minimum, median, nearest-rank p95, and maximum elapsed time
@@ -51,6 +52,24 @@ resize and remap calls. Live nodes, effects, and runtime-managed tasks are
 reported after the last sample. The observed node peak includes each settled
 viewport during the scroll sweep. The standalone executor has zero runtime
 nodes and reports its queue workload in its label.
+
+## Allocator and cleanup
+
+`std.heap.DebugAllocator` with safety enabled backs both fixture construction
+and measured operations. Timings depend on that allocator even when the timed
+operation records zero allocations. Compare runs using the same allocator.
+
+On a Linux x86_64 Ryzen 7 255 with Zig 0.17.1 in `ReleaseFast`, three paired
+runs compared the checked-in benchmark with a scratch build backed by
+`std.heap.smp_allocator`. The allocator switch cut scroll medians to about a
+third, roughly doubled large fan-out medians, and increased chain medians about
+fourfold. The table shows the range of per-run medians in milliseconds.
+
+| Workload | DebugAllocator | smp_allocator |
+| --- | ---: | ---: |
+| Chain, 100,000 memos | 14.9–17.4 | 60.9–73.3 |
+| Fan-out, 100,000 memos | 12.4–14.2 | 28.3–29.1 |
+| Selector scroll, 50,000 keys | 20.0–21.2 | 6.7–6.8 |
 
 Cleanup closes each owner, drains pending tasks, and checks that the runtime's
 live owner, node, guard, effect, and task counts are zero. The debug GPA checks
