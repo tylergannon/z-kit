@@ -2,20 +2,20 @@
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
-const mapdata = @import("mapdata.zig");
+const mapdata = @import("portland/mapdata.zig");
 const state = @import("state.zig");
-const areas = @import("areas.zig");
-const route = @import("route.zig");
+const areas = @import("offline/areas.zig");
+const route = @import("trips/route.zig");
 const wt = @import("world_tiles");
 const ws = @import("world_services");
-const carto = @import("carto.zig");
-const worldview = @import("worldview.zig");
+const carto = @import("ground/carto.zig");
+const worldview = @import("ground/worldview.zig");
 const Bridge = @import("bridge.zig").Bridge;
-const Clock = @import("clock.zig").Clock;
-const Session = @import("persist.zig").Session;
-const Net = @import("netctl.zig").Net;
-const Shell = @import("shell.zig").Shell;
-const trip_file = @import("trip_file.zig");
+const Clock = @import("portland/clock.zig").Clock;
+const Session = @import("session/session.zig").Session;
+const Net = @import("offline/netctl.zig").Net;
+const Shell = @import("shell/shell.zig").Shell;
+const trip_file = @import("trips/trip_file.zig");
 
 fn onCloseRequest(_: ?*c.GtkWindow, data: ?*anyopaque) callconv(.c) c.gboolean {
     c.g_main_loop_quit(@ptrCast(data));
@@ -161,7 +161,7 @@ pub fn main() !void {
     app.areas.closed = cache_closed;
     if (store) |*open| {
         try net.start(&app, open);
-        app.net = &net;
+        app.cache.net = &net;
         area_base = .{ .store = open, .dir = if (cache_dir) |path| std.mem.span(path) else "", .delay_ms = envNumber("ZKIT_MAPS_AREA_DELAY_MS") };
         area_base_set = true;
         try app.areas.attach(&area_base);
@@ -209,36 +209,23 @@ pub fn main() !void {
     }
 }
 
+// The test roster: the files at this level, then one line per directory.
 test {
     try @import("discovery.zig").check();
     _ = @import("geo.zig");
     _ = @import("prefs.zig");
-    _ = @import("netctl.zig");
-    _ = @import("jump.zig");
-    _ = @import("landmarks.zig");
-    _ = @import("marks.zig");
-    _ = @import("lookgate.zig");
-    _ = @import("header.zig");
-    _ = @import("carto.zig");
-    _ = @import("worldview.zig");
-    _ = @import("hours.zig");
-    _ = @import("clock.zig");
-    _ = @import("mapdata.zig");
     _ = @import("state.zig");
-    _ = @import("pins.zig");
-    _ = @import("shell.zig");
-    _ = @import("trip.zig");
-    _ = @import("trip_panel.zig");
-    _ = @import("trip_file.zig");
-    _ = @import("persist.zig");
-    _ = @import("search.zig");
-    _ = @import("areas.zig");
-    _ = @import("route.zig");
-    _ = @import("trail.zig");
-    _ = @import("world.zig");
-    _ = @import("tools.zig");
-    _ = @import("guides.zig");
-    _ = @import("guide_file.zig");
+    _ = @import("testing.zig");
     _ = @import("ui.zig");
-    _ = g;
+    _ = @import("bridge.zig");
+    _ = @import("ground/tests.zig");
+    _ = @import("pane/tests.zig");
+    _ = @import("shell/tests.zig");
+    _ = @import("portland/tests.zig");
+    _ = @import("places/tests.zig");
+    _ = @import("points/tests.zig");
+    _ = @import("guides/tests.zig");
+    _ = @import("trips/tests.zig");
+    _ = @import("offline/tests.zig");
+    _ = @import("session/tests.zig");
 }

@@ -1,0 +1,74 @@
+/* Owns the tokens every view is coloured with, and the classes more than one view wears.
+   Comes first: a view's own stylesheet is read after it and has the last word. */
+
+/* A change of look lands whole, in one frame, with the map: nothing in the
+   window fades from the old colours to the new while the map is already there. */
+* {
+  transition: none;
+}
+
+/* Every colour that differs between light and dark is one of these. */
+/* A fixed icon palette: without it GTK recomputes one from settings and keeps the colours. */
+window { --ink: black; --paper: white; --ground: #f6f5f2; --side: #f7f6f3; --text: #1d1d1f; --good: #1f8a3b; --bad: #c0392b;
+  background: var(--ground); color: var(--text); -gtk-icon-palette: success #2ec27e, warning #e5a50a, error #e01b24; }
+window.dark { --ink: white; --paper: #2c2c2e; --ground: #1c1c1e; --side: #232325; --text: #f2f2f7; --good: #4cd964; --bad: #ff6b5e; }
+label { color: inherit; }
+.mode-switch { margin: 0 12px 8px 12px; }
+.mode-switch button { min-height: 26px; padding: 0 10px; font-size: 12.5px; }
+
+/* The chosen one of a row of choices stands out from the rest, in light and in dark. */
+.linked button:checked { background: alpha(var(--ink), 0.16); color: var(--text); font-weight: 700; }
+window.dark .linked button { background: alpha(white, 0.05); color: alpha(white, 0.72); }
+window.dark .linked button:checked { background: alpha(white, 0.3); color: white; }
+window.dark switch { background: alpha(white, 0.22); }
+window.dark switch:checked { background: #0a84ff; }
+.row-name { font-weight: 600; font-size: 14px; }
+.dim { color: alpha(var(--ink), 0.55); font-size: 12.5px; }
+.row-dot { font-size: 11px; margin-top: 3px; }
+.row-dist { font-size: 11.5px; font-weight: 600; color: alpha(var(--ink), 0.5); font-feature-settings: "tnum"; }
+.empty { margin: 36px 24px; color: alpha(var(--ink), 0.5); font-size: 14px; }
+.empty-title { font-weight: 700; font-size: 15px; color: alpha(var(--ink), 0.65); }
+.card { background: var(--paper); border-radius: 12px; border: 1px solid alpha(var(--ink), 0.10);
+  box-shadow: 0 2px 10px alpha(var(--ink), 0.16); }
+.pane-title button, .overview button, .details .close { min-width: 24px; min-height: 24px; padding: 0;
+  border-radius: 12px; border: none; box-shadow: none; background: alpha(var(--ink), 0.07); font-size: 13px; }
+.pane-title button:hover, .overview button:hover, .details .close:hover { background: alpha(var(--ink), 0.14); }
+.details { margin: 12px; padding: 16px 16px 14px 16px; }
+.details .title { font-size: 19px; font-weight: 700; }
+.details .kind { font-size: 13px; font-weight: 600; }
+.details .section { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.45); margin-top: 10px; }
+.details .body { font-size: 14px; }
+.details .actions { margin-top: 12px; }
+.details .actions button { min-height: 30px; border-radius: 9px; font-weight: 600; }
+.details .save.saved { background: #d6336c; color: white; border-color: #a81f50; }
+.menu { padding: 6px; }
+.menu .section { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.45); margin: 6px 8px 2px 8px; }
+.menu checkbutton { padding: 5px 8px; border-radius: 7px; font-size: 14px; }
+.menu checkbutton:hover { background: alpha(var(--ink), 0.06); }
+.menu button.item { border: none; box-shadow: none; background: none; padding: 6px 8px; border-radius: 7px; min-height: 0; font-weight: 400; font-size: 14px; }
+.menu button.item:hover { background: alpha(var(--ink), 0.06); }
+.menu .keys { color: alpha(var(--ink), 0.45); font-size: 12px; }
+.menu separator { margin: 5px 4px; }
+.map-notice { margin: 0 8px 50px 8px; padding: 6px 8px 6px 14px; font-size: 12.5px; font-weight: 600; }
+.map-notice button { min-height: 24px; padding: 0 10px; border-radius: 8px; font-size: 12.5px; }
+button.world-tool { min-height: 24px; padding: 0 10px; border-radius: 12px; font-size: 12px; font-weight: 600;
+  background: var(--paper); border: 1px solid alpha(var(--ink), 0.14); box-shadow: none; }
+button.world-tool:hover { background: alpha(var(--ink), 0.06); }
+.world-card .world-actions { margin-top: 10px; }
+.world-card .world-actions + .world-actions { margin-top: 6px; }
+.world-card .world-actions button { padding: 4px 2px; font-size: 12px; min-height: 40px; }
+.world-card .world-note { font-size: 12.5px; color: alpha(var(--ink), 0.7); margin-top: 8px; }
+.world-card .world-more { font-size: 12.5px; color: alpha(var(--ink), 0.55); }
+.world-card .world-more-row { margin-top: 10px; }
+.world-card.under-title { margin-top: 52px; }
+.world-card .world-where { margin-top: 10px; }
+.world-card .world-more { margin-top: 8px; }
+
+/* One line is one height in every script, so the buttons under a name stay put. */
+.world-card .title { line-height: 26px; }
+.world-card .kind { line-height: 18px; }
+
+/* Where the keyboard is, on every card: unmistakable in light and in dark. */
+.card button:focus-visible, .card entry:focus-within { outline: 2px solid #0a84ff; outline-offset: 1px; }
+entry.error { outline: 2px solid #e5484d; outline-offset: -2px; }
+button.danger { color: var(--bad); font-weight: 700; }
