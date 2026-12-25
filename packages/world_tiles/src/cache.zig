@@ -32,7 +32,7 @@ pub fn init(gpa: Allocator, io: Io, path: []const u8, cap: u64) !Cache {
     const root = try Io.Dir.cwd().createDirPathOpen(io, path, .{});
     defer root.close(io);
     const temporary = try root.createDirPathOpen(io, "temporary", .{ .open_options = .{ .iterate = true, .follow_symlinks = false } });
-    const protected = root.createDirPathOpen(io, "protected", .{ .open_options = .{ .follow_symlinks = false } }) catch |err| {
+    const protected = root.createDirPathOpen(io, "protected", .{ .open_options = .{ .iterate = true, .follow_symlinks = false } }) catch |err| {
         temporary.close(io);
         return err;
     };
@@ -81,7 +81,7 @@ fn scan(c: *Cache) !void {
         }
         const coord = parseFilename(file.name) orelse continue;
         const stat = try c.temporary.statFile(c.io, file.name, .{ .follow_symlinks = false });
-        if (stat.size > mvt.max_bytes or stat.size > c.cap) {
+        if (stat.size == 0 or stat.size > mvt.max_bytes or stat.size > c.cap) {
             try c.temporary.deleteFile(c.io, file.name);
             continue;
         }
@@ -148,7 +148,7 @@ pub fn atomicWrite(c: *Cache, name: []const u8, bytes: []const u8) !void {
 }
 
 pub fn put(c: *Cache, coord: Coord, bytes: []const u8) !void {
-    if (c.cap == 0 or bytes.len > c.cap or bytes.len > mvt.max_bytes or c.contains(coord)) return;
+    if (bytes.len == 0 or bytes.len > c.cap or bytes.len > mvt.max_bytes or c.contains(coord)) return;
     try c.trim(c.cap - bytes.len, max_entries - 1);
     const e = try c.add(coord, bytes.len, 0);
     c.lru.append(&e.node);
@@ -176,6 +176,26 @@ pub fn protect(c: *Cache, coord: Coord) !void {
     c.forget(e);
 }
 
+pub const ProtectedTile = struct { coord: Coord, bytes: u64 };
+
+pub fn listProtected(c: *Cache, gpa: Allocator) ![]ProtectedTile {
+    var list: std.ArrayList(ProtectedTile) = .empty;
+    errdefer list.deinit(gpa);
+    var it = c.protected.iterate();
+    while (try it.next(c.io)) |file| {
+        if (file.kind != .file) continue;
+        const coord = parseFilename(file.name) orelse continue;
+        const stat = try c.protected.statFile(c.io, file.name, .{ .follow_symlinks = false });
+        try list.append(gpa, .{ .coord = coord, .bytes = stat.size });
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+pub fn removeProtected(c: *Cache, coord: Coord) !void {
+    var buf: [48]u8 = undefined;
+    try removeFile(c.protected, c.io, filename(&buf, coord));
+}
+
 pub fn read(c: *Cache, coord: Coord) ![]u8 {
     const entry = c.index.get(coord);
     const dir = if (entry == null) c.protected else c.temporary;
@@ -187,7 +207,12 @@ pub fn read(c: *Cache, coord: Coord) ![]u8 {
     };
     defer file.close(c.io);
     const stat = try file.stat(c.io);
-    if (stat.kind != .file or stat.size > mvt.max_bytes) return error.InvalidTile;
+    if (stat.kind != .file or stat.size == 0 or stat.size > mvt.max_bytes or
+        (entry != null and entry.?.size != stat.size))
+    {
+        try c.remove(coord);
+        return error.Offline;
+    }
     const bytes = try c.gpa.alloc(u8, @intCast(stat.size));
     errdefer c.gpa.free(bytes);
     if (try file.readPositionalAll(c.io, bytes, 0) != bytes.len) return error.Truncated;
