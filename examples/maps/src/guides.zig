@@ -22,6 +22,8 @@ const s = @import("reactive_stores");
 const state = @import("state.zig");
 const world_mod = @import("world.zig");
 const tools_mod = @import("tools.zig");
+const trip = @import("trip.zig");
+const geo = @import("geo.zig");
 const App = state.App;
 
 pub const max_guides = 12;
@@ -190,6 +192,16 @@ pub const Undo = struct {
     pub const What = enum { entry, guide };
 };
 
+/// What Start Trip would do, asked before anything is replaced.
+pub const TripAsk = struct {
+    guide: u32,
+    /// Visits in the open trip, which would be put away.
+    replaces: u8,
+    /// Places in the guide, and how many of them a trip has room for.
+    places: u8,
+    fits: u8,
+};
+
 pub const Notice = enum {
     none,
     /// No room for another guide.
@@ -210,10 +222,13 @@ pub const Guides = struct {
     naming: g.RwSignal(?u32) = undefined,
     /// What Undo would put back, if anything. Any other change to a guide forgets it.
     undoable: g.RwSignal(?Undo) = undefined,
+    /// Start Trip is waiting for a yes or a no.
+    trip_ask: g.RwSignal(?TripAsk) = undefined,
 
     pub fn init(self: *Guides, app: *App, owner: g.Owner) !void {
         self.* = .{ .app = app };
         self.undoable = try .new(owner, null);
+        self.trip_ask = try .new(owner, null);
         self.store = try .new(owner, .{});
         self.open = try .new(owner, null);
         self.notice = try .new(owner, .none);
@@ -565,6 +580,107 @@ pub const Guides = struct {
                 } else try app.world.visit(entry.place);
             },
         }
+    }
+
+    // ---- a guide on the map, and as a trip ----
+
+    /// Brings every place of a guide into view at once, the short way round the planet.
+    pub fn frame(self: *Guides, guide_id: u32) !void {
+        const app = self.app;
+        const world = app.map.world;
+        var box: ?[4]f64 = null;
+        var only: ?Shown = null;
+        var count: usize = 0;
+        var refs: [max_entries]Ref = undefined;
+        {
+            var guard = try self.store.readUntracked();
+            defer guard.deinit();
+            for (guard.value.list.slice()) |*guide| {
+                if (guide.id != guide_id) continue;
+                for (guide.entries.slice()) |entry| {
+                    refs[count] = entry.ref;
+                    count += 1;
+                }
+            }
+        }
+        for (refs[0..count]) |ref| {
+            const there = try self.shown(ref) orelse continue;
+            only = there;
+            var here = world.fromLatLon(.{ .lat = there.lat, .lon = there.lon });
+            if (box) |*b| {
+                here.x = world.nearest((b[0] + b[2]) / 2, here.x);
+                b.* = .{ @min(b[0], here.x), @min(b[1], here.y), @max(b[2], here.x), @max(b[3], here.y) };
+            } else box = .{ here.x, here.y, here.x, here.y };
+        }
+        const whole = box orelse return;
+        // One place, or several on one spot: there is no area to fit, only somewhere to go.
+        if (whole[0] == whole[2] and whole[1] == whole[3]) return app.jumpTo(only.?.lat, only.?.lon, 16);
+        try app.showArea(.{ .x0 = @floatCast(whole[0]), .y0 = @floatCast(whole[1]), .x1 = @floatCast(whole[2]), .y1 = @floatCast(whole[3]) });
+    }
+
+    /// Makes a trip of a guide: its places in its order, copied once. The
+    /// guide is not changed and the trip does not follow it afterwards. When
+    /// the open trip has visits, or the guide has more places than a trip
+    /// holds, nothing happens yet: `trip_ask` says what would, and waits.
+    pub fn startTrip(self: *Guides, guide_id: u32) !void {
+        const places: usize = blk: {
+            var guard = try self.store.readUntracked();
+            defer guard.deinit();
+            for (guard.value.list.slice()) |*guide| if (guide.id == guide_id) break :blk guide.entries.len;
+            return;
+        };
+        if (places == 0) return;
+        const now = (try self.app.trips.sequence.getUntracked()).len;
+        if (now != 0 or places > trip.max_stops) {
+            return self.trip_ask.set(.{ .guide = guide_id, .replaces = now, .places = @intCast(places), .fits = @intCast(@min(places, trip.max_stops)) });
+        }
+        try self.makeTrip(guide_id);
+    }
+
+    /// Yes to what `trip_ask` said, if that is still how things stand.
+    pub fn confirmTrip(self: *Guides) !void {
+        const ask = try self.trip_ask.getUntracked() orelse return;
+        try self.trip_ask.set(null);
+        try self.makeTrip(ask.guide);
+    }
+
+    /// No: the open trip and the guide stay exactly as they are.
+    pub fn cancelTrip(self: *Guides) !void {
+        if (try self.trip_ask.getUntracked() != null) try self.trip_ask.set(null);
+    }
+
+    fn makeTrip(self: *Guides, guide_id: u32) !void {
+        const app = self.app;
+        const guide = blk: {
+            var guard = try self.store.readUntracked();
+            defer guard.deinit();
+            for (guard.value.list.slice()) |*one| if (one.id == guide_id) break :blk one.*;
+            return;
+        };
+        var next: trip.Trip = .{ .name = trip.text(trip.Name, guide.name.text()) };
+        for (guide.entries.slice()) |entry| {
+            if (next.stops.len == trip.max_stops) break;
+            var stop: trip.Stop = .{ .id = next.next_id, .place = trip.Stop.no_place, .note = trip.text(trip.Note, entry.note.text()) };
+            const bundled: ?@import("mapdata.zig").PlaceIndex = switch (entry.ref.kind) {
+                .pin => null,
+                .save => if (try app.world.keptById(entry.ref.id)) |kept| world_mod.World.bundled(app.map, &kept.place) else null,
+            };
+            if (bundled) |index| {
+                // A place of the bundled map goes in as itself, with its door and its hours.
+                stop.place = app.map.places[index].key;
+            } else {
+                const there = try self.shown(entry.ref) orelse continue;
+                stop.spot = true;
+                stop.lat = @round(there.lat * 1e6) / 1e6;
+                stop.lon = @round(there.lon * 1e6) / 1e6;
+                stop.label = trip.text(trip.Label, there.name.text());
+            }
+            next.next_id += 1;
+            try next.stops.append(stop);
+        }
+        if (next.stops.len == 0) return;
+        try app.trips.open(next);
+        try app.trips.setShown(true);
     }
 
     // ---- entries ----
@@ -1037,6 +1153,114 @@ test "entries move by one or to a place, keep their numbers and notes, and stop 
     try guides.setLook(guide, 5, 3);
     try t.expectEqual(5, (try guides.store.getUntracked()).list.slice()[0].symbol);
     try t.expectEqual(3, (try guides.store.getUntracked()).list.slice()[0].colour);
+}
+
+test "a guide is framed whole: one place is gone to, a pair across the date line is fitted the short way" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const app = &r.app;
+    const guide = (try guides.create("Pacific")).?;
+    // Nothing in it: nothing to show, nothing moves.
+    try guides.frame(guide);
+    try t.expectEqual(null, try app.jump.getUntracked());
+    try t.expectEqual(null, try app.show_area.getUntracked());
+    try t.expect(try guides.add(guide, .{ .place = spotAt(-17.7, 178.0, "Suva", 1) }));
+    try guides.frame(guide);
+    const went = (try app.jump.getUntracked()).?;
+    try t.expectEqual(-17.7, went.lat);
+    try t.expectEqual(178.0, went.lon);
+    try t.expectEqual(null, try app.show_area.getUntracked());
+    // Across the date line: four degrees wide, not three hundred and fifty-six.
+    try t.expect(try guides.add(guide, .{ .place = spotAt(-13.8, -178.0, "Apia", 2) }));
+    try guides.frame(guide);
+    const area = (try app.show_area.getUntracked()).?.rect;
+    const world = app.map.world;
+    try t.expect(area.x1 > area.x0 and area.y1 > area.y0);
+    try t.expect(area.x1 - area.x0 < world.width() * 5 / 360);
+    try t.expect(area.x1 - area.x0 > world.width() * 3 / 360);
+}
+
+test "Start Trip copies a guide's order once, asks before it replaces a trip or leaves places out, and No changes nothing" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const trips = &r.app.trips;
+    const guide = (try guides.create("Paris in a day")).?;
+    const pin = (try r.app.tools.drop(.{ .lat = 48.8566004, .lon = 2.3522004 })).?;
+    try r.app.tools.rename(pin, "Bench");
+    try t.expect(try guides.add(guide, .{ .place = spotAt(48.858, 2.294, "Eiffel Tower", 5013364) }));
+    try t.expect(try guides.add(guide, .{ .pin = pin }));
+    try t.expect(try guides.add(guide, .{ .place = world_mod.World.fromBundled(r.app.map, 0) }));
+    const first = (try guides.store.getUntracked()).list.slice()[0].entries.slice()[0].id;
+    try guides.setNote(guide, first, "go up at dusk");
+    const before = try guides.store.getUntracked();
+
+    // An empty trip: made at once, in the guide's order.
+    try guides.startTrip(guide);
+    try t.expectEqual(null, try guides.trip_ask.getUntracked());
+    var made = try (try trips.active()).store.getUntracked();
+    try t.expectEqualStrings("Paris in a day", made.name.slice());
+    try t.expectEqual(3, made.stops.len);
+    try t.expect(made.stops.slice()[0].spot);
+    try t.expectEqualStrings("Eiffel Tower", made.stops.slice()[0].label.slice());
+    try t.expectEqualStrings("go up at dusk", made.stops.slice()[0].note.slice());
+    try t.expectEqualStrings("Bench", made.stops.slice()[1].label.slice());
+    try t.expectEqual(48.8566, made.stops.slice()[1].lat);
+    // A place of the bundled map is itself in the trip.
+    try t.expect(!made.stops.slice()[2].spot);
+    try t.expect(std.meta.eql(r.app.map.places[0].key, made.stops.slice()[2].place));
+    try t.expect(try trips.show.getUntracked());
+    // The guide is as it was.
+    try t.expect(std.meta.eql(before, try guides.store.getUntracked()));
+
+    // The trip does not follow the guide afterwards.
+    try guides.nudge(guide, first, true);
+    made = try (try trips.active()).store.getUntracked();
+    try t.expectEqualStrings("Eiffel Tower", made.stops.slice()[0].label.slice());
+
+    // A trip with visits is not replaced without a yes. No leaves both alone.
+    const mine = try trips.active();
+    try guides.startTrip(guide);
+    const ask = (try guides.trip_ask.getUntracked()).?;
+    try t.expectEqual(3, ask.replaces);
+    try t.expectEqual(3, ask.places);
+    try t.expectEqual(3, ask.fits);
+    try t.expectEqual(mine, try trips.active());
+    try guides.cancelTrip();
+    try t.expectEqual(null, try guides.trip_ask.getUntracked());
+    try t.expectEqual(mine, try trips.active());
+    try t.expectEqualStrings("Eiffel Tower", (try mine.store.getUntracked()).stops.slice()[0].label.slice());
+    // Yes: the trip is the guide as it stands now.
+    try guides.startTrip(guide);
+    try guides.confirmTrip();
+    try t.expectEqual(null, try guides.trip_ask.getUntracked());
+    try t.expectEqualStrings("Bench", (try (try trips.active()).store.getUntracked()).stops.slice()[0].label.slice());
+
+    // More places than a trip holds: said first, with how many fit, and only the yes goes ahead.
+    try trips.open(.{});
+    const long = (try guides.create("Long")).?;
+    for (0..trip.max_stops + 3) |i| {
+        try t.expect(try guides.add(long, .{ .place = spotAt(10 + @as(f64, @floatFromInt(i)), 20, "Stop", 9000 + i) }));
+    }
+    try guides.startTrip(long);
+    const many = (try guides.trip_ask.getUntracked()).?;
+    try t.expectEqual(0, many.replaces);
+    try t.expectEqual(trip.max_stops + 3, many.places);
+    try t.expectEqual(trip.max_stops, many.fits);
+    try t.expectEqual(0, (try trips.sequence.getUntracked()).len);
+    try guides.confirmTrip();
+    const cut = try (try trips.active()).store.getUntracked();
+    try t.expectEqual(trip.max_stops, cut.stops.len);
+    try t.expectEqual(10, cut.stops.slice()[0].lat);
+    try t.expectEqual(trip.max_stops + 3, (try guides.store.getUntracked()).list.slice()[1].entries.len);
+    // An empty guide starts nothing.
+    const empty = (try guides.create("Empty")).?;
+    try guides.startTrip(empty);
+    try t.expectEqual(null, try guides.trip_ask.getUntracked());
+    try t.expectEqual(trip.max_stops, (try trips.sequence.getUntracked()).len);
 }
 
 test "a guide deleted lets go of its places, and its number is not given again" {
