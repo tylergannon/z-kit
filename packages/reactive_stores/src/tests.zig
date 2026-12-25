@@ -756,3 +756,72 @@ test "a deferred guard reports an immediate observer error once" {
     try rt.checkImmediate();
     try t.expectEqual(1, try value.getUntracked());
 }
+
+test "an inspector detects a retired erased editor after coalesced restoration without tracking note edits" {
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    const editor_owner = try owner.child();
+    const trip = try s.Store(Trip).new(owner, .{ .stops = visits(&.{ 1, 2 }) });
+    const list = trip.field(.stops);
+    const row = list.atKey(2);
+    const note = try (try row.attached()).field(.note).erase(editor_owner);
+    const Inspector = struct {
+        stops: @TypeOf(list),
+        editor: s.Field(i32),
+        runs: usize = 0,
+        reusable: bool = false,
+
+        fn render(self: *@This()) anyerror!void {
+            try self.stops.trackMembership();
+            try t.expect(try self.stops.atKey(2).isPresentUntracked());
+            self.reusable = try self.editor.isPresentUntracked();
+            self.runs += 1;
+        }
+    };
+    var inspector = Inspector{ .stops = list, .editor = note };
+    _ = try g.RenderEffect.new(owner, &inspector, Inspector.render);
+    try t.expect(inspector.reusable);
+    try note.set(11);
+    try t.expect(!rt.executor.hasWork());
+    try list.patch(visits(&.{ 2, 1 }));
+    try rt.executor.runUntilIdle();
+    try t.expect(inspector.reusable);
+
+    try list.patch(visits(&.{1}));
+    try list.patch(visits(&.{ 1, 2 }));
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(3, inspector.runs);
+    try t.expect(!inspector.reusable);
+    try t.expectError(error.Absent, note.set(99));
+    const rebound = try (try row.attached()).field(.note).erase(editor_owner);
+    try t.expect(try rebound.isPresentUntracked());
+    try rebound.set(42);
+    try t.expectEqual(42, (try row.getUntracked()).note);
+    try t.expect(!rt.executor.hasWork());
+    editor_owner.deinit();
+    try t.expectError(error.Disposed, rebound.isPresentUntracked());
+}
+
+test "untracked presence distinguishes null, absence, allocation failure and borrow conflict" {
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    var rt = g.Runtime.init(failing.allocator());
+    defer rt.deinit();
+    const trip = try s.ArcStore(Trip).new(&rt, .{});
+    defer trip.deinit();
+    const address = try trip.field(.address).eraseArc();
+    defer address.deinit();
+    failing.fail_index = failing.alloc_index;
+    try t.expectError(error.OutOfMemory, address.isPresentUntracked());
+    failing.fail_index = std.math.maxInt(usize);
+    try t.expect(try address.isPresentUntracked());
+    try t.expect(!try address.unwrap().isPresentUntracked());
+    var writer = try trip.write();
+    defer writer.deinit();
+    try t.expectError(error.Borrowed, address.isPresentUntracked());
+    writer.value.address = .{ .id = 1 };
+    try writer.commit();
+    try t.expect(try address.unwrap().isPresentUntracked());
+    try t.expectEqual(0, rt.stats.guards);
+}

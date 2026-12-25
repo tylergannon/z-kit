@@ -84,9 +84,16 @@ previous binding. Scope erased fields to the editor lifetime.
 
 For a persistent inspector, call `try stops.trackMembership()` before
 `try stops.atKey(id).tryGet()`. A structural patch wakes membership readers
-but can leave a removed row's readers quiet. For ordered rendering, track
-membership and sample the collection with readUntracked. Use separate
-field reads for each row. `try stops.len()` tracks the whole collection.
+but can leave a removed row's readers quiet. Removal and restoration can
+also happen before the inspector runs again. Before reusing an editor with
+the same ID, check `try editor.note.isPresentUntracked()` on its attached
+field. Rebind if false. This check adds no subscription, copies no value,
+and propagates borrow and disposal errors. An optional field holding null
+is present, while its unwrapped payload is absent.
+
+For ordered rendering, track membership and sample the collection with
+`readUntracked`. Use separate field reads for each row. `try stops.len()`
+tracks the whole collection.
 Use patch to reconcile reorderings quietly. Direct set or write intentionally
 wakes descendants, even on equal values.
 
