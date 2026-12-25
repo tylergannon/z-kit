@@ -208,6 +208,10 @@ const passing_rank = 7;
 const Order = struct {
     hub: *Hub,
     key: Key,
+    /// Set when the world's tile is already known to be out of reach for this
+    /// reason: the picture is drawn from what ships with the app, and the
+    /// network and the cache are not asked at all.
+    refused: ?anyerror = null,
 };
 
 /// A finished picture as plain memory, with its names. Owned by whoever holds it.
@@ -245,6 +249,7 @@ fn work(control: g.Control, order: *const Order) anyerror!Drawn {
         try control.io.sleep(.fromMilliseconds(10), .awake);
     }
     try control.check();
+    if (order.refused) |err| return standby(control, order, err);
     const key = order.key;
     const src = key.source();
     var tile = hub.tile(control.io, control.gpa, src.coord, control.flag) catch |err| return standby(control, order, err);
@@ -314,6 +319,31 @@ fn fromPlanet(control: g.Control, order: *const Order, err: anyerror) anyerror!D
     return drawn;
 }
 
+/// The corners of a picture's ground, in the bundled map's own coordinates.
+fn corners(map: *const mapdata.Map, key: Key) [2]geo.World.Spot {
+    const n: f64 = @floatFromInt(@as(u64, 1) << @intCast(key.rank));
+    return .{
+        map.world.fromUnit(.{ .x = @as(f64, @floatFromInt(key.x)) / n, .y = @as(f64, @floatFromInt(key.y)) / n }),
+        map.world.fromUnit(.{ .x = @as(f64, @floatFromInt(key.x + 1)) / n, .y = @as(f64, @floatFromInt(key.y + 1)) / n }),
+    };
+}
+
+/// Whether the bundled map has any of this picture's ground.
+fn covers(map: *const mapdata.Map, key: Key) bool {
+    const a, const b = corners(map, key);
+    const on = map.bounds;
+    return !(b.x <= on.x0 or a.x >= on.x1 or b.y <= on.y0 or a.y >= on.y1);
+}
+
+/// Whether a picture can be drawn from what ships with the app when the
+/// world's tile cannot be had: the planet far out, the bundled map close in.
+/// Must agree with `standby`.
+fn shipped(hub: *const Hub, key: Key) bool {
+    if (key.rank <= planet_rank) return true;
+    const map = hub.bundled orelse return false;
+    return key.rank >= bundled_rank and covers(map, key);
+}
+
 /// The world's tile could not be had for `err`. Where the bundled map covers
 /// this picture's ground it is drawn from that, see-through outside the ground
 /// it covers and with no names of its own (the view lays the bundled map's
@@ -323,11 +353,9 @@ fn standby(control: g.Control, order: *const Order, err: anyerror) anyerror!Draw
     const map = order.hub.bundled orelse return fromPlanet(control, order, err);
     const key = order.key;
     if (key.rank < bundled_rank) return fromPlanet(control, order, err);
-    const n: f64 = @floatFromInt(@as(u64, 1) << @intCast(key.rank));
-    const a = map.world.fromUnit(.{ .x = @as(f64, @floatFromInt(key.x)) / n, .y = @as(f64, @floatFromInt(key.y)) / n });
-    const b = map.world.fromUnit(.{ .x = @as(f64, @floatFromInt(key.x + 1)) / n, .y = @as(f64, @floatFromInt(key.y + 1)) / n });
+    const a, const b = corners(map, key);
     const on = map.bounds;
-    if (b.x <= on.x0 or a.x >= on.x1 or b.y <= on.y0 or a.y >= on.y1) return fromPlanet(control, order, err);
+    if (!covers(map, key)) return fromPlanet(control, order, err);
     try control.check();
     const side: c_int = key.device;
     const stride = side * 4;
@@ -516,10 +544,11 @@ pub const Layer = struct {
     /// `serial` names this one submission: the same picture can be ordered,
     /// called back and ordered again before the first order's callback arrives.
     const Flight = struct { key: Key, token: g.CancelToken, serial: u64 };
-    const Swap = struct { to: u8, since: i64, can: bool };
+    const Swap = struct { to: u8, since: i64 };
     /// Longest a change of look waits for its pictures before changing anyway.
-    const swap_wait = 1500 * std.time.us_per_ms;
-    const Miss = struct { again: i64, tries: u8, offline: bool, lasting: bool };
+    const swap_wait = 3000 * std.time.us_per_ms;
+    /// `err` is why; `dry` that drawing it from what ships with the app failed too.
+    const Miss = struct { again: i64, tries: u8, offline: bool, lasting: bool, err: anyerror, dry: bool = false };
 
     /// `layer` must stay at this address until `deinit`. `owner` is the view's.
     pub fn init(layer: *Layer, gpa: std.mem.Allocator, owner: g.Owner, hub: ?*Hub, world: geo.World) !void {
@@ -763,6 +792,23 @@ pub const Layer = struct {
         return true;
     }
 
+    /// Whether some picture of `range` is neither here nor to be had from anywhere for now.
+    fn outOfReach(layer: *Layer, range: Sight.Range, code: u8, device: u16, now: i64) bool {
+        const hub = layer.hub orelse return true;
+        if (hub.worker == null) return true;
+        var y = range.y0;
+        while (y <= range.y1) : (y += 1) {
+            var x = range.x0;
+            while (x <= range.x1) : (x += 1) {
+                const key: Key = .{ .rank = range.rank, .x = range.column(x), .y = @intCast(y), .look = code, .device = device };
+                if (layer.find(key) != null) continue;
+                const old = layer.refusal(key, now) orelse continue;
+                if (old.dry or !shipped(hub, key)) return true;
+            }
+        }
+        return false;
+    }
+
     /// The look to draw this frame in, given the one asked for. See `paint`.
     fn lookToShow(layer: *Layer, code: u8, range: Sight.Range, device: u16, now: i64) u8 {
         const old = layer.look;
@@ -770,26 +816,13 @@ pub const Layer = struct {
             layer.swap = null;
             return code;
         }
-        const first = layer.swap == null or layer.swap.?.to != code;
-        if (first) {
-            // Worth waiting only if the old look fills the window, both fit in memory
-            // at once, and nothing of the new one is known to be out of reach.
-            var can = device == layer.device and range.count() * tileBytes(device) * 2 <= budget and layer.has(range, old, device);
-            if (can) {
-                var y = range.y0;
-                while (can and y <= range.y1) : (y += 1) {
-                    var x = range.x0;
-                    while (x <= range.x1) : (x += 1) {
-                        const key: Key = .{ .rank = range.rank, .x = range.column(x), .y = @intCast(y), .look = code, .device = device };
-                        if (layer.find(key) == null and layer.missed(key, now)) can = false;
-                    }
-                }
-            }
-            layer.swap = .{ .to = code, .since = now, .can = can };
-        }
-        const swap = layer.swap.?;
-        const waiting = swap.can and device == layer.device and now - swap.since < swap_wait and
-            (first or layer.flying_count != 0) and layer.has(range, old, device) and !layer.has(range, code, device);
+        if (layer.swap == null or layer.swap.?.to != code) layer.swap = .{ .to = code, .since = now };
+        // The old look stays while it fills the window, both fit in memory at once,
+        // and the new one is still on its way: not all here, none of it known to be
+        // out of reach, and not overdue. A lull between orders is not an arrival.
+        const waiting = device == layer.device and now - layer.swap.?.since < swap_wait and
+            range.count() * tileBytes(device) * 2 <= budget and layer.has(range, old, device) and
+            !layer.has(range, code, device) and !layer.outOfReach(range, code, device, now);
         if (waiting) return old;
         layer.swap = null;
         return code;
@@ -942,6 +975,7 @@ pub const Layer = struct {
         while (layer.flying_count < max_flying) {
             // The nearest missing one not already asked for.
             var best: ?Key = null;
+            var best_refused: ?anyerror = null;
             var best_far: f64 = std.math.floatMax(f64);
             var y = range.y0;
             while (y <= range.y1) : (y += 1) {
@@ -950,14 +984,25 @@ pub const Layer = struct {
                     const far = std.math.hypot(@as(f64, @floatFromInt(x)) - mid_x, @as(f64, @floatFromInt(y)) - mid_y);
                     if (far >= best_far) continue;
                     const key: Key = .{ .rank = range.rank, .x = range.column(x), .y = @intCast(y), .look = code, .device = device };
+                    var here = false;
                     if (layer.find(key)) |have| {
                         // Wanted and here: it stays, even if it is not on show this frame.
                         if (must) have.used = layer.frame;
                         // One from the bundled map is asked for again once its refusal lapses.
                         if (have.instead == .no) continue;
+                        here = true;
                     }
-                    if (layer.inFlight(key) or layer.missed(key, now)) continue;
+                    if (layer.inFlight(key)) continue;
+                    var refused: ?anyerror = null;
+                    if (layer.refusal(key, now)) |old| {
+                        // The refusal is for the ground, whatever the look or sharpness. It
+                        // holds the network off; it does not stop this look's picture being
+                        // drawn from what ships with the app, which asks nothing of anyone.
+                        if (here or old.dry or !shipped(hub, key)) continue;
+                        refused = old.err;
+                    }
                     best = key;
+                    best_refused = refused;
                     best_far = far;
                 }
             }
@@ -967,7 +1012,7 @@ pub const Layer = struct {
                 if (slot.* == null) break slot;
             } else return;
             const serial = layer.ordered + 1;
-            const token = worker.submitScoped(layer.owner, Order, Drawn, .{ .hub = hub, .key = key }, Landing{ .layer = layer, .key = key, .serial = serial, .wipes = layer.wipes }, work, Landing.land) catch return;
+            const token = worker.submitScoped(layer.owner, Order, Drawn, .{ .hub = hub, .key = key, .refused = best_refused }, Landing{ .layer = layer, .key = key, .serial = serial, .wipes = layer.wipes, .local = best_refused != null }, work, Landing.land) catch return;
             layer.ordered = serial;
             free.* = .{ .key = key, .token = token, .serial = serial };
             layer.flying_count += 1;
@@ -980,6 +1025,8 @@ pub const Layer = struct {
         serial: u64,
         /// `Layer.wipes` when the order was sent.
         wipes: u32,
+        /// Sent only to draw from what ships with the app: the refusal it rests on stands as it is.
+        local: bool = false,
 
         /// Runs on the UI thread, once per order, while the view is alive. An
         /// order that was called back still lands here, with `error.Canceled`,
@@ -1000,12 +1047,17 @@ pub const Layer = struct {
             layer.flying_count -= 1;
             var drawn = result catch |err| {
                 // A refusal from before the misses were wiped says nothing about now.
-                if (l.wipes == layer.wipes) layer.miss(l.key, err);
+                if (l.local) {
+                    // Nothing shipped could be drawn either: not tried again while the refusal lasts.
+                    if (err != error.Canceled) if (layer.misses.getPtr(groundOf(l.key))) |old| {
+                        old.dry = true;
+                    };
+                } else if (l.wipes == layer.wipes) layer.miss(l.key, err);
                 // Something else may be waiting for the place in the air this one held.
                 return layer.announce();
             };
             if (drawn.instead != .no) {
-                if (l.wipes == layer.wipes) layer.miss(l.key, drawn.refused);
+                if (!l.local and l.wipes == layer.wipes) layer.miss(l.key, drawn.refused);
             } else layer.forgive(l.key);
             for (&layer.slots) |*held| if (held.*) |*have| {
                 if (!have.key.eql(l.key)) continue;
@@ -1040,7 +1092,7 @@ pub const Layer = struct {
             2 => 15,
             else => 45,
         };
-        entry.value_ptr.* = .{ .again = now + wait_s * std.time.us_per_s, .tries = tries +| 1, .offline = offline, .lasting = lasting };
+        entry.value_ptr.* = .{ .again = now + wait_s * std.time.us_per_s, .tries = tries +| 1, .offline = offline, .lasting = lasting, .err = err };
         if (!offline and !lasting) std.log.info("map picture {d}/{d}/{d}: {t}; trying again in {d} s", .{ key.rank, key.x, key.y, err, wait_s });
     }
 
@@ -2093,6 +2145,20 @@ test "a new look is shown all at once: the old one stays until every picture of 
     try layer.keep(one, &drawn);
     layer.paint(null, cam, size, 1, night, null);
     try t.expectEqual(day, layer.shownLook());
+    // A lull with part of night here and no order in the air is not night arriving:
+    // the look holds. Only being overdue ends the wait.
+    for (&layer.flying) |*slot| if (slot.*) |flight| {
+        flight.token.cancel();
+        slot.* = null;
+        layer.flying_count -= 1;
+    };
+    try t.expectEqual(0, layer.flying_count);
+    const lull = c.g_get_monotonic_time();
+    try t.expectEqual(lookCode(day), layer.lookToShow(lookCode(night), range, edge, lull));
+    try t.expectEqual(lookCode(day), layer.lookToShow(lookCode(night), range, edge, lull + Layer.swap_wait / 2));
+    try t.expectEqual(lookCode(night), layer.lookToShow(lookCode(night), range, edge, lull + Layer.swap_wait + 1));
+    // (That last call only asked; the layer is still in day.)
+    try t.expectEqual(day, layer.shownLook());
     // All of night is in: the next frame is night, and whole.
     try fillWindow(&layer, cam, size, night);
     layer.paint(null, cam, size, 1, night, null);
@@ -2110,6 +2176,60 @@ test "a new look is shown all at once: the old one stays until every picture of 
         try host.settle();
     }
     try t.expectEqual(day, layer.shownLook());
+    owner.deinit();
+    layer.deinit();
+    try host.settle();
+    try t.expectEqual(0, host.rt.stats.owners);
+}
+
+test "offline over Portland a change of look redraws the bundled map, whole, with no word to the network" {
+    var map = try mapdata.Map.load(t.allocator, mapdata.Map.embedded);
+    defer map.deinit();
+    var hub: Hub = .{};
+    defer hub.deinit();
+    var host: Host = undefined;
+    host.init();
+    defer host.deinit();
+    hub.open(&host.worker, null, .en, 0);
+    hub.bundled = &map;
+    const size: geo.Size = .{ .w = 640, .h = 480 };
+    const here: Camera = .{ .x = 0, .y = 0, .zoom = map.world.zoomOf(15) };
+    const owner = try g.Owner.new(&host.rt);
+    var layer: Layer = undefined;
+    try layer.init(t.allocator, owner, &hub, map.world);
+    var look: Look = .{ .dark = true };
+    for (0..40) |_| {
+        layer.paint(null, here, size, 1, look, null);
+        try host.settle();
+    }
+    try t.expect(layer.whole(here, size, 1));
+    try t.expectEqual(Trouble.offline_own, try layer.trouble.get());
+    const sight: Sight = .of(map.world, here, size, 1);
+    const range = sight.range(sight.rank());
+    const corner: Key = .{ .rank = range.rank, .x = range.column(range.x0), .y = @intCast(range.y0), .look = 0, .device = edge };
+    // The refusals stand untouched through both changes: the network's wait is its own affair.
+    const again = layer.misses.get(Layer.groundOf(corner)).?.again;
+    // To day and back to night. Every frame on the way is whole, in one look, and says the same thing.
+    for (0..2) |_| {
+        look.dark = !look.dark;
+        for (0..40) |_| {
+            layer.paint(null, here, size, 1, look, null);
+            try t.expect(layer.whole(here, size, 1));
+            try t.expect(layer.bundled_shown);
+            try t.expectEqual(Trouble.offline_own, try layer.trouble.get());
+            try host.settle();
+        }
+        try t.expectEqual(look, layer.shownLook());
+        try t.expect(layer.has(range, lookCode(look), edge));
+        try t.expectEqual(again, layer.misses.get(Layer.groundOf(corner)).?.again);
+    }
+    // And then rest.
+    const asked = layer.ordered;
+    for (0..20) |_| {
+        layer.paint(null, here, size, 1, look, null);
+        try host.settle();
+    }
+    try t.expectEqual(asked, layer.ordered);
     owner.deinit();
     layer.deinit();
     try host.settle();

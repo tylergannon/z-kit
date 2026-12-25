@@ -1,6 +1,6 @@
 //! Carries the user's network and disk choices to the tile store.
 //!
-//! Offline is closed at once, on the window's thread: the store's switch only
+//! Offline is closed at once, in the switch's own handler on the window's thread: the store's switch only
 //! flips its own flags and waits for nothing, so from the moment the user
 //! asks, no new transfer is admitted, whatever the workers are busy with.
 //!
@@ -46,16 +46,22 @@ pub const Net = struct {
         return .{ .offline = try net.app.prefs.offline_only.get(), .cap_mb = try net.app.prefs.cache_cap_mb.get() };
     }
 
+    /// Runs a turn after the preference changes. The switch in Preferences has
+    /// by then already called `setOffline`; this catches any other writer.
     fn changed(net: *Net, want: Wanted, _: ?Wanted) anyerror!void {
-        if (want.offline != net.offline) {
-            // Flags only: this returns at once, and nothing can reopen the
-            // network behind it because nothing else ever calls it.
-            net.store.setOffline(want.offline);
-            net.offline = want.offline;
-            // Views may now ask again for what was refused, or stop asking.
-            try net.app.net_epoch.set(try net.app.net_epoch.getUntracked() +% 1);
-        }
+        try net.setOffline(want.offline);
         try net.sync();
+    }
+
+    /// Closes or opens the network now, before returning. Called straight from
+    /// the switch's handler, so no transfer is admitted between the user's
+    /// click and the store hearing of it. Flags only: it waits for nothing.
+    pub fn setOffline(net: *Net, offline: bool) !void {
+        if (offline == net.offline) return;
+        net.store.setOffline(offline);
+        net.offline = offline;
+        // Views may now ask again for what was refused, or stop asking.
+        try net.app.net_epoch.set(try net.app.net_epoch.getUntracked() +% 1);
     }
 
     /// Empties the temporary map cache. Saved offline regions are not touched.
@@ -107,7 +113,9 @@ pub const Net = struct {
                     net.cap_refused = null;
                 }
                 try state.Prefs.choose(net.app.cache_used, bytes);
-                try state.Prefs.choose(net.app.cache_problem, false);
+                // A limit the store refused stays refused, and stays said, until the
+                // user picks one it takes: measuring the cache does not make it so.
+                try state.Prefs.choose(net.app.cache_problem, net.cap_refused != null);
             } else |err| {
                 std.log.warn("the map cache did not take a change: {t}", .{err});
                 // Said plainly in Preferences, and not sent again as it stands.

@@ -212,7 +212,12 @@ pub const PrefsDialog = struct {
         c.gtk_widget_set_sensitive(self.cap, @intFromBool(has_store));
         if (!has_store) return ui.setText(self.usage, "No cache folder is open; the map is not kept on disk.");
         const mb = @as(f64, @floatFromInt(used)) / (1024.0 * 1024.0);
-        if (try self.app.cache_problem.get()) return ui.setTextFmt(self.usage, "The cache could not be changed; the limit is not in force. Using {d:.1} MB.", .{mb});
+        if (try self.app.cache_problem.get()) {
+            const net = self.app.net.?;
+            // Say the limit that really applies, not the one that was asked for.
+            if (net.cap_refused != null and net.cap_mb != 0) return ui.setTextFmt(self.usage, "A limit of {d} MB could not be set; {d} MB still applies. Using {d:.1} MB.", .{ net.cap_refused.?, net.cap_mb, mb });
+            return ui.setTextFmt(self.usage, "The cache could not be changed; the limit is not in force. Using {d:.1} MB.", .{mb});
+        }
         ui.setTextFmt(self.usage, "Using {d:.1} MB of {d} MB. Saved offline regions are kept apart.", .{ mb, cap });
     }
 
@@ -262,7 +267,10 @@ pub const PrefsDialog = struct {
     fn onOffline(toggle: ?*c.GtkSwitch, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         if (self.window == null) return;
-        ui.report(Prefs.choose(self.app.prefs.offline_only, c.gtk_switch_get_active(toggle) != 0));
+        const on = c.gtk_switch_get_active(toggle) != 0;
+        // The store first, here and now; the preference then tells everything else.
+        if (self.app.net) |net| ui.report(net.setOffline(on));
+        ui.report(Prefs.choose(self.app.prefs.offline_only, on));
     }
 
     fn onCap(spin: ?*c.GtkSpinButton, data: ?*anyopaque) callconv(.c) void {
