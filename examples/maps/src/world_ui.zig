@@ -532,8 +532,8 @@ pub const Card = struct {
         ui.connect(self.save, "clicked", onSave, self);
         c.gtk_widget_set_tooltip_text(self.to, "Plan a route that ends here");
         c.gtk_widget_set_tooltip_text(self.from, "Plan a route that starts here");
-        ui.connect(self.to, "clicked", onDirections, self);
-        ui.connect(self.from, "clicked", onDirections, self);
+        ui.connect(self.to, "clicked", onDirectionsTo, self);
+        ui.connect(self.from, "clicked", onDirectionsFrom, self);
         c.gtk_widget_set_tooltip_text(self.copy_coords, "Copy latitude and longitude to the clipboard");
         ui.connect(self.copy_coords, "clicked", onCopyCoords, self);
         ui.connect(self.copy_address, "clicked", onCopyAddress, self);
@@ -714,7 +714,6 @@ pub const Card = struct {
             .none => "",
             .copied_coordinates => "\u{2713} Coordinates copied",
             .copied_address => "\u{2713} Address copied",
-            .directions => "Routes between places around the world come in a later update. The Directions panel, now open, plans trips in downtown Portland.",
             .book_full => "Saved holds 48 places around the world. Remove one to save another.",
         });
         c.gtk_widget_set_visible(self.note, @intFromBool(note != .none));
@@ -736,11 +735,19 @@ pub const Card = struct {
         ui.report(of(data).app.world.retryDetails());
     }
 
-    /// Routing beyond Portland is not here yet. Say so, and open the panel that plans what can be planned.
-    fn onDirections(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        ui.report(self.app.trips.show.set(true));
-        self.say(.directions, 0);
+    /// Makes this place where the trip ends, and opens the trip panel.
+    fn onDirectionsTo(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        of(data).directions(.end);
+    }
+
+    /// Makes this place where the trip starts.
+    fn onDirectionsFrom(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        of(data).directions(.start);
+    }
+
+    fn directions(self: *Card, end: @import("trip.zig").Trips.End) void {
+        const card = (self.app.world.card.getUntracked() catch null) orelse return;
+        ui.report(self.app.directions(end, card.place.lat, card.place.lon, card.place.name.text()));
     }
 
     fn onCopyCoords(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {

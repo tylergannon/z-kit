@@ -120,6 +120,10 @@ button.step-row.arrive .step-text { font-weight: 600; }
 .trip-panel { background: var(--side); border-left: 1px solid alpha(var(--ink), 0.10); }
 .trip-panel .trip-name { margin: 12px 12px 8px 12px; min-height: 34px; border-radius: 9px; font-weight: 600; font-size: 15px; }
 .trip-panel .trip-option { margin: 0 12px 6px 12px; font-size: 12.5px; }
+.trip-source { margin: -4px 16px 8px 16px; font-size: 11.5px; color: alpha(var(--ink), 0.5); }
+.trip-trouble { margin: 0 12px 8px 12px; padding: 9px 11px; border-radius: 9px; background: alpha(#ff9f0a, 0.16); font-size: 12.5px; }
+.step-length { font-size: 11.5px; color: alpha(var(--ink), 0.5); margin-left: 4px; }
+.route-choice button { padding-top: 3px; padding-bottom: 3px; }
 .trip-summary { margin: 2px 16px 8px 16px; font-size: 12.5px; font-weight: 600; color: alpha(var(--ink), 0.6); }
 .trip-list { margin: 0 6px; }
 .visit .visit-line { padding: 7px 6px 7px 8px; border-radius: 9px; }

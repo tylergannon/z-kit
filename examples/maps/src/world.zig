@@ -257,7 +257,7 @@ pub const Pins = struct {
 pub const Listing = enum { none, results, recents };
 
 /// What a card button last said, under the buttons.
-pub const Note = enum { none, copied_coordinates, copied_address, directions, book_full };
+pub const Note = enum { none, copied_coordinates, copied_address, book_full };
 
 const SearchAction = g.Action(SearchInput, Found);
 const DetailsAction = g.Action(DetailsInput, Details);

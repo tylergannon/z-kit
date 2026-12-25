@@ -39,6 +39,7 @@ pub const PrefsDialog = struct {
         .{ .name = "OpenMapTiles", .what = "The layout of the tiles. \u{00A9} OpenMapTiles, CC-BY." },
         .{ .name = "Photon", .what = "Place search, at photon.komoot.io. Sent: the text you type once you pause, with the middle of the map so nearby places come first, and the part of the map on show when you search for a kind of place or press Search This Area. Also the address of a point: sent then is the point you right-click, drop a pin on, or the place whose name you click. No key, no account." },
         .{ .name = "Overpass", .what = "A place's hours, phone and website, at overpass-api.de. Sent: the OpenStreetMap number of the place whose card you open. No key, no account." },
+        .{ .name = "OSRM", .what = "Directions for a trip with a visit outside downtown Portland, from three routing servers: router.project-osrm.org by car, and routing.openstreetmap.de on foot and by bike. Sent: the latitude and longitude of every visit in the trip, in order, each time the visits or the way of travelling change. Names and notes are not sent. Times come without traffic. A trip that stays in downtown Portland is worked out on this computer and sends nothing. No key, no account." },
     };
 
     /// `self` must stay at this address for as long as the main window lives.

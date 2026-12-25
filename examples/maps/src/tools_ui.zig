@@ -562,7 +562,6 @@ pub const Toast = struct {
         ui.setText(self.text, switch (said.kind) {
             .pin_removed => "Pin removed.",
             .pin_restored => "Pin put back.",
-            .directions_later => "Routes from a spot on the map come in a later update. The Directions panel, now open, plans trips between places in downtown Portland.",
             .search_near => "The map is centred here. Type what to look for nearby: bakery, pharmacy, fuel\u{2026}",
             .pins_full => "The map holds 64 dropped pins. Remove one to drop another.",
             .points_full => "A measured line holds 32 points.",
@@ -570,7 +569,7 @@ pub const Toast = struct {
         });
         c.gtk_widget_set_visible(self.undo, @intFromBool(said.kind == .pin_removed));
         const ms: c.guint = switch (said.kind) {
-            .pin_removed, .directions_later, .search_near => 9000,
+            .pin_removed, .search_near => 9000,
             .pins_full, .points_full => 6000,
             .pin_restored, .copied => 2200,
         };

@@ -69,14 +69,18 @@ fn startAt(map: *const mapdata.Map) ?@import("geo.zig").Camera {
     return .{ .x = at.x, .y = at.y, .zoom = map.world.zoomOf(level) };
 }
 
-/// Where place search and place details are asked. `ZKIT_MAPS_PHOTON_URL` and
-/// `ZKIT_MAPS_OVERPASS_URL` point them somewhere else, which is how tests and
+/// Where place search, place details and directions are asked. `ZKIT_MAPS_PHOTON_URL`,
+/// `ZKIT_MAPS_OVERPASS_URL` and `ZKIT_MAPS_OSRM_DRIVING_URL` / `_WALKING_URL` /
+/// `_CYCLING_URL` point them somewhere else, which is how tests and
 /// loops talk to a stand-in on this computer and never to the public services.
 /// A bad address is refused by the client; it does not fall back to the public one.
 fn serviceOptions(offline: bool) ws.Client.Options {
     var options: ws.Client.Options = .{ .offline_only = offline };
     if (c.g_getenv("ZKIT_MAPS_PHOTON_URL")) |url| options.photon_url = std.mem.span(url);
     if (c.g_getenv("ZKIT_MAPS_OVERPASS_URL")) |url| options.overpass_url = std.mem.span(url);
+    if (c.g_getenv("ZKIT_MAPS_OSRM_DRIVING_URL")) |url| options.osrm_driving_url = std.mem.span(url);
+    if (c.g_getenv("ZKIT_MAPS_OSRM_WALKING_URL")) |url| options.osrm_walking_url = std.mem.span(url);
+    if (c.g_getenv("ZKIT_MAPS_OSRM_CYCLING_URL")) |url| options.osrm_cycling_url = std.mem.span(url);
     return options;
 }
 
@@ -136,6 +140,7 @@ pub fn main() !void {
         const offline = try app.prefs.offline_only.getUntracked();
         services = .init(gpa, pool.io(), serviceOptions(offline));
         app.world.attach(&services.?, offline, envNumber("ZKIT_MAPS_SERVICE_DELAY_MS"));
+        try app.trips.attach(.{ .client = &services.?, .delay_ms = envNumber("ZKIT_MAPS_SERVICE_DELAY_MS") });
     }
     var net: Net = undefined;
     if (store) |*open| {

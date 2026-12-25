@@ -50,6 +50,8 @@ pub const Request = struct {
     /// Counts requests, so a plan can be told from the one before it.
     serial: u32,
     seq: Sequence,
+    /// What the visits that are plain points are called.
+    names: trip.Trips.Names = @splat(trip.text(trip.Label, "")),
     options: routing.Options,
     delay_ms: u32 = 0,
 };
@@ -231,21 +233,20 @@ fn work(control: ?g.Control, gpa: std.mem.Allocator, req: *const Request) !Plan 
     for (0..seq.len - 1) |i| {
         if (control) |c| try c.check();
         const state: Leg.State = state: {
-            const from = seq.place[i] orelse break :state .unknown_place;
-            const to = seq.place[i + 1] orelse break :state .unknown_place;
-            const a = map.places[from].at;
-            const b = map.places[to].at;
+            const start = seq.at[i] orelse break :state .unknown_place;
+            const end = seq.at[i + 1] orelse break :state .unknown_place;
+            // A bundled place stands at its door; a plain point stands where it was put.
+            const a = if (seq.place[i]) |from| map.places[from].at else map.fromLatLon(.{ .lat = start.lat, .lon = start.lon });
+            const b = if (seq.place[i + 1]) |to| map.places[to].at else map.fromLatLon(.{ .lat = end.lat, .lon = end.lon });
             // Two visits to one place in a row: nothing to travel.
-            if (from == to) break :state .routed;
+            if (std.meta.eql(seq.place[i], seq.place[i + 1]) and std.meta.eql(start, end)) break :state .routed;
             const network = graph orelse break :state .no_route;
-            const start = map.latLon(a);
-            const end = map.latLon(b);
             var found = network.routeLatLon(gpa, .{ .lat = start.lat, .lon = start.lon }, .{ .lat = end.lat, .lon = end.lon }, req.options) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => break :state .no_route,
             };
             defer found.deinit();
-            const name = map.places[to].name;
+            const name = if (seq.place[i + 1]) |to| map.places[to].name else req.names[i + 1].slice();
             try first.add(i, a, b, name, &found);
             var other = network.alternate(gpa, &found, req.options) catch |err| switch (err) {
                 error.OutOfMemory => return err,
@@ -282,6 +283,8 @@ test "a plan has a line, turn-by-turn steps, a track and, downtown, an alternate
             if (std.mem.eql(u8, place.name, name)) seq.place[i] = @intCast(n);
         }
         try t.expect(seq.place[i] != null);
+        const here = map.latLon(map.places[seq.place[i].?].at);
+        seq.at[i] = .{ .lat = here.lat, .lon = here.lon };
     }
     var out = try work(null, t.allocator, &.{ .box = &box, .map = &map, .serial = 7, .seq = seq, .options = .{} });
     defer out.deinit();

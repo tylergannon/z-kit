@@ -365,7 +365,8 @@ pub const App = struct {
         app.in_view = try .new(owner, app, computeInView);
         app.listed = try .new(owner, app, computeListed);
         try app.regions.init(owner, worker, map, config.region_delay_ms);
-        try app.trips.init(rt.allocator, owner, map, .{ .worker = worker, .box = box, .route_delay_ms = config.route_delay_ms });
+        try app.trips.init(rt.allocator, owner, map, .{ .worker = worker, .box = box, .route_delay_ms = config.route_delay_ms, .offline = app.prefs.offline_only });
+        _ = try g.watch(owner, app, routeLanded, frameRoute, false);
         try app.trail.init(rt.allocator, owner, map, &app.trips);
         app.anchor = try .new(owner, app, computeAnchor);
         try app.world.init(app, owner, worker);
@@ -617,20 +618,68 @@ pub const App = struct {
         try app.look_at.set(street.at);
     }
 
-    /// Asks the active pane to fit every visit of the trip into view.
+    /// The directions of a trip beyond the bundled map, each time new ones land
+    /// after the visits changed. Null while there are none to show.
+    fn routeLanded(app: *App) anyerror!?u32 {
+        const legs = try app.trips.legs.get();
+        if (legs.source != .service or legs.none or legs.stale) return null;
+        return legs.generation / 2;
+    }
+
+    /// Brings the new route into view, once, when it is the answer to a change
+    /// of visits made here. A trip reopened from last time leaves the map where it was.
+    fn frameRoute(app: *App, landed: ?u32, _: ??u32) anyerror!void {
+        if (landed == null or !app.trips.frame_next) return;
+        app.trips.frame_next = false;
+        try app.showTrip();
+    }
+
+    /// Adds a point anywhere on the planet to the trip, as where it starts or
+    /// where it ends, and opens the trip panel. Nothing in the trip is replaced.
+    pub fn directions(app: *App, end: trip.Trips.End, lat: f64, lon: f64, name: []const u8) !void {
+        const id = try app.trips.addSpot(.{ .lat = lat, .lon = lon }, name, end);
+        try app.trips.setShown(true);
+        try app.trips.inspect(id);
+    }
+
+    /// Asks the active pane to fit every visit of the trip, and its line, into view.
     pub fn showTrip(app: *App) !void {
         const seq = try app.trips.sequence.getUntracked();
-        var rect: ?geo.Rect = null;
-        for (seq.place[0..seq.len]) |maybe| {
-            const at = app.map.places[maybe orelse continue].at;
-            if (rect) |*r| {
-                r.x0 = @min(r.x0, at.x);
-                r.y0 = @min(r.y0, at.y);
-                r.x1 = @max(r.x1, at.x);
-                r.y1 = @max(r.y1, at.y);
-            } else rect = .{ .x0 = at.x, .y0 = at.y, .x1 = at.x, .y1 = at.y };
+        const world = app.map.world;
+        var box: ?[4]f64 = null;
+        for (seq.place[0..seq.len], seq.at[0..seq.len]) |place, maybe| {
+            var at: geo.World.Spot = undefined;
+            if (place) |index| {
+                at = .{ .x = app.map.places[index].at.x, .y = app.map.places[index].at.y };
+            } else if (maybe) |here| {
+                at = world.fromLatLon(.{ .lat = here.lat, .lon = here.lon });
+            } else continue;
+            if (box) |*b| {
+                // Round the planet the short way from the visits before.
+                at.x = world.nearest((b[0] + b[2]) / 2, at.x);
+                b.* = .{ @min(b[0], at.x), @min(b[1], at.y), @max(b[2], at.x), @max(b[3], at.y) };
+            } else box = .{ at.x, at.y, at.x, at.y };
         }
-        const whole = rect orelse return;
+        var whole = box orelse return;
+        // The line can swing wider than its visits.
+        const legs = try app.trips.legs.getUntracked();
+        if (seq.far and legs.source == .service and !legs.none and !legs.stale) {
+            var guard = try (try app.trips.service.value()).readUntracked();
+            defer guard.deinit();
+            if (guard.value.*) |*outcome| switch (outcome.*) {
+                .ok => |*plan| {
+                    const way = plan.choice(legs.alternate);
+                    const shift = world.nearest((whole[0] + whole[2]) / 2, (way.x0 + way.x1) / 2) - (way.x0 + way.x1) / 2;
+                    if (way.line.len != 0) whole = .{ @min(whole[0], way.x0 + shift), @min(whole[1], way.y0), @max(whole[2], way.x1 + shift), @max(whole[3], way.y1) };
+                },
+                .err => {},
+            };
+        }
+        try app.showArea(.{ .x0 = @floatCast(whole[0]), .y0 = @floatCast(whole[1]), .x1 = @floatCast(whole[2]), .y1 = @floatCast(whole[3]) });
+    }
+
+    /// Asks the active pane to fit a box of the map into view.
+    pub fn showArea(app: *App, whole: geo.Rect) !void {
         const serial = if (try app.show_area.getUntracked()) |last| last.serial +% 1 else 0;
         try app.show_area.set(.{ .rect = whole, .serial = serial });
     }

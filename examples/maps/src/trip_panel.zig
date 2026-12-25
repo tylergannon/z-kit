@@ -15,6 +15,9 @@ const trip = @import("trip.zig");
 const route = @import("route.zig");
 const geo = @import("geo.zig");
 const trip_file = @import("trip_file.zig");
+const far = @import("far.zig");
+const prefs = @import("prefs.zig");
+const tools_mod = @import("tools.zig");
 const ui = @import("ui.zig");
 const App = state.App;
 const Trips = trip.Trips;
@@ -144,13 +147,15 @@ pub const TripPanel = struct {
         const status = try trail.status.get();
         const count = try trail.count.get();
         const legs = try self.trips.legs.get();
-        const routed = !legs.none and !legs.stale and legs.total().routed != 0;
+        // The simulated walk follows the bundled map's own streets.
+        const here = legs.source == .this_computer;
+        const routed = here and !legs.none and !legs.stale and legs.total().routed != 0;
         c.gtk_button_set_label(@ptrCast(self.trail_record), if (status == .recording) "Stop" else "Record");
         c.gtk_widget_set_tooltip_text(self.trail_record, if (status == .recording) "Stop recording" else "Walk the route on show and record where the simulated GPS goes");
         c.gtk_widget_set_sensitive(self.trail_record, @intFromBool(status == .recording or routed));
         c.gtk_widget_set_sensitive(self.trail_export, @intFromBool(status == .finished and count > 1));
         switch (status) {
-            .idle => ui.setText(self.trail_status, if (routed) "Plays at 30\u{00D7} speed" else "Needs a route"),
+            .idle => ui.setText(self.trail_status, if (routed) "Plays at 30\u{00D7} speed" else if (here) "Needs a route" else "For trips in downtown Portland"),
             .recording => ui.setTextFmt(self.trail_status, "Recording \u{00B7} {d} points", .{count}),
             .finished => ui.setTextFmt(self.trail_status, "{d} points recorded", .{count}),
         }
@@ -393,6 +398,12 @@ const DocView = struct {
     modes: [3]*c.GtkWidget,
     option: *c.GtkWidget,
     summary: *c.GtkWidget,
+    /// Who worked the directions out.
+    source: *c.GtkWidget,
+    /// Why there are none, in a sentence, with Retry when asking again can help.
+    trouble: *c.GtkWidget,
+    trouble_text: *c.GtkWidget,
+    retry: *c.GtkWidget,
     list: *c.GtkWidget,
     scroller: *c.GtkWidget,
     empty: *c.GtkWidget,
@@ -420,7 +431,7 @@ const DocView = struct {
     route_buttons: [2]*c.GtkWidget = undefined,
     steps_head: *c.GtkWidget,
     steps: *c.GtkWidget,
-    step_at: [max_steps]geo.Point = undefined,
+    step_at: [max_steps]TurnAt = undefined,
     step_signals: ui.ConnectionsOf(max_steps) = .{},
 
     rows: [trip.max_stops]Row = undefined,
@@ -432,8 +443,12 @@ const DocView = struct {
     signals: ui.Connections = .{},
     row_signals: ui.ConnectionsOf(trip.max_stops * 5) = .{},
 
-    /// Turns listed at most; a downtown trip of 24 visits stays well under this.
-    const max_steps = 160;
+    /// Turns listed at most. A downtown trip of 24 visits stays well under this;
+    /// a drive across a country can pass it, and the list then says how many it left out.
+    const max_steps = 400;
+
+    /// Where a turn is: on the bundled map, or anywhere on the planet.
+    const TurnAt = union(enum) { local: geo.Point, spot: geo.World.Spot };
 
     const mode_tags = [3]trip.Mode.Tag{ .walking, .cycling, .driving };
     const mode_labels = [3][*:0]const u8{ "Walk", "Cycle", "Drive" };
@@ -476,6 +491,10 @@ const DocView = struct {
             .modes = undefined,
             .option = ui.widget(c.gtk_check_button_new()),
             .summary = ui.label("", "trip-summary"),
+            .source = ui.label("", "trip-source"),
+            .trouble = ui.box(c.GTK_ORIENTATION_VERTICAL, 6),
+            .trouble_text = ui.label("", null),
+            .retry = ui.widget(c.gtk_button_new_with_label("Try Again")),
             .spinner = ui.widget(c.gtk_spinner_new()),
             .show_all = ui.widget(c.gtk_button_new_with_label("Show All")),
             .routes = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0),
@@ -564,6 +583,20 @@ const DocView = struct {
         self.signals.connect(self.show_all, "clicked", onShowAll, self);
         ui.append(summary_line, self.show_all);
         ui.append(root, summary_line);
+        c.gtk_label_set_xalign(@ptrCast(self.source), 0);
+        c.gtk_label_set_wrap(@ptrCast(self.source), 1);
+        c.gtk_label_set_max_width_chars(@ptrCast(self.source), 18);
+        ui.append(root, self.source);
+        ui.addClass(self.trouble, "trip-trouble");
+        c.gtk_label_set_xalign(@ptrCast(self.trouble_text), 0);
+        c.gtk_label_set_wrap(@ptrCast(self.trouble_text), 1);
+        c.gtk_label_set_max_width_chars(@ptrCast(self.trouble_text), 18);
+        ui.append(self.trouble, self.trouble_text);
+        c.gtk_widget_set_halign(self.retry, c.GTK_ALIGN_START);
+        c.gtk_widget_set_tooltip_text(self.retry, "Ask the routing service for these directions again");
+        self.signals.connect(self.retry, "clicked", onRetry, self);
+        ui.append(self.trouble, self.retry);
+        ui.append(root, self.trouble);
 
         ui.addClass(self.routes, "linked");
         ui.addClass(self.routes, "route-choice");
@@ -591,7 +624,7 @@ const DocView = struct {
 
         ui.addClass(self.empty, "empty");
         const empty_title = ui.label("No visits yet", "empty-title");
-        const empty_hint = ui.label("Open a place on the map and choose Add to Trip. The same place can be visited more than once.", null);
+        const empty_hint = ui.label("Right-click anywhere on the map and choose Directions From Here or Directions To Here, or open a place and choose Directions. In downtown Portland a place also has Add to Trip.", null);
         c.gtk_label_set_wrap(@ptrCast(empty_hint), 1);
         c.gtk_label_set_max_width_chars(@ptrCast(empty_hint), 28);
         ui.append(self.empty, empty_title);
@@ -705,6 +738,8 @@ const DocView = struct {
             label = "Avoid highways and main roads";
             on = try mode.variantField(.driving, .avoid_highways).get();
         }
+        // The routing service has its one way for each means of travel; these choices are this computer's.
+        c.gtk_widget_set_visible(self.option, @intFromBool(!(try self.trips.sequence.get()).far));
         self.syncing = true;
         defer self.syncing = false;
         c.gtk_check_button_set_label(@ptrCast(self.option), label);
@@ -715,6 +750,7 @@ const DocView = struct {
         const n = (try self.trips.sequence.get()).len;
         const legs = try self.trips.legs.get();
         const total = legs.total();
+        const units = try self.panel.app.prefs.units.get();
         var dist: [32]u8 = undefined;
         var time: [32]u8 = undefined;
         const how: []const u8 = switch (legs.mode) {
@@ -722,22 +758,40 @@ const DocView = struct {
             .cycling => "by bike",
             .driving => "by car",
         };
+        const routed = n >= 2 and legs.failure == .none and !legs.none and !legs.stale;
+        ui.setText(self.source, switch (legs.source) {
+            .this_computer => "Worked out on this computer \u{00B7} no connection used",
+            .service => "From the routing service \u{00B7} times are without traffic",
+        });
+        c.gtk_widget_set_visible(self.source, @intFromBool(routed));
+        const failed = n >= 2 and legs.failure != .none;
+        c.gtk_widget_set_visible(self.trouble, @intFromBool(failed));
+        if (failed) {
+            var words: [400]u8 = undefined;
+            ui.setText(self.trouble_text, troubleText(&words, legs.failure, how));
+            c.gtk_widget_set_visible(self.retry, @intFromBool(switch (legs.failure) {
+                .busy, .slow, .unavailable => true,
+                else => false,
+            }));
+        }
         if (n == 0) {
             ui.setText(self.summary, "");
         } else if (n == 1) {
             ui.setText(self.summary, "1 visit \u{00B7} add another for directions");
+        } else if (failed) {
+            ui.setTextFmt(self.summary, "{d} visits \u{00B7} no directions", .{n});
         } else if (legs.none) {
             if (legs.stale) ui.setTextFmt(self.summary, "{d} visits \u{00B7} finding directions\u{2026}", .{n}) else ui.setTextFmt(self.summary, "{d} visits \u{00B7} directions could not be worked out", .{n});
         } else if (legs.stale) {
             // The line on the map is the old one. Its numbers are not shown as if they were current.
             ui.setTextFmt(self.summary, "{d} visits \u{00B7} Previous route \u{00B7} recalculating", .{n});
         } else if (total.missing == 0) {
-            ui.setTextFmt(self.summary, "{d} visits \u{00B7} {s} \u{00B7} {s} {s}", .{ n, distance(&dist, total.metres), duration(&time, total.seconds), how });
+            ui.setTextFmt(self.summary, "{d} visits \u{00B7} {s} \u{00B7} {s} {s}", .{ n, distanceIn(&dist, total.metres, units), duration(&time, total.seconds), how });
         } else if (total.routed == 0) {
             ui.setTextFmt(self.summary, "{d} visits \u{00B7} no directions found {s}", .{ n, how });
         } else {
             ui.setTextFmt(self.summary, "{d} visits \u{00B7} {s} \u{00B7} {s} {s}, not counting {d} {s} without directions", .{
-                n, distance(&dist, total.metres), duration(&time, total.seconds), how, total.missing, if (total.missing == 1) "leg" else "legs",
+                n, distanceIn(&dist, total.metres, units), duration(&time, total.seconds), how, total.missing, if (total.missing == 1) "leg" else "legs",
             });
         }
         c.gtk_widget_set_visible(self.summary, @intFromBool(n != 0));
@@ -753,39 +807,68 @@ const DocView = struct {
             var plan = try self.trips.plan.read();
             plan.deinit();
         }
-        const pending = try self.busy.pending();
+        const pending = try self.busy.pending() or try self.trips.service.pending();
         c.gtk_widget_set_visible(self.spinner, @intFromBool(pending));
         c.gtk_spinner_set_spinning(@ptrCast(self.spinner), @intFromBool(pending));
     }
 
-    /// "Route A · 6 min" and "Route B · 8 min", when there is a second way.
+    /// "Route A · 6 min" and "Route B · 8 min", each with its length and how
+    /// the second compares, when there is a second way.
     fn showRoutes(self: *DocView) anyerror!void {
         const legs = try self.trips.legs.get();
+        const units = try self.panel.app.prefs.units.get();
         // The bar keeps its place so the rows below never jump: greyed while new
         // directions are worked out, and with its second half off when there is one way only.
         const shown = !legs.none and legs.seq.len >= 2;
         c.gtk_widget_set_visible(self.routes, @intFromBool(shown));
         c.gtk_widget_set_sensitive(self.routes, @intFromBool(!legs.stale));
         if (!shown or legs.stale) return;
-        var guard = try self.trips.plan.read();
-        defer guard.deinit();
-        const plan = planOf(guard.value) orelse return;
+        var ways: [2]trip.Legs.Total = undefined;
+        switch (legs.source) {
+            .this_computer => {
+                var guard = try self.trips.plan.read();
+                defer guard.deinit();
+                const plan = planOf(guard.value) orelse return;
+                for (&ways, 0..) |*way, i| way.* = trip.Legs.totalOf(&plan.choice(i == 1).legs, plan.seq.len);
+            },
+            .service => {
+                var guard = try (try self.trips.service.value()).read();
+                defer guard.deinit();
+                const plan = servicePlanOf(guard.value) orelse return;
+                for (&ways, 0..) |*way, i| way.* = .{ .metres = plan.choice(i == 1).metres, .seconds = plan.choice(i == 1).seconds };
+            },
+        }
         self.syncing = true;
         defer self.syncing = false;
         c.gtk_widget_set_sensitive(self.route_buttons[1], @intFromBool(legs.has_alternate));
         if (!legs.has_alternate) c.gtk_button_set_label(@ptrCast(self.route_buttons[1]), "No other route");
-        for (self.route_buttons, 0..) |button, i| {
+        for (self.route_buttons, ways, 0..) |button, way, i| {
             if (i == 1 and !legs.has_alternate) break;
-            const total = trip.Legs.totalOf(&plan.choice(i == 1).legs, plan.seq.len);
             var time: [32]u8 = undefined;
-            var text: [64]u8 = undefined;
-            const label = try std.mem.printSentinel(&text, "Route {c} \u{00B7} {s}", .{ @as(u8, if (i == 0) 'A' else 'B'), duration(&time, total.seconds) }, 0);
+            var dist: [32]u8 = undefined;
+            var than: [48]u8 = undefined;
+            var text: [160]u8 = undefined;
+            const label = try std.mem.printSentinel(&text, "Route {c} \u{00B7} {s}\n{s}{s}", .{
+                @as(u8, if (i == 0) 'A' else 'B'),
+                duration(&time, way.seconds),
+                distanceIn(&dist, way.metres, units),
+                if (i == 0) "" else compared(&than, way.seconds, ways[0].seconds),
+            }, 0);
             c.gtk_button_set_label(@ptrCast(button), label.ptr);
+            if (c.gtk_button_get_child(@ptrCast(button))) |child| c.gtk_label_set_justify(@ptrCast(child), c.GTK_JUSTIFY_CENTER);
             if ((i == 1) == legs.alternate) c.gtk_toggle_button_set_active(@ptrCast(button), 1);
         }
     }
 
     fn planOf(value: anytype) ?*const route.Plan {
+        if (value.*) |*outcome| switch (outcome.*) {
+            .ok => |*plan| return plan,
+            .err => {},
+        };
+        return null;
+    }
+
+    fn servicePlanOf(value: anytype) ?*const far.Plan {
         if (value.*) |*outcome| switch (outcome.*) {
             .ok => |*plan| return plan,
             .err => {},
@@ -799,6 +882,7 @@ const DocView = struct {
     /// "Previous route · recalculating".
     fn showSteps(self: *DocView) anyerror!void {
         const legs = try self.trips.legs.get();
+        const units = try self.panel.app.prefs.units.get();
         const greyed = legs.stale and !legs.none and legs.seq.len >= 2;
         c.gtk_widget_set_sensitive(self.steps, @intFromBool(!greyed));
         c.gtk_widget_set_sensitive(self.steps_head, @intFromBool(!greyed));
@@ -811,44 +895,84 @@ const DocView = struct {
             c.gtk_widget_set_visible(self.steps, @intFromBool(count != 0));
         }
         if (legs.none or legs.stale or legs.seq.len < 2) return;
-        var guard = try self.trips.plan.read();
-        defer guard.deinit();
-        const plan = planOf(guard.value) orelse return;
-        const steps = plan.choice(legs.alternate).steps;
-        for (steps[0..@min(steps.len, max_steps)], 0..) |step, i| {
-            const button = ui.widget(c.gtk_button_new());
-            ui.addClass(button, "step-row");
-            if (step.maneuver == .arrive) ui.addClass(button, "arrive");
-            const line = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
-            const glyph = ui.label(switch (step.maneuver) {
-                .head, .straight => "\u{2191}",
-                .slight_left => "\u{2196}",
-                .slight_right => "\u{2197}",
-                .left => "\u{2190}",
-                .right => "\u{2192}",
-                .sharp_left => "\u{2199}",
-                .sharp_right => "\u{2198}",
-                .u_turn => "\u{21B6}",
-                .arrive => "\u{25C9}",
-            }, "step-glyph");
-            c.gtk_widget_set_valign(glyph, c.GTK_ALIGN_START);
-            ui.append(line, glyph);
-            const text = ui.label("", "step-text");
-            ui.setText(text, step.text());
-            c.gtk_label_set_wrap(@ptrCast(text), 1);
-            c.gtk_label_set_max_width_chars(@ptrCast(text), 8);
-            c.gtk_label_set_xalign(@ptrCast(text), 0);
-            c.gtk_widget_set_halign(text, c.GTK_ALIGN_FILL);
-            c.gtk_widget_set_hexpand(text, 1);
-            ui.append(line, text);
-            c.gtk_button_set_child(@ptrCast(button), line);
-            c.gtk_widget_set_tooltip_text(button, "Show this turn on the map");
-            c.g_object_set_data(@ptrCast(button), "zk-step", @ptrFromInt(i + 1));
-            self.step_at[i] = step.at;
-            self.step_signals.connect(button, "clicked", onStep, self);
-            ui.append(self.steps, button);
-            count += 1;
+        var left_out: usize = 0;
+        switch (legs.source) {
+            .this_computer => {
+                var guard = try self.trips.plan.read();
+                defer guard.deinit();
+                const plan = planOf(guard.value) orelse return;
+                const steps = plan.choice(legs.alternate).steps;
+                left_out = steps.len -| max_steps;
+                for (steps[0..@min(steps.len, max_steps)]) |*step| {
+                    self.addStep(count, .of(step.maneuver), step.text(), null, units, .{ .local = step.at });
+                    count += 1;
+                }
+            },
+            .service => {
+                var guard = try (try self.trips.service.value()).read();
+                defer guard.deinit();
+                const plan = servicePlanOf(guard.value) orelse return;
+                const steps = plan.choice(legs.alternate).steps;
+                left_out = steps.len -| max_steps;
+                for (steps[0..@min(steps.len, max_steps)]) |*step| {
+                    self.addStep(count, step.icon, step.text(), if (step.icon == .arrive or step.metres < 5) null else step.metres, units, .{ .spot = step.at });
+                    count += 1;
+                }
+            },
         }
+        if (left_out != 0) {
+            const more = ui.label("", "dim");
+            ui.setTextFmt(more, "And {d} more turns. The whole line is on the map.", .{left_out});
+            c.gtk_label_set_wrap(@ptrCast(more), 1);
+            c.gtk_label_set_max_width_chars(@ptrCast(more), 18);
+            c.gtk_label_set_xalign(@ptrCast(more), 0);
+            c.gtk_widget_set_margin_start(more, 8);
+            ui.append(self.steps, more);
+        }
+    }
+
+    /// One turn: its picture, what to do in plain words, and how far it then goes.
+    fn addStep(self: *DocView, i: usize, icon: far.Icon, words: []const u8, metres: ?f32, units: prefs.Units, at: TurnAt) void {
+        const button = ui.widget(c.gtk_button_new());
+        ui.addClass(button, "step-row");
+        if (icon == .arrive) ui.addClass(button, "arrive");
+        const line = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
+        const glyph = ui.label(switch (icon) {
+            .head, .straight, .merge => "\u{2191}",
+            .slight_left => "\u{2196}",
+            .slight_right, .ramp => "\u{2197}",
+            .left => "\u{2190}",
+            .right => "\u{2192}",
+            .sharp_left => "\u{2199}",
+            .sharp_right => "\u{2198}",
+            .u_turn => "\u{21B6}",
+            .roundabout => "\u{21BB}",
+            .arrive => "\u{25C9}",
+        }, "step-glyph");
+        c.gtk_widget_set_valign(glyph, c.GTK_ALIGN_START);
+        ui.append(line, glyph);
+        const text = ui.label("", "step-text");
+        ui.setText(text, words);
+        c.gtk_label_set_wrap(@ptrCast(text), 1);
+        c.gtk_label_set_wrap_mode(@ptrCast(text), c.PANGO_WRAP_WORD_CHAR);
+        c.gtk_label_set_max_width_chars(@ptrCast(text), 8);
+        c.gtk_label_set_xalign(@ptrCast(text), 0);
+        c.gtk_widget_set_halign(text, c.GTK_ALIGN_FILL);
+        c.gtk_widget_set_hexpand(text, 1);
+        ui.append(line, text);
+        if (metres) |far_on| {
+            var buf: [32]u8 = undefined;
+            const length = ui.label("", "step-length");
+            ui.setText(length, distanceIn(&buf, far_on, units));
+            c.gtk_widget_set_valign(length, c.GTK_ALIGN_START);
+            ui.append(line, length);
+        }
+        c.gtk_button_set_child(@ptrCast(button), line);
+        c.gtk_widget_set_tooltip_text(button, "Show this turn on the map");
+        c.g_object_set_data(@ptrCast(button), "zk-step", @ptrFromInt(i + 1));
+        self.step_at[i] = at;
+        self.step_signals.connect(button, "clicked", onStep, self);
+        ui.append(self.steps, button);
     }
 
     fn onShowAll(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
@@ -858,7 +982,22 @@ const DocView = struct {
     fn onStep(button: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         const index = @intFromPtr(c.g_object_get_data(@ptrCast(button), "zk-step")) - 1;
-        ui.report(self.panel.app.lookAt(self.step_at[index]));
+        const app = self.panel.app;
+        switch (self.step_at[index]) {
+            .local => |at| {
+                ui.report(self.trips.showTurn(null));
+                ui.report(app.lookAt(at));
+            },
+            .spot => |at| {
+                // The ring marks the corner exactly; the map comes to it.
+                ui.report(self.trips.showTurn(at));
+                ui.report(app.lookAt(.{ .x = @floatCast(at.x), .y = @floatCast(at.y) }));
+            },
+        }
+    }
+
+    fn onRetry(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
+        ui.report(of(data).trips.retry());
     }
 
     fn onRoute(button: ?*c.GtkToggleButton, data: ?*anyopaque) callconv(.c) void {
@@ -887,6 +1026,7 @@ const DocView = struct {
         const rows_owner = try self.owner.child();
         self.rows_owner = rows_owner;
         const map = self.trips.map;
+        const names = try self.trips.names.get();
         for (seq.id[0..seq.len], seq.place[0..seq.len], 0..) |id, place, i| {
             const row = &self.rows[i];
             row.* = .{
@@ -910,7 +1050,7 @@ const DocView = struct {
             const text = ui.box(c.GTK_ORIENTATION_VERTICAL, 1);
             c.gtk_widget_set_hexpand(text, 1);
             const title = ui.label("", "row-name");
-            if (place) |index| ui.setText(title, map.places[index].name) else ui.setText(title, "A place not on this map");
+            if (place) |index| ui.setText(title, map.places[index].name) else if (names[i].len != 0) ui.setText(title, names[i].slice()) else ui.setText(title, "A place not on this map");
             // A long name is cut with an ellipsis; it must never widen the panel.
             for ([_]*c.GtkWidget{ title, row.sub, row.leg }) |label| {
                 c.gtk_label_set_ellipsize(@ptrCast(label), c.PANGO_ELLIPSIZE_END);
@@ -988,7 +1128,7 @@ const DocView = struct {
         }
         ui.setTextFmt(self.insp_head, "VISIT {d} OF {d}", .{ at + 1, count });
         self.insp_place = self.trips.map.find(stop.place);
-        if (self.insp_place) |index| ui.setText(self.insp_title, self.trips.map.places[index].name) else ui.setText(self.insp_title, "A place not on this map");
+        if (self.insp_place) |index| ui.setText(self.insp_title, self.trips.map.places[index].name) else if (stop.spot) ui.setText(self.insp_title, stop.label.slice()) else ui.setText(self.insp_title, "A place not on this map");
         // Same id is not enough: a visit removed and restored before this effect
         // ran is a new stay in the trip, and the old editor's binding has expired.
         if (self.editor) |editor| if (editor.id == id) {
@@ -1168,10 +1308,12 @@ fn rowShowText(row: *DocView.Row) anyerror!void {
 /// How you get here from the visit before.
 fn rowShowLeg(row: *DocView.Row) anyerror!void {
     const legs = try row.view.trips.legs.get();
+    const units = try row.view.panel.app.prefs.units.get();
     const at = (try row.view.trips.sequence.get()).indexOf(row.id) orelse 0;
     c.gtk_widget_set_visible(row.leg, @intFromBool(at != 0));
     if (at == 0) return;
     // While directions are on their way, no number stands in for them.
+    if (legs.failure != .none) return ui.setText(row.leg, "\u{2193} no directions");
     if (legs.none or legs.stale) return ui.setText(row.leg, "\u{2193} \u{2026}");
     const leg = legs.leg[at - 1];
     var dist: [32]u8 = undefined;
@@ -1180,7 +1322,7 @@ fn rowShowLeg(row: *DocView.Row) anyerror!void {
         .routed => if (leg.metres < 1)
             ui.setText(row.leg, "\u{2193} same place")
         else
-            ui.setTextFmt(row.leg, "\u{2193} {s} \u{00B7} {s}", .{ distance(&dist, leg.metres), duration(&time, leg.seconds) }),
+            ui.setTextFmt(row.leg, "\u{2193} {s} \u{00B7} {s}", .{ distanceIn(&dist, leg.metres, units), duration(&time, leg.seconds) }),
         .no_route => ui.setText(row.leg, "\u{2193} no directions found for this leg"),
         .unknown_place, .none => ui.setText(row.leg, "\u{2193} no directions: a place is not on this map"),
     }
@@ -1195,6 +1337,49 @@ fn rowShowInspected(row: *DocView.Row) anyerror!void {
 pub fn distance(buf: []u8, metres: f32) []const u8 {
     if (metres < 995) return std.mem.print(buf, "{d} m", .{@as(u32, @intFromFloat(@round(metres / 10) * 10))}) catch "";
     return std.mem.print(buf, "{d:.1} km", .{metres / 1000}) catch "";
+}
+
+/// The same in the units chosen: "450 m" and "1.8 km", or "0.3 mi" and "1,480 ft".
+pub fn distanceIn(buf: []u8, metres: f32, units: prefs.Units) []const u8 {
+    return switch (units) {
+        .km => if (metres < 99_950) distance(buf, metres) else tools_mod.length(buf, metres, .km),
+        .mi => tools_mod.length(buf, metres, .mi),
+    };
+}
+
+/// How the second way compares with the first: " · 2 min slower".
+pub fn compared(buf: []u8, seconds: f32, first: f32) []const u8 {
+    const mine: i64 = @max(1, @as(i64, @intFromFloat(@ceil(seconds / 60))));
+    const theirs: i64 = @max(1, @as(i64, @intFromFloat(@ceil(first / 60))));
+    if (mine == theirs) return " \u{00B7} same time";
+    var time: [32]u8 = undefined;
+    return std.mem.print(buf, " \u{00B7} {s} {s}", .{ duration(&time, @floatFromInt(@abs(mine - theirs) * 60)), if (mine > theirs) "slower" else "faster" }) catch "";
+}
+
+/// Why there are no directions, and what can be done about it.
+pub fn troubleText(buf: []u8, failure: far.Failure, how: []const u8) []const u8 {
+    return switch (failure) {
+        .none => "",
+        .offline => "Offline Only is on, so the routing service was not asked. Directions beyond downtown Portland come from it. Your visits are kept; turn Offline Only off in Preferences to get directions.",
+        .no_route => std.mem.print(buf, "The routing service found no way {s} between these visits. One may be across water with no road or ferry, or far from any road. Your visits are kept: try another way of travelling, or move a visit.", .{how}) catch "",
+        .busy => "The routing service is answering too many people right now. Your visits are kept. Wait a moment, then try again.",
+        .slow => "The routing service took too long to answer. Your visits are kept.",
+        .unavailable => "The routing service could not be reached, or its answer could not be read. Your visits are kept.",
+        .too_long => "This trip is too long for one answer from the routing service. Your visits are kept: try fewer visits, or visits closer together.",
+        .unknown_place => "A visit in this trip is a place this map no longer has. Remove it to get directions.",
+    };
+}
+
+test "the second way says how it compares, and miles are miles" {
+    var buf: [48]u8 = undefined;
+    try std.testing.expectEqualStrings(" \u{00B7} 1 min slower", compared(&buf, 698, 634));
+    try std.testing.expectEqualStrings(" \u{00B7} 2 min faster", compared(&buf, 500, 634));
+    try std.testing.expectEqualStrings(" \u{00B7} same time", compared(&buf, 630, 634));
+    try std.testing.expectEqualStrings("4.3 km", distanceIn(&buf, 4306.4, .km));
+    try std.testing.expectEqualStrings("2.7 mi", distanceIn(&buf, 4306.4, .mi));
+    try std.testing.expectEqualStrings("465 km", distanceIn(&buf, 465_200, .km));
+    var words: [400]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, troubleText(&words, .no_route, "by car"), "no way by car") != null);
 }
 
 /// "6 min", "1 h 5 min". Never less than a minute.

@@ -15,6 +15,8 @@ const state = @import("state.zig");
 const prefs = @import("prefs.zig");
 const tools_mod = @import("tools.zig");
 const world_mod = @import("world.zig");
+const far = @import("far.zig");
+const trip = @import("trip.zig");
 
 const Point = geo.Point;
 const Camera = geo.Camera;
@@ -39,6 +41,9 @@ const berry: Rgba = .{ .red = 0.76, .green = 0.13, .blue = 0.44, .alpha = 1 };
 const line_blue: Rgba = .{ .red = 0.04, .green = 0.48, .blue = 1.0, .alpha = 1 };
 /// The measured line: a colour no map style draws roads, rails or water in.
 const line_measure: Rgba = .{ .red = 1.0, .green = 0.33, .blue = 0.10, .alpha = 1 };
+/// The way not taken, and a numbered visit.
+const line_other: Rgba = .{ .red = 0.47, .green = 0.62, .blue = 0.86, .alpha = 1 };
+const stop_fill: Rgba = .{ .red = 0.114, .green = 0.169, .blue = 0.31, .alpha = 1 };
 const line_edge: Rgba = .{ .red = 1, .green = 1, .blue = 1, .alpha = 0.95 };
 const line_edge_dark: Rgba = .{ .red = 0.05, .green = 0.07, .blue = 0.10, .alpha = 0.9 };
 
@@ -351,6 +356,173 @@ pub const Marks = struct {
         };
     }
 
+    // ---- a trip beyond the bundled map ----
+
+    /// The trip's line from the routing service, the way not taken under it, the
+    /// numbered visits and the turn chosen in the list. A trip that stays on the
+    /// bundled map is drawn with that map and not here.
+    pub fn paintTrip(self: *Marks, snapshot: *c.GtkSnapshot, view: View, dark: bool) void {
+        const trips = &self.app.trips;
+        const seq = trips.sequence.getUntracked() catch return;
+        if (!seq.far) return;
+        const legs = trips.legs.getUntracked() catch return;
+        if (legs.source == .service and !legs.none and legs.failure == .none) {
+            const value = trips.service.value() catch return;
+            var guard = value.readUntracked() catch return;
+            defer guard.deinit();
+            if (guard.value.*) |*outcome| switch (outcome.*) {
+                .ok => |*found| {
+                    // The route before, kept while the new one is on its way, is washed out.
+                    const strength: f32 = if (legs.stale) 0.45 else 1;
+                    if (found.alternate != null) self.way(snapshot, view, found.choice(!legs.alternate), false, strength, dark);
+                    const chosen = found.choice(legs.alternate);
+                    self.way(snapshot, view, chosen, true, strength, dark);
+                    // The line runs on roads; a visit can stand off them. A dotted
+                    // piece joins each end to its visit, so the line is never left hanging.
+                    if (chosen.line.len != 0 and found.seq.len >= 2) {
+                        self.lastStretch(snapshot, view, chosen.line[0], found.seq.at[0], strength);
+                        self.lastStretch(snapshot, view, chosen.line[chosen.line.len - 1], found.seq.at[found.seq.len - 1], strength);
+                    }
+                },
+                .err => {},
+            };
+        }
+        if (trips.turn.getUntracked() catch null) |turn| {
+            const world = self.app.map.world;
+            const at = view.cam.spotToScreen(view.size, .{ .x = world.nearest(view.cam.x, turn.x), .y = turn.y });
+            const halo: Rgba = .{ .red = 0.04, .green = 0.48, .blue = 1.0, .alpha = 0.25 };
+            disc(snapshot, at, 15, &halo, 2, &line_blue, false);
+            disc(snapshot, at, 5, &white, 2.5, &line_blue, true);
+        }
+        const inspected = trips.inspected.getUntracked() catch null;
+        for (seq.at[0..seq.len], seq.id[0..seq.len], 0..) |maybe, id, i| {
+            const here = maybe orelse continue;
+            const at = self.onScreen(view, .{ .lat = here.lat, .lon = here.lon });
+            if (at.x < -20 or at.y < -20 or at.x > view.size.w + 20 or at.y > view.size.h + 20) continue;
+            const chosen = inspected != null and inspected.? == id;
+            disc(snapshot, at, 11, if (chosen) &line_blue else &stop_fill, 2, &white, true);
+            var buf: [4]u8 = undefined;
+            const number = self.shaped(std.fmt.bufPrint(&buf, "{d}", .{i + 1}) catch continue, true) orelse continue;
+            c.gtk_snapshot_save(snapshot);
+            c.gtk_snapshot_translate(snapshot, &c.graphene_point_t{ .x = at.x - number.w / 2, .y = at.y - number.h / 2 });
+            c.gtk_snapshot_append_layout(snapshot, number.layout, &white);
+            c.gtk_snapshot_restore(snapshot);
+        }
+    }
+
+    /// From where the road ends to where the visit stands, dotted: this part is not a road.
+    fn lastStretch(self: *Marks, snapshot: *c.GtkSnapshot, view: View, end: geo.World.Spot, visit: ?trip.Spot, strength: f32) void {
+        const here = visit orelse return;
+        const to = self.onScreen(view, .{ .lat = here.lat, .lon = here.lon });
+        const world = self.app.map.world;
+        const from = view.cam.spotToScreen(view.size, .{ .x = world.nearest(view.cam.x, end.x), .y = end.y });
+        // Only a short walk from the road: the service joins a visit to a road within a kilometre of it.
+        const road = world.latLon(end);
+        if (tools_mod.between(.{ .lat = road.lat, .lon = road.lon }, .{ .lat = here.lat, .lon = here.lon }) > 1500) return;
+        if (@abs(to.x - from.x) + @abs(to.y - from.y) < 6) return;
+        const builder = c.gsk_path_builder_new();
+        c.gsk_path_builder_move_to(builder, from.x, from.y);
+        c.gsk_path_builder_line_to(builder, to.x, to.y);
+        const path = c.gsk_path_builder_free_to_path(builder);
+        defer c.gsk_path_unref(path);
+        const dots = c.gsk_stroke_new(3.5);
+        defer c.gsk_stroke_free(dots);
+        c.gsk_stroke_set_line_cap(dots, c.GSK_LINE_CAP_ROUND);
+        c.gsk_stroke_set_dash(dots, &[2]f32{ 0.1, 7 }, 2);
+        var ink = line_blue;
+        ink.alpha *= strength;
+        c.gtk_snapshot_append_stroke(snapshot, path, dots, &ink);
+    }
+
+    /// One way to make the trip, as a line on the map.
+    fn way(self: *Marks, snapshot: *c.GtkSnapshot, view: View, choice: *const far.Choice, chosen: bool, strength: f32, dark: bool) void {
+        const path = self.wayPath(view, choice) orelse return;
+        defer c.gsk_path_unref(path);
+        var edge = if (dark) line_edge_dark else line_edge;
+        var ink = if (chosen) line_blue else line_other;
+        edge.alpha *= strength;
+        ink.alpha *= strength;
+        const wide = c.gsk_stroke_new(if (chosen) 8 else 6);
+        defer c.gsk_stroke_free(wide);
+        const thin = c.gsk_stroke_new(if (chosen) 5 else 3.5);
+        defer c.gsk_stroke_free(thin);
+        for ([_]*c.GskStroke{ wide.?, thin.? }) |stroke| {
+            c.gsk_stroke_set_line_join(stroke, c.GSK_LINE_JOIN_ROUND);
+            c.gsk_stroke_set_line_cap(stroke, c.GSK_LINE_CAP_ROUND);
+        }
+        c.gtk_snapshot_append_stroke(snapshot, path, wide, &edge);
+        c.gtk_snapshot_append_stroke(snapshot, path, thin, &ink);
+    }
+
+    /// The part of a line that is in view, as a path in view units. Points
+    /// closer than a pixel are left out, and what is far outside is cut off,
+    /// so a road across a continent costs what its picture costs.
+    fn wayPath(self: *const Marks, view: View, choice: *const far.Choice) ?*c.GskPath {
+        const points = choice.line;
+        if (points.len < 2) return null;
+        const world = self.app.map.world;
+        const zoom: f64 = view.cam.zoom;
+        const mid = (choice.x0 + choice.x1) / 2;
+        const shift = world.nearest(view.cam.x, mid) - mid;
+        const margin = 40;
+        const half_w = (view.size.w / 2 + margin) / zoom;
+        const half_h = (view.size.h / 2 + margin) / zoom;
+        // The room in view, in the line's own units.
+        const room: Room = .{ .x0 = view.cam.x - shift - half_w, .y0 = view.cam.y - half_h, .x1 = view.cam.x - shift + half_w, .y1 = view.cam.y + half_h };
+        if (choice.x1 < room.x0 or choice.x0 > room.x1 or choice.y1 < room.y0 or choice.y0 > room.y1) return null;
+        const builder = c.gsk_path_builder_new();
+        var any = false;
+        // Where the path's pen is, or nowhere after a piece that was out of view.
+        var pen: ?Point = null;
+        for (points[0 .. points.len - 1], points[1..]) |a, b| {
+            const piece = room.clip(a, b) orelse {
+                pen = null;
+                continue;
+            };
+            const from = self.inView(view, piece[0], shift);
+            const to = self.inView(view, piece[1], shift);
+            if (pen) |last| {
+                // Carrying on: a step shorter than a pixel waits for the next point.
+                if (@abs(to.x - last.x) + @abs(to.y - last.y) < 1) continue;
+                if (@abs(from.x - last.x) + @abs(from.y - last.y) > 1.5) c.gsk_path_builder_move_to(builder, from.x, from.y);
+            } else c.gsk_path_builder_move_to(builder, from.x, from.y);
+            c.gsk_path_builder_line_to(builder, to.x, to.y);
+            pen = to;
+            any = true;
+        }
+        const path = c.gsk_path_builder_free_to_path(builder);
+        if (!any) {
+            c.gsk_path_unref(path);
+            return null;
+        }
+        return path;
+    }
+
+    fn inView(_: *const Marks, view: View, at: geo.World.Spot, shift: f64) Point {
+        return view.cam.spotToScreen(view.size, .{ .x = at.x + shift, .y = at.y });
+    }
+
+    /// Which of the trip's two ways is under a point of the view: the one not
+    /// chosen, when the point is on it and not on the chosen one.
+    pub fn otherWayAt(self: *const Marks, view: View, at: Point) ?bool {
+        const trips = &self.app.trips;
+        const legs = trips.legs.getUntracked() catch return null;
+        if (legs.source != .service or legs.none or legs.stale or !legs.has_alternate) return null;
+        const value = trips.service.value() catch return null;
+        var guard = value.readUntracked() catch return null;
+        defer guard.deinit();
+        const found = if (guard.value.*) |*outcome| switch (outcome.*) {
+            .ok => |*landed| landed,
+            .err => return null,
+        } else return null;
+        const world = self.app.map.world;
+        const spot = view.cam.toSpot(view.size, at);
+        const reach = 9 / @as(f64, view.cam.zoom);
+        if (far.distanceToLine(world, found.choice(legs.alternate).line, spot) <= reach) return null;
+        if (far.distanceToLine(world, found.choice(!legs.alternate).line, spot) > reach) return null;
+        return !legs.alternate;
+    }
+
     fn worldPinOnScreen(self: *const Marks, view: View, mark: world_mod.Pin) Point {
         const x = self.app.map.world.nearest(view.cam.x, mark.x);
         return view.cam.spotToScreen(view.size, .{ .x = x, .y = mark.y });
@@ -521,3 +693,45 @@ pub const Marks = struct {
         self.name(view, words, false, .{ .x = to.x + 6, .y = to.y + 14 }, 8);
     }
 };
+
+/// A box in the map's own units, and the part of a straight piece inside it.
+pub const Room = struct {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+
+    const Spot = geo.World.Spot;
+
+    pub fn clip(room: Room, a: Spot, b: Spot) ?[2]Spot {
+        var enter: f64 = 0;
+        var leave: f64 = 1;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const edges = [4][2]f64{ .{ -dx, a.x - room.x0 }, .{ dx, room.x1 - a.x }, .{ -dy, a.y - room.y0 }, .{ dy, room.y1 - a.y } };
+        for (edges) |edge| {
+            if (edge[0] == 0) {
+                if (edge[1] < 0) return null;
+                continue;
+            }
+            const at = edge[1] / edge[0];
+            if (edge[0] < 0) enter = @max(enter, at) else leave = @min(leave, at);
+            if (enter > leave) return null;
+        }
+        return .{ .{ .x = a.x + dx * enter, .y = a.y + dy * enter }, .{ .x = a.x + dx * leave, .y = a.y + dy * leave } };
+    }
+};
+
+test "a piece of a line is cut to the room in view" {
+    const t = std.testing;
+    const room: Room = .{ .x0 = 0, .y0 = 0, .x1 = 10, .y1 = 10 };
+    // Wholly inside: as it is.
+    try t.expectEqual([2]Room.Spot{ .{ .x = 1, .y = 1 }, .{ .x = 9, .y = 2 } }, room.clip(.{ .x = 1, .y = 1 }, .{ .x = 9, .y = 2 }).?);
+    // Through: cut at both walls.
+    const cut = room.clip(.{ .x = -10, .y = 5 }, .{ .x = 30, .y = 5 }).?;
+    try t.expectApproxEqAbs(0, cut[0].x, 1e-9);
+    try t.expectApproxEqAbs(10, cut[1].x, 1e-9);
+    // Past it: nothing.
+    try t.expectEqual(null, room.clip(.{ .x = -5, .y = -5 }, .{ .x = 20, .y = -1 }));
+    try t.expectEqual(null, room.clip(.{ .x = 11, .y = 0 }, .{ .x = 11, .y = 10 }));
+}

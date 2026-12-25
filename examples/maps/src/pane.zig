@@ -384,6 +384,7 @@ pub const MapPane = struct {
         _ = try self.app.trips.sequence.get();
         _ = try self.app.trail.count.get();
         _ = try self.app.trips.inspected.get();
+        _ = try self.app.trips.turn.get();
         _ = try self.isMarked();
         try self.world.arrived.track();
         // The look chosen sets the workers going; the look on show is what is drawn.
@@ -825,6 +826,7 @@ pub const MapPane = struct {
         const mine: marks_mod.View = .{ .cam = view.cam, .size = view.size };
         const marked_room = self.marks.plan(mine, badges[0..badged], self.app.prefs.units.getUntracked() catch .km);
         self.snapshotPortland(snapshot, view, sharp, marked_room);
+        self.marks.paintTrip(snapshot, mine, shown.dark);
         self.snapshotWorldPins(snapshot, view);
         self.marks.paint(snapshot, mine, shown.dark);
         const marked = (self.app.show_compare.getUntracked() catch false) and (self.app.active_pane.getUntracked() catch 0) == self.state.index;
@@ -858,6 +860,15 @@ pub const MapPane = struct {
             claims[n] = .{ .u = at.x, .v = at.y, .dy = -marks_mod.stem, .half = marks_mod.head_radius + 4 };
             n += 1;
         }
+        // The numbered visits of a trip beyond the bundled map.
+        const seq = self.app.trips.sequence.getUntracked() catch return n;
+        if (seq.far) for (seq.at[0..seq.len]) |maybe| {
+            const here = maybe orelse continue;
+            if (n == claims.len) return n;
+            const at = world.unit(world.fromLatLon(.{ .lat = here.lat, .lon = here.lon }));
+            claims[n] = .{ .u = at.x, .v = at.y, .dy = 0, .half = 14 };
+            n += 1;
+        };
         return n;
     }
 
@@ -971,8 +982,13 @@ pub const MapPane = struct {
         c.cairo_clip(cr);
         self.draws += 1;
         const trips = &self.app.trips;
-        const legs = trips.legs.getUntracked() catch return;
-        const seq = trips.sequence.getUntracked() catch return;
+        var legs = trips.legs.getUntracked() catch return;
+        var seq = trips.sequence.getUntracked() catch return;
+        // A trip that leaves this map is drawn whole with the world's marks, not in two halves.
+        if (seq.far) {
+            seq = .{};
+            legs = .{};
+        }
         // The plan owns the route lines. It is borrowed for the length of this draw only.
         var plan_guard = trips.plan.read() catch return;
         defer plan_guard.deinit();
@@ -1234,7 +1250,10 @@ pub const MapPane = struct {
             }
             const hit = if (state.Pane.pinsVisible(self.app.map.world, view.cam)) pins.Layout.compute(view).hit(.{ .x = @floatCast(x + dx), .y = @floatCast(y + dy) }) else null;
             const place = hit orelse {
-                // A click on the dashed line of the other route switches to it.
+                // A click on the line of the other route switches to it.
+                if (self.marks.otherWayAt(.{ .cam = view.cam, .size = view.size }, .{ .x = @floatCast(x + dx), .y = @floatCast(y + dy) })) |alternate| {
+                    return ui.report(self.app.trips.chooseAlternate(alternate));
+                }
                 if (self.otherRouteAt(view.cam.toWorld(view.size, .{ .x = @floatCast(x + dx), .y = @floatCast(y + dy) }), 9 / view.cam.zoom)) |alternate| {
                     return ui.report(self.app.trips.chooseAlternate(alternate));
                 }

@@ -63,6 +63,9 @@ pub const Session = struct {
             try self.app.show_overview.set(c.g_key_file_get_boolean(file, group, "overview", null) != 0);
         if (c.g_key_file_has_key(file, group, "trip", null) != 0)
             try self.app.trips.show.set(c.g_key_file_get_boolean(file, group, "trip", null) != 0);
+        // Which of a trip's two ways was chosen.
+        if (c.g_key_file_has_key(file, group, "trip_second_way", null) != 0)
+            try self.app.trips.use_alternate.set(c.g_key_file_get_boolean(file, group, "trip_second_way", null) != 0);
         const p = &self.app.prefs;
         if (choice(prefs.Theme, file, "theme")) |v| try p.theme.set(v);
         if (choice(prefs.MapStyle, file, "map_style")) |v| try p.style.set(v);
@@ -265,6 +268,7 @@ pub const Session = struct {
         readout: bool,
         overview: bool,
         trip: bool,
+        second_way: bool,
         camera: ?geo.Camera,
         theme: prefs.Theme,
         style: prefs.MapStyle,
@@ -306,6 +310,7 @@ pub const Session = struct {
             .readout = try app.show_readout.get(),
             .overview = try app.show_overview.get(),
             .trip = try app.trips.show.get(),
+            .second_way = try app.trips.use_alternate.get(),
             .camera = if (try app.panes[0].get()) |pane| try pane.camera.get() else null,
             .theme = try app.prefs.theme.get(),
             .style = try app.prefs.style.get(),
@@ -345,6 +350,7 @@ pub const Session = struct {
         c.g_key_file_set_boolean(file, group, "readout", @intFromBool(app.show_readout.getUntracked() catch true));
         c.g_key_file_set_boolean(file, group, "overview", @intFromBool(app.show_overview.getUntracked() catch true));
         c.g_key_file_set_boolean(file, group, "trip", @intFromBool(app.trips.show.getUntracked() catch false));
+        c.g_key_file_set_boolean(file, group, "trip_second_way", @intFromBool(app.trips.use_alternate.getUntracked() catch false));
         const p = &app.prefs;
         c.g_key_file_set_string(file, group, "theme", @tagName(p.theme.getUntracked() catch .system));
         c.g_key_file_set_string(file, group, "map_style", @tagName(p.style.getUntracked() catch .explore));

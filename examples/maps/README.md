@@ -138,8 +138,8 @@ are left out, and if they cannot be fetched the card says "More details
 unavailable" with Retry. Opening another card, or closing this one, calls the
 request back. Hours are shown as recorded; the card does not claim a place is
 open or closed now, because it does not know the place's time zone. Directions
-To and From open the Directions panel and say that routes outside Portland come
-in a later update.
+To and Directions From make the place the end or the start of the trip (see
+"Directions anywhere" below).
 
 Saved world places (up to 48) are kept in the session file with everything
 that was known about them, are listed on the Saved tab, stand on the map as gold
@@ -232,7 +232,46 @@ These make background work slow enough to watch. All are milliseconds.
 | `ZKIT_MAPS_TILE_DELAY_MS` | Each map tile waits this long, which shows the stretched stand-in |
 | `ZKIT_MAPS_PHOTON_URL=<url>` | Place search is asked here instead of photon.komoot.io. Plain `http://127.0.0.1:…` works, so tests and loops talk to a stand-in on this computer |
 | `ZKIT_MAPS_OVERPASS_URL=<url>` | The same for place details, instead of overpass-api.de |
-| `ZKIT_MAPS_SERVICE_DELAY_MS` | Every place search and details request waits this long first, to try overlapping ones |
+| `ZKIT_MAPS_OSRM_DRIVING_URL=<url>`, `ZKIT_MAPS_OSRM_WALKING_URL=<url>`, `ZKIT_MAPS_OSRM_CYCLING_URL=<url>` | Directions by car, on foot and by bike are asked here instead of the public routing servers. The visits follow as `/<lon>,<lat>;<lon>,<lat>` |
+| `ZKIT_MAPS_SERVICE_DELAY_MS` | Every place search, details and directions request waits this long first, to try overlapping ones |
+
+## Directions anywhere
+
+The trip panel is one panel for the whole planet. **Directions From Here** and
+**Directions To Here** in the right-click menu, and **Directions From** and
+**Directions To** on a place's card, add that point as the trip's first or last
+visit; nothing already in the trip is replaced, and the same point named twice
+at the same end is added once. Visits can be bundled Portland places and points
+anywhere, mixed.
+
+Who works the directions out depends on where the visits are, and the panel
+says which under the summary:
+
+- Every visit in downtown Portland: the bundled street network, **on this
+  computer**, with no connection, as before. This includes points you
+  right-clicked there, also with Offline Only on.
+- Any visit elsewhere: the whole trip is asked of an
+  [OSRM](https://project-osrm.org) routing server (router.project-osrm.org by
+  car, routing.openstreetmap.de on foot and by bike). Only the visits'
+  coordinates are sent. Times are without traffic.
+
+The route is drawn in blue with numbered visits; a second way, when the server
+offers one, is the lighter line, chosen by clicking it or its button, which
+says how it compares. Each turn is a line in plain words with how far it goes;
+clicking one brings that corner into view and rings it. Changing how you
+travel calls the question on its way back and asks the new one: the route
+before stays, washed out and marked "Previous route · recalculating", until
+the new one lands. A new route after a change of visits is brought into view
+once.
+
+When there are no directions the panel says why and keeps the visits: no way
+between them (for example across an ocean), Offline Only on (nothing is asked),
+the server busy, slow or out of reach (with **Try Again**), or an answer too
+long to take. No straight line is ever drawn in place of a route.
+
+Not here: live navigation, voice, traffic, transit and avoiding tolls or
+ferries. The simulated GPS trail follows Portland trips only. The trip file
+(`.zktrip`) keeps points as `spot=` lines, which older versions skip.
 
 ## Map data
 

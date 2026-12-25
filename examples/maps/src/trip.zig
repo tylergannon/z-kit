@@ -10,6 +10,7 @@ const g = @import("reactive_graph");
 const s = @import("reactive_stores");
 const routing = @import("maps_routing");
 const route = @import("route.zig");
+const far = @import("far.zig");
 const geo = @import("geo.zig");
 const mapdata = @import("mapdata.zig");
 const Map = mapdata.Map;
@@ -19,6 +20,9 @@ const PlaceIndex = mapdata.PlaceIndex;
 pub const max_stops = 24;
 pub const Note = s.Vec(u8, 72);
 pub const Name = s.Vec(u8, 40);
+pub const Label = s.Vec(u8, 64);
+/// A point on the planet.
+pub const Spot = struct { lat: f64, lon: f64 };
 pub const VisitId = u32;
 
 /// When you want to be there: minutes after midnight, Portland time.
@@ -46,6 +50,14 @@ pub const Stop = struct {
     place: PlaceKey,
     arrival: ?Arrival = null,
     note: Note = text(Note, ""),
+    /// A point anywhere on the planet rather than one of the bundled places:
+    /// `lat`, `lon` and `label` say where and what to call it, and `place` is unused.
+    spot: bool = false,
+    lat: f64 = 0,
+    lon: f64 = 0,
+    label: Label = text(Label, ""),
+
+    pub const no_place: PlaceKey = .{ .kind = .node, .id = 0 };
 };
 
 pub const Mode = union(enum) {
@@ -119,6 +131,10 @@ pub const Sequence = struct {
     len: u8 = 0,
     id: [max_stops]VisitId = @splat(0),
     place: [max_stops]?PlaceIndex = @splat(null),
+    /// Where each visit is. Null only for a bundled place this map no longer has.
+    at: [max_stops]?Spot = @splat(null),
+    /// A visit lies beyond the bundled map, so the directions come from the routing service.
+    far: bool = false,
 
     /// The places visited, as a set, so the map can keep their pins in sight.
     pub fn places(seq: *const Sequence) mapdata.PlaceSet {
@@ -143,6 +159,9 @@ pub const Leg = struct {
     pub const State = enum { none, routed, no_route, unknown_place };
 };
 
+/// Who worked the directions out.
+pub const Source = enum { this_computer, service };
+
 /// Directions between consecutive visits. `leg[i]` goes from visit i to visit i+1.
 pub const Legs = struct {
     /// Changes whenever different directions are on show.
@@ -159,6 +178,9 @@ pub const Legs = struct {
     has_alternate: bool = false,
     /// These are the alternate's numbers, not the first route's.
     alternate: bool = false,
+    source: Source = .this_computer,
+    /// Why the routing service gave no directions for these visits.
+    failure: far.Failure = .none,
 
     pub const Total = struct { metres: f32 = 0, seconds: f32 = 0, routed: u8 = 0, missing: u8 = 0 };
 
@@ -223,12 +245,42 @@ pub const Trips = struct {
     /// The numbers of the plan on show, small enough to copy into the views.
     legs: g.Memo(Legs),
 
+    /// What the visits that are plain points are called, for "Arrive at ...".
+    names: g.Memo(Names),
+    /// Who answers for a trip that leaves the bundled map. Null until `attach`.
+    backend: ?far.Backend = null,
+    /// The Offline Only switch, when the app has one.
+    offline: ?g.RwSignal(bool),
+    /// Directions from the routing service. The newest question calls the older ones back.
+    service: far.Action,
+    /// The question `service` was last asked, or null when there is none to ask.
+    asked: g.RwSignal(?Asked),
+    ticket: ?far.Action.Ticket = null,
+    /// Bumped to ask the same question again.
+    again: g.RwSignal(u32),
+    /// Set when the visits change here: the route that answers is brought into view once.
+    frame_next: bool = false,
+    /// The turn last chosen in the list, to ring on the map.
+    turn: g.RwSignal(?geo.World.Spot),
+
+    pub const Names = [max_stops]Label;
+
+    pub const Asked = struct {
+        /// Null when the question could not be sent at all.
+        ticket: ?u64,
+        seq: Sequence,
+        mode: routing.Mode,
+    };
+
+    const Wanted = struct { seq: Sequence, mode: routing.Mode, names: Names, offline: bool, again: u32 };
+
     pub const Setup = struct {
         worker: *g.Worker,
         /// Outlives the worker.
         box: *route.Box,
         /// Test knob: makes every route take this much longer.
         route_delay_ms: u32 = 0,
+        offline: ?g.RwSignal(bool) = null,
     };
 
     /// `trips` must stay at this address: memos keep a pointer to it.
@@ -249,12 +301,26 @@ pub const Trips = struct {
             .sequence = undefined,
             .options = undefined,
             .legs = undefined,
+            .names = undefined,
+            .offline = setup.offline,
+            .service = try .new(owner, setup.worker, far.load),
+            .asked = try .new(owner, null),
+            .again = try .new(owner, 0),
+            .turn = try .new(owner, null),
         };
         trips.sequence = try .new(owner, trips, computeSequence);
         trips.options = try .new(owner, trips, computeOptions);
         try trips.open(.{});
+        trips.names = try .new(owner, trips, computeNames);
         trips.plan = try .new(owner, setup.worker, trips, request, route.load);
         trips.legs = try .new(owner, trips, computeLegs);
+        _ = try g.watch(owner, trips, wanted, ask, true);
+    }
+
+    /// Call once the client exists. A trip already open is asked about then.
+    pub fn attach(trips: *Trips, backend: far.Backend) !void {
+        trips.backend = backend;
+        try trips.retry();
     }
 
     /// Call before the parent owner is disposed.
@@ -285,11 +351,35 @@ pub const Trips = struct {
             for (guard.value.slice(), 0..) |stop, i| seq.id[i] = stop.id;
             seq.len = @intCast(guard.value.len);
         }
-        for (seq.id[0..seq.len], seq.place[0..seq.len]) |id, *place| {
-            const key = try stops.atKey(id).field(.place).tryGet() orelse continue;
-            place.* = trips.map.find(key);
+        const map = trips.map;
+        for (seq.id[0..seq.len], seq.place[0..seq.len], seq.at[0..seq.len]) |id, *place, *at| {
+            const stop = stops.atKey(id);
+            if (try stop.field(.spot).tryGet() orelse continue) {
+                const here: Spot = .{ .lat = try stop.field(.lat).tryGet() orelse continue, .lon = try stop.field(.lon).tryGet() orelse continue };
+                at.* = here;
+                // A point on the bundled map is routed on this computer like any place of it.
+                if (!map.bounds.contains(map.fromLatLon(.{ .lat = here.lat, .lon = here.lon }))) seq.far = true;
+                continue;
+            }
+            const key = try stop.field(.place).tryGet() orelse continue;
+            place.* = map.find(key);
+            if (place.*) |index| {
+                const here = map.latLon(map.places[index].at);
+                at.* = .{ .lat = here.lat, .lon = here.lon };
+            }
         }
         return seq;
+    }
+
+    fn computeNames(trips: *Trips) anyerror!Names {
+        var names: Names = @splat(text(Label, ""));
+        const seq = try trips.sequence.get();
+        const open_doc = try trips.current.get() orelse return names;
+        const stops = open_doc.stops();
+        for (seq.id[0..seq.len], seq.place[0..seq.len], names[0..seq.len]) |id, place, *name| {
+            if (place) |index| name.* = text(Label, trips.map.places[index].name) else if (try stops.atKey(id).field(.label).tryGet()) |label| name.* = label;
+        }
+        return names;
     }
 
     fn computeOptions(trips: *Trips) anyerror!routing.Options {
@@ -300,16 +390,117 @@ pub const Trips = struct {
     /// The tracked source of `plan`: runs on the UI thread whenever the visits
     /// or the travel options change, and hands the worker plain data.
     fn request(trips: *Trips) anyerror!route.Request {
-        const seq = try trips.sequence.get();
+        var seq = try trips.sequence.get();
         const options = try trips.options.get();
+        // A trip that leaves the bundled map is the routing service's: nothing of it is worked out here.
+        const names: Names = if (seq.far) @splat(text(Label, "")) else try trips.names.get();
+        if (seq.far) seq = .{ .far = true };
         trips.requests +%= 1;
-        return .{ .box = trips.box, .map = trips.map, .serial = trips.requests, .seq = seq, .options = options, .delay_ms = trips.route_delay_ms };
+        return .{ .box = trips.box, .map = trips.map, .serial = trips.requests, .seq = seq, .names = names, .options = options, .delay_ms = trips.route_delay_ms };
+    }
+
+    /// What the routing service is to be asked. Tracked: any change asks again.
+    fn wanted(trips: *Trips) anyerror!Wanted {
+        const seq = try trips.sequence.get();
+        const offline = if (trips.offline) |signal| try signal.get() else false;
+        const again = try trips.again.get();
+        // Only a trip that leaves the bundled map has a question. Any other is one and the same "nothing".
+        if (!seq.far or seq.len < 2) return .{ .seq = .{}, .mode = .walking, .names = @splat(text(Label, "")), .offline = offline, .again = again };
+        return .{ .seq = seq, .mode = (try trips.options.get()).mode, .names = try trips.names.get(), .offline = offline, .again = again };
+    }
+
+    fn ask(trips: *Trips, want: Wanted, _: ?Wanted) anyerror!void {
+        if (try trips.turn.getUntracked() != null) try trips.turn.set(null);
+        const whole = for (want.seq.at[0..want.seq.len]) |at| {
+            if (at == null) break false;
+        } else true;
+        const backend = trips.backend;
+        if (!want.seq.far or want.offline or backend == null or !whole) {
+            // Nothing to ask, or nobody to ask: whatever is on its way is called back. Offline, no socket opens.
+            if (trips.ticket) |ticket| {
+                trips.ticket = null;
+                try ticket.abort();
+            }
+            if (try trips.asked.getUntracked() != null) try trips.asked.set(null);
+            return;
+        }
+        trips.requests +%= 1;
+        trips.ticket = trips.service.dispatchLatest(.{
+            .backend = backend.?,
+            .world = trips.map.world,
+            .serial = trips.requests,
+            .seq = want.seq,
+            .mode = want.mode,
+            .names = want.names,
+        }) catch |err| switch (err) {
+            error.Disposed => return err,
+            else => null,
+        };
+        try trips.asked.set(.{ .ticket = if (trips.ticket) |ticket| ticket.id else null, .seq = want.seq, .mode = want.mode });
+    }
+
+    /// The numbers for a trip the routing service answers for.
+    fn serviceLegs(trips: *Trips, seq: Sequence, alternate: bool) anyerror!Legs {
+        const mode = (try trips.options.get()).mode;
+        const offline = if (trips.offline) |signal| try signal.get() else false;
+        const asked = try trips.asked.get();
+        const pending = try trips.service.pending();
+        const published = try trips.service.publishedId();
+        var out: Legs = .{ .seq = seq, .mode = mode, .source = .service };
+        if (seq.len < 2) return out;
+        if (offline) {
+            out.failure = .offline;
+            return out;
+        }
+        for (seq.at[0..seq.len]) |at| if (at == null) {
+            out.failure = .unknown_place;
+            return out;
+        };
+        const mine = if (asked) |a| std.meta.eql(a.seq, seq) and a.mode == mode else false;
+        if (mine and asked.?.ticket == null) {
+            out.failure = .unavailable;
+            return out;
+        }
+        if (asked == null and trips.backend == null) {
+            out.failure = .unavailable;
+            return out;
+        }
+        const answered = mine and !pending and published == asked.?.ticket;
+        var guard = try (try trips.service.value()).read();
+        defer guard.deinit();
+        const outcome = guard.value.* orelse {
+            out.stale = true;
+            return out;
+        };
+        switch (outcome) {
+            .err => |err| {
+                // A failure is this question's own or it is nothing: an older one says nothing about these visits.
+                if (answered) out.failure = .of(err) else out.stale = true;
+                return out;
+            },
+            .ok => |*plan| {
+                const use = alternate and plan.alternate != null;
+                return .{
+                    .generation = plan.serial *% 2 +% @intFromBool(use),
+                    .seq = plan.seq,
+                    .mode = plan.mode,
+                    .leg = plan.choice(use).legs,
+                    .none = false,
+                    // Not this question's answer: the route before it, shown as such until the new one lands.
+                    .stale = !answered,
+                    .has_alternate = plan.alternate != null,
+                    .alternate = use,
+                    .source = .service,
+                };
+            },
+        }
     }
 
     fn computeLegs(trips: *Trips) anyerror!Legs {
-        const loading = try trips.plan.loading();
         const alternate = try trips.use_alternate.get();
         const seq = try trips.sequence.get();
+        if (seq.far) return trips.serviceLegs(seq, alternate);
+        const loading = try trips.plan.loading();
         const options = try trips.options.get();
         var guard = try trips.plan.read();
         defer guard.deinit();
@@ -389,21 +580,85 @@ pub const Trips = struct {
     }
 
     pub fn addStop(trips: *Trips, place: PlaceIndex) !VisitId {
+        return trips.addPlace(place, .end);
+    }
+
+    /// Adds a bundled place as the trip's first or last visit.
+    pub fn addPlace(trips: *Trips, place: PlaceIndex, end: End) !VisitId {
         const open_doc = try trips.active();
         var next = try open_doc.store.getUntracked();
         const id = next.next_id;
         // Ids are never reused, so a file that starts the counter at its ceiling
         // leaves none to give.
         next.next_id = std.math.add(VisitId, id, 1) catch return error.VisitIdsExhausted;
-        try next.stops.append(.{ .id = id, .place = trips.map.places[place].key });
+        const stop: Stop = .{ .id = id, .place = trips.map.places[place].key };
+        if (end == .start) try next.stops.insert(0, stop) else try next.stops.append(stop);
+        trips.frame_next = true;
         try open_doc.store.patch(next);
         return id;
+    }
+
+    pub const End = enum { start, end };
+
+    /// Adds a point anywhere on the planet as the trip's first or last visit.
+    /// Nothing already in the trip is replaced. Asking for the point that is
+    /// already at that end adds nothing.
+    pub fn addSpot(trips: *Trips, at: Spot, name: []const u8, end: End) !VisitId {
+        const open_doc = try trips.active();
+        var next = try open_doc.store.getUntracked();
+        if (next.stops.len != 0) {
+            const edge = next.stops.slice()[if (end == .start) 0 else next.stops.len - 1];
+            if (edge.spot and @abs(edge.lat - at.lat) < 1e-6 and @abs(edge.lon - at.lon) < 1e-6) return edge.id;
+        }
+        const id = next.next_id;
+        next.next_id = std.math.add(VisitId, id, 1) catch return error.VisitIdsExhausted;
+        var buf: [48]u8 = undefined;
+        const label = if (name.len != 0) name else coordinates(&buf, at);
+        const stop: Stop = .{ .id = id, .place = Stop.no_place, .spot = true, .lat = at.lat, .lon = at.lon, .label = text(Label, label) };
+        if (end == .start) try next.stops.insert(0, stop) else try next.stops.append(stop);
+        trips.frame_next = true;
+        try open_doc.store.patch(next);
+        return id;
+    }
+
+    /// The whole trip the other way round.
+    pub fn reverse(trips: *Trips) !void {
+        const open_doc = try trips.active();
+        var next = try open_doc.store.getUntracked();
+        if (next.stops.len < 2) return;
+        std.mem.reverse(Stop, next.stops.items());
+        trips.frame_next = true;
+        try open_doc.store.patch(next);
+    }
+
+    /// Moves a visit to position `to`, counted from 0, in one step: the visits between shift along.
+    pub fn moveTo(trips: *Trips, id: VisitId, to: usize) !void {
+        const open_doc = try trips.active();
+        var next = try open_doc.store.getUntracked();
+        const at = find(&next, id) orelse return;
+        const target = @min(to, next.stops.len - 1);
+        if (target == at) return;
+        const moved = try next.stops.orderedRemove(at);
+        try next.stops.insert(target, moved);
+        trips.frame_next = true;
+        try open_doc.store.patch(next);
+    }
+
+    /// Asks the routing service again, after a failure.
+    pub fn retry(trips: *Trips) !void {
+        try trips.again.set(try trips.again.getUntracked() +% 1);
+    }
+
+    /// Rings a turn on the map, or none.
+    pub fn showTurn(trips: *Trips, at: ?geo.World.Spot) !void {
+        try trips.turn.set(at);
     }
 
     pub fn removeStop(trips: *Trips, id: VisitId) !void {
         const open_doc = try trips.active();
         var next = try open_doc.store.getUntracked();
         _ = try next.stops.orderedRemove(find(&next, id) orelse return);
+        trips.frame_next = true;
         try open_doc.store.patch(next);
     }
 
@@ -415,6 +670,7 @@ pub const Trips = struct {
         const to = @as(isize, @intCast(at)) + by;
         if (to < 0 or to >= next.stops.len) return;
         std.mem.swap(Stop, &next.stops.items()[at], &next.stops.items()[@intCast(to)]);
+        trips.frame_next = true;
         try open_doc.store.patch(next);
     }
 
@@ -442,6 +698,11 @@ pub const Trips = struct {
     }
 };
 
+/// "48.85837, 2.29448"
+pub fn coordinates(buf: []u8, at: Spot) []const u8 {
+    return std.mem.print(buf, "{d:.5}, {d:.5}", .{ at.lat, at.lon }) catch "";
+}
+
 fn find(trip: *const Trip, id: VisitId) ?usize {
     for (trip.stops.slice(), 0..) |stop, i| if (stop.id == id) return i;
     return null;
@@ -455,11 +716,14 @@ fn find(trip: *const Trip, id: VisitId) ?usize {
 //   next=4
 //   stop=1 w34198762 19:30 Meet at the Burnside door
 //   stop=3 n4580216789 -
+//   spot=4 48.858370,2.294481 - Eiffel Tower<TAB>a note
+//
+// A `spot` is a point anywhere on the planet. A reader from before they existed skips the line.
 
 const file_magic = "zkit-trip 1";
 
 /// Writes `trip` as text. `buf` of `file_capacity` bytes is always enough.
-pub const file_capacity = 256 + max_stops * 160;
+pub const file_capacity = 256 + max_stops * 224;
 
 pub fn writeFile(buf: []u8, trip: *const Trip) ![]const u8 {
     var w: std.Io.Writer = .fixed(buf);
@@ -471,9 +735,9 @@ pub fn writeFile(buf: []u8, trip: *const Trip) ![]const u8 {
     try w.print("{s}\nname={s}\nmode={t} {d}\nnext={d}\n", .{ file_magic, trip.name.slice(), std.meta.activeTag(trip.mode), option, trip.next_id });
     for (trip.stops.slice()) |stop| {
         var key: [24]u8 = undefined;
-        try w.print("stop={d} {s} ", .{ stop.id, try stop.place.write(&key) });
+        if (stop.spot) try w.print("spot={d} {d:.6},{d:.6} ", .{ stop.id, stop.lat, stop.lon }) else try w.print("stop={d} {s} ", .{ stop.id, try stop.place.write(&key) });
         if (stop.arrival) |arrival| try w.print("{d}:{d:0>2}", .{ arrival.minute / 60, arrival.minute % 60 }) else try w.writeAll("-");
-        try w.print(" {s}\n", .{stop.note.slice()});
+        if (stop.spot) try w.print(" {s}\t{s}\n", .{ stop.label.slice(), stop.note.slice() }) else try w.print(" {s}\n", .{stop.note.slice()});
     }
     return w.buffered();
 }
@@ -504,14 +768,25 @@ pub fn parseFile(bytes: []const u8) error{NotATrip}!Trip {
             };
         } else if (std.mem.eql(u8, key, "next")) {
             trip.next_id = std.fmt.parseInt(VisitId, value, 10) catch return error.NotATrip;
-        } else if (std.mem.eql(u8, key, "stop")) {
+        } else if (std.mem.eql(u8, key, "stop") or std.mem.eql(u8, key, "spot")) {
             var parts = std.mem.splitScalar(u8, value, ' ');
             const id = std.fmt.parseInt(VisitId, parts.next() orelse "", 10) catch return error.NotATrip;
-            const place = PlaceKey.parse(parts.next() orelse "") orelse return error.NotATrip;
+            const where = parts.next() orelse "";
             const when = parts.next() orelse return error.NotATrip;
             // Ids are identity: zero, or the same id twice, makes the file unusable.
             if (id == 0 or find(&trip, id) != null) return error.NotATrip;
-            var stop: Stop = .{ .id = id, .place = place, .note = text(Note, parts.rest()) };
+            var stop: Stop = undefined;
+            if (key[1] == 'p') {
+                const comma = std.mem.indexOfScalar(u8, where, ',') orelse return error.NotATrip;
+                const lat = std.fmt.parseFloat(f64, where[0..comma]) catch return error.NotATrip;
+                const lon = std.fmt.parseFloat(f64, where[comma + 1 ..]) catch return error.NotATrip;
+                if (!(@abs(lat) <= 90 and @abs(lon) <= 180)) return error.NotATrip;
+                const rest = parts.rest();
+                const tab = std.mem.indexOfScalar(u8, rest, '\t') orelse rest.len;
+                var buf: [48]u8 = undefined;
+                const label = if (tab != 0) rest[0..tab] else coordinates(&buf, .{ .lat = lat, .lon = lon });
+                stop = .{ .id = id, .place = Stop.no_place, .spot = true, .lat = lat, .lon = lon, .label = text(Label, label), .note = text(Note, rest[@min(rest.len, tab + 1)..]) };
+            } else stop = .{ .id = id, .place = PlaceKey.parse(where) orelse return error.NotATrip, .note = text(Note, parts.rest()) };
             if (!std.mem.eql(u8, when, "-")) {
                 const colon = std.mem.indexOfScalar(u8, when, ':') orelse return error.NotATrip;
                 const hour = std.fmt.parseInt(u16, when[0..colon], 10) catch return error.NotATrip;
@@ -540,9 +815,26 @@ const Rig = struct {
     box: route.Box,
     owner: g.Owner,
     trips: Trips,
+    offline: g.RwSignal(bool),
 
     fn start(rig: *Rig) !void {
         return rig.startWith(0);
+    }
+
+    /// Starts with the stand-in for the routing service answering.
+    fn startFar(rig: *Rig) !void {
+        try rig.startWith(0);
+        try rig.trips.attach(Service.backend);
+    }
+
+    /// Runs until the stand-in has been called this many times.
+    fn reached(rig: *Rig, calls: u32) !void {
+        for (0..5000) |_| {
+            if (Service.calls.load(.seq_cst) >= calls) return;
+            try rig.host.turn();
+            rig.host.ms(1);
+        }
+        return error.Timeout;
     }
 
     fn startWith(rig: *Rig, route_delay_ms: u32) !void {
@@ -550,10 +842,13 @@ const Rig = struct {
         rig.host.init();
         rig.box = .{};
         rig.owner = try g.Owner.new(&rig.host.rt);
-        try rig.trips.init(t.allocator, rig.owner, &rig.map, .{ .worker = &rig.host.worker, .box = &rig.box, .route_delay_ms = route_delay_ms });
+        rig.offline = try .new(rig.owner, false);
+        Service.reset();
+        try rig.trips.init(t.allocator, rig.owner, &rig.map, .{ .worker = &rig.host.worker, .box = &rig.box, .route_delay_ms = route_delay_ms, .offline = rig.offline });
     }
 
     fn stop(rig: *Rig) void {
+        Service.release.store(true, .seq_cst);
         rig.trips.deinit();
         rig.owner.deinit();
         rig.host.deinit();
@@ -573,10 +868,342 @@ const Rig = struct {
     }
 };
 
+/// A stand-in for the routing service. Each call is numbered; a test can hold
+/// calls back, make them fail, and see which were called back.
+const Service = struct {
+    var calls: std.atomic.Value(u32) = .init(0);
+    var canceled: std.atomic.Value(u32) = .init(0);
+    var release: std.atomic.Value(bool) = .init(false);
+    /// Which calls (counted from 0) wait for `release`, as bits.
+    var held: std.atomic.Value(u32) = .init(0);
+    /// What a call fails with: 0 nothing, else an index into `failures`.
+    var failing: [8]std.atomic.Value(u8) = @splat(.init(0));
+    const failures = [_]anyerror{ error.NoRoute, error.Timeout, error.RateLimited, error.ResponseTooLarge, error.Offline };
+
+    fn reset() void {
+        calls.store(0, .seq_cst);
+        canceled.store(0, .seq_cst);
+        release.store(false, .seq_cst);
+        held.store(0, .seq_cst);
+        for (&failing) |*slot| slot.store(0, .seq_cst);
+    }
+
+    fn fail(call: usize, with: anyerror) void {
+        for (failures, 1..) |known, code| if (known == with) failing[call].store(@intCast(code), .seq_cst);
+    }
+
+    /// A route of `1000 * (call + 1)` metres straight from the first visit to
+    /// the last, with a second way when driving.
+    fn answer(control: g.Control, req: *const far.Request) anyerror!far.Plan {
+        const n = calls.fetchAdd(1, .seq_cst);
+        if (held.load(.seq_cst) & (@as(u32, 1) << @intCast(n)) != 0) {
+            while (!release.load(.seq_cst)) {
+                control.check() catch |err| {
+                    _ = canceled.fetchAdd(1, .seq_cst);
+                    return err;
+                };
+                try control.io.sleep(.fromMilliseconds(1), .awake);
+            }
+        }
+        if (n < failing.len) {
+            const code = failing[n].load(.seq_cst);
+            if (code != 0) return failures[code - 1];
+        }
+        const first = req.seq.at[0].?;
+        const last = req.seq.at[req.seq.len - 1].?;
+        const geometry = [_]far.LatLon{ .{ .lat = first.lat, .lon = first.lon }, .{ .lat = last.lat, .lon = last.lon } };
+        const metres: f64 = @floatFromInt(1000 * (n + 1));
+        var names: [max_stops][80]u8 = undefined;
+        var steps: [max_stops]far.ServiceStep = undefined;
+        var service_legs: [max_stops - 1]far.ServiceLeg = undefined;
+        for (0..req.seq.len - 1) |i| {
+            const to = req.seq.at[i + 1].?;
+            steps[i] = .{
+                .position = .{ .lat = to.lat, .lon = to.lon },
+                .road_name = "",
+                .travel_mode = "",
+                .instruction = try std.fmt.bufPrint(&names[i], "Arrive at {s}", .{req.names[i + 1].slice()}),
+                .distance_m = 0,
+                .duration_s = 0,
+            };
+            service_legs[i] = .{ .distance_m = metres / @as(f64, @floatFromInt(req.seq.len - 1)), .duration_s = 60, .steps = steps[i..][0..1] };
+        }
+        const one: far.ServiceRoute = .{ .distance_m = metres, .duration_s = 60 * @as(f64, @floatFromInt(req.seq.len - 1)), .geometry = &geometry, .legs = service_legs[0 .. req.seq.len - 1] };
+        // The second way: two minutes longer, all of it on the first leg.
+        var slower_legs = service_legs;
+        slower_legs[0].duration_s += 120;
+        var two = one;
+        two.duration_s += 120;
+        two.legs = slower_legs[0 .. req.seq.len - 1];
+        const routes = [_]far.ServiceRoute{ one, two };
+        return far.planOf(control.gpa, req, if (req.mode == .driving) &routes else routes[0..1]);
+    }
+
+    const backend: far.Backend = .{ .route = answer };
+};
+
+const eiffel: Spot = .{ .lat = 48.858370, .lon = 2.294481 };
+const louvre: Spot = .{ .lat = 48.860611, .lon = 2.337644 };
+const pioneer_square: Spot = .{ .lat = 45.51890, .lon = -122.67930 };
+
+test "points on the bundled map are routed on this computer, and the routing service is never asked" {
+    var rig: Rig = undefined;
+    try rig.startFar();
+    defer rig.stop();
+    const trips = &rig.trips;
+    try rig.offline.set(true);
+    _ = try trips.addSpot(pioneer_square, "Pioneer Courthouse Square", .end);
+    _ = try trips.addPlace(rig.named("Powell's City of Books"), .start);
+    const seq = try trips.sequence.get();
+    try t.expect(!seq.far);
+    try t.expectEqual(null, seq.place[1]);
+    const legs = try rig.legs();
+    try t.expectEqual(Source.this_computer, legs.source);
+    try t.expectEqual(far.Failure.none, legs.failure);
+    try t.expect(!legs.stale and !legs.none);
+    try t.expectEqual(Leg.State.routed, legs.leg[0].state);
+    try t.expect(legs.leg[0].metres > 300 and legs.leg[0].metres < 3000);
+    try t.expectEqual(0, Service.calls.load(.seq_cst));
+    // The last turn names the point as the user knows it.
+    var guard = try trips.plan.read();
+    defer guard.deinit();
+    const steps = guard.value.*.?.ok.primary.steps;
+    try t.expectEqualStrings("Arrive at Pioneer Courthouse Square", steps[steps.len - 1].text());
+}
+
+test "a trip that leaves the bundled map is the routing service's, whole, and says so" {
+    var rig: Rig = undefined;
+    try rig.startFar();
+    defer rig.stop();
+    const trips = &rig.trips;
+    _ = try trips.addSpot(louvre, "Louvre Museum", .end);
+    // One visit: nothing to ask.
+    try t.expectEqual(0, Service.calls.load(.seq_cst));
+    _ = try trips.addSpot(eiffel, "Eiffel Tower", .start);
+    try trips.setMode(.driving);
+    // On its way: nothing stands in for the answer.
+    const waiting = try trips.legs.get();
+    try t.expect(waiting.stale and waiting.none);
+    try t.expectEqual(Source.service, waiting.source);
+    var legs = try rig.legs();
+    try t.expect((try trips.sequence.get()).far);
+    try t.expectEqual(Source.service, legs.source);
+    try t.expect(!legs.stale and !legs.none and legs.has_alternate);
+    try t.expectEqual(routing.Mode.driving, legs.mode);
+    const first_metres = legs.total().metres;
+    // The other way is the same trip with its own numbers.
+    try trips.chooseAlternate(true);
+    legs = try trips.legs.get();
+    try t.expect(legs.alternate);
+    try t.expectEqual(first_metres, legs.total().metres);
+    try t.expectEqual(180, legs.total().seconds);
+    // A place in Portland joins it: still one trip, one answer, from the service.
+    const calls = Service.calls.load(.seq_cst);
+    _ = try trips.addPlace(rig.named("Powell's City of Books"), .end);
+    legs = try rig.legs();
+    try t.expectEqual(calls + 1, Service.calls.load(.seq_cst));
+    try t.expectEqual(3, legs.seq.len);
+    try t.expectEqual(Source.service, legs.source);
+    try t.expectEqual(2, legs.total().routed);
+    // The bundled router worked on none of it.
+    var guard = try trips.plan.read();
+    defer guard.deinit();
+    try t.expectEqual(0, guard.value.*.?.ok.primary.line.len);
+}
+
+test "changing how you travel calls the slower answers back: drive, walk, drive shows only the last" {
+    var rig: Rig = undefined;
+    try rig.startFar();
+    defer rig.stop();
+    const trips = &rig.trips;
+    try trips.setMode(.driving);
+    _ = try trips.addSpot(eiffel, "Eiffel Tower", .end);
+    _ = try trips.addSpot(louvre, "Louvre Museum", .end);
+    const before = try rig.legs();
+    try t.expectEqual(1000, before.total().metres);
+    // What a view would draw, each time anything it reads changes: never a
+    // route for one way of travelling passed off as current for another.
+    const Watcher = struct {
+        var wrong: u32 = 0;
+        fn look(watched: *Trips) anyerror!void {
+            const shown = try watched.legs.get();
+            const mode = (try watched.options.get()).mode;
+            if (!shown.stale and !shown.none and shown.mode != mode) wrong += 1;
+        }
+    };
+    Watcher.wrong = 0;
+    _ = try g.RenderEffect.new(rig.owner, trips, Watcher.look);
+
+    Service.held.store(0b110, .seq_cst);
+    try trips.setMode(.walking);
+    try rig.reached(2);
+    // The drive stays on show, marked as the route before.
+    var legs = try trips.legs.get();
+    try t.expect(legs.stale and !legs.none);
+    try t.expectEqual(routing.Mode.driving, legs.mode);
+    try t.expectEqual(1000, legs.total().metres);
+    try trips.setMode(.cycling);
+    try rig.reached(3);
+    Service.held.store(0, .seq_cst);
+    try trips.setMode(.driving);
+    try rig.reached(4);
+    try rig.host.settle();
+    // Both held answers were called back, and neither was ever shown.
+    try t.expectEqual(2, Service.canceled.load(.seq_cst));
+    legs = try trips.legs.get();
+    try t.expect(!legs.stale);
+    try t.expectEqual(routing.Mode.driving, legs.mode);
+    try t.expectEqual(4000, legs.total().metres);
+    Service.release.store(true, .seq_cst);
+    try rig.host.settle();
+    try t.expectEqual(4000, (try trips.legs.get()).total().metres);
+    try t.expectEqual(0, Watcher.wrong);
+}
+
+test "Offline Only asks nobody and says so; the visits are kept and asked about once it is off" {
+    var rig: Rig = undefined;
+    try rig.startFar();
+    defer rig.stop();
+    const trips = &rig.trips;
+    try rig.offline.set(true);
+    _ = try trips.addSpot(eiffel, "Eiffel Tower", .end);
+    _ = try trips.addSpot(louvre, "Louvre Museum", .end);
+    var legs = try rig.legs();
+    try t.expectEqual(far.Failure.offline, legs.failure);
+    try t.expect(legs.none and !legs.stale);
+    try t.expectEqual(2, legs.seq.len);
+    try t.expectEqual(0, Service.calls.load(.seq_cst));
+    try trips.retry();
+    try rig.host.settle();
+    try t.expectEqual(0, Service.calls.load(.seq_cst));
+    try rig.offline.set(false);
+    legs = try rig.legs();
+    try t.expectEqual(1, Service.calls.load(.seq_cst));
+    try t.expectEqual(far.Failure.none, legs.failure);
+    try t.expect(!legs.none and !legs.stale);
+    // Going offline with an answer on its way calls it back, and the route is not shown as current.
+    Service.held.store(0b10, .seq_cst);
+    try trips.setMode(.cycling);
+    try rig.reached(2);
+    try rig.offline.set(true);
+    try rig.host.settle();
+    try t.expectEqual(1, Service.canceled.load(.seq_cst));
+    try t.expectEqual(far.Failure.offline, (try trips.legs.get()).failure);
+}
+
+test "no way between two visits is said plainly, keeps the visits, and does not spoil the next trip" {
+    var rig: Rig = undefined;
+    try rig.startFar();
+    defer rig.stop();
+    const trips = &rig.trips;
+    Service.fail(0, error.NoRoute);
+    Service.fail(1, error.Timeout);
+    Service.fail(3, error.ResponseTooLarge);
+    const ocean = try trips.addSpot(.{ .lat = 40.0, .lon = -35.0 }, "", .end);
+    _ = try trips.addSpot(louvre, "Louvre Museum", .end);
+    var legs = try rig.legs();
+    try t.expectEqual(far.Failure.no_route, legs.failure);
+    try t.expect(legs.none and !legs.stale);
+    try t.expectEqual(2, (try trips.sequence.get()).len);
+    // A point with no name is called by where it is.
+    try t.expectEqualStrings("40.00000, -35.00000", (try trips.names.get())[0].slice());
+    // Asked again by hand: this time it is slow, which is a different thing to say.
+    try trips.retry();
+    legs = try rig.legs();
+    try t.expectEqual(far.Failure.slow, legs.failure);
+    // Another trip: its answer is its own.
+    try trips.removeStop(ocean);
+    _ = try trips.addSpot(eiffel, "Eiffel Tower", .start);
+    // While it is asked, the failure before says nothing about these visits.
+    const asking = try trips.legs.get();
+    try t.expectEqual(far.Failure.none, asking.failure);
+    try t.expect(asking.stale);
+    legs = try rig.legs();
+    try t.expectEqual(far.Failure.none, legs.failure);
+    try t.expect(!legs.none and !legs.stale);
+    try t.expectEqual(3000, legs.total().metres);
+    // An answer too long to take: said, and the route before it is not passed off as this one.
+    try trips.setMode(.cycling);
+    legs = try rig.legs();
+    try t.expectEqual(far.Failure.too_long, legs.failure);
+    try t.expect(legs.none);
+    try trips.setMode(.walking);
+    legs = try rig.legs();
+    try t.expectEqual(far.Failure.none, legs.failure);
+    try t.expectEqual(5000, legs.total().metres);
+}
+
+test "with no routing service a trip beyond the map says so, and one on the map is untouched" {
+    var rig: Rig = undefined;
+    try rig.start();
+    defer rig.stop();
+    const trips = &rig.trips;
+    _ = try trips.addSpot(eiffel, "Eiffel Tower", .end);
+    _ = try trips.addSpot(louvre, "Louvre Museum", .end);
+    const legs = try rig.legs();
+    try t.expectEqual(far.Failure.unavailable, legs.failure);
+    try t.expectEqual(0, Service.calls.load(.seq_cst));
+}
+
+test "naming an end adds a visit there and replaces nothing; the trip reverses and a visit moves in one step" {
+    var rig: Rig = undefined;
+    try rig.startFar();
+    defer rig.stop();
+    const trips = &rig.trips;
+    const powells = try trips.addStop(rig.named("Powell's City of Books"));
+    const shack = try trips.addStop(rig.named("Shake Shack"));
+    const to = try trips.addSpot(louvre, "Louvre Museum", .end);
+    const from = try trips.addSpot(eiffel, "Eiffel Tower", .start);
+    var seq = try trips.sequence.get();
+    try t.expectEqualSlices(VisitId, &.{ from, powells, shack, to }, seq.id[0..seq.len]);
+    // The same point at the same end again: nothing new.
+    try t.expectEqual(to, try trips.addSpot(louvre, "Louvre Museum", .end));
+    try t.expectEqual(from, try trips.addSpot(eiffel, "", .start));
+    try t.expectEqual(4, (try trips.sequence.get()).len);
+    // The same point at the other end is a round trip.
+    const back = try trips.addSpot(eiffel, "Eiffel Tower", .end);
+    try trips.reverse();
+    seq = try trips.sequence.get();
+    try t.expectEqualSlices(VisitId, &.{ back, to, shack, powells, from }, seq.id[0..seq.len]);
+    try trips.moveTo(from, 1);
+    try trips.moveTo(back, 99);
+    seq = try trips.sequence.get();
+    try t.expectEqualSlices(VisitId, &.{ from, to, shack, powells, back }, seq.id[0..seq.len]);
+    try t.expectEqual(eiffel, seq.at[0].?);
+    try t.expect(seq.place[2] != null and seq.at[2] != null);
+    try rig.host.settle();
+}
+
+test "a trip file keeps points on the planet, and a file from before them still opens" {
+    var trip: Trip = .{ .name = text(Name, "Paris"), .mode = .{ .driving = .{} } };
+    try trip.stops.append(.{ .id = 1, .place = Stop.no_place, .spot = true, .lat = eiffel.lat, .lon = eiffel.lon, .label = text(Label, "Tour Eiffel \u{2013} 東京"), .note = text(Note, "meet at the north pillar") });
+    try trip.stops.append(.{ .id = 2, .place = .{ .kind = .way, .id = 34198762 }, .arrival = .{ .minute = 19 * 60 + 30 } });
+    try trip.stops.append(.{ .id = 5, .place = Stop.no_place, .spot = true, .lat = -33.856784, .lon = 151.215297, .label = text(Label, "Sydney Opera House"), .arrival = .{ .minute = 5 } });
+    trip.next_id = 6;
+    var buf: [file_capacity]u8 = undefined;
+    const bytes = try writeFile(&buf, &trip);
+    const back = try parseFile(bytes);
+    try t.expect(std.meta.eql(trip, back));
+    // A reader from before points skips their lines and keeps the rest in order.
+    try t.expect(std.mem.indexOf(u8, bytes, "\nspot=1 48.858370,2.294481 - Tour Eiffel") != null);
+    try t.expect(std.mem.indexOf(u8, bytes, "\nstop=2 w34198762 19:30 \n") != null);
+    // A point with no name is called by where it is; one off the planet is no trip.
+    const bare = try parseFile("zkit-trip 1\nspot=1 10.5,-20.25 -\n");
+    try t.expectEqualStrings("10.50000, -20.25000", bare.stops.slice()[0].label.slice());
+    try t.expectError(error.NotATrip, parseFile("zkit-trip 1\nspot=1 95.0,10.0 - Nowhere\t\n"));
+    try t.expectError(error.NotATrip, parseFile("zkit-trip 1\nspot=1 nan,10.0 - Nowhere\t\n"));
+    // The fullest trip there can be fits the buffer.
+    var full: Trip = .{ .name = text(Name, &@as([40]u8, @splat('n'))) };
+    for (0..max_stops) |i| try full.stops.append(.{ .id = std.math.maxInt(VisitId) - 1 - @as(VisitId, @intCast(i)), .place = Stop.no_place, .spot = true, .lat = -89.123456, .lon = -179.123456, .label = text(Label, &@as([64]u8, @splat('L'))), .note = text(Note, &@as([72]u8, @splat('N'))), .arrival = .{ .minute = 23 * 60 + 59 } });
+    _ = try writeFile(&buf, &full);
+}
+
 test "a trip stays small" {
     // Stores copy values, so a visit and a whole trip must be cheap to copy.
-    try t.expect(@sizeOf(Stop) <= 128);
-    try t.expect(@sizeOf(Trip) <= 4096);
+    // A visit that is a point on the planet carries its own position and name,
+    // which a bundled place looks up: 88 bytes more a visit than before them.
+    try t.expect(@sizeOf(Stop) <= 216);
+    try t.expect(@sizeOf(Trip) <= 5376);
 }
 
 test "two visits to one place are two stops, and an editor follows its visit through a reorder" {

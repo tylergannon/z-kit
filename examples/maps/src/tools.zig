@@ -18,6 +18,7 @@ const ws = @import("world_services");
 const state = @import("state.zig");
 const mapdata = @import("mapdata.zig");
 const prefs = @import("prefs.zig");
+const trip = @import("trip.zig");
 const world_mod = @import("world.zig");
 
 const App = state.App;
@@ -128,8 +129,9 @@ pub fn items(target: Target, offline: bool, measuring: bool, out: *[max_items]It
             n += 1;
         },
     }
-    out[n] = .{ .command = .directions_from, .label = "Directions From Here", .group = 1, .reason = off };
-    out[n + 1] = .{ .command = .directions_to, .label = "Directions To Here", .group = 1, .reason = off };
+    // Naming an end of a trip asks nobody. The trip panel says what it can route, and how.
+    out[n] = .{ .command = .directions_from, .label = "Directions From Here", .group = 1 };
+    out[n + 1] = .{ .command = .directions_to, .label = "Directions To Here", .group = 1 };
     n += 2;
     if (target != .dropped) {
         out[n] = .{ .command = .drop_pin, .label = "Drop Pin", .group = 2 };
@@ -271,7 +273,7 @@ pub const Toast = struct {
     kind: Kind,
     serial: u32,
 
-    pub const Kind = enum { pin_removed, pin_restored, directions_later, search_near, pins_full, points_full, copied };
+    pub const Kind = enum { pin_removed, pin_restored, search_near, pins_full, points_full, copied };
 };
 
 pub const PinCard = struct {
@@ -440,8 +442,22 @@ pub const Tools = struct {
                 else => {},
             },
             .directions_from, .directions_to => {
-                try app.trips.setShown(true);
-                try tools.tell(.directions_later);
+                const end: trip.Trips.End = if (command == .directions_from) .start else .end;
+                switch (menu.target) {
+                    // A bundled place stays itself, with its door and its hours.
+                    .portland => |place| {
+                        const id = try app.trips.addPlace(place, end);
+                        try app.trips.setShown(true);
+                        try app.trips.inspect(id);
+                    },
+                    .place => |place| try app.directions(end, place.lat, place.lon, place.name.text()),
+                    .dropped => |id| {
+                        const pin = try tools.pinById(id) orelse return;
+                        try app.directions(end, pin.lat, pin.lon, pin.title());
+                    },
+                    // Bare ground is called what the services said stands there, when they have said.
+                    .ground, .point => try app.directions(end, at.lat, at.lon, if (try tools.foundAtMenu()) |found| found.name.text() else ""),
+                }
             },
             .drop_pin => _ = try tools.drop(at),
             .whats_here => {
@@ -910,8 +926,9 @@ test "the menu suits what was clicked, and says why an item cannot be used" {
 
     // Offline: what needs the services says so; the rest works.
     const off = items(.ground, true, false, &buf);
-    for ([_]Command{ .drop_pin, .measure, .copy_coordinates, .center }) |command| try t.expect(has(off, command).?.enabled());
-    for ([_]Command{ .directions_from, .directions_to, .whats_here, .search_nearby }) |command| {
+    // Directions too: naming an end asks nobody, and on the bundled map the route is worked out here.
+    for ([_]Command{ .directions_from, .directions_to, .drop_pin, .measure, .copy_coordinates, .center }) |command| try t.expect(has(off, command).?.enabled());
+    for ([_]Command{ .whats_here, .search_nearby }) |command| {
         const item = has(off, command).?;
         try t.expect(!item.enabled());
         try t.expect(item.reason.len != 0);

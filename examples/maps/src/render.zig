@@ -434,10 +434,8 @@ fn drawTripRoute(cr: *c.cairo_t, view: View, map: *const Map, planned: TripOverl
             color(cr, palette.route, strength);
             c.cairo_stroke(cr);
         } else {
-            const from = legs.seq.place[i] orelse continue;
-            const to = legs.seq.place[i + 1] orelse continue;
-            const a = view.cam.toScreen(view.size, map.places[from].at);
-            const b = view.cam.toScreen(view.size, map.places[to].at);
+            const a = view.cam.toScreen(view.size, visitAt(map, &legs.seq, i) orelse continue);
+            const b = view.cam.toScreen(view.size, visitAt(map, &legs.seq, i + 1) orelse continue);
             c.cairo_move_to(cr, a.x, a.y);
             c.cairo_line_to(cr, b.x, b.y);
             const dashes = [_]f64{ 5, 6 };
@@ -449,18 +447,25 @@ fn drawTripRoute(cr: *c.cairo_t, view: View, map: *const Map, planned: TripOverl
     }
 }
 
+/// Where a visit stands on this map: at its place's door, or where its point was put.
+fn visitAt(map: *const Map, seq: *const trip.Sequence, i: usize) ?Point {
+    if (seq.place[i]) |place| return map.places[place].at;
+    const at = seq.at[i] orelse return null;
+    return map.fromLatLon(.{ .lat = at.lat, .lon = at.lon });
+}
+
 /// A numbered disc beside each visit's place. Two visits to one place sit side by side.
 fn drawTripMarkers(cr: *c.cairo_t, ink: *Ink, fonts: *const Fonts, view: View, map: *const Map, planned: TripOverlay) void {
     const seq = planned.seq;
     for (seq.place[0..seq.len], 0..) |maybe, i| {
-        const place = maybe orelse continue;
         var earlier: f64 = 0;
-        for (seq.place[0..i]) |before| {
+        if (maybe) |place| for (seq.place[0..i]) |before| {
             if (before == place) earlier += 1;
-        }
-        const at = view.cam.toScreen(view.size, map.places[place].at);
-        const x = at.x + 11 + earlier * 19;
-        const y = at.y - 12;
+        };
+        const at = view.cam.toScreen(view.size, visitAt(map, seq, i) orelse continue);
+        // A place has its own pin, so its number sits beside it. A plain point has none: the number is its mark.
+        const x = if (maybe != null) at.x + 11 + earlier * 19 else at.x;
+        const y = if (maybe != null) at.y - 12 else at.y;
         if (x < -20 or y < -20 or x > view.size.w + 20 or y > view.size.h + 20) continue;
         const r: f64 = 9;
         const inspected = planned.inspected != null and planned.inspected.? == seq.id[i];
