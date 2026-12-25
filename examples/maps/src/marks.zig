@@ -276,7 +276,8 @@ pub const Marks = struct {
             const at = self.worldPinOnScreen(view, mark);
             const r: f32 = switch (mark.kind) {
                 .result => 7,
-                .saved => 9,
+                .saved, .guide => 9,
+                .home, .work => 10,
                 .open => 11,
             };
             taken.take(.{ .x0 = at.x - r, .y0 = at.y - r, .x1 = at.x + r, .y1 = at.y + r });
@@ -567,18 +568,25 @@ pub const Marks = struct {
         var book = world.book.readUntracked() catch return;
         defer book.deinit();
         const saved = book.value.saved.slice();
-        for ([_]world_mod.Pin.Kind{ .open, .saved, .result }) |kind| for (marks.list()) |mark| {
+        for ([_]world_mod.Pin.Kind{ .open, .home, .work, .saved, .guide, .result }) |kind| for (marks.list()) |mark| {
             if (mark.kind != kind) continue;
             const at = self.worldPinOnScreen(view, mark);
             if (at.x < -20 or at.y < -20 or at.x > view.size.w + 20 or at.y > view.size.h + 20) continue;
             const words: []const u8 = switch (kind) {
                 .open => if (card) |open| open.place.name.text() else "",
-                .saved => if (mark.index < saved.len) saved[mark.index].place.name.text() else "",
+                // A place of the bundled map is named by that map already: one name, not two.
+                .saved, .guide, .home, .work => if (mark.index >= saved.len or world_mod.World.bundled(self.app.map, &saved[mark.index].place) != null) "" else switch (kind) {
+                    // Home is called Home on the map, whatever stands there.
+                    .home => "Home",
+                    .work => "Work",
+                    else => saved[mark.index].place.name.text(),
+                },
                 .result => if (mark.index < rows.len) rows.items[mark.index].name.text() else "",
             };
             const r: f32 = switch (kind) {
                 .result => 7,
-                .saved => 9,
+                .saved, .guide => 9,
+                .home, .work => 10,
                 .open => 11,
             };
             self.name(view, words, kind == .open, at, r + 1);

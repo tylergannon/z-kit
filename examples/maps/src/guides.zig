@@ -261,7 +261,41 @@ pub const Guides = struct {
         if (ref.kind == .save) try self.app.world.release(ref.id);
     }
 
+    /// Makes a guide, puts the subject in it if there is one, and shows it in
+    /// the sidebar with its name ready to be typed over.
+    pub fn createWith(self: *Guides, subject: Subject) !void {
+        const id = try self.create("") orelse return;
+        if (subject != .none) _ = try self.add(id, subject);
+        if (try self.app.list_mode.getUntracked() != .guides) try self.app.list_mode.set(.guides);
+        if (!try self.app.show_sidebar.getUntracked()) try self.app.show_sidebar.set(true);
+        try self.open.set(id);
+        try self.naming.set(id);
+    }
+
     // ---- what is pointed at ----
+
+    /// What the open card is about: the pin, the place of the world, or the
+    /// bundled map's place. Tracked.
+    pub fn openSubject(self: *Guides) !Subject {
+        const app = self.app;
+        if (try app.tools.card.get()) |card| return .{ .pin = card.id };
+        if (try app.world.card.get()) |card| return .{ .place = card.place };
+        if (try app.selected.get()) |index| return .{ .place = world_mod.World.fromBundled(app.map, index) };
+        return .none;
+    }
+
+    /// What a subject is called. Tracked.
+    pub fn nameOf(self: *Guides, subject: Subject) !world_mod.Str(160) {
+        var out: world_mod.Str(160) = .{};
+        switch (subject) {
+            .none => {},
+            .pin => |id| if (try self.shown(.{ .kind = .pin, .id = id })) |found| {
+                out = found.name;
+            },
+            .place => |place| out = place.name,
+        }
+        return out;
+    }
 
     /// The kept thing a card's subject is, if it is kept.
     pub fn refOf(self: *Guides, subject: Subject) !?Ref {
@@ -636,6 +670,44 @@ test "a place in a guide stays kept without its star, and goes when nothing poin
     try guides.delete(guide);
     try t.expectEqual(1, (try w.book.getUntracked()).saved.len);
     try t.expectEqual(0, (try guides.store.getUntracked()).list.len);
+}
+
+test "a kept place wears one mark: Home or Work before the star, the star before a guide's badge" {
+    var r: world_mod.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    const guides = &r.app.guides;
+    const w = &r.app.world;
+    const tower = spotAt(48.858, 2.294, "Eiffel Tower", 5013364);
+    const louvre = spotAt(48.861, 2.336, "Louvre", 5013365);
+    const guide = (try guides.create("Paris")).?;
+    const kindOf = struct {
+        fn kindOf(world: *world_mod.World, n: usize) !world_mod.Pin.Kind {
+            const pins = try world.pins.get();
+            try t.expectEqual(n, pins.len);
+            return pins.items[0].kind;
+        }
+    }.kindOf;
+
+    try t.expect(try guides.add(guide, .{ .place = tower }));
+    try t.expectEqual(.guide, try kindOf(w, 1));
+    // A star as well: the star shows.
+    try w.open(tower);
+    try t.expect(try w.toggleSaved());
+    try w.close();
+    try t.expectEqual(.saved, try kindOf(w, 1));
+    // Work as well: Work shows. Then Home instead.
+    try t.expect(try guides.set(.work, .{ .place = tower }));
+    try t.expectEqual(.work, try kindOf(w, 1));
+    try guides.clear(.work);
+    try t.expect(try guides.set(.home, .{ .place = tower }));
+    try t.expectEqual(.home, try kindOf(w, 1));
+    // Another place as Work: two places, two marks, one each.
+    try t.expect(try guides.set(.work, .{ .place = louvre }));
+    const pins = try w.pins.get();
+    try t.expectEqual(2, pins.len);
+    try t.expectEqual(.home, pins.items[0].kind);
+    try t.expectEqual(.work, pins.items[1].kind);
 }
 
 test "a guide deleted lets go of its places, and its number is not given again" {

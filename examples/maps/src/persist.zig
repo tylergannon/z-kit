@@ -118,6 +118,16 @@ pub const Session = struct {
         self.app.offline_forced = true;
     }
 
+    /// Remembers what the file holds now: all that is kept at this moment.
+    fn noteFile(self: *Session) void {
+        const app = self.app;
+        app.in_file.set(.{
+            .pins = app.tools.pins.field(.next_id).getUntracked() catch return,
+            .places = app.world.book.field(.next_id).getUntracked() catch return,
+            .saved = app.saved.getUntracked() catch return,
+        }) catch {};
+    }
+
     fn mark(bytes: []const u8) Mark {
         var out: Mark = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
@@ -216,6 +226,8 @@ pub const Session = struct {
             try self.app.tools.restore(pins);
             try self.app.guides.restore(lib);
         }
+        // What was read is what the file holds, whether or not this run goes on to write.
+        self.noteFile();
 
         if (check.bad) {
             self.lock(.damaged);
@@ -1043,6 +1055,7 @@ pub const Session = struct {
         }
         self.on_disk = mark(data[0..size]);
         self.writes += 1;
+        self.noteFile();
         if ((app.saving.getUntracked() catch .fine) == .not_written) app.saving.set(.fine) catch {};
     }
 };
@@ -1843,6 +1856,46 @@ test "a write that does not arrive is said, changes nothing, and is tried again"
     session.write();
     try t.expectEqual(1, session.writes);
     try t.expectEqual(.fine, try r.app.saving.getUntracked());
+}
+
+test "what the file holds is saved; a pin saved since says so only once it is written" {
+    const tmp = try Tmp.make(new_file);
+    defer tmp.done();
+    var r: world.TestRig = undefined;
+    try r.start();
+    defer r.stop() catch unreachable;
+    var session: Session = .{ .app = &r.app, .path = c.g_strdup(tmp.path) };
+    defer session.deinit();
+    _ = try session.restore();
+    const read = try r.app.in_file.getUntracked();
+    try t.expectEqual(6, read.pins);
+    try t.expectEqual(3, read.places);
+    const fresh = (try r.app.tools.drop(.{ .lat = 10, .lon = 20 })).?;
+    try r.app.tools.setSaved(fresh, true);
+    try t.expect(fresh >= read.pins);
+    // The write does not arrive: the old pins are saved all the same, the new one is not yet.
+    try t.expectEqual(0, std.c.chmod(tmp.dir, 0o500));
+    const probe = tmp.beside(".probe");
+    defer c.g_free(probe);
+    if (c.g_file_set_contents(probe, "x", 1, null) != 0) return error.SkipZigTest;
+    session.write();
+    var saving = try r.app.saving.getUntracked();
+    try t.expectEqual(.not_written, saving);
+    try t.expectEqual(read.pins, (try r.app.in_file.getUntracked()).pins);
+    try t.expectEqualStrings("\u{2605} Saved", std.mem.span(saving.savedLabel(true)));
+    try t.expectEqualStrings("\u{2605} Not saved yet", std.mem.span(saving.savedLabel(fresh < read.pins)));
+    try t.expectEqualStrings("Not saved yet", saving.keptWords(false, "Saved pin"));
+    try t.expectEqual(0, std.c.chmod(tmp.dir, 0o700));
+    session.write();
+    saving = try r.app.saving.getUntracked();
+    try t.expect(fresh < (try r.app.in_file.getUntracked()).pins);
+    try t.expectEqualStrings("\u{2605} Saved", std.mem.span(saving.savedLabel(false)));
+    // Under a lock a thing of the file is still saved, and a new one is kept here only.
+    const locked: state.Saving = .damaged;
+    try t.expectEqualStrings("\u{2605} Saved", std.mem.span(locked.savedLabel(true)));
+    try t.expectEqualStrings("\u{2605} Not on disk", std.mem.span(locked.savedLabel(false)));
+    try t.expectEqualStrings("Saved pin", locked.keptWords(true, "Saved pin"));
+    try t.expectEqualStrings("Kept in this window only", locked.keptWords(false, "Saved pin"));
 }
 
 test "the copy of an old file: one already there and the same is enough, one that differs is kept and passed by, a name that is no file stops everything" {

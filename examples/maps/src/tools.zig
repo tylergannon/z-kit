@@ -102,6 +102,8 @@ pub const Command = enum {
     end_measure,
     copy_coordinates,
     center,
+    set_home,
+    set_work,
 };
 
 pub const Item = struct {
@@ -117,7 +119,7 @@ pub const Item = struct {
     }
 };
 
-pub const max_items = 12;
+pub const max_items = 14;
 const needs_connection = "Needs a connection. Offline Only is on.";
 
 /// The menu for what was clicked: the items that suit it, in order.
@@ -163,6 +165,11 @@ pub fn items(target: Target, offline: bool, measuring: bool, out: *[max_items]It
     out[n] = .{ .command = .copy_coordinates, .label = "Copy Coordinates", .group = 4 };
     out[n + 1] = .{ .command = .center, .label = "Center Map Here", .group = 4 };
     n += 2;
+    if (target != .point) {
+        out[n] = .{ .command = .set_home, .label = "Set as Home", .group = 5 };
+        out[n + 1] = .{ .command = .set_work, .label = "Set as Work", .group = 5 };
+        n += 2;
+    }
     return out[0..n];
 }
 
@@ -498,6 +505,16 @@ pub const Tools = struct {
             .center => {
                 const level = if (try app.panes[menu.pane].getUntracked()) |pane| app.map.world.level((try pane.camera.getUntracked()).zoom) else 15;
                 try app.jumpTo(at.lat, at.lon, @floatCast(level));
+            },
+            .set_home, .set_work => {
+                const subject: guides_mod.Subject = switch (menu.target) {
+                    .dropped => |id| .{ .pin = id },
+                    .place => |place| .{ .place = place },
+                    .portland => |place| .{ .place = world_mod.World.fromBundled(app.map, place) },
+                    // Bare ground is its own coordinates, as it is for a trip.
+                    .ground, .point => .{ .place = .fromCoordinates(at.lat, at.lon) },
+                };
+                _ = try app.guides.set(if (command == .set_home) .home else .work, subject);
             },
         }
         if (visit) |waiting| {
@@ -1315,6 +1332,59 @@ test "What's Here is called back when the card it was for closes, gives way, or 
         try world.close();
         try rig.host.settle();
     }
+    try rig.stop();
+}
+
+test "the menu sets Home and Work from bare ground, a pin and a place, and a kept pin is not removed at one press" {
+    var buf: [max_items]Item = undefined;
+    for ([_]Target{ .ground, .{ .dropped = 1 }, .{ .portland = 0 } }) |target| {
+        const list = items(target, true, true, &buf);
+        try t.expectEqual(.set_home, list[list.len - 2].command);
+        try t.expectEqual(.set_work, list[list.len - 1].command);
+        try t.expect(list[list.len - 1].enabled());
+    }
+    for (items(.{ .point = 0 }, false, true, &buf)) |item| try t.expect(item.command != .set_home and item.command != .set_work);
+
+    var rig: Rig = undefined;
+    try rig.start();
+    const tools = &rig.app.tools;
+    const all = &rig.app.guides;
+    try rig.app.prefs.offline_only.set(true);
+    // Bare ground: Home is that very point, kept without a star.
+    try tools.openMenu(0, .{ .lat = 5, .lon = 6 }, 10, 10, .ground);
+    try tools.act(.set_home);
+    const home = (try all.at(.home)).?;
+    try t.expectEqual(.save, home.kind);
+    const there = (try all.shown(home)).?;
+    try t.expectEqual(5, there.lat);
+    try t.expectEqual(6, there.lon);
+    try t.expect(!(try rig.app.world.keptById(home.id)).?.starred);
+    try t.expectEqual(null, try tools.menu.getUntracked());
+
+    // A pin: Work is the pin itself, which is saved by it.
+    const pin = (try tools.drop(.{ .lat = 7, .lon = 8 })).?;
+    try tools.openMenu(0, .{ .lat = 7, .lon = 8 }, 10, 10, .{ .dropped = pin });
+    try tools.act(.set_work);
+    try t.expect((try all.at(.work)).?.eql(.{ .kind = .pin, .id = pin }));
+    try t.expect((try tools.pinById(pin)).?.saved);
+
+    // Removing it asks first, on its card, and only the second press removes.
+    try tools.openMenu(0, .{ .lat = 7, .lon = 8 }, 10, 10, .{ .dropped = pin });
+    try tools.act(.remove_pin);
+    try t.expect((try tools.pinById(pin)) != null);
+    try t.expect((try tools.card.getUntracked()).?.confirm);
+    try t.expect((try all.at(.work)) != null);
+    try tools.askRemove(pin);
+    try t.expectEqual(null, try tools.pinById(pin));
+    try t.expectEqual(null, try all.at(.work));
+    // Taken back: the pin and its place as Work together.
+    try tools.undo();
+    try t.expect((try all.at(.work)).?.eql(.{ .kind = .pin, .id = pin }));
+
+    // A pin nothing points at goes at one press.
+    const loose = (try tools.drop(.{ .lat = 1, .lon = 1 })).?;
+    try tools.askRemove(loose);
+    try t.expectEqual(null, try tools.pinById(loose));
     try rig.stop();
 }
 

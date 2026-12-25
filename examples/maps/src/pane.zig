@@ -18,6 +18,7 @@ const worldview = @import("worldview.zig");
 const marks_mod = @import("marks.zig");
 const tools_mod = @import("tools.zig");
 const tools_ui = @import("tools_ui.zig");
+const guides_ui = @import("guides_ui.zig");
 const ws = @import("world_services");
 const Camera = geo.Camera;
 const Point = geo.Point;
@@ -894,10 +895,14 @@ pub const MapPane = struct {
     fn pinRadius(kind: @import("world.zig").Pin.Kind) f32 {
         return switch (kind) {
             .result => 7,
-            .saved => 9,
+            .saved, .guide => 9,
+            .home, .work => 10,
             .open => 11,
         };
     }
+
+    const pin_blue: c.GdkRGBA = .{ .red = 0.11, .green = 0.45, .blue = 0.91, .alpha = 1 };
+    const pin_teal: c.GdkRGBA = .{ .red = 0.05, .green = 0.60, .blue = 0.65, .alpha = 1 };
 
     /// Where a world pin stands in this view: the copy of the planet nearest the middle.
     fn pinOnScreen(self: *MapPane, view: pins.View, pin: @import("world.zig").Pin) Point {
@@ -918,14 +923,43 @@ pub const MapPane = struct {
             const ring: f32 = if (pin.kind == .open) 3 else 2;
             const box: c.graphene_rect_t = .{ .origin = .{ .x = at.x - r, .y = at.y - r }, .size = .{ .width = 2 * r, .height = 2 * r } };
             var disc: c.GskRoundedRect = undefined;
-            _ = c.gsk_rounded_rect_init_from_rect(&disc, &box, r);
+            // Home, Work and a guide's place stand as rounded squares, so they
+            // are told from results and stars by shape and not by colour alone.
+            const corner: f32 = switch (pin.kind) {
+                .home, .work, .guide => 4,
+                else => r,
+            };
+            _ = c.gsk_rounded_rect_init_from_rect(&disc, &box, corner);
             c.gtk_snapshot_append_outset_shadow(snapshot, &disc, &pin_shade, 0, 1, 0.5, 3);
             c.gtk_snapshot_push_rounded_clip(snapshot, &disc);
-            c.gtk_snapshot_append_color(snapshot, if (pin.kind == .saved) &pin_gold else &pin_red, &box);
+            c.gtk_snapshot_append_color(snapshot, switch (pin.kind) {
+                .saved => &pin_gold,
+                .home, .work => &pin_blue,
+                .guide => &pin_teal,
+                .result, .open => &pin_red,
+            }, &box);
             c.gtk_snapshot_pop(snapshot);
             c.gtk_snapshot_append_border(snapshot, &disc, &[4]f32{ ring, ring, ring, ring }, &[4]c.GdkRGBA{ pin_white, pin_white, pin_white, pin_white });
             switch (pin.kind) {
                 .result => {},
+                .home, .work, .guide => {
+                    const cr = c.gtk_snapshot_append_cairo(snapshot, &box) orelse continue;
+                    defer c.cairo_destroy(cr);
+                    c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
+                    switch (pin.kind) {
+                        .home => guides_ui.drawSpot(cr, .home, at.x, at.y, 0.72),
+                        .work => guides_ui.drawSpot(cr, .work, at.x, at.y, 0.72),
+                        else => {
+                            // A guide's place: a diamond.
+                            c.cairo_move_to(cr, at.x, at.y - 4.5);
+                            c.cairo_line_to(cr, at.x + 4.5, at.y);
+                            c.cairo_line_to(cr, at.x, at.y + 4.5);
+                            c.cairo_line_to(cr, at.x - 4.5, at.y);
+                            c.cairo_close_path(cr);
+                            c.cairo_fill(cr);
+                        },
+                    }
+                },
                 .open => {
                     const inner: c.graphene_rect_t = .{ .origin = .{ .x = at.x - 3.5, .y = at.y - 3.5 }, .size = .{ .width = 7, .height = 7 } };
                     var dot: c.GskRoundedRect = undefined;

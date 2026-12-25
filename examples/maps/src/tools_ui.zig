@@ -9,6 +9,8 @@ const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
 const state = @import("state.zig");
+const guides_ui = @import("guides_ui.zig");
+const guides_mod = @import("guides.zig");
 const ui = @import("ui.zig");
 const prefs = @import("prefs.zig");
 const tools = @import("tools.zig");
@@ -222,6 +224,13 @@ pub const PinCard = struct {
     /// card changes pin, and after that only the user writes in them.
     shown: ?u32 = null,
     filling: bool = false,
+    keeper: guides_ui.Keeper = undefined,
+
+    fn subject(ctx: *anyopaque) anyerror!guides_mod.Subject {
+        const self: *PinCard = @ptrCast(@alignCast(ctx));
+        const card = try self.app.tools.card.get() orelse return .none;
+        return .{ .pin = card.id };
+    }
 
     pub fn build(self: *PinCard, app: *App, window: *c.GtkWidget) void {
         self.* = .{
@@ -285,6 +294,8 @@ pub const PinCard = struct {
         ui.append(first, self.move);
         ui.append(first, self.remove);
         ui.append(root, first);
+        self.keeper.build(app, self, subject);
+        ui.append(root, self.keeper.root);
         const second = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
         ui.addClass(second, "actions");
         ui.addClass(second, "world-actions");
@@ -332,6 +343,7 @@ pub const PinCard = struct {
         const owner = self.app.owner;
         _ = try g.RenderEffect.new(owner, self, show);
         _ = try g.RenderEffect.new(owner, self, showHere);
+        try self.keeper.watch(owner);
     }
 
     fn of(data: ?*anyopaque) *PinCard {
@@ -366,18 +378,41 @@ pub const PinCard = struct {
             c.gtk_editable_set_text(@ptrCast(self.note), pin.note.z(&note_z));
         }
         const saving = try self.app.saving.get();
-        ui.setText(self.kind, if (!pin.saved) "Temporary pin \u{00B7} not saved" else if (saving.locks()) "Kept for this window only" else "Saved pin");
+        const in_file = pin.id < (try self.app.in_file.get()).pins;
+        ui.setText(self.kind, if (!pin.saved) "Temporary pin \u{00B7} not saved" else saving.keptWords(in_file, "Saved pin"));
         c.gtk_label_set_wrap(@ptrCast(self.kind), 1);
         c.gtk_label_set_max_width_chars(@ptrCast(self.kind), 10);
         c.gtk_widget_set_halign(self.kind, c.GTK_ALIGN_FILL);
         var buf: [64]u8 = undefined;
         c.gtk_label_set_text(@ptrCast(self.coords), coordinates(&buf, pin.lat, pin.lon, true).ptr);
-        c.gtk_button_set_label(@ptrCast(self.save), if (pin.saved) saving.savedLabel() else "\u{2606} Save");
-        c.gtk_widget_set_tooltip_text(self.save, if (!pin.saved) "Keep this pin on this computer" else if (saving.locks()) state.Saving.kept_here else "Stop keeping this pin between runs");
+        c.gtk_button_set_label(@ptrCast(self.save), if (pin.saved) saving.savedLabel(in_file) else "\u{2606} Save");
+        c.gtk_widget_set_tooltip_text(self.save, if (!pin.saved) "Keep this pin on this computer" else saving.tip(in_file, "Stop keeping this pin between runs"));
         if (pin.saved) c.gtk_widget_add_css_class(self.save, "saved") else c.gtk_widget_remove_css_class(self.save, "saved");
         c.gtk_button_set_label(@ptrCast(self.move), if (on.moving) "Cancel Move" else "Move");
-        ui.setText(self.hint, if (on.moving) "Click the map where the pin should go." else "");
-        c.gtk_widget_set_visible(self.hint, @intFromBool(on.moving));
+        c.gtk_button_set_label(@ptrCast(self.remove), if (on.confirm) "Confirm" else "Remove");
+        if (on.confirm) c.gtk_widget_add_css_class(self.remove, "danger") else c.gtk_widget_remove_css_class(self.remove, "danger");
+        var said: [160]u8 = undefined;
+        var what: [64]u8 = undefined;
+        const uses = try self.app.guides.usesOf(.{ .kind = .pin, .id = pin.id });
+        const hint: [:0]const u8 = if (on.moving)
+            "Click the map where the pin should go."
+        else if (on.confirm)
+            std.fmt.bufPrintSentinel(&said, "This pin is {s}. Removing it takes it out of there too. Press Confirm to remove it, or Esc to keep it.", .{inWords(uses, &what)}, 0) catch "Removing this pin takes it out of Home, Work and guides too."
+        else
+            "";
+        ui.setText(self.hint, hint);
+        c.gtk_label_set_wrap(@ptrCast(self.hint), 1);
+        c.gtk_label_set_max_width_chars(@ptrCast(self.hint), 10);
+        c.gtk_label_set_xalign(@ptrCast(self.hint), 0);
+        c.gtk_widget_set_visible(self.hint, @intFromBool(hint.len != 0));
+    }
+
+    /// "Home and in 2 guides": where a pin is kept, for a sentence.
+    fn inWords(uses: guides_mod.Uses, buf: []u8) []const u8 {
+        var count: [32]u8 = undefined;
+        const guides: []const u8 = if (uses.guides == 0) "" else std.fmt.bufPrint(&count, "in {d} {s}", .{ uses.guides, if (uses.guides == 1) "guide" else "guides" }) catch "in guides";
+        const spot: []const u8 = if (uses.home and uses.work) "Home and Work" else if (uses.home) "Home" else if (uses.work) "Work" else "";
+        return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ spot, if (spot.len != 0 and guides.len != 0) " and " else "", guides }) catch "kept elsewhere";
     }
 
     fn showHere(self: *PinCard) anyerror!void {
@@ -420,7 +455,7 @@ pub const PinCard = struct {
     fn onRemove(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         const card = self.open() orelse return;
-        ui.report(self.app.tools.remove(card.id));
+        ui.report(self.app.tools.askRemove(card.id));
     }
 
     fn onDirectionsTo(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
@@ -592,6 +627,7 @@ pub const Toast = struct {
         ui.setText(self.text, switch (said.kind) {
             .pin_removed => "Pin removed.",
             .pin_restored => "Pin put back.",
+            .pin_stays => "This pin is kept: it is Home, Work or in a guide. Take it out there, or remove the pin.",
             .search_near => "The map is centred here. Type what to look for nearby: bakery, pharmacy, fuel\u{2026}",
             .pins_full => "The map holds 64 dropped pins. Remove one to drop another.",
             .points_full => "A measured line holds 32 points.",
@@ -600,7 +636,7 @@ pub const Toast = struct {
         c.gtk_widget_set_visible(self.undo, @intFromBool(said.kind == .pin_removed));
         const ms: c.guint = switch (said.kind) {
             .pin_removed, .search_near => 9000,
-            .pins_full, .points_full => 6000,
+            .pins_full, .points_full, .pin_stays => 6000,
             .pin_restored, .copied => 2200,
         };
         self.timer = c.g_timeout_add(ms, onDone, self);
