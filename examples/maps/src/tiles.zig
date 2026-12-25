@@ -247,7 +247,7 @@ pub const Cache = struct {
     soft_frames: u64 = 0,
 
     const capacity = 320;
-    const max_flying = 4;
+    const max_flying = 6;
     const max_queue = 96;
     /// Most pixel memory one view's tiles may hold. Up to `max_flying` more tiles
     /// can be with the workers at any moment.
@@ -794,4 +794,33 @@ test "zooming away and straight back still fills every tile" {
     }
     try t.expectEqual(home.zoom, cache.whole_zoom);
     try host.settle();
+}
+
+test "a big window sharpens fully after zooming out" {
+    var map = try mapdata.Map.load(t.allocator, mapdata.Map.embedded);
+    defer map.deinit();
+    var hub: Hub = .{};
+    defer hub.deinit();
+    var host: Host = undefined;
+    host.init();
+    defer host.deinit();
+    hub.open(&host.worker, &map, 0);
+    const owner = try g.Owner.new(&host.rt);
+    defer owner.deinit();
+    var cache: Cache = undefined;
+    try cache.init(owner, &hub);
+    defer cache.deinit();
+    var canvas: Canvas = .init();
+    defer canvas.deinit();
+    // A 4K screen at 1.5x: the old zoom's stand-in tiles alone nearly fill the budget.
+    const size: geo.Size = .{ .w = 2248, .h = 1393 };
+    for ([_]f32{ 1.9, 1.31 }) |zoom| {
+        const cam: geo.Camera = .{ .x = 0, .y = 0, .zoom = zoom };
+        for (0..60) |_| {
+            _ = cache.paint(canvas.cr, cam, size, 1.5, false);
+            try host.settle();
+        }
+        try t.expectEqual(zoom, cache.whole_zoom);
+        try t.expect(cache.held <= Cache.budget);
+    }
 }
