@@ -694,13 +694,12 @@ const DocView = struct {
         const editor_owner = try self.owner.child();
         errdefer editor_owner.deinit();
         const row = try self.stops().atKey(id).attached();
-        self.editor = .{
-            .owner = editor_owner,
-            .id = id,
-            .note = try row.field(.note).erase(editor_owner),
-            .arrival = try row.field(.arrival).erase(editor_owner),
-        };
+        // Both fields are made before `editor` is touched: a failure part-way must not
+        // leave a half-built editor behind for the handlers to use.
+        const note = try row.field(.note).erase(editor_owner);
+        const arrival = try row.field(.arrival).erase(editor_owner);
         errdefer self.editor = null;
+        self.editor = .{ .owner = editor_owner, .id = id, .note = note, .arrival = arrival };
         _ = try g.RenderEffect.new(editor_owner, self, showNote);
         _ = try g.RenderEffect.new(editor_owner, self, showArrival);
     }
