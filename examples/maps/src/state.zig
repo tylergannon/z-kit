@@ -24,6 +24,8 @@ const Camera = geo.Camera;
 pub const Query = search.Query;
 
 /// Test knobs read from the environment by `main`; all zero in normal use.
+pub const Area = struct { rect: geo.Rect, serial: u32 };
+
 pub const Config = struct {
     search_delay: search.Delay = .{},
     /// Wait per strip of a region pack, so its progress can be seen.
@@ -176,6 +178,11 @@ pub const App = struct {
     goto: g.RwSignal(?PlaceIndex),
     /// A spot on the map (a street, a turn) asked to be brought into view. Each write is a new request.
     look_at: g.RwSignal(?geo.Point),
+    /// A part of the map asked to be fitted into view. The serial makes each ask a new one.
+    show_area: g.RwSignal(?Area),
+    /// The street just chosen from the search list (an index into `Map.lines`),
+    /// drawn highlighted until the view that set it clears it.
+    marked_street: g.RwSignal(?u32),
 
     /// The simulated GPS trail along the trip's route.
     trail: Trail,
@@ -200,6 +207,10 @@ pub const App = struct {
     streets: g.Memo(Streets),
     /// The answer on show is not yet the answer to what is typed.
     searching: g.Memo(bool),
+    /// The newest search could not be started. Written only by `runSearch`.
+    search_refused: g.RwSignal(bool),
+    /// The typed text has no answer and none is on its way.
+    search_failed: g.Memo(bool),
     /// Matching places inside the active pane's viewport.
     in_view: g.Memo(PlaceSet),
     /// What the sidebar lists: places in view while browsing (the best-known
@@ -237,8 +248,12 @@ pub const App = struct {
             .panes = .{ try .new(owner, null), try .new(owner, null) },
             .goto = try .new(owner, null),
             .look_at = try .new(owner, null),
+            .show_area = try .new(owner, null),
+            .marked_street = try .new(owner, null),
             .streets = undefined,
             .searching = undefined,
+            .search_refused = try .new(owner, false),
+            .search_failed = undefined,
             .trips = undefined,
             .regions = undefined,
             .trail = undefined,
@@ -253,6 +268,7 @@ pub const App = struct {
         app.matching = try .new(owner, app, computeMatching);
         app.streets = try .new(owner, app, computeStreets);
         app.searching = try .new(owner, app, computeSearching);
+        app.search_failed = try .new(owner, app, computeSearchFailed);
         _ = try g.watch(owner, app, queryOf, runSearch, true);
         app.in_view = try .new(owner, app, computeInView);
         app.listed = try .new(owner, app, computeListed);
@@ -307,7 +323,44 @@ pub const App = struct {
             app.search_ticket = null;
             return ticket.abort();
         }
-        app.search_ticket = try app.search.dispatch(.{ .map = app.map, .query = query, .delay_ms = app.config.search_delay.of(query) });
+        // A search that cannot start (out of memory, say) is a state to show, not a crash.
+        const ticket = app.search.dispatch(.{ .map = app.map, .query = query, .delay_ms = app.config.search_delay.of(query) }) catch |err| switch (err) {
+            error.Disposed => return err,
+            else => {
+                if (!try app.search_refused.getUntracked()) try app.search_refused.set(true);
+                return;
+            },
+        };
+        app.search_ticket = ticket;
+        if (try app.search_refused.getUntracked()) try app.search_refused.set(false);
+    }
+
+    /// The answer to show for the typed text: the current one, or while a new one is
+    /// on its way the previous one if it was for an earlier stage of the same typing
+    /// (one text begins with the other). An answer to something else is not shown.
+    fn shown(app: *App) !?search.Results {
+        const query = try app.query.get();
+        if (query.len == 0 or try app.answer() == .failed) return null;
+        const results = try app.found() orelse return null;
+        const old = results.query.text();
+        const new = query.text();
+        if (!std.mem.startsWith(u8, new, old) and !std.mem.startsWith(u8, old, new)) return null;
+        return results;
+    }
+
+    const Answer = enum { none, current, waiting, failed };
+
+    /// Where the typed text stands: answered, on its way, or given up on. Older
+    /// searches still running do not count as "on its way" when the newest one
+    /// was refused.
+    fn answer(app: *App) !Answer {
+        const query = try app.query.get();
+        if (query.len == 0) return .none;
+        if (try app.found()) |results| {
+            if (std.mem.eql(u8, results.query.text(), query.text())) return .current;
+        }
+        if (try app.search_refused.get()) return .failed;
+        return if (try app.search.pending()) .waiting else .failed;
     }
 
     /// The newest published answer, copied out so no guard outlives this call.
@@ -324,7 +377,10 @@ pub const App = struct {
     fn computeMatching(app: *App) anyerror!PlaceSet {
         const query = try app.query.get();
         // Typed words look in every category; the chips only narrow browsing.
-        if (query.len != 0) return if (try app.found()) |results| results.places else .empty;
+        if (query.len != 0) {
+            // The old answer stays while the new one is on its way, but not once that failed.
+            return if (try app.shown()) |results| results.places else .empty;
+        }
         const categories = try app.categories.get();
         const any_category = categories.count() == 0;
         var set: PlaceSet = .empty;
@@ -336,18 +392,18 @@ pub const App = struct {
 
     fn computeStreets(app: *App) anyerror!Streets {
         var streets: Streets = .{};
-        if ((try app.query.get()).len == 0) return streets;
-        const results = try app.found() orelse return streets;
+        const results = try app.shown() orelse return streets;
         for (results.streetList(), 0..) |street, i| streets.items[i] = street;
         streets.len = results.street_count;
         return streets;
     }
 
     fn computeSearching(app: *App) anyerror!bool {
-        const query = try app.query.get();
-        if (query.len == 0) return false;
-        const results = try app.found() orelse return true;
-        return !std.mem.eql(u8, results.query.text(), query.text());
+        return try app.answer() == .waiting;
+    }
+
+    fn computeSearchFailed(app: *App) anyerror!bool {
+        return try app.answer() == .failed;
     }
 
     fn computeInView(app: *App) anyerror!PlaceSet {
@@ -407,6 +463,30 @@ pub const App = struct {
     /// Asks the active pane to bring a spot on the map into view.
     pub fn lookAt(app: *App, at: geo.Point) !void {
         try app.look_at.set(at);
+    }
+
+    /// Goes to a street from the search list and marks it.
+    pub fn showStreet(app: *App, street: search.Street) !void {
+        try app.marked_street.set(street.line);
+        try app.look_at.set(street.at);
+    }
+
+    /// Asks the active pane to fit every visit of the trip into view.
+    pub fn showTrip(app: *App) !void {
+        const seq = try app.trips.sequence.getUntracked();
+        var rect: ?geo.Rect = null;
+        for (seq.place[0..seq.len]) |maybe| {
+            const at = app.map.places[maybe orelse continue].at;
+            if (rect) |*r| {
+                r.x0 = @min(r.x0, at.x);
+                r.y0 = @min(r.y0, at.y);
+                r.x1 = @max(r.x1, at.x);
+                r.y1 = @max(r.y1, at.y);
+            } else rect = .{ .x0 = at.x, .y0 = at.y, .x1 = at.x, .y1 = at.y };
+        }
+        const whole = rect orelse return;
+        const serial = if (try app.show_area.getUntracked()) |last| last.serial +% 1 else 0;
+        try app.show_area.set(.{ .rect = whole, .serial = serial });
     }
 
     pub fn showOnMap(app: *App, place: PlaceIndex) !void {
@@ -557,4 +637,70 @@ test "overlapping searches: the newest text wins, and aborting it does not reviv
         try std.testing.expectEqual(map.places.len, (try app.matching.get()).count());
     }
     try std.testing.expectEqual(0, host.rt.stats.owners);
+}
+
+test "a search that cannot start says so instead of searching for ever" {
+    const gpa = std.testing.allocator;
+    var map = try Map.load(gpa, Map.embedded);
+    defer map.deinit();
+    var box: route.Box = .{};
+    defer box.deinit();
+    var host: testing.Host = undefined;
+    host.init();
+    defer host.deinit();
+    var app: App = undefined;
+    try app.init(&host.rt, &map, &host.worker, &box, .{});
+    defer app.deinit();
+    try host.settle();
+
+    host.flaky.left.store(0, .monotonic);
+    try app.query.set(.from("powell"));
+    try host.turn();
+    host.flaky.left.store(std.math.maxInt(i64), .monotonic);
+    try host.settle();
+    try std.testing.expect(!try app.searching.get());
+    try std.testing.expect(try app.search_failed.get());
+    try std.testing.expectEqual(0, (try app.matching.get()).count());
+    // Changing the text searches again.
+    try app.query.set(.from("powel"));
+    try host.settle();
+    try std.testing.expect(!try app.searching.get());
+    try std.testing.expect(!try app.search_failed.get());
+    try std.testing.expect((try app.matching.get()).count() > 0);
+}
+
+test "an answer to an unrelated earlier search is not shown while the new one is on its way" {
+    const gpa = std.testing.allocator;
+    var map = try Map.load(gpa, Map.embedded);
+    defer map.deinit();
+    var box: route.Box = .{};
+    defer box.deinit();
+    var host: testing.Host = undefined;
+    host.init();
+    defer host.deinit();
+    var app: App = undefined;
+    try app.init(&host.rt, &map, &host.worker, &box, .{ .search_delay = .{ .ms = 40, .only = .from("po") } });
+    defer app.deinit();
+
+    try app.query.set(.from("burnside"));
+    try host.settle();
+    try std.testing.expect((try app.streets.get()).len != 0);
+    try app.query.set(.from(""));
+    try host.settle();
+    try app.query.set(.from("po"));
+    try host.turn();
+    try std.testing.expect(try app.searching.get());
+    try std.testing.expectEqual(0, (try app.streets.get()).len);
+    try std.testing.expectEqual(0, (try app.matching.get()).count());
+    try host.settle();
+    try std.testing.expect((try app.matching.get()).count() != 0);
+    // Typing on keeps the earlier stage's answer in place until the new one lands.
+    try app.query.set(.from("pow"));
+    try host.settle();
+    const pow = (try app.matching.get()).count();
+    try app.query.set(.from("po"));
+    try host.turn();
+    try std.testing.expect(try app.searching.get());
+    try std.testing.expectEqual(pow, (try app.matching.get()).count());
+    try host.settle();
 }

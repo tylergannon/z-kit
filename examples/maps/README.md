@@ -19,8 +19,8 @@ Needs Zig 0.17.1 and GTK 4 development files (`pkg-config gtk4`).
 | Scroll, double-click, `+` / `−` | Zoom about the pointer |
 | Arrow keys, `0` | Nudge the map, go back to the start |
 | Click a pin or a sidebar row | Open the place's details. A row also brings it into view. |
-| Type in the search box (`/` or Ctrl+F) | Filter pins and list by name, street, kind, cuisine or amenity. Matching street names are listed first; clicking one shows that street. |
-| **Regions** | Make offline packs of four neighbourhoods, several at once, each with its own progress, Cancel and Remove |
+| Type in the search box (`/` or Ctrl+F) | Filter pins and list by name, street, kind, cuisine or amenity. Matching street names are listed first; clicking one goes to that street and highlights it for a few seconds. |
+| **Regions** | Make offline packs of four neighbourhoods, several at once, each with its own progress, Cancel and Remove. With the list closed, the button shows a spinner and how many are packing, then names a pack when it is ready. |
 | Category chips (Coffee, Food, Bars, …) | Show only those categories. Several chips combine. Typed words search every category, and the chips fade while they do. |
 | **Saved** | List every place you saved from a details card. Only the search narrows it. |
 | **Copy Address**, **Copy Coordinates** | Put that text on the clipboard |
@@ -74,10 +74,10 @@ time for each leg and for the whole trip. Directions come from
 OpenStreetMap extract of the same area. Times are estimates from typical speeds, not live traffic.
 
 Directions are worked out in the background. While they are, the map keeps the last route,
-washed out, the panel says "Previous route · recalculating", and both show a spinner.
+washed out, the panel says "Previous route · recalculating" and greys the old turn list in place, and both show a spinner.
 Several quick edits are answered once, for the newest trip. When there is a second
-sensible way, it is drawn dashed: click it, or **Route B**, to take it. Under the visits is
-the turn-by-turn list; clicking a step shows that turn on the map.
+way no more than half again as slow, it is drawn dashed: click it, or **Route B**, to take it. Under the visits is
+the turn-by-turn list; clicking a step shows that turn on the map. **Show All** fits the whole trip in view.
 
 **Record** walks the route on show at 30 times normal speed and draws where it has been.
 It is a simulated GPS trail, not a real position. **Export…** writes it as a GPX file.
@@ -91,6 +91,11 @@ It is a simulated GPS trail, not a real position. **Export…** writes it as a G
 
 `ZKIT_MAPS_TRIP=<path>` moves the trip file and `ZKIT_MAPS_TRIP=none` turns saving off.
 A trip holds up to 24 visits. The file is plain text, one `stop=` line per visit.
+
+A known cost of a long-lived trip: every visit ever added keeps about 1.9 kB in the trip's
+store after it is removed, roughly 1.9 MB per thousand visits added and removed. This is
+how the adopted upstream store design behaves, not something this app added. **New**,
+**Reopen** and quitting release all of it.
 
 ## Knobs for testing
 

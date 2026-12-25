@@ -274,7 +274,9 @@ const Sidebar = struct {
     /// Streets the search found, above the places. Choosing one moves the map there.
     streets: *c.GtkWidget,
     street_rows: [search.max_streets]*c.GtkWidget = undefined,
-    street_at: [search.max_streets]geo.Point = undefined,
+    street_at: [search.max_streets]search.Street = undefined,
+    /// Clears the street highlight a few seconds after a street was chosen.
+    street_timer: c.guint = 0,
     list: *c.GtkWidget,
     scroller: *c.GtkWidget,
     empty: *c.GtkWidget,
@@ -499,6 +501,8 @@ const Sidebar = struct {
 
     fn deinit(self: *Sidebar, gpa: std.mem.Allocator) void {
         // A pending reveal needs no cleanup: GTK drops a tick callback with its widget.
+        if (self.street_timer != 0) _ = c.g_source_remove(self.street_timer);
+        self.street_timer = 0;
         gpa.free(self.rows);
         gpa.free(self.order);
         gpa.free(self.alphabetical);
@@ -620,6 +624,9 @@ const Sidebar = struct {
         if (searching) {
             ui.setText(self.empty_title, "Searching\u{2026}");
             ui.setText(self.empty_hint, "");
+        } else if (mode != .saved and try app.search_failed.get()) {
+            ui.setText(self.empty_title, "The search did not finish");
+            ui.setText(self.empty_hint, "Change the text to search again.");
         } else if (mode != .saved and (try app.streets.get()).len != 0) {
             ui.setTextFmt(self.empty_title, "No places match \u{201C}{s}\u{201D}", .{query.text()});
             ui.setText(self.empty_hint, "Streets with that name are listed above.");
@@ -648,7 +655,7 @@ const Sidebar = struct {
         for (self.street_rows, 0..) |button, i| {
             c.gtk_widget_set_visible(button, @intFromBool(i < found.len));
             if (i >= found.len) continue;
-            self.street_at[i] = found.items[i].at;
+            self.street_at[i] = found.items[i];
             ui.setText(ui.widget(c.gtk_button_get_child(@ptrCast(button))), self.app.map.lines[found.items[i].line].name);
         }
     }
@@ -656,7 +663,17 @@ const Sidebar = struct {
     fn onStreet(button: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         const index = @intFromPtr(c.g_object_get_data(@ptrCast(button), "zk-street")) - 1;
-        ui.report(self.app.lookAt(self.street_at[index]));
+        ui.report(self.app.showStreet(self.street_at[index]));
+        if (self.street_timer != 0) _ = c.g_source_remove(self.street_timer);
+        self.street_timer = c.g_timeout_add(6000, onStreetShown, self);
+    }
+
+    /// A timer is an input like any other: it only writes the signal.
+    fn onStreetShown(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = of(data);
+        self.street_timer = 0;
+        ui.report(self.app.marked_street.set(null));
+        return 0;
     }
 
     fn showSelection(self: *Sidebar) anyerror!void {

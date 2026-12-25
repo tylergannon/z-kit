@@ -217,8 +217,10 @@ pub const Hub = struct {
 pub const Cache = struct {
     hub: ?*Hub = null,
     ticket: Hub.Ticket = undefined,
-    /// Counts tiles that arrived for ground on show. The view's repaint effect reads it.
-    arrived: g.RwSignal(u32) = undefined,
+    /// Fires when a tile arrives for ground on show. The view's repaint effect tracks it.
+    arrived: g.Trigger = undefined,
+    /// How often it fired, for the tests.
+    announced: u64 = 0,
     slots: [capacity]?Tile = @splat(null),
     count: usize = 0,
     frame: u32 = 0,
@@ -229,7 +231,9 @@ pub const Cache = struct {
     whole_zoom: f32 = 0,
     /// Tile range on show in the last frame.
     shown: Range = .{},
-    limit: usize = capacity,
+    /// Bytes of pixels held, and of those the part painted in the last frame.
+    held: usize = 0,
+    in_use: usize = 0,
     /// Orders out with the workers.
     flying: [max_flying]?Flight = @splat(null),
     flying_count: usize = 0,
@@ -245,7 +249,8 @@ pub const Cache = struct {
     const capacity = 320;
     const max_flying = 4;
     const max_queue = 96;
-    /// Most memory one view's tiles may hold.
+    /// Most pixel memory one view's tiles may hold. Up to `max_flying` more tiles
+    /// can be with the workers at any moment.
     const budget = 64 << 20;
 
     const Tile = struct { key: Key, image: Image, used: u32 };
@@ -264,7 +269,7 @@ pub const Cache = struct {
     /// `cache` must stay at this address until `deinit`. `owner` is the view's.
     pub fn init(cache: *Cache, owner: g.Owner, hub: *Hub) !void {
         cache.* = .{};
-        cache.arrived = try g.RwSignal(u32).new(owner, 0);
+        cache.arrived = try g.Trigger.new(owner);
         cache.ticket = hub.register(cache) orelse return;
         cache.hub = hub;
     }
@@ -283,6 +288,7 @@ pub const Cache = struct {
             slot.* = null;
         };
         cache.count = 0;
+        cache.held = 0;
     }
 
     /// Paints the base map for this camera from tiles and orders the missing ones.
@@ -293,7 +299,7 @@ pub const Cache = struct {
         const hub = cache.hub orelse return false;
         const device_edge = edge * scale;
         if (device_edge != @round(device_edge) or device_edge < 1 or device_edge > 2048) return false;
-        const device: c_int = @intFromFloat(device_edge);
+        var device: c_int = @intFromFloat(device_edge);
         const zoom: f64 = cam.zoom;
         // Where the window's top-left corner sits on the endless sheet of tiles.
         const ox = @round(@as(f64, cam.x) * zoom - @as(f64, size.w) / 2);
@@ -306,12 +312,17 @@ pub const Cache = struct {
         };
         const visible: usize = @intCast((range.tx1 - range.tx0 + 1) * (range.ty1 - range.ty0 + 1));
         if (visible * 2 > capacity) return false;
+        // The window's own tiles must fit the budget. On a sharp
+        // display too big for that, tiles are drawn one pixel per window unit (far less
+        // memory) and stretched; past even that, the caller draws directly.
+        if (visible * tileBytes(device) > budget) {
+            if (device == edge or visible * tileBytes(edge) > budget) return false;
+            device = edge;
+        }
         cache.frame +%= 1;
         cache.zoom = cam.zoom;
         cache.device = device;
         cache.shown = range;
-        const tile_bytes: usize = @intCast(device * device * 4);
-        cache.limit = @min(capacity, @max(visible + 16, @min(visible * 3 + 8, budget / tile_bytes)));
 
         // Orders for another zoom are no longer wanted.
         for (&cache.flying) |*slot| if (slot.*) |*flight| {
@@ -363,7 +374,7 @@ pub const Cache = struct {
             while (tx <= range.tx1) : (tx += 1) {
                 const tile = cache.lookup(.{ .zoom = cam.zoom, .device = device, .tx = tx, .ty = ty }) orelse continue;
                 c.cairo_set_source_surface(cr, tile.image.surface, @as(f64, @floatFromInt(tx)) * edge - ox, @as(f64, @floatFromInt(ty)) * edge - oy);
-                c.cairo_pattern_set_filter(c.cairo_get_source(cr), c.CAIRO_FILTER_NEAREST);
+                c.cairo_pattern_set_filter(c.cairo_get_source(cr), if (device_edge == @as(f64, @floatFromInt(device))) c.CAIRO_FILTER_NEAREST else c.CAIRO_FILTER_BILINEAR);
                 c.cairo_paint(cr);
             }
         }
@@ -380,8 +391,11 @@ pub const Cache = struct {
                 }
             }
         }
-        // The limit follows the window, so a smaller window gives memory back.
-        cache.trim(cache.limit);
+        cache.in_use = 0;
+        for (cache.slots) |slot| if (slot) |tile| {
+            if (tile.used == cache.frame) cache.in_use += tile.image.pixels.bytes.len;
+        };
+        cache.trim(budget, false);
         cache.feed();
         return true;
     }
@@ -437,6 +451,8 @@ pub const Cache = struct {
             const key = cache.queue[cache.queue_at];
             cache.queue_at += 1;
             if (cache.inFlight(key) or cache.has(key)) continue;
+            // Tiles outside the window are extras: only while they fit beside the ones on show.
+            if (!cache.shown.has(key.tx, key.ty) and cache.in_use + (cache.flying_count + 1) * tileBytes(key.device) > budget) return;
             const free = for (&cache.flying) |*slot| {
                 if (slot.* == null) break slot;
             } else return;
@@ -474,7 +490,8 @@ pub const Cache = struct {
         var on_show = false;
         if (pixels) |got| {
             if (key.zoom == cache.zoom and key.device == cache.device and !cache.has(key)) {
-                on_show = cache.keep(key, got) and cache.shown.has(key.tx, key.ty);
+                const shown = cache.shown.has(key.tx, key.ty);
+                on_show = cache.keep(key, got, shown) and shown;
             } else {
                 var stale = got;
                 stale.deinit();
@@ -486,35 +503,48 @@ pub const Cache = struct {
 
     /// Tells the view there is something new to paint.
     fn announce(cache: *Cache) !void {
-        const n = cache.arrived.getUntracked() catch |err| switch (err) {
-            error.Disposed => return,
+        cache.announced += 1;
+        cache.arrived.notify() catch |err| switch (err) {
+            // The view is closing; nobody is left to repaint.
+            error.Disposed => {},
             else => return err,
         };
-        try cache.arrived.set(n +% 1);
     }
 
-    /// Lets go of the tiles unused longest until at most `most` are held. Tiles
-    /// painted in this frame stay.
-    fn trim(cache: *Cache, most: usize) void {
-        while (cache.count > most) {
-            var oldest: ?usize = null;
+    fn tileBytes(device: c_int) usize {
+        return @intCast(device * device * 4);
+    }
+
+    /// Lets go of tiles until at most `most` bytes are held: the ones unused longest
+    /// first. Tiles painted in this frame stay, except that with `stand_ins` those
+    /// of another zoom or sharpness may go too.
+    fn trim(cache: *Cache, most: usize, stand_ins: bool) void {
+        while (cache.held > most) {
+            var victim: ?usize = null;
             for (&cache.slots, 0..) |*slot, i| if (slot.*) |*tile| {
-                if (tile.used != cache.frame and (oldest == null or cache.frame -% tile.used > cache.frame -% cache.slots[oldest.?].?.used)) oldest = i;
+                if (tile.used != cache.frame and (victim == null or cache.frame -% tile.used > cache.frame -% cache.slots[victim.?].?.used)) victim = i;
             };
-            const victim = oldest orelse return;
-            cache.slots[victim].?.image.deinit();
-            cache.slots[victim] = null;
+            if (victim == null and stand_ins) for (&cache.slots, 0..) |*slot, i| if (slot.*) |*tile| {
+                if (tile.key.zoom != cache.zoom or tile.key.device != cache.device) victim = i;
+            };
+            const at = victim orelse return;
+            cache.held -= cache.slots[at].?.image.pixels.bytes.len;
+            cache.slots[at].?.image.deinit();
+            cache.slots[at] = null;
             cache.count -= 1;
         }
     }
 
-    /// Stores a tile, pushing out the one unused longest. Takes the pixels either way.
-    fn keep(cache: *Cache, key: Key, pixels: Pixels) bool {
-        cache.trim(cache.limit -| 1);
+    /// Stores a tile, making room within the budget first. A tile for the window
+    /// may push out stand-ins; an extra one only tiles not in use. Takes the pixels
+    /// either way.
+    fn keep(cache: *Cache, key: Key, pixels: Pixels, on_show: bool) bool {
+        const need = pixels.bytes.len;
+        if (need <= budget) cache.trim(budget - need, on_show);
         const free = for (&cache.slots) |*slot| {
             if (slot.* == null) break slot;
         } else null;
-        if (cache.count >= cache.limit or free == null) {
+        if (need > budget or cache.held + need > budget or free == null) {
             var unwanted = pixels;
             unwanted.deinit();
             return false;
@@ -522,6 +552,8 @@ pub const Cache = struct {
         const image = Image.init(pixels) orelse return false;
         free.?.* = .{ .key = key, .image = image, .used = cache.frame };
         cache.count += 1;
+        cache.held += need;
+        cache.in_use += need;
         cache.rendered += 1;
         return true;
     }
@@ -576,18 +608,18 @@ test "tiles are drawn by workers and match drawing the map directly" {
     try t.expect(cache.flying_count > 0);
     // Tiles arrive over several turns, each one asking for a repaint through the signal.
     var paints: usize = 0;
-    var seen = try cache.arrived.getUntracked();
+    var seen = cache.announced;
     while (cache.whole_zoom != cam.zoom) : (paints += 1) {
         try t.expect(paints < 200);
         try host.settle();
-        try t.expect(try cache.arrived.getUntracked() != seen or cache.flying_count == 0);
-        seen = try cache.arrived.getUntracked();
+        try t.expect(cache.announced != seen or cache.flying_count == 0);
+        seen = cache.announced;
         try t.expect(cache.paint(canvas.cr, cam, Canvas.size, 1, false));
     }
     try host.settle();
     try t.expect(hub.overview != null);
     try t.expect(cache.rendered >= 6);
-    try t.expect(cache.count <= cache.limit);
+    try t.expect(cache.held <= Cache.budget);
 
     // The same picture as drawing straight onto the window.
     var direct: Canvas = .init();
@@ -624,7 +656,7 @@ test "tiles are drawn by workers and match drawing the map directly" {
     while (x < 1500) : (x += 90) {
         _ = cache.paint(canvas.cr, .{ .x = x, .y = 0, .zoom = 2 }, Canvas.size, 1, false);
         try host.settle();
-        try t.expect(cache.count <= cache.limit);
+        try t.expect(cache.held <= Cache.budget);
     }
 }
 
@@ -665,4 +697,52 @@ test "a view closed with tiles on order leaves nothing behind" {
         try host.turn();
     }
     try t.expectEqual(0, host.rt.stats.owners);
+}
+
+test "a big sharp window stays inside the tile budget" {
+    var map = try mapdata.Map.load(t.allocator, mapdata.Map.embedded);
+    defer map.deinit();
+    var hub: Hub = .{};
+    defer hub.deinit();
+    var host: Host = undefined;
+    host.init();
+    defer host.deinit();
+    hub.open(&host.worker, &map, 0);
+    const owner = try g.Owner.new(&host.rt);
+    defer owner.deinit();
+    var cache: Cache = undefined;
+    try cache.init(owner, &hub);
+    defer cache.deinit();
+    const surface = c.cairo_image_surface_create(c.CAIRO_FORMAT_RGB24, 64, 64).?;
+    defer c.cairo_surface_destroy(surface);
+    const cr = c.cairo_create(surface).?;
+    defer c.cairo_destroy(cr);
+
+    // 54 tiles of 1 MiB each are on show: they fit, the ring around them does not.
+    const size: geo.Size = .{ .w = 2220, .h = 1360 };
+    const cam: geo.Camera = .{ .x = 0, .y = 0, .zoom = 2 };
+    var most: usize = 0;
+    for (0..12) |_| {
+        try t.expect(cache.paint(cr, cam, size, 2, false));
+        try host.settle();
+        most = @max(most, cache.held);
+    }
+    try t.expectEqual(cam.zoom, cache.whole_zoom);
+    try t.expectEqual(512, cache.device);
+    try t.expect(most <= Cache.budget);
+    // Zooming keeps the old tiles as stand-ins, and still ends whole and inside the budget.
+    const closer: geo.Camera = .{ .x = 0, .y = 0, .zoom = 3 };
+    for (0..40) |_| {
+        try t.expect(cache.paint(cr, closer, size, 2, false));
+        try host.settle();
+        most = @max(most, cache.held);
+        if (cache.whole_zoom == closer.zoom) break;
+    }
+    try t.expectEqual(closer.zoom, cache.whole_zoom);
+    try t.expect(most <= Cache.budget);
+    // A window too big for sharp tiles gets half-sharp ones rather than going over.
+    try t.expect(cache.paint(cr, cam, .{ .w = 3000, .h = 1800 }, 2, false));
+    try t.expectEqual(256, cache.device);
+    try host.settle();
+    try t.expect(cache.held <= Cache.budget);
 }

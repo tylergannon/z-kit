@@ -41,6 +41,9 @@ pub const Box = struct {
     }
 };
 
+/// An alternate this many times slower than the first route, or worse, is not offered.
+const max_slower = 1.5;
+
 pub const Request = struct {
     box: *Box,
     map: *const Map,
@@ -250,8 +253,11 @@ fn work(control: ?g.Control, gpa: std.mem.Allocator, req: *const Request) !Plan 
             };
             if (other) |*route| {
                 defer route.deinit();
-                any_alternate = true;
-                try second.add(i, a, b, name, route);
+                // A second way is worth offering only if it is not much slower.
+                if (route.eta_s <= found.eta_s * max_slower) {
+                    any_alternate = true;
+                    try second.add(i, a, b, name, route);
+                } else try second.add(i, a, b, name, &found);
             } else try second.add(i, a, b, name, &found);
             continue;
         };

@@ -16,6 +16,9 @@ const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
 
+/// Most effects and deliveries run in one turn of the main loop before it gets to draw.
+const max_tasks_per_turn = 2048;
+
 pub const Bridge = struct {
     rt: *g.Runtime,
     worker: *g.Worker,
@@ -92,7 +95,8 @@ pub const Bridge = struct {
         const began = c.g_get_monotonic_time();
         // Results first, so what a job delivered is handled in this same turn.
         self.worker.pump();
-        self.rt.executor.drain() catch |err| std.log.err("reactive effect failed: {t}", .{err});
+        // A fixed ceiling per turn; whatever is left keeps the source ready at the yielding priority.
+        self.rt.executor.runFor(max_tasks_per_turn) catch |err| std.log.err("reactive effect failed: {t}", .{err});
         self.micros += c.g_get_monotonic_time() - began;
         // A job can finish while the turn runs, so the worker counts as a backlog too.
         const wanted: c.gint = if (self.hasWork()) yielding else eager;

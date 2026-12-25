@@ -4,7 +4,33 @@ const std = @import("std");
 const g = @import("reactive_graph");
 const t = std.testing;
 
+/// An allocator that refuses once its count of allowed requests runs out, to
+/// play "out of memory" at a chosen moment. Safe to share with worker threads.
+pub const Flaky = struct {
+    left: std.atomic.Value(i64) = .init(std.math.maxInt(i64)),
+
+    pub fn allocator(f: *Flaky) std.mem.Allocator {
+        return .{ .ptr = f, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const f: *Flaky = @ptrCast(@alignCast(ctx));
+        if (f.left.fetchSub(1, .monotonic) <= 0) return null;
+        return t.allocator.rawAlloc(len, alignment, ra);
+    }
+    fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        return t.allocator.rawResize(memory, alignment, new_len, ra);
+    }
+    fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        return t.allocator.rawRemap(memory, alignment, new_len, ra);
+    }
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        t.allocator.rawFree(memory, alignment, ra);
+    }
+};
+
 pub const Host = struct {
+    /// What the worker allocates from. Open-handed unless a test says otherwise.
+    flaky: Flaky,
     threaded: std.Io.Threaded,
     rt: g.Runtime,
     worker: g.Worker,
@@ -13,7 +39,8 @@ pub const Host = struct {
     pub fn init(h: *Host) void {
         h.threaded = .init(t.allocator, .{ .concurrent_limit = .unlimited });
         h.rt = .init(t.allocator);
-        h.worker = .{ .rt = &h.rt, .io = h.threaded.io(), .gpa = t.allocator, .limit = 4, .host = h, .wake = wake };
+        h.flaky = .{};
+        h.worker = .{ .rt = &h.rt, .io = h.threaded.io(), .gpa = h.flaky.allocator(), .limit = 4, .host = h, .wake = wake };
     }
 
     fn wake(_: *anyopaque) void {}

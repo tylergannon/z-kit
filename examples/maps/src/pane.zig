@@ -98,6 +98,7 @@ pub const MapPane = struct {
         _ = try g.RenderEffect.new(owner, self, showCursor);
         _ = try g.watch(owner, self, wantedPlace, flyToPlace, false);
         _ = try g.watch(owner, self, wantedSpot, flyToSpot, false);
+        _ = try g.watch(owner, self, wantedArea, flyToArea, false);
         return self;
     }
 
@@ -240,6 +241,9 @@ pub const MapPane = struct {
     fn repaint(self: *MapPane) anyerror!void {
         _ = try self.state.camera.get();
         _ = try self.app.matching.get();
+        // Read by `scene`: it can change while `matching` stays the same set.
+        _ = try self.app.focused.get();
+        _ = try self.app.marked_street.get();
         _ = try self.app.selected.get();
         _ = try self.app.hovered.get();
         _ = try self.app.saved.get();
@@ -249,7 +253,7 @@ pub const MapPane = struct {
         _ = try self.app.trips.inspected.get();
         _ = try self.isMarked();
         // Base-map tiles drawn by a worker that have just arrived.
-        if (self.tiles_open) _ = try self.tiles.arrived.get();
+        if (self.tiles_open) try self.tiles.arrived.track();
         c.gtk_widget_queue_draw(self.area);
     }
 
@@ -325,6 +329,24 @@ pub const MapPane = struct {
         const card_open = try self.app.selected.getUntracked() != null;
         const dx: f32 = if (card_open and self.covered_left > 0 and size.w > self.covered_left + 360) self.covered_left / 2 else 0;
         self.start(.{ .fly = .{ .x = at.x - dx / zoom, .y = at.y, .zoom = zoom } });
+    }
+
+    fn wantedArea(self: *MapPane) anyerror!?state.Area {
+        return self.app.show_area.get();
+    }
+
+    /// The whole trip: fit it into the part of the map no card covers, with room round the pins.
+    fn flyToArea(self: *MapPane, wanted: ?state.Area, _: ??state.Area) anyerror!void {
+        const area = wanted orelse return;
+        if (try self.app.active_pane.getUntracked() != self.state.index) return;
+        const size = try self.state.size.getUntracked();
+        const card_open = try self.app.selected.getUntracked() != null;
+        const covered: f32 = if (card_open and size.w > self.covered_left + 360) self.covered_left else 0;
+        const room_w = @max(120, size.w - covered - 160);
+        const room_h = @max(120, size.h - 200);
+        const rect = area.rect;
+        const zoom = std.math.clamp(@min(room_w / @max(1, rect.width()), room_h / @max(1, rect.height())), Camera.min_zoom, 3.2);
+        self.start(.{ .fly = .{ .x = (rect.x0 + rect.x1) / 2 - covered / 2 / zoom, .y = (rect.y0 + rect.y1) / 2, .zoom = zoom } });
     }
 
     // ---- animation ----
@@ -438,6 +460,7 @@ pub const MapPane = struct {
                 .line = found.choice(!legs.alternate).line,
             } else null else null,
             .trail = self.app.trail.points.items,
+            .street = self.app.marked_street.getUntracked() catch null,
             .inspected = trips.inspected.getUntracked() catch null,
         }, based);
         const marked = (self.app.show_compare.getUntracked() catch false) and (self.app.active_pane.getUntracked() catch 0) == self.state.index;
