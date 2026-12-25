@@ -59,6 +59,8 @@ window.dark switch:checked { background: #0a84ff; }
 .map-corner { margin: 0 0 12px 12px; }
 .map-corner.narrow { margin-bottom: 26px; }
 .map-corner.slim { margin-bottom: 42px; }
+.transit-key { padding: 7px 10px 7px 9px; font-size: 11.5px; font-weight: 600; color: alpha(var(--ink), 0.8); }
+.transit-key-note { font-size: 10.5px; font-weight: 400; color: alpha(var(--ink), 0.66); margin-top: 3px; }
 .readout { padding: 5px 11px; font-size: 12px; font-feature-settings: "tnum"; color: alpha(var(--ink), 0.72); }
 .scale-label { font-size: 11px; font-weight: 600; color: alpha(var(--ink), 0.7);
   text-shadow: 0 0 2px var(--paper), 0 0 2px var(--paper), 0 0 3px var(--paper); }
