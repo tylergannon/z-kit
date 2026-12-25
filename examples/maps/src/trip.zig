@@ -240,15 +240,20 @@ pub const Trips = struct {
         var seq: Sequence = .{};
         const open_doc = try trips.current.get() orelse return seq;
         const stops = open_doc.stops();
-        // Membership wakes this on add, remove and reorder, and on nothing else.
+        // Membership wakes this on add, remove and reorder. Each visit's place is
+        // tracked too: a merged revision may keep a visit's id and move it to
+        // another place. Notes and times are not read, so they never wake this.
         try stops.trackMembership();
-        var guard = try stops.readUntracked();
-        defer guard.deinit();
-        for (guard.value.slice(), 0..) |stop, i| {
-            seq.id[i] = stop.id;
-            seq.place[i] = trips.map.find(stop.place);
+        {
+            var guard = try stops.readUntracked();
+            defer guard.deinit();
+            for (guard.value.slice(), 0..) |stop, i| seq.id[i] = stop.id;
+            seq.len = @intCast(guard.value.len);
         }
-        seq.len = @intCast(guard.value.len);
+        for (seq.id[0..seq.len], seq.place[0..seq.len]) |id, *place| {
+            const key = try stops.atKey(id).field(.place).tryGet() orelse continue;
+            place.* = trips.map.find(key);
+        }
         return seq;
     }
 
@@ -328,18 +333,40 @@ pub const Trips = struct {
     /// Starts over with `trip` in a fresh Owner and Store. The old trip's Owner is
     /// disposed, which closes whatever was following it.
     pub fn open(trips: *Trips, trip: Trip) !void {
-        const fresh = try trips.gpa.create(Doc);
-        errdefer trips.gpa.destroy(fresh);
-        const owner = try trips.parent.child();
-        errdefer owner.deinit();
-        fresh.* = .{ .owner = owner, .store = try .new(owner, trip) };
         const old = try trips.current.getUntracked();
-        try trips.current.set(fresh);
-        if (try trips.inspected.getUntracked() != null) try trips.inspected.set(null);
+        const fresh = try trips.gpa.create(Doc);
+        const owner = trips.parent.child() catch |err| {
+            trips.gpa.destroy(fresh);
+            return err;
+        };
+        fresh.* = .{ .owner = owner, .store = s.Store(Trip).new(owner, trip) catch |err| {
+            owner.deinit();
+            trips.gpa.destroy(fresh);
+            return err;
+        } };
+        // A set can publish and still return an error left by some earlier effect.
+        // So what decides the rest is the fact: which trip the signal now holds.
+        var failure: ?anyerror = null;
+        trips.current.set(fresh) catch |err| {
+            failure = err;
+        };
+        const published = trips.current.getUntracked() catch |err| std.debug.panic("the open trip is unreadable: {t}", .{err});
+        if (published != fresh) {
+            // Never published: nothing else can hold it, so it is safe to take back.
+            owner.deinit();
+            trips.gpa.destroy(fresh);
+            return failure orelse error.TripNotOpened;
+        }
+        // Published. From here the fresh trip stays, and the old one is retired
+        // exactly once, whatever else reports an error.
+        trips.inspected.set(null) catch |err| {
+            if (failure == null) failure = err;
+        };
         if (old) |gone| {
             gone.owner.deinit();
             trips.gpa.destroy(gone);
         }
+        if (failure) |err| return err;
     }
 
     /// Folds a revision into the open trip without replacing it: visits are matched
@@ -360,8 +387,10 @@ pub const Trips = struct {
         const open_doc = try trips.active();
         var next = try open_doc.store.getUntracked();
         const id = next.next_id;
+        // Ids are never reused, so a file that starts the counter at its ceiling
+        // leaves none to give.
+        next.next_id = std.math.add(VisitId, id, 1) catch return error.VisitIdsExhausted;
         try next.stops.append(.{ .id = id, .place = trips.map.places[place].key });
-        next.next_id += 1;
         try open_doc.store.patch(next);
         return id;
     }
@@ -639,6 +668,18 @@ test "merging a revision keeps the trip, its owner and an open editor; reopening
     try t.expectEqualStrings("table for five", (try stops.atIndex(1).field(.note).get()).slice());
     try t.expect(try trips.addStop(powells) >= 10);
 
+    // A revision may keep a visit's id and order but send it somewhere else.
+    // The sequence and the directions must follow; a note alone must not.
+    var moved = try doc.store.getUntracked();
+    const before = try trips.legs.get();
+    moved.stops.items()[1].note = text(Note, "same place, new note");
+    _ = try trips.merge(moved);
+    try t.expectEqual(before.generation, (try trips.legs.get()).generation);
+    moved.stops.items()[1].place = rig.map.places[powells].key;
+    _ = try trips.merge(moved);
+    try t.expectEqual(powells, (try trips.sequence.get()).place[1].?);
+    try t.expect((try trips.legs.get()).generation != before.generation);
+
     // Reopening is a new trip: new Owner, new Store, and the old editor is gone.
     const nodes_before = rig.rt.stats.nodes;
     try trips.open(revision);
@@ -646,6 +687,34 @@ test "merging a revision keeps the trip, its owner and an open editor; reopening
     try t.expectError(error.Disposed, note.get());
     try t.expectEqual(2, (try trips.sequence.get()).len);
     try t.expect(rig.rt.stats.nodes <= nodes_before);
+}
+
+test "opening a trip never leaves a freed or leaked trip published, even when a set reports an old error" {
+    var rig: Rig = undefined;
+    try rig.start();
+    defer rig.stop();
+    const trips = &rig.trips;
+    _ = try trips.addStop(rig.named("Shake Shack"));
+
+    // Some earlier effect failed; the next write reports it after doing its job.
+    rig.rt.recordImmediateFailure(error.ObserverFailed);
+    var other: Trip = .{};
+    try other.stops.append(.{ .id = 5, .place = .{ .kind = .node, .id = 1 } });
+    try other.stops.append(.{ .id = 6, .place = .{ .kind = .node, .id = 2 } });
+    trips.open(other) catch {};
+    // Whichever trip is published is alive and whole. The testing allocator
+    // fails this test if the other one leaked or was freed twice.
+    const doc = try trips.active();
+    const len = try doc.stops().len();
+    try t.expect(len == 1 or len == 2);
+    try trips.open(.{});
+    try t.expectEqual(0, try (try trips.active()).stops().len());
+
+    // A file may start the id counter at its ceiling. Adding then reports that
+    // ids ran out instead of wrapping round to a used one.
+    try trips.open(try parseFile("zkit-trip 1\nnext=4294967295\n"));
+    try t.expectError(error.VisitIdsExhausted, trips.addStop(rig.named("Shake Shack")));
+    try t.expectEqual(0, (try trips.sequence.get()).len);
 }
 
 test "a trip file round-trips and a damaged one is refused whole" {
