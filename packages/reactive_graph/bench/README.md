@@ -55,21 +55,21 @@ nodes and reports its queue workload in its label.
 
 ## ReleaseFast results after node pooling
 
-This run of `5f1d105` started on 2026-12-25 at 23:19:01 UTC
-(Unix nanoseconds `1798240741978640683`). It used Zig 0.17.1 in `ReleaseFast`
+This run of `28aa708` started on 2026-12-25 at 23:41:56 UTC
+(Unix nanoseconds `1798242116272091841`). It used Zig 0.17.1 in `ReleaseFast`
 on Linux x86_64, AMD Ryzen 7 255 w/ Radeon 780M Graphics (target `znver4`),
 with `std.heap.DebugAllocator` (`safety = true`). Other builds were running
 on the same machine. Times are in microseconds for 21 samples after three warmups.
 
 | Workload | Minimum | Median | p95 | Maximum |
 | --- | ---: | ---: | ---: | ---: |
-| Chain, 100,000 memos | 16847.143 | 18066.943 | 22661.138 | 23156.305 |
-| Fan-out, 1,000 memos | 50.574 | 51.305 | 59.800 | 67.185 |
-| Fan-out, 100,000 memos | 10797.081 | 12911.309 | 15663.709 | 15738.548 |
-| Diamond, 1,000 branches | 66.143 | 66.784 | 67.455 | 78.686 |
-| Selector scroll, 50,000 keys | 8771.807 | 9495.307 | 9915.527 | 9966.761 |
-| Selector flip, 50,000 keys | 0.551 | 0.701 | 1.022 | 1.433 |
-| Executor, 100,000 tasks | 144.808 | 220.118 | 330.523 | 382.418 |
+| Chain, 100,000 memos | 15021.799 | 16500.922 | 18668.259 | 19012.026 |
+| Fan-out, 1,000 memos | 51.085 | 51.506 | 52.026 | 56.595 |
+| Fan-out, 100,000 memos | 10139.358 | 11307.653 | 11968.358 | 12542.863 |
+| Diamond, 1,000 branches | 69.469 | 71.092 | 79.477 | 84.206 |
+| Selector scroll, 50,000 keys | 7951.411 | 8013.236 | 8140.111 | 8221.792 |
+| Selector flip, 50,000 keys | 0.491 | 0.541 | 0.972 | 1.272 |
+| Executor, 100,000 tasks | 137.355 | 139.289 | 155.468 | 155.829 |
 
 Only selector scroll allocated during measurement, with a maximum of 50,000
 allocations totaling 800,000 bytes per sweep. All workloads recorded zero
