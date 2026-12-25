@@ -60,7 +60,7 @@ fn filename(buf: *[48]u8, coord: Coord) []const u8 {
     return std.fmt.bufPrint(buf, "{d}-{d}-{d}.pbf", .{ coord.z, coord.x, coord.y }) catch unreachable;
 }
 
-fn parseFilename(name: []const u8) ?Coord {
+pub fn parseFilename(name: []const u8) ?Coord {
     if (!std.mem.endsWith(u8, name, ".pbf")) return null;
     var it = std.mem.splitScalar(u8, name[0 .. name.len - 4], '-');
     const coord = Coord{
@@ -173,7 +173,32 @@ pub fn contains(c: *Cache, coord: Coord) bool {
     return c.index.contains(coord) or c.offline.contains(coord);
 }
 
-const OfflineEntry = struct { bytes: u64, revision: u64 };
+const OfflineEntry = struct { bytes: u64, revision: u64, version: u64 = 1 };
+
+/// Version 1 denotes a standalone, manually protected tile. Region files
+/// include the operation ID so a replacement can be staged out of view.
+pub fn protectedName(buf: *[48]u8, coord: Coord, version: u64) []const u8 {
+    if (version == 1) return filename(buf, coord);
+    return std.fmt.bufPrint(buf, "area-{x}-{d}-{d}-{d}.pbf", .{ version, coord.z, coord.x, coord.y }) catch unreachable;
+}
+
+pub fn protectedVersion(c: *Cache, coord: Coord) u64 {
+    return if (c.offline.get(coord)) |entry| entry.version else 0;
+}
+
+pub fn protectedSize(c: *Cache, coord: Coord) u64 {
+    return if (c.offline.get(coord)) |entry| entry.bytes else 0;
+}
+
+pub fn publish(c: *Cache, coord: Coord, size: u64, version: u64) void {
+    c.offline_bytes -= c.protectedSize(coord);
+    c.recordProtected(coord, size);
+    c.offline.getPtr(coord).?.version = version;
+}
+
+pub fn forgetProtected(c: *Cache, coord: Coord) void {
+    if (c.offline.fetchRemove(coord)) |e| c.offline_bytes -= e.value.bytes;
+}
 
 fn recordProtected(c: *Cache, coord: Coord, bytes: u64) void {
     c.revision +%= 1;
@@ -191,17 +216,14 @@ pub fn repair(c: *Cache, coord: Coord, revision: u64, bytes: []const u8) !void {
     const previous = c.offline.get(coord) orelse return;
     if (previous.revision != revision) return;
     var buf: [48]u8 = undefined;
-    try c.atomicWrite(c.protected, filename(&buf, coord), bytes);
-    c.offline_bytes -= previous.bytes;
-    c.recordProtected(coord, bytes.len);
+    try c.atomicWrite(c.protected, protectedName(&buf, coord, previous.version), bytes);
+    c.publish(coord, bytes.len, previous.version);
 }
 
 /// Move a browsed tile into the separate offline budget without copying.
 pub fn protect(c: *Cache, coord: Coord) !void {
-    const e = c.index.get(coord) orelse {
-        if (c.contains(coord)) return;
-        return error.Offline;
-    };
+    if (c.offline.contains(coord)) return;
+    const e = c.index.get(coord) orelse return error.Offline;
     var buf: [48]u8 = undefined;
     const name = filename(&buf, coord);
     try c.offline.ensureUnusedCapacity(c.gpa, 1);
@@ -229,11 +251,13 @@ pub fn removeProtected(c: *Cache, coord: Coord) !void {
 }
 
 pub fn read(c: *Cache, coord: Coord) ![]u8 {
-    const entry = c.index.get(coord);
-    if (entry == null and !c.offline.contains(coord)) return error.Offline;
+    const version = c.protectedVersion(coord);
+    const entry = if (version == 0) c.index.get(coord) else null;
+    if (entry == null and version == 0) return error.Offline;
     const dir = if (entry == null) c.protected else c.temporary;
     var buf: [48]u8 = undefined;
-    const file = dir.openFile(c.io, filename(&buf, coord), .{ .follow_symlinks = false }) catch |err| {
+    const name = if (version == 0) filename(&buf, coord) else protectedName(&buf, coord, version);
+    const file = dir.openFile(c.io, name, .{ .follow_symlinks = false }) catch |err| {
         if (err != error.FileNotFound) return err;
         if (entry) |e| c.forget(e);
         return error.Offline;
