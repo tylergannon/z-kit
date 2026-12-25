@@ -60,12 +60,20 @@ four pictures of the whole planet are kept for good so there is always one. Name
 separate layer of small textures laid over the ground: upright, never overlapping, and
 kept in place while the map moves. One view holds at most 64 MiB of ground and 16 MiB of names.
 
-The bundled Portland base map, used offline, is drawn once into 256-pixel tiles per zoom and
-reused while you pan, so a drag repaints only names and pins. The tiles are drawn on
-background threads. Until one arrives, that ground is shown from the previous zoom's
-tiles, stretched, over a small picture of the whole map, so zooming shows a softer map
-for a moment instead of stalling. One view holds at most 64 MiB of tiles.
-`ZKIT_MAPS_TILES=off` draws the base map afresh on every frame instead, for comparing speed.
+New ground asks first for one or two pictures of all of it three steps coarser, so a
+window fills with a soft real map after one fetch and then sharpens. A change of map
+style or of light and dark is shown all at once: the old look stays until every picture
+of the new one is in (at most a second and a half).
+
+Two things ship inside the app so there is ground with no network at all. The whole
+planet as one vector tile (`data/planet.pbf`, 49 KB) draws the coarsest picture of the
+world, and pictures up to continent scale when nothing better can be had. The Portland
+map (`data/portland.zkmap`) stands in for the world's pictures of downtown Portland when
+those cannot be fetched: workers draw it into the same pictures, in the light or dark
+look, see-through past the edge of what it covers. The notice on the map says which of
+the two cases you are looking at, and over ground that was never saved it offers the way
+back to Portland. A picture that could not be fetched is asked for again when its wait
+is over (2, 5, 15, then 45 seconds), by one timer, with no hand on the map.
 
 Street names, place names and pins are each drawn once into a small picture and stamped
 from then on, since outlined text is the costly part of a frame. One view holds at most
@@ -157,13 +165,12 @@ the query and what was changed. Place details are copied from OSM tags; nothing 
 | `src/pane.zig` | One map view: pointer and key handlers, animation, its effects |
 | `src/shell.zig` | Window, sidebar, details card, overview, comparison pane |
 | `src/header.zig`, `src/prefs_dialog.zig` | Header buttons and menus; the Preferences window |
-| `src/prefs.zig`, `src/netctl.zig` | Preferences as signals; carrying the offline switch and cache limit to the tile store on a worker |
+| `src/prefs.zig`, `src/netctl.zig` | Preferences as signals; carrying the offline switch (at once) and the cache limit (on a worker) to the tile store |
 | `src/geo.zig` | The planet as one Web Mercator square, the camera, and the rise-travel-descend flight path |
 | `src/carto.zig` | Draws one vector tile in a map style, and picks out its names |
 | `src/worldview.zig`, `src/canvas.zig` | The world under a view: pictures as GPU textures, stand-ins, names; the widget they are drawn in |
 | `src/jump.zig` | Cities and typed coordinates for the search box |
 | `src/render.zig`, `src/pins.zig` | Cairo and Pango drawing; pin layout and hit-testing |
-| `src/tiles.zig` | The bundled Portland base map as image tiles drawn by worker threads |
 | `src/sprites.zig` | Ready-drawn pictures of labels and pins, bounded in memory |
 | `src/bridge.zig` | Runs the reactive executor and delivers finished background work from a GLib main-loop source |
 | `src/search.zig` | Search for places and streets, as background work |
@@ -193,11 +200,12 @@ Background work uses the package's own pieces, each where upstream Leptos uses i
 | Region packs | `MultiAction` | Every download counts and is tracked on its own |
 | Directions | `AsyncDerived` + `Suspense` | A value that follows the trip, keeps the old answer while reloading, and tells each view it is waiting |
 | GPS trail | `Stream` | Points arrive one by one until the recording closes |
-| Map tiles | raw `Worker.submit` | Hundreds of small jobs whose results are pixels, not state |
-| World pictures | `Worker.submitScoped` | The same, tied to the view's Owner: closing the view cancels its orders and nothing arrives late |
-| Offline switch, cache limit, Clear | `Worker.submitScoped`, one at a time | The store's calls can wait, so they never run on the window's thread |
+| World pictures | `Worker.submitScoped` | Hundreds of small jobs whose results are pixels, tied to the view's Owner: closing the view cancels its orders and nothing arrives late |
+| Cache limit, Clear, measuring the cache | `Worker.submitScoped`, one at a time | These take the store's lock and can wait, so they never run on the window's thread. The offline switch itself only flips flags, so it is applied at once, on the click |
 
-The tile path is this app's own design, not an upstream one. Finished tiles come back to a
-hub in `main` that outlives the worker, and name their view by a seat number and generation,
-so a tile for a closed view is dropped. A view learns of new tiles through one signal that
-its repaint effect reads.
+The picture path is this app's own design, not an upstream one. Every order belongs to
+its view's Owner and carries its own number, so an answer for a closed view never arrives
+and a late answer to an order that was called back and placed again is dropped. A view
+learns of new pictures through one `Trigger` that its repaint effect reads.
+A window too narrow for everything folds the sidebar away first; the sidebar button
+still opens it, in place of the directions.

@@ -830,6 +830,48 @@ pub const Label = struct {
     h: f32 = 0,
 };
 
+/// A street's name as maps print it: "Northwest 6th Avenue" as "NW 6th Ave".
+/// Only a leading compass word and a final street word are shortened, and only
+/// these English ones, so "Avenue des Champs-Élysées" and "Calle Mayor" are
+/// left alone. The words are the ones the bundled Portland map was built with
+/// (`tools/build_fixture.py`), so a street reads the same on both.
+fn shortStreet(a: std.mem.Allocator, name: []const u8) ![]const u8 {
+    // Compass words lead a name, street words end one. ("West" and "East" stay
+    // long, as the bundled map has them.)
+    const leads = [_][2][]const u8{
+        .{ "Southwest", "SW" }, .{ "Northwest", "NW" }, .{ "Southeast", "SE" }, .{ "Northeast", "NE" },
+        .{ "North", "N" },      .{ "South", "S" },
+    };
+    const ends = [_][2][]const u8{
+        .{ "Street", "St" }, .{ "Avenue", "Ave" }, .{ "Boulevard", "Blvd" }, .{ "Parkway", "Pkwy" },
+        .{ "Drive", "Dr" },  .{ "Road", "Rd" },    .{ "Place", "Pl" },       .{ "Court", "Ct" },
+    };
+    const first_end = std.mem.findScalar(u8, name, ' ') orelse return a.dupe(u8, name);
+    const last_start = std.mem.findScalarLast(u8, name, ' ').? + 1;
+    var first = name[0..first_end];
+    var last = name[last_start..];
+    for (leads) |pair| {
+        if (std.mem.eql(u8, first, pair[0])) first = pair[1];
+    }
+    for (ends) |pair| {
+        if (std.mem.eql(u8, last, pair[0])) last = pair[1];
+    }
+    return std.mem.concat(a, u8, &.{ first, name[first_end..last_start], last });
+}
+
+test "street names are shortened at their ends only, and only the English words" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("NW 6th Ave", try shortStreet(a, "Northwest 6th Avenue"));
+    try testing.expectEqualStrings("W Burnside St", try shortStreet(a, "W Burnside St"));
+    try testing.expectEqualStrings("West Burnside St", try shortStreet(a, "West Burnside Street"));
+    try testing.expectEqualStrings("Avenue des Champs-Élysées", try shortStreet(a, "Avenue des Champs-Élysées"));
+    try testing.expectEqualStrings("Broadway", try shortStreet(a, "Broadway"));
+    try testing.expectEqualStrings("Street Rd", try shortStreet(a, "Street Road"));
+    try testing.expectEqualStrings("N Avenue Rd", try shortStreet(a, "North Avenue Road"));
+}
+
 /// The names for one picture. Owns their text.
 pub const Labels = struct {
     arena: std.heap.ArenaAllocator,
@@ -1118,13 +1160,13 @@ pub fn labels(gpa: std.mem.Allocator, tile: *const mvt.Tile, source: wt.mercator
                     .y = at[1],
                     .angle = @floatCast(angle),
                     .room = @floatCast(room),
-                    .text = try a.dupe(u8, names.text),
+                    .text = try shortStreet(a, names.text),
                 });
             }
         }
     };
     for (list.items) |*label| {
-        var hash: std.hash.Wyhash = .init(@intFromEnum(label.kind));
+        var hash: std.hash.Wyhash = .init(@backingInt(label.kind));
         hash.update(label.text);
         label.id = hash.final();
     }

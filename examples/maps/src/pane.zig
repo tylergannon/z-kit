@@ -10,7 +10,6 @@ const route = @import("route.zig");
 const mapdata = @import("mapdata.zig");
 const pins = @import("pins.zig");
 const render = @import("render.zig");
-const tiles = @import("tiles.zig");
 const state = @import("state.zig");
 const ui = @import("ui.zig");
 const prefs = @import("prefs.zig");
@@ -40,6 +39,7 @@ pub const MapPane = struct {
     root: *c.GtkWidget,
     area: *c.GtkWidget,
     readout: *c.GtkWidget,
+    corner: *c.GtkWidget,
     scale_area: *c.GtkWidget,
     scale_label: *c.GtkWidget,
 
@@ -59,13 +59,9 @@ pub const MapPane = struct {
     tick_time: i64 = 0,
     draws: u64 = 0,
     draw_micros: i64 = 0,
-    /// The base map as cached tiles. Only the draw callback touches it.
-    tiles: tiles.Cache = .{},
-    tiles_open: bool = false,
     /// Ready-drawn labels and pins. Only the draw callback touches them.
     sprites: render.Sprites,
     use_sprites: bool = true,
-    use_tiles: bool = true,
     /// Screen width on the left that a floating card covers; fly-to aims clear of it.
     covered_left: f32 = 0,
     busy: g.Suspense = undefined,
@@ -105,6 +101,7 @@ pub const MapPane = struct {
             .notice_text = ui.label("", null),
             .notice_retry = ui.widget(c.gtk_button_new_with_label("Try Again")),
             .readout = ui.label("", "readout"),
+            .corner = ui.box(c.GTK_ORIENTATION_VERTICAL, 6),
             .scale_area = ui.widget(c.gtk_drawing_area_new()),
             .scale_label = ui.label("", "scale-label"),
             .busy_pill = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 7),
@@ -119,19 +116,12 @@ pub const MapPane = struct {
         self.use_sprites = sprites_wanted == null or !std.mem.eql(u8, std.mem.span(sprites_wanted), "off");
         _ = c.g_object_ref_sink(self.root);
         errdefer c.g_object_unref(self.root);
-        const tiles_wanted = c.g_getenv("ZKIT_MAPS_TILES");
-        self.use_tiles = tiles_wanted == null or !std.mem.eql(u8, std.mem.span(tiles_wanted), "off");
         self.build(index);
         errdefer self.signals.disconnectAll();
         try self.state.init(app, index, app.map.world.limit(camera, .{}));
         errdefer self.state.deinit();
 
         const owner = self.state.owner;
-        if (self.use_tiles) if (app.tile_hub) |hub| {
-            try self.tiles.init(owner, hub);
-            self.tiles_open = true;
-        };
-        errdefer if (self.tiles_open) self.tiles.deinit();
         try self.world.init(gpa, owner, app.world_hub, app.map.world);
         errdefer self.world.deinit();
         _ = try g.RenderEffect.new(owner, self, showNotice);
@@ -140,6 +130,7 @@ pub const MapPane = struct {
         self.busy = try g.Suspense.provide(owner);
         _ = try g.RenderEffect.new(owner, self, showBusy);
         _ = try g.RenderEffect.new(owner, self, repaint);
+        _ = try g.watch(owner, self, arrivals, onArrival, false);
         _ = try g.RenderEffect.new(owner, self, showReadout);
         _ = try g.RenderEffect.new(owner, self, showScale);
         _ = try g.RenderEffect.new(owner, self, showCursor);
@@ -147,6 +138,7 @@ pub const MapPane = struct {
         _ = try g.watch(owner, self, wantedSpot, flyToSpot, false);
         _ = try g.watch(owner, self, wantedArea, flyToArea, false);
         _ = try g.watch(owner, self, wantedJump, flyToJump, false);
+        _ = try g.watch(owner, self, steeredCount, onSteered, false);
         return self;
     }
 
@@ -157,7 +149,6 @@ pub const MapPane = struct {
         self.state.deinit();
         self.signals.disconnectAll();
         canvas.detach(self.area);
-        if (self.tiles_open) self.tiles.deinit();
         self.world.deinit();
         self.sprites.deinit();
         c.gtk_drawing_area_set_draw_func(@ptrCast(self.scale_area), null, null, null);
@@ -171,7 +162,8 @@ pub const MapPane = struct {
         c.gtk_widget_set_vexpand(area, 1);
         c.gtk_widget_set_focusable(area, 1);
         // The main map keeps room for the details card that floats over it.
-        c.gtk_widget_set_size_request(area, if (index == 0) 350 else 260, 220);
+        // Small enough that a narrow tiled window still fits the map beside the directions.
+        c.gtk_widget_set_size_request(area, 180, 220);
         ui.a11yName(area, if (index == 0) "Map" else "Comparison map");
         ui.addClass(self.root, "map-pane");
         c.gtk_overlay_set_child(@ptrCast(self.root), area);
@@ -252,7 +244,7 @@ pub const MapPane = struct {
         c.gtk_overlay_add_overlay(@ptrCast(self.root), zoom);
 
         // Scale bar and coordinate readout, bottom left.
-        const corner = ui.box(c.GTK_ORIENTATION_VERTICAL, 6);
+        const corner = self.corner;
         c.gtk_widget_set_halign(corner, c.GTK_ALIGN_START);
         c.gtk_widget_set_valign(corner, c.GTK_ALIGN_END);
         ui.addClass(corner, "map-corner");
@@ -272,6 +264,10 @@ pub const MapPane = struct {
         c.gtk_widget_set_halign(credit, c.GTK_ALIGN_END);
         c.gtk_widget_set_valign(credit, c.GTK_ALIGN_END);
         c.gtk_widget_set_can_target(credit, 0);
+        // In a narrow view the credit takes two lines rather than losing its start.
+        c.gtk_label_set_wrap(@ptrCast(credit), 1);
+        c.gtk_label_set_xalign(@ptrCast(credit), 1);
+        c.gtk_label_set_justify(@ptrCast(credit), c.GTK_JUSTIFY_RIGHT);
         c.gtk_overlay_add_overlay(@ptrCast(self.root), credit);
     }
 
@@ -321,31 +317,24 @@ pub const MapPane = struct {
         _ = try self.app.trail.count.get();
         _ = try self.app.trips.inspected.get();
         _ = try self.isMarked();
-        // Base-map tiles drawn by a worker that have just arrived.
-        if (self.tiles_open) try self.tiles.arrived.track();
         try self.world.arrived.track();
         _ = try self.app.prefs.look.get();
-        _ = try self.bundled();
         c.gtk_widget_queue_draw(self.area);
     }
 
-    /// The map that ships with the app stands in for Portland when the world's
-    /// cannot be fetched: offline-only is on, or the server is out of reach.
-    fn bundled(self: *MapPane) !bool {
-        return try self.app.prefs.offline_only.get() or try self.world.trouble.get() != .none;
-    }
-
+    /// Says what the ground on show could not be fetched for, and offers the way out.
     fn showNotice(self: *MapPane) anyerror!void {
-        const offline = try self.app.prefs.offline_only.get();
         const trouble = try self.world.trouble.get();
         const text: ?[*:0]const u8 = switch (trouble) {
             .none => null,
-            .offline => if (offline) "Offline \u{2014} showing the map saved on this computer" else null,
+            .offline => "This area isn\u{2019}t saved for offline use",
+            .offline_own => "Offline \u{2014} showing the Portland map that came with the app",
             .no_server => "Can\u{2019}t reach the map server \u{2014} showing what is saved",
         };
         c.gtk_widget_set_visible(self.notice, @intFromBool(text != null));
         if (text) |words| c.gtk_label_set_text(@ptrCast(self.notice_text), words);
-        c.gtk_widget_set_visible(self.notice_retry, @intFromBool(trouble == .no_server));
+        c.gtk_widget_set_visible(self.notice_retry, @intFromBool(trouble == .no_server or trouble == .offline));
+        c.gtk_button_set_label(@ptrCast(self.notice_retry), if (trouble == .offline) "Go to Portland" else "Try Again");
     }
 
     fn offlineWanted(self: *MapPane) anyerror!u32 {
@@ -359,7 +348,14 @@ pub const MapPane = struct {
     }
 
     fn onRetry(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        ui.report(of(data).world.retry());
+        const self = of(data);
+        const trouble = self.world.trouble.getUntracked() catch return;
+        // Offline over ground that was never saved: the bundled map is the one place to go.
+        if (trouble == .offline) {
+            ui.report(self.app.select(null));
+            return ui.report(self.app.jumpTo(self.app.map.lat0, self.app.map.lon0, 15));
+        }
+        ui.report(self.world.retry());
     }
 
     /// With two maps open, the one the sidebar follows gets a thin frame.
@@ -487,6 +483,24 @@ pub const MapPane = struct {
             self.tick_time = 0;
             self.tick = c.gtk_widget_add_tick_callback(self.area, onTick, self, null);
         }
+    }
+
+    fn arrivals(self: *MapPane) anyerror!u64 {
+        try self.world.arrived.track();
+        return self.world.announced;
+    }
+
+    /// Pictures came in, so the disk cache may have grown: whoever shows its size is told.
+    fn onArrival(self: *MapPane, _: u64, _: ?u64) anyerror!void {
+        try self.app.cache_touched.set(try self.app.cache_touched.getUntracked() +% 1);
+    }
+
+    fn steeredCount(self: *MapPane) anyerror!u32 {
+        return self.state.steered.get();
+    }
+
+    fn onSteered(self: *MapPane, _: u32, _: ?u32) anyerror!void {
+        self.halt();
     }
 
     /// Stops whatever is moving the map. A hand on the map always wins.
@@ -655,8 +669,26 @@ pub const MapPane = struct {
         self.world.paint(snapshot, view.cam, view.size, sharp, look, ahead);
         // Where the app's own pins stand, it names the ground too, so pins and
         // street names share one claim on room; the world's names stop at its edge.
-        const own_places: ?geo.Rect = if (ownNames(view.cam)) self.app.map.bounds else null;
-        if (self.world.paintNames(snapshot, view.cam, view.size, sharp, look, moving, own_places)) c.gtk_widget_queue_draw(self.area);
+        const own_places: ?geo.Rect = if (self.ownNames(view.cam)) self.app.map.bounds else null;
+        // Names and pins go with the look the ground is in this frame, which trails the chosen one by a moment.
+        // Where the world names Portland's ground itself, pins and names share the room: a name keeps off a pin.
+        var claims: [64]worldview.Claim = undefined;
+        var claimed: usize = 0;
+        if (own_places == null and state.Pane.pinsVisible(self.app.map.world, view.cam)) {
+            const layout: pins.Layout = .compute(view);
+            for (layout.kind, 0..) |kind, i| {
+                const held: struct { dy: f32, half: f32 } = switch (kind) {
+                    .badge => .{ .dy = 0, .half = pins.badge_radius + 3 },
+                    .balloon => .{ .dy = -pins.balloon_lift, .half = pins.balloon_radius + 4 },
+                    else => continue,
+                };
+                if (claimed == claims.len) break;
+                const at = self.app.map.world.unit(.{ .x = self.app.map.places[i].at.x, .y = self.app.map.places[i].at.y });
+                claims[claimed] = .{ .u = at.x, .v = at.y, .dy = held.dy, .half = held.half };
+                claimed += 1;
+            }
+        }
+        if (self.world.paintNames(snapshot, view.cam, view.size, sharp, self.world.shownLook(), moving, own_places, claims[0..claimed])) c.gtk_widget_queue_draw(self.area);
         c.gtk_snapshot_restore(snapshot);
 
         self.snapshotPortland(snapshot, view, sharp);
@@ -673,10 +705,10 @@ pub const MapPane = struct {
         }
     }
 
-    /// Close enough in for Portland's pins to stand as badges: from here the app
-    /// names its own ground.
-    fn ownNames(cam: Camera) bool {
-        return cam.zoom >= 0.75;
+    /// Close enough in for Portland's pins to stand as badges, or with the bundled
+    /// map as the ground on show: there the app names its own ground.
+    fn ownNames(self: *MapPane, cam: Camera) bool {
+        return cam.zoom >= 0.75 or self.world.bundled_shown;
     }
 
     /// The part of the window where Portland's own data shows, if any of it does.
@@ -692,8 +724,8 @@ pub const MapPane = struct {
 
     /// Pins, saved places, the trip's route and the trail, drawn with Cairo over
     /// the part of the window Portland takes up. Elsewhere on the planet this
-    /// costs nothing. When the world's map cannot be fetched, the map that
-    /// ships with the app is drawn underneath them.
+    /// costs nothing. The ground under them is the world layer's, which draws
+    /// it from the bundled map when the world's cannot be fetched.
     fn snapshotPortland(self: *MapPane, snapshot: *c.GtkSnapshot, view: pins.View, scale: f64) void {
         const on = self.portlandOnScreen(view) orelse return;
         const bounds: c.graphene_rect_t = .{ .origin = .{ .x = on.x0, .y = on.y0 }, .size = .{ .width = on.width(), .height = on.height() } };
@@ -712,25 +744,10 @@ pub const MapPane = struct {
             .ok => |*found| found,
             .err => null,
         } else null;
-        const own_base = (self.app.prefs.offline_only.getUntracked() catch false) or (self.world.trouble.getUntracked() catch .none) != .none;
-        if (own_base) {
-            // Only over the ground the bundled map covers; the world's shows round it.
-            const b = self.app.map.bounds;
-            const a = view.cam.toScreen(view.size, .{ .x = b.x0, .y = b.y0 });
-            const z = view.cam.toScreen(view.size, .{ .x = b.x1, .y = b.y1 });
-            c.cairo_save(cr);
-            c.cairo_rectangle(cr, a.x, a.y, z.x - a.x, z.y - a.y);
-            c.cairo_clip(cr);
-            // While the zoom is animating the tiles on hand are stretched; new ones are ordered once it rests.
-            const zooming = if (self.anim) |anim| switch (anim) {
-                .zoom => true,
-                .fly => |f| f.flight.to.zoom != view.cam.zoom,
-                else => false,
-            } else false;
-            const based = self.tiles_open and self.tiles.paint(cr, view.cam, view.size, scale, zooming);
-            if (!based) render.drawBase(cr, self.app.map, view.cam, view.size);
-            c.cairo_restore(cr);
-        }
+        // The world's names already on this ground: a pin's name is not printed over them.
+        var name_room: [256]geo.Rect = undefined;
+        const base_names = self.ownNames(view.cam);
+        const names_here: []const geo.Rect = if (base_names) &.{} else self.world.nameBoxes(view.cam, view.size, scale, on, &name_room);
         render.drawMap(cr, self.fonts, view, .{
             .seq = &seq,
             .legs = &legs,
@@ -742,7 +759,7 @@ pub const MapPane = struct {
             .trail = self.app.trail.points.items,
             .street = self.app.marked_street.getUntracked() catch null,
             .inspected = trips.inspected.getUntracked() catch null,
-        }, true, .{ .sprites = if (self.use_sprites) &self.sprites else null, .scale = scale, .base_names = own_base or ownNames(view.cam), .dark = !own_base and (self.app.prefs.dark.getUntracked() catch false) });
+        }, true, .{ .sprites = if (self.use_sprites) &self.sprites else null, .scale = scale, .base_names = base_names, .dark = self.world.shownLook().dark, .claimed = names_here });
     }
 
     /// Where this view's corner sits on the window's surface, in window units.
@@ -795,10 +812,10 @@ pub const MapPane = struct {
         const took = spread(self.frame_micros[0..frames]);
         const gap = spread(self.gap_micros[0..@min(self.gaps, stat_samples)]);
         std.debug.print("{s}: {d} frames; building one took {d:.2} ms typically, {d:.2} at the 99th percentile, {d:.2} at worst; while moving, frames came {d:.1} ms apart typically, {d:.1} at the 99th percentile, {d:.1} at worst, {d} of 100 ms or more; {d} world pictures drawn by workers ({d} MiB held), {d} orders called back ({d} of them answered after being replaced), {d} frames showed a stand-in somewhere, {d} name textures ({d} KiB)\n", .{
-            name,                             self.world.frames,       took[0],                                  took[1],                took[2],
-            gap[0],                           gap[1],                  gap[2],                                   self.stalls,
-            self.world.rendered,    self.world.held >> 20,
-            self.world.canceled,              self.world.retired,      self.world.soft_frames,  self.world.names.made,                    self.world.names.sprite_bytes >> 10,
+            name,                                self.world.frames,   took[0],            took[1],                took[2],
+            gap[0],                              gap[1],              gap[2],             self.stalls,            self.world.rendered,
+            self.world.held >> 20,               self.world.canceled, self.world.retired, self.world.soft_frames, self.world.names.made,
+            self.world.names.sprite_bytes >> 10,
         });
     }
 
@@ -818,6 +835,9 @@ pub const MapPane = struct {
 
     fn onResized(ctx: *anyopaque, w: f32, h: f32) void {
         const self: *MapPane = @ptrCast(@alignCast(ctx));
+        // In a narrow view the scale sits above the credit line, not under it.
+        if (w < 560) c.gtk_widget_add_css_class(self.corner, "narrow") else c.gtk_widget_remove_css_class(self.corner, "narrow");
+        if (w < 330) c.gtk_widget_add_css_class(self.corner, "slim") else c.gtk_widget_remove_css_class(self.corner, "slim");
         ui.report(self.state.resize(.{ .w = w, .h = h }));
     }
 

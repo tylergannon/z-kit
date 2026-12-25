@@ -44,6 +44,8 @@ headerbar { min-height: 44px; }
 .zoom-box button:hover { background: alpha(var(--ink), 0.07); }
 .zoom-box separator { margin: 0 6px; }
 .map-corner { margin: 0 0 12px 12px; }
+.map-corner.narrow { margin-bottom: 26px; }
+.map-corner.slim { margin-bottom: 42px; }
 .readout { padding: 5px 11px; font-size: 12px; font-feature-settings: "tnum"; color: alpha(var(--ink), 0.72); }
 .scale-label { font-size: 11px; font-weight: 600; color: alpha(var(--ink), 0.7);
   text-shadow: 0 0 2px var(--paper), 0 0 2px var(--paper), 0 0 3px var(--paper); }

@@ -1,10 +1,12 @@
 //! Carries the user's network and disk choices to the tile store.
 //!
-//! The store's calls can wait: going offline returns only once every transfer
-//! under way has stopped, and the others take the store's lock. So none of them
-//! runs on the window's thread. One job at a time goes to a worker; choices made
-//! meanwhile are picked up when it comes back, so two quick flips of a switch
-//! can never land in the wrong order.
+//! Offline is closed at once, on the window's thread: the store's switch only
+//! flips its own flags and waits for nothing, so from the moment the user
+//! asks, no new transfer is admitted, whatever the workers are busy with.
+//!
+//! The disk calls (the cache limit, emptying it, measuring it) take the
+//! store's lock, so those go to a worker, one at a time; choices made
+//! meanwhile are picked up when it comes back.
 const std = @import("std");
 const g = @import("reactive_graph");
 const wt = @import("world_tiles");
@@ -15,14 +17,16 @@ pub const Net = struct {
     store: *wt.store.Store,
     /// What the store was last told.
     offline: bool,
+    /// The limit the store has taken. Zero until the first one is applied.
     cap_mb: u32,
+    /// A limit the store refused: not sent again until the user picks another.
+    cap_refused: ?u32 = null,
     busy: bool = false,
     want_clear: bool = false,
     want_measure: bool = true,
 
     const Order = struct {
         store: *wt.store.Store,
-        offline: ?bool,
         cap_mb: ?u32,
         clear: bool,
     };
@@ -42,7 +46,15 @@ pub const Net = struct {
         return .{ .offline = try net.app.prefs.offline_only.get(), .cap_mb = try net.app.prefs.cache_cap_mb.get() };
     }
 
-    fn changed(net: *Net, _: Wanted, _: ?Wanted) anyerror!void {
+    fn changed(net: *Net, want: Wanted, _: ?Wanted) anyerror!void {
+        if (want.offline != net.offline) {
+            // Flags only: this returns at once, and nothing can reopen the
+            // network behind it because nothing else ever calls it.
+            net.store.setOffline(want.offline);
+            net.offline = want.offline;
+            // Views may now ask again for what was refused, or stop asking.
+            try net.app.net_epoch.set(try net.app.net_epoch.getUntracked() +% 1);
+        }
         try net.sync();
     }
 
@@ -60,17 +72,13 @@ pub const Net = struct {
 
     fn sync(net: *Net) !void {
         if (net.busy) return;
-        const want: Wanted = .{
-            .offline = try net.app.prefs.offline_only.getUntracked(),
-            .cap_mb = try net.app.prefs.cache_cap_mb.getUntracked(),
-        };
+        const cap = try net.app.prefs.cache_cap_mb.getUntracked();
         const order: Order = .{
             .store = net.store,
-            .offline = if (want.offline != net.offline) want.offline else null,
-            .cap_mb = if (want.cap_mb != net.cap_mb) want.cap_mb else null,
+            .cap_mb = if (cap != net.cap_mb and cap != net.cap_refused) cap else null,
             .clear = net.want_clear,
         };
-        if (order.offline == null and order.cap_mb == null and !order.clear and !net.want_measure) return;
+        if (order.cap_mb == null and !order.clear and !net.want_measure) return;
         _ = try net.app.worker.submitScoped(net.app.owner, Order, u64, order, Landing{ .net = net, .order = order }, work, Landing.land);
         net.busy = true;
         net.want_clear = false;
@@ -80,7 +88,6 @@ pub const Net = struct {
     /// On a worker. Returns the bytes the temporary cache holds afterwards.
     fn work(_: g.Control, order: *const Order) anyerror!u64 {
         const store = order.store;
-        if (order.offline) |offline| store.setOffline(offline);
         if (order.cap_mb) |mb| try store.setMaxBytes(@as(u64, mb) << 20);
         if (order.clear) try store.clearTemporaryCache();
         return store.diskUsageBytes();
@@ -93,13 +100,20 @@ pub const Net = struct {
         fn land(l: Landing, result: anyerror!u64) anyerror!void {
             const net = l.net;
             net.busy = false;
-            if (l.order.offline) |offline| net.offline = offline;
-            if (l.order.cap_mb) |mb| net.cap_mb = mb;
             if (result) |bytes| {
+                // Only now is the limit known to be in force.
+                if (l.order.cap_mb) |mb| {
+                    net.cap_mb = mb;
+                    net.cap_refused = null;
+                }
                 try state.Prefs.choose(net.app.cache_used, bytes);
-            } else |err| std.log.warn("the map cache did not take a change: {t}", .{err});
-            // The store has switched: views may ask again for what was refused.
-            if (l.order.offline != null) try net.app.net_epoch.set(try net.app.net_epoch.getUntracked() +% 1);
+                try state.Prefs.choose(net.app.cache_problem, false);
+            } else |err| {
+                std.log.warn("the map cache did not take a change: {t}", .{err});
+                // Said plainly in Preferences, and not sent again as it stands.
+                if (l.order.cap_mb) |mb| net.cap_refused = mb;
+                try state.Prefs.choose(net.app.cache_problem, true);
+            }
             try net.sync();
         }
     };

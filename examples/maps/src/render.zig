@@ -28,25 +28,76 @@ const Rgb = struct {
     }
 };
 
+/// The colours of the ground in the map that ships with the app, in a light
+/// and a dark form that sit beside the world map's Explore look.
+pub const Ground = struct {
+    land: Rgb,
+    park: Rgb,
+    grass: Rgb,
+    wood: Rgb,
+    pitch: Rgb,
+    plaza: Rgb,
+    water: Rgb,
+    building: Rgb,
+    building_edge: Rgb,
+    road: Rgb,
+    road_casing: Rgb,
+    arterial: Rgb,
+    arterial_casing: Rgb,
+    motorway: Rgb,
+    motorway_casing: Rgb,
+    path: Rgb,
+    path_casing: Rgb,
+    rail: Rgb,
+
+    pub fn of(dark: bool) *const Ground {
+        return if (dark) &night else &day;
+    }
+
+    const day: Ground = .{
+        .land = .hex(0xF7F5F0),
+        .park = .hex(0xC5E5B8),
+        .grass = .hex(0xD6ECC9),
+        .wood = .hex(0xB8DDAB),
+        .pitch = .hex(0xBDE0AE),
+        .plaza = .hex(0xEEEAE1),
+        .water = .hex(0x9CCFF2),
+        .building = .hex(0xE6E1D8),
+        .building_edge = .hex(0xCFC8BA),
+        .road = .hex(0xFFFFFF),
+        .road_casing = .hex(0xD3CCBF),
+        .arterial = .hex(0xFFE9A3),
+        .arterial_casing = .hex(0xE3C25F),
+        .motorway = .hex(0xFBCB6B),
+        .motorway_casing = .hex(0xD79F3C),
+        .path = .hex(0xFBFAF6),
+        .path_casing = .hex(0xD5CDBD),
+        .rail = .hex(0xBDB6A9),
+    };
+
+    const night: Ground = .{
+        .land = .hex(0x2B303A),
+        .park = .hex(0x274034),
+        .grass = .hex(0x2A3B33),
+        .wood = .hex(0x26392F),
+        .pitch = .hex(0x2B4236),
+        .plaza = .hex(0x30343D),
+        .water = .hex(0x162233),
+        .building = .hex(0x353A45),
+        .building_edge = .hex(0x23272F),
+        .road = .hex(0x4A5060),
+        .road_casing = .hex(0x22262E),
+        .arterial = .hex(0x6B6650),
+        .arterial_casing = .hex(0x2A2A24),
+        .motorway = .hex(0x8A734A),
+        .motorway_casing = .hex(0x2E2A22),
+        .path = .hex(0x3D424E),
+        .path_casing = .hex(0x262A32),
+        .rail = .hex(0x5A6070),
+    };
+};
+
 const palette = struct {
-    const land: Rgb = .hex(0xF7F5F0);
-    const park: Rgb = .hex(0xC5E5B8);
-    const grass: Rgb = .hex(0xD6ECC9);
-    const wood: Rgb = .hex(0xB8DDAB);
-    const pitch: Rgb = .hex(0xBDE0AE);
-    const plaza: Rgb = .hex(0xEEEAE1);
-    const water: Rgb = .hex(0x9CCFF2);
-    const building: Rgb = .hex(0xE6E1D8);
-    const building_edge: Rgb = .hex(0xCFC8BA);
-    const road: Rgb = .hex(0xFFFFFF);
-    const road_casing: Rgb = .hex(0xD3CCBF);
-    const arterial: Rgb = .hex(0xFFE9A3);
-    const arterial_casing: Rgb = .hex(0xE3C25F);
-    const motorway: Rgb = .hex(0xFBCB6B);
-    const motorway_casing: Rgb = .hex(0xD79F3C);
-    const path: Rgb = .hex(0xFBFAF6);
-    const path_casing: Rgb = .hex(0xD5CDBD);
-    const rail: Rgb = .hex(0xBDB6A9);
     const road_text: Rgb = .hex(0x5F5A54);
     const arterial_text: Rgb = .hex(0x4A4336);
     const park_text: Rgb = .hex(0x2C6B33);
@@ -161,23 +212,29 @@ const RoadStyle = struct {
     /// Width in pixels at one pixel per metre; grows slower than the zoom.
     width: f32,
     from_zoom: f32 = 0,
-    fill: Rgb = palette.road,
-    casing: Rgb = palette.road_casing,
+    fill: Rgb,
+    casing: Rgb,
 };
 
-fn roadStyle(class: mapdata.RoadClass) RoadStyle {
-    return switch (class) {
-        .motorway => .{ .width = 7.5, .fill = palette.motorway, .casing = palette.motorway_casing },
-        .trunk => .{ .width = 5.5, .fill = palette.motorway, .casing = palette.motorway_casing },
-        .primary => .{ .width = 7, .fill = palette.arterial, .casing = palette.arterial_casing },
-        .secondary => .{ .width = 6.4 },
-        .tertiary => .{ .width = 5.5 },
-        .minor => .{ .width = 4.8 },
-        .service => .{ .width = 2.6, .from_zoom = 0.75 },
-        .pedestrian => .{ .width = 3.4, .from_zoom = 0.5, .fill = palette.path, .casing = palette.path_casing },
-        .footway, .cycleway, .steps => .{ .width = 1.3, .from_zoom = 1.4, .fill = palette.path, .casing = palette.path_casing },
-        .tram, .rail => .{ .width = 1.1, .from_zoom = 0.45, .fill = palette.rail },
-    };
+fn roadStyle(class: mapdata.RoadClass, pal: *const Ground) RoadStyle {
+    const plain: RoadStyle = .{ .width = 0, .fill = pal.road, .casing = pal.road_casing };
+    var style = plain;
+    switch (class) {
+        .motorway => style = .{ .width = 7.5, .fill = pal.motorway, .casing = pal.motorway_casing },
+        .trunk => style = .{ .width = 5.5, .fill = pal.motorway, .casing = pal.motorway_casing },
+        .primary => style = .{ .width = 7, .fill = pal.arterial, .casing = pal.arterial_casing },
+        .secondary => style.width = 6.4,
+        .tertiary => style.width = 5.5,
+        .minor => style.width = 4.8,
+        .service => {
+            style.width = 2.6;
+            style.from_zoom = 0.75;
+        },
+        .pedestrian => style = .{ .width = 3.4, .from_zoom = 0.5, .fill = pal.path, .casing = pal.path_casing },
+        .footway, .cycleway, .steps => style = .{ .width = 1.3, .from_zoom = 1.4, .fill = pal.path, .casing = pal.path_casing },
+        .tram, .rail => style = .{ .width = 1.1, .from_zoom = 0.45, .fill = pal.rail, .casing = pal.road_casing },
+    }
+    return style;
 }
 
 fn roadWidth(style: RoadStyle, zoom: f32) f32 {
@@ -220,21 +277,16 @@ pub const TripOverlay = struct {
 };
 
 /// The base map: land, parks, water, buildings and streets, with no names or pins.
-/// It depends only on the camera, so `tiles.zig` can keep it as images.
-pub fn drawBase(cr: *c.cairo_t, map: *const Map, cam: Camera, size: geo.Size) void {
+/// It depends only on the camera and the colours, so workers can draw it into pictures.
+pub fn drawBase(cr: *c.cairo_t, map: *const Map, cam: Camera, size: geo.Size, dark: bool) void {
     const view: View = .{ .cam = cam, .size = size, .world = cam.viewport(size).grow(30 / cam.zoom) };
-    color(cr, palette.land, 1);
+    const pal = Ground.of(dark);
+    color(cr, pal.land, 1);
     c.cairo_paint(cr);
     c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
     c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
-    drawAreas(cr, view, map, cam.zoom, false);
-    drawRoads(cr, view, map, cam.zoom, false);
-}
-
-/// The plain ground colour, under a base map that is still being drawn.
-pub fn paintLand(cr: *c.cairo_t) void {
-    color(cr, palette.land, 1);
-    c.cairo_paint(cr);
+    drawAreas(cr, view, map, cam.zoom, false, pal);
+    drawRoads(cr, view, map, cam.zoom, false, pal);
 }
 
 /// Draws one map view. With `base_done` the caller has already painted the base map.
@@ -242,7 +294,7 @@ pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View, overlay: ?
     const map = scene.map;
     const view: View = .{ .cam = scene.cam, .size = scene.size, .world = scene.cam.viewport(scene.size).grow(30 / scene.cam.zoom) };
 
-    if (!base_done) drawBase(cr, map, scene.cam, scene.size);
+    if (!base_done) drawBase(cr, map, scene.cam, scene.size, stamps.dark);
     c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
     c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
     if (overlay) |planned| {
@@ -268,6 +320,7 @@ pub fn drawMap(cr: *c.cairo_t, fonts: *const Fonts, scene: pins.View, overlay: ?
     }
     // Room is handed out in order of importance: the selected and hovered places,
     // main street names, the other places, then side streets and parks.
+    for (stamps.claimed) |held| taken.add(held);
     var pin_labels: [mapdata.max_places]?Rect = @splat(null);
     // Streets keep a share: side streets are named before the lesser-known places.
     placePinLabels(ink, fonts, scene, &pin_layout, &taken, &pin_labels, .strong);
@@ -298,7 +351,7 @@ fn drawMarkedStreet(cr: *c.cairo_t, view: View, map: *const Map, index: u32) voi
     }
     if (!any) return;
     c.cairo_set_dash(cr, null, 0, 0);
-    c.cairo_set_line_width(cr, roadWidth(roadStyle(map.lines[index].class), view.cam.zoom) + 9);
+    c.cairo_set_line_width(cr, roadWidth(roadStyle(map.lines[index].class, Ground.of(false)), view.cam.zoom) + 9);
     color(cr, palette.accent, 0.3);
     c.cairo_stroke_preserve(cr);
     c.cairo_set_line_width(cr, 2.5);
@@ -435,7 +488,7 @@ fn square(p: Point, r: f32) Rect {
     return .{ .x0 = p.x - r, .y0 = p.y - r, .x1 = p.x + r, .y1 = p.y + r };
 }
 
-fn drawAreas(cr: *c.cairo_t, view: View, map: *const Map, zoom: f32, overview: bool) void {
+fn drawAreas(cr: *c.cairo_t, view: View, map: *const Map, zoom: f32, overview: bool, pal: *const Ground) void {
     c.cairo_set_fill_rule(cr, c.CAIRO_FILL_RULE_EVEN_ODD);
     const order = [_]mapdata.AreaClass{ .plaza, .grass, .park, .wood, .pitch, .water, .building };
     for (order) |class| {
@@ -463,34 +516,34 @@ fn drawAreas(cr: *c.cairo_t, view: View, map: *const Map, zoom: f32, overview: b
             c.cairo_translate(cr, 0.6 * h, h);
             c.cairo_append_path(cr, path);
             c.cairo_restore(cr);
-            color(cr, palette.building_edge, 1);
+            color(cr, pal.building_edge, 1);
             c.cairo_fill(cr);
             c.cairo_append_path(cr, path);
         }
         color(cr, switch (class) {
-            .park => palette.park,
-            .grass => palette.grass,
-            .wood => palette.wood,
-            .water => palette.water,
-            .building => palette.building,
-            .pitch => palette.pitch,
-            .plaza => palette.plaza,
+            .park => pal.park,
+            .grass => pal.grass,
+            .wood => pal.wood,
+            .water => pal.water,
+            .building => pal.building,
+            .pitch => pal.pitch,
+            .plaza => pal.plaza,
         }, 1);
         if (class == .building and zoom >= 1.0) {
             c.cairo_fill_preserve(cr);
-            color(cr, palette.building_edge, 1);
+            color(cr, pal.building_edge, 1);
             c.cairo_set_line_width(cr, 0.8);
             c.cairo_stroke(cr);
         } else c.cairo_fill(cr);
     }
 }
 
-fn drawRoads(cr: *c.cairo_t, view: View, map: *const Map, zoom: f32, overview: bool) void {
+fn drawRoads(cr: *c.cairo_t, view: View, map: *const Map, zoom: f32, overview: bool, pal: *const Ground) void {
     // Smallest roads first so bigger ones cover their junctions; all casings before any fill.
     const order = [_]mapdata.RoadClass{ .footway, .steps, .cycleway, .service, .pedestrian, .minor, .tertiary, .secondary, .primary, .trunk, .motorway, .tram, .rail };
     for ([_]bool{ true, false }) |casing_pass| {
         for (order) |class| {
-            const style = roadStyle(class);
+            const style = roadStyle(class, pal);
             if (zoom < style.from_zoom and !overview) continue;
             if (overview and @backingInt(class) > @backingInt(mapdata.RoadClass.tertiary)) continue;
             const is_rail = class == .tram or class == .rail;
@@ -508,7 +561,7 @@ fn drawRoads(cr: *c.cairo_t, view: View, map: *const Map, zoom: f32, overview: b
                 c.cairo_set_line_width(cr, width + 2);
             } else {
                 const thin = !overview and !is_rail and width < 2.2;
-                color(cr, if (thin and class != .motorway and class != .primary and class != .trunk) palette.road_casing else style.fill, 1);
+                color(cr, if (thin and class != .motorway and class != .primary and class != .trunk) pal.road_casing else style.fill, 1);
                 c.cairo_set_line_width(cr, if (is_rail) @max(1, style.width * @sqrt(zoom)) else width);
             }
             c.cairo_stroke(cr);
@@ -549,6 +602,8 @@ pub const Stamps = struct {
     base_names: bool = true,
     /// The ground underneath is dark: names are drawn light, with a dark outline.
     dark: bool = false,
+    /// Room already taken by names drawn under this (the world's): pin names keep off it.
+    claimed: []const Rect = &.{},
 };
 
 /// The text being measured and drawn. `measure` names it; the Pango layout is
@@ -706,9 +761,17 @@ fn measure(ink: *Ink, font: *const c.PangoFontDescription, text: []const u8) geo
     return size;
 }
 
+/// The ground the bundled map covers, in window pixels.
+fn coverage(view: View, map: *const Map) Rect {
+    const a = view.cam.toScreen(view.size, .{ .x = map.bounds.x0, .y = map.bounds.y0 });
+    const b = view.cam.toScreen(view.size, .{ .x = map.bounds.x1, .y = map.bounds.y1 });
+    return .{ .x0 = a.x, .y0 = a.y, .x1 = b.x, .y1 = b.y };
+}
+
 fn drawRoadLabels(cr: *c.cairo_t, ink: *Ink, fonts: *const Fonts, view: View, map: *const Map, taken: *Taken, arterial_pass: bool) void {
     const zoom = view.cam.zoom;
     if (zoom < 0.42) return;
+    const edge = coverage(view, map);
     // Labels repeat at a spacing fixed in metres per zoom band, so they hold still while panning.
     const spacing = std.math.pow(f32, 2, @ceil(@log2(420 / zoom)));
     const screen: Rect = .{ .x0 = 0, .y0 = 0, .x1 = view.size.w, .y1 = view.size.h };
@@ -739,6 +802,8 @@ fn drawRoadLabels(cr: *c.cairo_t, ink: *Ink, fonts: *const Fonts, view: View, ma
             if (!screen.grow(-8).contains(mid)) continue;
             const a = view.cam.toScreen(view.size, along(line.points, at - half));
             const b = view.cam.toScreen(view.size, along(line.points, at + half));
+            // Names stay inside the ground this map covers.
+            if (!edge.contains(a) or !edge.contains(b)) continue;
             // Only sit on stretches straight enough that flat text follows the street.
             if (@abs((mid.x - a.x) * (b.y - a.y) - (mid.y - a.y) * (b.x - a.x)) / @max(1, std.math.hypot(b.x - a.x, b.y - a.y)) > 2.5) continue;
             const repeat = for (placed[0..n_placed]) |p| {
@@ -776,6 +841,7 @@ fn drawRoadLabels(cr: *c.cairo_t, ink: *Ink, fonts: *const Fonts, view: View, ma
 
 fn drawAreaLabels(cr: *c.cairo_t, ink: *Ink, fonts: *const Fonts, view: View, map: *const Map, taken: *Taken) void {
     const zoom = view.cam.zoom;
+    const edge = coverage(view, map);
     for (map.areas) |area| {
         if (area.name.len == 0 or !area.bounds.overlaps(view.world)) continue;
         const rgb = switch (area.class) {
@@ -796,6 +862,7 @@ fn drawAreaLabels(cr: *c.cairo_t, ink: *Ink, fonts: *const Fonts, view: View, ma
         const at = view.cam.toScreen(view.size, world_at);
         const box: Rect = .{ .x0 = at.x - text.w / 2 - 4, .y0 = at.y - text.h / 2 - 2, .x1 = at.x + text.w / 2 + 4, .y1 = at.y + text.h / 2 + 2 };
         if (box.x0 < 4 or box.y0 < 4 or box.x1 > view.size.w - 4 or box.y1 > view.size.h - 4) continue;
+        if (box.x0 < edge.x0 or box.y0 < edge.y0 or box.x1 > edge.x1 or box.y1 > edge.y1) continue;
         if (!taken.free(box)) continue;
         taken.add(box);
         haloText(cr, ink, at.x - text.w / 2, at.y - text.h / 2, rgb, 3);
@@ -1117,15 +1184,16 @@ pub fn overviewCamera(map: *const Map, size: geo.Size) Camera {
 }
 
 /// The simplified whole-area map behind the overview's viewport boxes.
-pub fn drawOverviewBase(cr: *c.cairo_t, map: *const Map, size: geo.Size) void {
+pub fn drawOverviewBase(cr: *c.cairo_t, map: *const Map, size: geo.Size, dark: bool) void {
     const cam = overviewCamera(map, size);
     const view: View = .{ .cam = cam, .size = size, .world = cam.viewport(size) };
-    color(cr, palette.land, 1);
+    const pal = Ground.of(dark);
+    color(cr, pal.land, 1);
     c.cairo_paint(cr);
     c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
     c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
-    drawAreas(cr, view, map, cam.zoom, true);
-    drawRoads(cr, view, map, cam.zoom, true);
+    drawAreas(cr, view, map, cam.zoom, true, pal);
+    drawRoads(cr, view, map, cam.zoom, true, pal);
 }
 
 /// One pane's viewport as a tinted box on the overview.

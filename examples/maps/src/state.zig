@@ -64,6 +64,9 @@ pub const Pane = struct {
     /// the map moves under a still pointer.
     pointer: g.RwSignal(?geo.Point),
     dragging: g.RwSignal(bool),
+    /// Counts each time something outside the view took hold of the map, so
+    /// the view stops whatever animation was moving it.
+    steered: g.RwSignal(u32),
     viewport: g.Memo(geo.Rect),
     /// The place pin under the pointer, if any.
     pin_hover: g.Memo(?PlaceIndex),
@@ -79,6 +82,7 @@ pub const Pane = struct {
             .size = try .new(owner, .{}),
             .pointer = try .new(owner, null),
             .dragging = try .new(owner, false),
+            .steered = try .new(owner, 0),
             .viewport = undefined,
             .pin_hover = undefined,
         };
@@ -147,6 +151,12 @@ pub const Pane = struct {
         if (!std.meta.eql(next, try pane.camera.getUntracked())) try pane.camera.set(next);
     }
 
+    /// Puts the map here now, in place of wherever an animation was taking it.
+    pub fn steer(pane: *Pane, camera: Camera) !void {
+        try pane.steered.set(try pane.steered.getUntracked() +% 1);
+        try pane.moveTo(camera);
+    }
+
     /// A new size can leave the old camera showing blank land, so both change together.
     pub fn resize(pane: *Pane, size: geo.Size) !void {
         try pane.size.set(size);
@@ -199,8 +209,6 @@ pub const App = struct {
 
     /// The simulated GPS trail along the trip's route.
     trail: Trail,
-    /// Where map views get their worker-drawn tiles. Set by `main`; without it views draw directly.
-    tile_hub: ?*@import("tiles.zig").Hub = null,
     /// Where map views get the world's ground from. Set by `main`.
     world_hub: ?*@import("worldview.zig").Hub = null,
     /// Carries the offline switch and the cache limit to the tile store. Set by
@@ -208,6 +216,11 @@ pub const App = struct {
     net: ?*@import("netctl.zig").Net = null,
     /// Bytes of disk the temporary map cache holds, as last measured.
     cache_used: g.RwSignal(u64),
+    /// The cache's last change (its limit, or emptying it) failed.
+    cache_problem: g.RwSignal(bool),
+    /// Counts each time a map view has had a picture arrive, which is when
+    /// the cache on disk may have grown.
+    cache_touched: g.RwSignal(u32),
     /// Counts each time the tile store has finished going online or offline.
     net_epoch: g.RwSignal(u32),
     /// Somewhere on the planet to fly the active map to: a typed city or coordinates.
@@ -216,6 +229,13 @@ pub const App = struct {
     show_regions: g.RwSignal(bool),
     /// The sidebar is open.
     show_sidebar: g.RwSignal(bool),
+    /// How wide the window is, in window units; zero until it is on screen.
+    /// A narrow window folds the sidebar away to keep the map and its controls in reach.
+    window_width: g.RwSignal(u16),
+    /// The window has room for the sidebar beside a usable map and whatever else is open.
+    sidebar_room: g.RwSignal(bool),
+    /// The user opened the sidebar in a window too narrow for it; it shows anyway.
+    sidebar_forced: g.RwSignal(bool),
     /// Offline region packs.
     regions: regions.Regions,
 
@@ -275,9 +295,14 @@ pub const App = struct {
             .show_compare = try .new(owner, false),
             .cache_used = try .new(owner, 0),
             .net_epoch = try .new(owner, 0),
+            .cache_problem = try .new(owner, false),
+            .cache_touched = try .new(owner, 0),
             .jump = try .new(owner, null),
             .show_regions = try .new(owner, false),
             .show_sidebar = try .new(owner, true),
+            .window_width = try .new(owner, 0),
+            .sidebar_room = try .new(owner, true),
+            .sidebar_forced = try .new(owner, false),
             .active_pane = try .new(owner, 0),
             .panes = .{ try .new(owner, null), try .new(owner, null) },
             .goto = try .new(owner, null),
@@ -490,6 +515,27 @@ pub const App = struct {
     pub fn jumpTo(app: *App, lat: f64, lon: f64, level: f32) !void {
         const serial = if (try app.jump.getUntracked()) |last| last.serial +% 1 else 0;
         try app.jump.set(.{ .lat = lat, .lon = lon, .level = level, .serial = serial });
+    }
+
+    /// Whether the sidebar is on show: switched on, and either fitting or insisted on.
+    pub fn sidebarOn(app: *App) !bool {
+        return try app.show_sidebar.get() and (try app.sidebar_room.get() or try app.sidebar_forced.get());
+    }
+
+    /// The header's sidebar button. In a window too narrow for the sidebar it
+    /// opens over the directions, which close to make the room.
+    pub fn toggleSidebar(app: *App) !void {
+        const room = try app.sidebar_room.getUntracked();
+        const open = try app.show_sidebar.getUntracked() and (room or try app.sidebar_forced.getUntracked());
+        if (open) {
+            if (room) try app.show_sidebar.set(false) else try app.sidebar_forced.set(false);
+            return;
+        }
+        try Prefs.choose(app.show_sidebar, true);
+        if (!room) {
+            try Prefs.choose(app.trips.show, false);
+            try app.sidebar_forced.set(true);
+        }
     }
 
     pub fn select(app: *App, place: ?PlaceIndex) !void {

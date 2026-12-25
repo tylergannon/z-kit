@@ -27,7 +27,8 @@ pub const PrefsDialog = struct {
     cap: *c.GtkWidget = undefined,
     usage: *c.GtkWidget = undefined,
     clear: *c.GtkWidget = undefined,
-    /// Asks the cache how full it is while the dialog is open.
+    /// One wait, started when map pictures arrive, before asking the cache how
+    /// full it is: a burst of arrivals is measured once.
     timer: c.guint = 0,
 
     const Service = struct { name: [*:0]const u8, what: [*:0]const u8 };
@@ -115,8 +116,8 @@ pub const PrefsDialog = struct {
         _ = try g.RenderEffect.new(owner, self, showChoices);
         _ = try g.RenderEffect.new(owner, self, showUsage);
         _ = try g.RenderEffect.new(owner, self, showDark);
+        _ = try g.watch(owner, self, touched, onTouched, false);
         if (self.app.net) |net| ui.report(net.measure());
-        self.timer = c.g_timeout_add(2000, onMeasure, self);
         c.gtk_window_present(@ptrCast(window));
     }
 
@@ -177,7 +178,7 @@ pub const PrefsDialog = struct {
         const names = comptime blk: {
             const fields = @typeInfo(E).@"enum".field_names;
             var list: [fields.len + 1]?[*:0]const u8 = undefined;
-            for (0..fields.len) |i| list[i] = @as(E, @enumFromInt(i)).label().ptr;
+            for (0..fields.len) |i| list[i] = @as(E, @fromBackingInt(@intCast(i))).label().ptr;
             list[fields.len] = null;
             const done = list;
             break :blk done;
@@ -193,10 +194,10 @@ pub const PrefsDialog = struct {
 
     fn showChoices(self: *PrefsDialog) anyerror!void {
         const p = &self.app.prefs;
-        c.gtk_drop_down_set_selected(@ptrCast(self.theme), @intFromEnum(try p.theme.get()));
-        c.gtk_drop_down_set_selected(@ptrCast(self.style), @intFromEnum(try p.style.get()));
-        c.gtk_drop_down_set_selected(@ptrCast(self.units), @intFromEnum(try p.units.get()));
-        c.gtk_drop_down_set_selected(@ptrCast(self.wheel), @intFromEnum(try p.wheel.get()));
+        c.gtk_drop_down_set_selected(@ptrCast(self.theme), @backingInt(try p.theme.get()));
+        c.gtk_drop_down_set_selected(@ptrCast(self.style), @backingInt(try p.style.get()));
+        c.gtk_drop_down_set_selected(@ptrCast(self.units), @backingInt(try p.units.get()));
+        c.gtk_drop_down_set_selected(@ptrCast(self.wheel), @backingInt(try p.wheel.get()));
         c.gtk_switch_set_active(@ptrCast(self.calm), @intFromBool(try p.reduced_motion.get()));
         c.gtk_label_set_text(@ptrCast(self.calm_note), if (try p.system_calm.get()) "The map moves without animation. Your desktop already asks for this." else "The map goes straight to where it is sent, with no flying or gliding.");
         c.gtk_switch_set_active(@ptrCast(self.offline), @intFromBool(try p.offline_only.get()));
@@ -211,6 +212,7 @@ pub const PrefsDialog = struct {
         c.gtk_widget_set_sensitive(self.cap, @intFromBool(has_store));
         if (!has_store) return ui.setText(self.usage, "No cache folder is open; the map is not kept on disk.");
         const mb = @as(f64, @floatFromInt(used)) / (1024.0 * 1024.0);
+        if (try self.app.cache_problem.get()) return ui.setTextFmt(self.usage, "The cache could not be changed; the limit is not in force. Using {d:.1} MB.", .{mb});
         ui.setTextFmt(self.usage, "Using {d:.1} MB of {d} MB. Saved offline regions are kept apart.", .{ mb, cap });
     }
 
@@ -224,7 +226,7 @@ pub const PrefsDialog = struct {
     fn picked(comptime E: type, drop: ?*c.GtkDropDown) ?E {
         const index = c.gtk_drop_down_get_selected(drop);
         if (index >= @typeInfo(E).@"enum".field_names.len) return null;
-        return @enumFromInt(index);
+        return @fromBackingInt(@intCast(index));
     }
 
     fn onTheme(drop: ?*c.GtkDropDown, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
@@ -275,14 +277,21 @@ pub const PrefsDialog = struct {
         if (self.app.net) |net| ui.report(net.clear());
     }
 
+    fn touched(self: *PrefsDialog) anyerror!u32 {
+        return self.app.cache_touched.get();
+    }
+
+    /// The map fetched something, so the cache may have grown: measure it once things settle.
+    fn onTouched(self: *PrefsDialog, _: u32, _: ?u32) anyerror!void {
+        if (self.timer == 0) self.timer = c.g_timeout_add(1000, onMeasure, self);
+    }
+
+    /// Runs once per burst of arrivals. Removed in `close`, so the dialog is open.
     fn onMeasure(data: ?*anyopaque) callconv(.c) c.gboolean {
         const self = of(data);
-        if (self.window == null) {
-            self.timer = 0;
-            return 0;
-        }
+        self.timer = 0;
         if (self.app.net) |net| ui.report(net.measure());
-        return 1;
+        return 0;
     }
 
     fn onCloseRequest(_: ?*c.GtkWindow, data: ?*anyopaque) callconv(.c) c.gboolean {
