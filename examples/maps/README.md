@@ -44,7 +44,7 @@ for a moment instead of stalling. One view holds at most 64 MiB of tiles.
 
 Street names, place names and pins are each drawn once into a small picture and stamped
 from then on, since outlined text is the costly part of a frame. One view holds at most
-24 MiB of them. `ZKIT_MAPS_SPRITES=off` draws them afresh on every frame.
+32 MiB of them; past that the least recently used are drawn again when needed. `ZKIT_MAPS_SPRITES=off` draws them afresh on every frame.
 
 Searching, region packs, directions and tile drawing all run on background threads; the
 window never waits for them. Region packs are a stand-in: they are cut from the map that

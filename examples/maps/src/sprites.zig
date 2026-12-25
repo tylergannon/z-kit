@@ -49,8 +49,10 @@ pub const Sprites = struct {
 
     const Map = std.AutoHashMapUnmanaged(Key, Sprite);
     pub const SizeKey = struct { hash: u64, len: u32, font: usize };
-    /// Most pixel memory the pictures may hold.
-    pub const budget = 24 << 20;
+    /// Most pixel memory the pictures may hold, half in each set. A hard limit:
+    /// if more than half of it is on screen at once, the overflow is redrawn
+    /// after each turnover instead of being kept.
+    pub const budget = 32 << 20;
     const max_sizes = 8192;
 
     pub fn init(gpa: std.mem.Allocator) Sprites {
@@ -83,10 +85,13 @@ pub const Sprites = struct {
     pub fn get(sprites: *Sprites, key: Key) ?Sprite {
         if (sprites.young.get(key)) |sprite| return sprite;
         const sprite = sprites.old.get(key) orelse return null;
-        // Still in use: move it up, if there is memory for the entry. If not it stays where it is.
+        // Still in use: move it up, while the newer set has room and there is memory
+        // for the entry. Otherwise it stays where it is, usable until the next
+        // turnover, so neither set ever passes half the budget.
+        const bytes = bytesOf(sprite.surface);
+        if (sprites.young_bytes + bytes > budget / 2) return sprite;
         sprites.young.put(sprites.gpa, key, sprite) catch return sprite;
         _ = sprites.old.remove(key);
-        const bytes = bytesOf(sprite.surface);
         sprites.old_bytes -= bytes;
         sprites.young_bytes += bytes;
         return sprite;
@@ -148,4 +153,31 @@ test "pictures in use are kept, old ones go, and memory stays bounded" {
     first.hash = 1000;
     try std.testing.expect(sprites.get(first) == null);
     try std.testing.expectEqual(401, sprites.made);
+}
+
+test "the budget holds even when more than fits is in use every frame" {
+    var sprites: Sprites = .init(std.testing.allocator);
+    defer sprites.deinit();
+    const blank: Key = .{ .hash = 0, .len = 0, .font = 0, .rgb = 0, .halo = 0, .turn = 0, .scale = 120 };
+    // Forty pictures of 1 MiB are wanted every frame, and two new ones arrive each frame.
+    var next: u64 = 1000;
+    for (0..60) |_| {
+        for (0..40) |i| {
+            var key = blank;
+            key.hash = i;
+            if (sprites.get(key) == null) {
+                const surface = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, 512, 512).?;
+                _ = sprites.put(key, .{ .surface = surface, .dx = 0, .dy = 0 });
+            }
+            try std.testing.expect(sprites.held() <= Sprites.budget);
+        }
+        for (0..2) |_| {
+            var key = blank;
+            key.hash = next;
+            next += 1;
+            const surface = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, 512, 512).?;
+            _ = sprites.put(key, .{ .surface = surface, .dx = 0, .dy = 0 });
+            try std.testing.expect(sprites.held() <= Sprites.budget);
+        }
+    }
 }
