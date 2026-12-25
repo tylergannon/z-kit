@@ -1,3 +1,5 @@
+//! Its own file so what a guide points at is decided in one place; pins and places are changed only through their owners.
+//!
 //! Guides, Home and Work: lists the user makes of places they keep, and the
 //! two places they go back to most.
 //!
@@ -367,12 +369,7 @@ pub const Guides = struct {
                 // A pin that left with its guide comes back as it was, under its own number.
                 for (gone_pins.slice()) |was| {
                     if (was.id != ref.id) continue;
-                    var pins = try self.app.tools.pins.getUntracked();
-                    if (pins.list.len == tools_mod.max_pins) return null;
-                    pins.next_id = @max(pins.next_id, was.id + 1);
-                    try pins.list.append(was);
-                    try self.app.tools.pins.patch(pins);
-                    return ref;
+                    return if (try self.app.tools.putBack(was)) ref else null;
                 }
                 return null;
             },
@@ -547,17 +544,7 @@ pub const Guides = struct {
             .save => try self.app.world.release(ref.id),
             // A pin that only came with a guide leaves when nothing points at it
             // any more, as a place without a star does. A pin of the user's own stays.
-            .pin => {
-                const pin = try self.app.tools.pinById(ref.id) orelse return;
-                if (!pin.brought or try self.pointedAt(ref)) return;
-                var pins = try self.app.tools.pins.getUntracked();
-                for (pins.list.slice(), 0..) |one, i| if (one.id == ref.id) {
-                    _ = try pins.list.orderedRemove(i);
-                    break;
-                };
-                if (try self.app.tools.card.getUntracked()) |card| if (card.id == ref.id) try self.app.tools.closeCard();
-                try self.app.tools.pins.patch(pins);
-            },
+            .pin => try self.app.tools.release(ref.id),
         }
     }
 
@@ -589,7 +576,7 @@ pub const Guides = struct {
         const id = try self.create("") orelse return;
         if (subject != .none) _ = try self.add(id, subject);
         if (try self.app.browse.list_mode.getUntracked() != .guides) try self.app.browse.list_mode.set(.guides);
-        if (!try self.app.show_sidebar.getUntracked()) try self.app.show_sidebar.set(true);
+        if (!try self.app.layout.sidebar.getUntracked()) try self.app.layout.sidebar.set(true);
         try self.open.set(id);
         try self.naming.set(id);
     }
@@ -635,7 +622,7 @@ pub const Guides = struct {
             .none => return null,
             .pin => |id| {
                 const pin = try self.app.tools.pinById(id) orelse return null;
-                if (!pin.saved) try self.app.tools.setSaved(id, true);
+                if (!pin.saved) try self.app.tools.keep(id);
                 return .{ .kind = .pin, .id = id };
             },
             .place => |place| {
@@ -725,14 +712,14 @@ pub const Guides = struct {
             .pin => {
                 const pin = try app.tools.pinById(ref.id) orelse return;
                 try app.tools.openPin(ref.id);
-                try app.jumpTo(pin.lat, pin.lon, 16);
+                try app.camera.jumpTo(pin.lat, pin.lon, 16);
             },
             .save => {
                 const entry = try app.world.keptById(ref.id) orelse return;
                 // A place of the bundled map opens as itself, with its hours.
                 if (world_mod.World.bundled(app.map, &entry.place)) |index| {
                     try app.select(index);
-                    try app.jumpTo(entry.place.lat, entry.place.lon, 17);
+                    try app.camera.jumpTo(entry.place.lat, entry.place.lon, 17);
                 } else try app.world.visit(entry.place);
             },
         }
@@ -770,8 +757,8 @@ pub const Guides = struct {
         }
         const whole = box orelse return;
         // One place, or several on one spot: there is no area to fit, only somewhere to go.
-        if (whole[0] == whole[2] and whole[1] == whole[3]) return app.jumpTo(only.?.lat, only.?.lon, 16);
-        try app.showArea(.{ .x0 = @floatCast(whole[0]), .y0 = @floatCast(whole[1]), .x1 = @floatCast(whole[2]), .y1 = @floatCast(whole[3]) });
+        if (whole[0] == whole[2] and whole[1] == whole[3]) return app.camera.jumpTo(only.?.lat, only.?.lon, 16);
+        try app.camera.showArea(.{ .x0 = @floatCast(whole[0]), .y0 = @floatCast(whole[1]), .x1 = @floatCast(whole[2]), .y1 = @floatCast(whole[3]) });
     }
 
     /// Makes a trip of a guide: its places in its order, copied once. The
@@ -1028,14 +1015,7 @@ pub const Guides = struct {
                         mine.saved = true;
                         break :blk .{ .kind = .pin, .id = mine.id };
                     };
-                    var fresh = pin.*;
-                    fresh.id = pins.next_id;
-                    pins.next_id += 1;
-                    fresh.saved = true;
-                    // Here for this guide only, until the user makes it their own.
-                    fresh.brought = true;
-                    try pins.list.append(fresh);
-                    break :blk .{ .kind = .pin, .id = fresh.id };
+                    break :blk .{ .kind = .pin, .id = try pins.bring(pin) };
                 },
             };
             if (guide.has(ref) != null) continue;
@@ -1048,7 +1028,7 @@ pub const Guides = struct {
                 const guides, const next, const places, const dropped, const made = ctx;
                 try guides.forget();
                 try guides.app.world.book.patch(places.*);
-                try guides.app.tools.pins.patch(dropped.*);
+                try guides.app.tools.restore(dropped.*);
                 try guides.store.patch(next.*);
                 try guides.open.set(made.id);
                 try guides.said.set(.{ .imported = @intCast(made.entries.len) });
@@ -1624,18 +1604,18 @@ test "a guide is framed whole: one place is gone to, a pair across the date line
     const guide = (try guides.create("Pacific")).?;
     // Nothing in it: nothing to show, nothing moves.
     try guides.frame(guide);
-    try t.expectEqual(null, try app.jump.getUntracked());
-    try t.expectEqual(null, try app.show_area.getUntracked());
+    try t.expectEqual(null, try app.camera.jump.getUntracked());
+    try t.expectEqual(null, try app.camera.show_area.getUntracked());
     try t.expect(try guides.add(guide, .{ .place = spotAt(-17.7, 178.0, "Suva", 1) }));
     try guides.frame(guide);
-    const went = (try app.jump.getUntracked()).?;
+    const went = (try app.camera.jump.getUntracked()).?;
     try t.expectEqual(-17.7, went.lat);
     try t.expectEqual(178.0, went.lon);
-    try t.expectEqual(null, try app.show_area.getUntracked());
+    try t.expectEqual(null, try app.camera.show_area.getUntracked());
     // Across the date line: four degrees wide, not three hundred and fifty-six.
     try t.expect(try guides.add(guide, .{ .place = spotAt(-13.8, -178.0, "Apia", 2) }));
     try guides.frame(guide);
-    const area = (try app.show_area.getUntracked()).?.rect;
+    const area = (try app.camera.show_area.getUntracked()).?.rect;
     const world = app.map.world;
     try t.expect(area.x1 > area.x0 and area.y1 > area.y0);
     try t.expect(area.x1 - area.x0 < world.width() * 5 / 360);

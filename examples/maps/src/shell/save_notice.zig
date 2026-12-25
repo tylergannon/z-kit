@@ -42,7 +42,7 @@ pub const SaveNotice = struct {
     }
 
     fn show(self: *SaveNotice) anyerror!void {
-        const saving = try self.app.saving.get();
+        const saving = try self.app.saving.now.get();
         c.gtk_widget_set_visible(self.root, @intFromBool(saving != .fine));
         if (saving == .fine) return;
         ui.setText(self.title, if (saving.locks())
@@ -61,9 +61,9 @@ pub const SaveNotice = struct {
                 .no_copy => "Your saved places are in an older format, and a safety copy could not be made before updating the file." ++ untouched,
                 .changed_elsewhere => "Another window of Maps changed the file that holds your saved places and settings. It has been left as that window wrote it. Close this window and open Maps again to carry on from there.",
             },
-            if (self.app.offline_forced) " Offline Only is on because that setting could not be read; you can switch it off in Preferences." else "",
+            if (self.app.saving.offline_forced) " Offline Only is on because that setting could not be read; you can switch it off in Preferences." else "",
         });
-        const path: []const u8 = if (self.app.session_file) |file| std.mem.span(file) else "";
+        const path: []const u8 = if (self.app.saving.path) |file| std.mem.span(file) else "";
         c.gtk_widget_set_visible(self.file, @intFromBool(path.len != 0));
         // What to do about it, where there is something to do.
         const next = "To save again: close Maps, repair the file or move it aside, and open Maps again.";

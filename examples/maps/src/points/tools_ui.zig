@@ -376,8 +376,8 @@ pub const PinCard = struct {
             c.gtk_editable_set_text(@ptrCast(self.name), pin.name.z(&name_z));
             c.gtk_editable_set_text(@ptrCast(self.note), pin.note.z(&note_z));
         }
-        const saving = try self.app.saving.get();
-        const in_file = pin.id < (try self.app.in_file.get()).pins;
+        const saving = try self.app.saving.now.get();
+        const in_file = pin.id < (try self.app.saving.in_file.get()).pins;
         // A pin that came with a guide is kept for the guide, not yet for itself.
         const own = pin.saved and !pin.brought;
         ui.setText(self.kind, if (!pin.saved) "Temporary pin \u{00B7} not saved" else if (pin.brought) "Came with a guide \u{00B7} leaves with it unless saved" else saving.keptWords(in_file, "Saved pin"));

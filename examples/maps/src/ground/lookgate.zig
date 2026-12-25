@@ -1,3 +1,5 @@
+//! Its own file so the rule for when the look on screen changes has one owner, beside no drawing.
+//!
 //! One look on screen at a time.
 //!
 //! The user chooses a look (light or dark, and a map style) and the choice is
@@ -18,6 +20,7 @@ const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
 const prefs = @import("../prefs.zig");
+const state = @import("../state.zig");
 
 const Look = prefs.Look;
 
@@ -85,6 +88,49 @@ pub const Gate = struct {
         const want = gate.want.getUntracked() catch return 0;
         gate.decide(.{ .want = want, .ready = true }, c.g_get_monotonic_time()) catch {};
         return 0;
+    }
+};
+
+/// The look on screen and what it waits for, as the app holds them.
+pub const Looks = struct {
+    /// What the window, the Overview and every map are drawn in. It trails
+    /// `prefs.look`, the look chosen, by the moment the maps need to have the
+    /// new one whole.
+    shown: g.RwSignal(Look),
+    /// The look the maps are ready for and the window is to change to. The
+    /// gate writes it; the window takes it up at the start of its next frame
+    /// by writing `shown` and its own colours together, so the map and
+    /// the window around it change in that one frame.
+    due: g.RwSignal(Look),
+    /// Whether every map on screen reports itself ready for the look chosen.
+    ready: g.Memo(bool),
+    gate: Gate,
+
+    /// `looks` must stay at this address until `deinit`.
+    pub fn init(looks: *Looks, app: *state.App, owner: g.Owner) !void {
+        looks.shown = try .new(owner, .{});
+        looks.due = try .new(owner, .{});
+        looks.ready = try .new(owner, app, everyMap);
+        try looks.gate.start(owner, app.prefs.look, looks.ready, looks.due);
+    }
+
+    pub fn deinit(looks: *Looks) void {
+        looks.gate.deinit();
+    }
+
+    /// Every published pane has reported the chosen look. A pane that closes
+    /// leaves `panes`, and with that this stops depending on it.
+    fn everyMap(app: *state.App) anyerror!bool {
+        const want = try app.prefs.look.get();
+        var all = true;
+        for (app.panes) |slot| if (try slot.get()) |pane| {
+            const can = try pane.look_ready.get() orelse {
+                all = false;
+                continue;
+            };
+            if (!std.meta.eql(can, want)) all = false;
+        };
+        return all;
     }
 };
 

@@ -12,7 +12,7 @@ const carto = @import("ground/carto.zig");
 const worldview = @import("ground/worldview.zig");
 const Bridge = @import("bridge.zig").Bridge;
 const Clock = @import("portland/clock.zig").Clock;
-const Session = @import("session/persist.zig").Session;
+const Session = @import("session/session.zig").Session;
 const Net = @import("offline/netctl.zig").Net;
 const Shell = @import("shell/shell.zig").Shell;
 const trip_file = @import("trips/trip_file.zig");
@@ -161,7 +161,7 @@ pub fn main() !void {
     app.areas.closed = cache_closed;
     if (store) |*open| {
         try net.start(&app, open);
-        app.net = &net;
+        app.cache.net = &net;
         area_base = .{ .store = open, .dir = if (cache_dir) |path| std.mem.span(path) else "", .delay_ms = envNumber("ZKIT_MAPS_AREA_DELAY_MS") };
         area_base_set = true;
         try app.areas.attach(&area_base);

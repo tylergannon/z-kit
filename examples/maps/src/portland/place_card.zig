@@ -247,8 +247,8 @@ pub const Details = struct {
             c.gtk_label_set_max_width_chars(@ptrCast(link_text), 30);
         }
 
-        const saving = try self.app.saving.get();
-        const in_file = (try self.app.in_file.get()).saved.isSet(index);
+        const saving = try self.app.saving.now.get();
+        const in_file = (try self.app.saving.in_file.get()).saved.isSet(index);
         c.gtk_button_set_label(@ptrCast(self.save), if (saved) saving.savedLabel(in_file) else "\u{2606} Save");
         c.gtk_widget_set_tooltip_text(self.save, if (!saved) "Keep this place in Saved" else saving.tip(in_file, "Remove from your saved places"));
         if (saved) c.gtk_widget_add_css_class(self.save, "saved") else c.gtk_widget_remove_css_class(self.save, "saved");

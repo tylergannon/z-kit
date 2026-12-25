@@ -408,7 +408,7 @@ pub const Areas = struct {
         const app = areas.app;
         const pane = try app.panes[try app.active_pane.getUntracked()].getUntracked() orelse try app.panes[0].getUntracked() orelse return;
         const fit = fitting(app.map.world, info.spec.bounds, try pane.size.getUntracked());
-        try app.jumpTo(fit.lat, fit.lon, fit.level);
+        try app.camera.jumpTo(fit.lat, fit.lon, fit.level);
     }
 
     // ---- the chains ----

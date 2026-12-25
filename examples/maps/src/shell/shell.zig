@@ -138,8 +138,8 @@ pub const Shell = struct {
         c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.measure_bar.root);
         self.toast.build(app);
         c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.toast.root);
-        self.main.covered_left = Details.width + 24;
-        self.main.card_cover = world_ui.Card.width + 24;
+        self.main.motion.covered_left = Details.width + 24;
+        self.main.motion.card_cover = world_ui.Card.width + 24;
 
         const keys = c.gtk_event_controller_key_new();
         ui.connect(keys, "key-pressed", onKey, self);
@@ -268,7 +268,7 @@ pub const Shell = struct {
         var animate: c.gboolean = 1;
         c.g_object_get(settings, "gtk-enable-animations", &animate, @as(?*anyopaque, null));
         ui.report(prefs.Prefs.choose(p.system_calm, animate == 0));
-        const shown = (self.app.look_shown.getUntracked() catch prefs.Look{}).dark;
+        const shown = (self.app.looks.shown.getUntracked() catch prefs.Look{}).dark;
         if ((p.theme.getUntracked() catch .system) == .system) {
             if (self.scheme_held) c.gtk_settings_reset_property(settings, "gtk-interface-color-scheme");
             self.scheme_held = false;
@@ -298,16 +298,16 @@ pub const Shell = struct {
     /// window keeps the map, the header's buttons and the directions in reach.
     fn showSidebar(self: *Shell) anyerror!void {
         const app = self.app;
-        const width = try app.window_width.get();
+        const width = try app.layout.width.get();
         const directions = try app.trips.show.get();
         var need: u16 = Sidebar.width + comfortable_map;
         if (directions) need += TripPanel.width;
-        if (try app.show_compare.get()) need += comfortable_map;
+        if (try app.layout.compare.get()) need += comfortable_map;
         const room = width == 0 or width >= need;
-        try state.Prefs.choose(app.sidebar_room, room);
+        try state.Prefs.choose(app.layout.room, room);
         // Insisting lasts while the window is narrow, and gives way to directions opened after it.
-        if (try app.sidebar_forced.get() and (room or directions)) try app.sidebar_forced.set(false);
-        c.gtk_widget_set_visible(self.sidebar.root, @intFromBool(try app.sidebarOn()));
+        if (try app.layout.forced.get() and (room or directions)) try app.layout.forced.set(false);
+        c.gtk_widget_set_visible(self.sidebar.root, @intFromBool(try app.layout.sidebarOn()));
         // The header's buttons matter more than the app's name.
         c.gtk_widget_set_visible(self.header.title, @intFromBool(width == 0 or width >= 560));
     }
@@ -329,7 +329,7 @@ pub const Shell = struct {
         var top: f64 = 0;
         c.gtk_native_get_surface_transform(@ptrCast(self.window), &left, &top);
         const inside = @as(f64, @floatFromInt(width)) - 2 * left;
-        ui.report(state.Prefs.choose(self.app.window_width, @as(u16, @intFromFloat(std.math.clamp(inside, 0, 65535)))));
+        ui.report(state.Prefs.choose(self.app.layout.width, @as(u16, @intFromFloat(std.math.clamp(inside, 0, 65535)))));
     }
 
     /// The window's own colours follow the map's: `theme.css` keys them on this class.
@@ -339,7 +339,7 @@ pub const Shell = struct {
     /// changed here, another window of the app (Preferences, which has its own
     /// frames) could repaint in the new colours before the map has.
     fn showDark(self: *Shell) anyerror!void {
-        _ = try self.app.look_due.get();
+        _ = try self.app.looks.due.get();
         if (c.gtk_widget_get_mapped(self.window) == 0) return self.dress();
         if (self.dress_tick == 0) self.dress_tick = c.gtk_widget_add_tick_callback(self.window, onDress, self, null);
     }
@@ -357,9 +357,9 @@ pub const Shell = struct {
     fn dress(self: *Shell) void {
         // The one write of the look on show. The maps read it when they paint,
         // later in this same frame, so they are asked to paint in it.
-        const due = self.app.look_due.getUntracked() catch return;
-        const was = self.app.look_shown.getUntracked() catch return;
-        if (!std.meta.eql(due, was)) ui.report(self.app.look_shown.set(due));
+        const due = self.app.looks.due.getUntracked() catch return;
+        const was = self.app.looks.shown.getUntracked() catch return;
+        if (!std.meta.eql(due, was)) ui.report(self.app.looks.shown.set(due));
         self.readSystem();
         const dark = due.dark;
         if (dark) c.gtk_widget_add_css_class(self.window, "dark") else c.gtk_widget_remove_css_class(self.window, "dark");
@@ -368,7 +368,7 @@ pub const Shell = struct {
 
     /// The button is there when asked for in the menu, and whenever there is an area to look after.
     fn showAreasButton(self: *Shell) anyerror!void {
-        const wanted = try self.app.show_regions.get();
+        const wanted = try self.app.layout.regions.get();
         const any = (try self.app.areas.list()).len != 0;
         c.gtk_widget_set_visible(self.areas.button, @intFromBool(wanted or any or try self.app.areas.panel_open.get()));
     }
@@ -390,7 +390,7 @@ pub const Shell = struct {
 
     /// Mounts the overview while its switch is on; closing it disposes its whole scope.
     fn showOverview(self: *Shell) anyerror!void {
-        const wanted = try self.app.show_overview.get();
+        const wanted = try self.app.layout.overview.get();
         if (wanted and self.overview == null) {
             self.overview = try Overview.create(self.gpa, self.app, self.sidebar.root);
         } else if (!wanted) if (self.overview) |overview| {
@@ -401,12 +401,12 @@ pub const Shell = struct {
 
     /// Mounts the comparison map while its switch is on, starting from the main view.
     fn showCompare(self: *Shell) anyerror!void {
-        const wanted = try self.app.show_compare.get();
+        const wanted = try self.app.layout.compare.get();
         if (wanted and self.compare == null) {
             const from = try self.main.state.camera.getUntracked();
             const pane = try MapPane.create(self.gpa, self.app, 1, .{ .x = from.x, .y = from.y, .zoom = from.zoom * 0.5 }, &self.fonts);
             self.compare = pane;
-            pane.card_cover = world_ui.Card.width + 24;
+            pane.motion.card_cover = world_ui.Card.width + 24;
             const title = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
             ui.addClass(title, "card");
             ui.addClass(title, "pane-title");
@@ -475,7 +475,7 @@ pub const Shell = struct {
 
     fn focusSearch(self: *Shell, serial: u32, _: ?u32) anyerror!void {
         if (serial == 0) return;
-        if (!try self.app.sidebarOn()) try self.app.toggleSidebar();
+        if (!try self.app.layout.sidebarOn()) try self.app.toggleSidebar();
         // Not this instant: the menu is still closing, and when it has closed
         // the keyboard is handed back to the map it was opened on.
         if (self.focus_later == 0) self.focus_later = c.g_idle_add_full(c.G_PRIORITY_LOW, focusSearchNow, self, null);
@@ -524,7 +524,7 @@ pub const Shell = struct {
     // ---- handlers ----
 
     fn onCloseCompare(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        ui.report(of(data).app.show_compare.set(false));
+        ui.report(of(data).app.layout.compare.set(false));
     }
 
     fn onKey(_: ?*c.GtkEventControllerKey, keyval: c.guint, _: c.guint, mods: c.GdkModifierType, data: ?*anyopaque) callconv(.c) c.gboolean {
@@ -550,7 +550,7 @@ pub const Shell = struct {
         if (keyval == c.GDK_KEY_Menu or (keyval == c.GDK_KEY_F10 and mods & c.GDK_SHIFT_MASK != 0)) {
             // Wherever the keyboard is: the menu for the map last touched.
             const active = self.app.active_pane.getUntracked() catch 0;
-            (if (active == 1) self.compare orelse self.main else self.main).openMenuByKey();
+            (if (active == 1) self.compare orelse self.main else self.main).gestures.openMenuByKey();
             return 1;
         }
         if (keyval == c.GDK_KEY_Escape) {

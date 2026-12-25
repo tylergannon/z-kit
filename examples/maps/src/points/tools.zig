@@ -1,8 +1,10 @@
+//! Its own file so every change to a dropped pin is made here: others ask with `keep`, `release` and `putBack`.
+//!
 //! What the user does to a point of the map by hand: the menu opened there,
 //! pins dropped on it, and the line measured along it.
 //!
 //! Everything here is state and rules. The widgets that show it are in
-//! `tools_ui.zig`, and the marks on the map are drawn by `pane.zig`.
+//! `tools_ui.zig`, and the marks on the map are drawn by `marks.zig`.
 //!
 //! Three rules run through it:
 //!   * A menu, a pin and a measured point are where the user put them. An
@@ -63,6 +65,18 @@ pub const Pins = struct {
         .list = .{ .key = .id },
         .next_id = .{ .patch = keepHighest },
     };
+
+    /// Adds a pin that came in with a guide, under a number of its own. It is
+    /// here for that guide only, until the user makes it their own.
+    pub fn bring(book: *Pins, pin: *const Dropped) !u32 {
+        var fresh = pin.*;
+        fresh.id = book.next_id;
+        fresh.saved = true;
+        fresh.brought = true;
+        try book.list.append(fresh);
+        book.next_id += 1;
+        return fresh.id;
+    }
 
     fn keepHighest(mine: *u32, incoming: u32) void {
         mine.* = @max(mine.*, incoming);
@@ -499,7 +513,7 @@ pub const Tools = struct {
             },
             .search_nearby => {
                 const level = if (try app.panes[menu.pane].getUntracked()) |pane| app.map.world.level((try pane.camera.getUntracked()).zoom) else 15;
-                try app.jumpTo(at.lat, at.lon, @floatCast(@max(level, 14)));
+                try app.camera.jumpTo(at.lat, at.lon, @floatCast(@max(level, 14)));
                 try tools.tell(.search_near);
             },
             .measure => try tools.addPoint(at),
@@ -508,7 +522,7 @@ pub const Tools = struct {
             .copy_coordinates => try tools.tell(.copied),
             .center => {
                 const level = if (try app.panes[menu.pane].getUntracked()) |pane| app.map.world.level((try pane.camera.getUntracked()).zoom) else 15;
-                try app.jumpTo(at.lat, at.lon, @floatCast(level));
+                try app.camera.jumpTo(at.lat, at.lon, @floatCast(level));
             },
             .set_home, .set_work => {
                 const subject: guides_mod.Subject = switch (menu.target) {
@@ -624,6 +638,36 @@ pub const Tools = struct {
                 p.brought = false;
             }
         }.change);
+    }
+
+    // What points at a pin (a guide, Home, Work) asks for it here and never
+    // writes a pin itself. The same three as for a place, in `world.zig`.
+
+    /// Keeps a pin between runs because something is about to point at it.
+    pub fn keep(tools: *Tools, id: u32) !void {
+        try tools.setSaved(id, true);
+    }
+
+    /// Something stopped pointing at this pin. If nothing else does and it only
+    /// came with a guide, it goes, and its card with it. The user's own stays.
+    pub fn release(tools: *Tools, id: u32) !void {
+        var book = try tools.pins.getUntracked();
+        const i = find(&book, id) orelse return;
+        if (!book.list.slice()[i].brought or try tools.app.guides.pointedAt(.{ .kind = .pin, .id = id })) return;
+        _ = try book.list.orderedRemove(i);
+        if (try tools.card.getUntracked()) |card| if (card.id == id) try tools.closeCard();
+        try tools.pins.patch(book);
+    }
+
+    /// Puts back a pin that `release` let go, as it was and under its own
+    /// number. False when there is no room.
+    pub fn putBack(tools: *Tools, was: Dropped) !bool {
+        var book = try tools.pins.getUntracked();
+        if (book.list.len == max_pins) return false;
+        book.next_id = @max(book.next_id, was.id + 1);
+        try book.list.append(was);
+        try tools.pins.patch(book);
+        return true;
     }
 
     /// Puts the pin somewhere else. Its old address was for the old spot.
@@ -888,7 +932,8 @@ pub const Tools = struct {
         if (gone & 4 != 0) try tools.dropMenuQuestion();
     }
 
-    /// Pins kept from the last run, each with the number it had. Called once, before anything is on screen.
+    /// All the pins at once, each with the number it has: those kept from the
+    /// last run, or those here with the ones an imported guide brought.
     pub fn restore(tools: *Tools, kept: Pins) !void {
         try tools.pins.patch(kept);
     }
@@ -1412,7 +1457,7 @@ test "offline: pins, measuring and centring work, and nothing is asked" {
     try t.expectEqual(2, (try tools.measure.get()).len);
     try tools.openMenu(0, .{ .lat = 5, .lon = 6 }, 10, 10, .ground);
     try tools.act(.center);
-    try t.expectEqual(5, (try rig.app.jump.get()).?.lat);
+    try t.expectEqual(5, (try rig.app.camera.jump.get()).?.lat);
     try rig.host.settle();
     try t.expectEqual(0, Fake.calls.load(.seq_cst));
 

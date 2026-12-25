@@ -1118,7 +1118,7 @@ const DocView = struct {
         const index = @intFromPtr(c.g_object_get_data(@ptrCast(button), "zk-step")) - 1;
         // The turn is lit in the list and ringed on the map; the map comes to it.
         ui.report(self.trips.showTurn(.{ .row = @intCast(index), .at = self.step_at[index] }));
-        ui.report(self.panel.app.lookAt(switch (self.step_at[index]) {
+        ui.report(self.panel.app.camera.lookAt(switch (self.step_at[index]) {
             .local => |at| at,
             .spot => |at| .{ .x = @floatCast(at.x), .y = @floatCast(at.y) },
         }));

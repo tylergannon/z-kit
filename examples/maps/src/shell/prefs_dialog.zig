@@ -137,9 +137,9 @@ pub const PrefsDialog = struct {
         errdefer self.window = null;
         _ = try g.RenderEffect.new(owner, self, showChoices);
         _ = try g.RenderEffect.new(owner, self, showUsage);
-        self.dress((self.app.look_shown.getUntracked() catch prefs.Look{}).dark);
+        self.dress((self.app.looks.shown.getUntracked() catch prefs.Look{}).dark);
         _ = try g.watch(owner, self, touched, onTouched, false);
-        if (self.app.net) |net| ui.report(net.measure());
+        if (self.app.cache.net) |net| ui.report(net.measure());
         c.gtk_window_present(@ptrCast(window));
     }
 
@@ -227,14 +227,14 @@ pub const PrefsDialog = struct {
     }
 
     fn showUsage(self: *PrefsDialog) anyerror!void {
-        const used = try self.app.cache_used.get();
+        const used = try self.app.cache.used.get();
         const cap = try self.app.prefs.cache_cap_mb.get();
-        const limit = try self.app.cache_limit.get();
+        const limit = try self.app.cache.limit.get();
         const armed = try self.armed.get();
         const areas = &self.app.areas;
         const kept = try areas.totals.get();
         const count = (try areas.list()).len;
-        const has_store = self.app.net != null;
+        const has_store = self.app.cache.net != null;
         c.gtk_widget_set_sensitive(self.clear, @intFromBool(has_store and used != 0));
         c.gtk_widget_set_sensitive(self.cap, @intFromBool(has_store));
         c.gtk_widget_set_sensitive(self.manage, @intFromBool(has_store or areas.closed == .in_use));
@@ -253,7 +253,7 @@ pub const PrefsDialog = struct {
         var u: [32]u8 = undefined;
         const mb = areas_mod.sizeText(&u, used);
         if (armed) return ui.setTextFmt(self.usage, "Remove the {s} of map you have only looked at? Your offline areas ({s}) are not touched.", .{ mb, areas_mod.sizeText(&b, kept.areas) });
-        if (try self.app.cache_problem.get()) {
+        if (try self.app.cache.problem.get()) {
             // Say the limit that really applies, not the one that was asked for.
             if (limit.refused_mb != null and limit.in_force_mb != 0) return ui.setTextFmt(self.usage, "A limit of {d} MB could not be set; {d} MB still applies. Using {s}.", .{ limit.refused_mb.?, limit.in_force_mb, mb });
             return ui.setTextFmt(self.usage, "The cache could not be changed; the limit is not in force. Using {s}.", .{mb});
@@ -311,7 +311,7 @@ pub const PrefsDialog = struct {
         if (self.window == null) return;
         const on = c.gtk_switch_get_active(toggle) != 0;
         // The store first, here and now; the preference then tells everything else.
-        if (self.app.net) |net| ui.report(net.setOffline(on));
+        if (self.app.cache.net) |net| ui.report(net.setOffline(on));
         ui.report(Prefs.choose(self.app.prefs.offline_only, on));
     }
 
@@ -328,7 +328,7 @@ pub const PrefsDialog = struct {
         const armed = self.armed.getUntracked() catch false;
         ui.report(self.armed.set(!armed));
         if (!armed) return;
-        if (self.app.net) |net| ui.report(net.clear());
+        if (self.app.cache.net) |net| ui.report(net.clear());
     }
 
     fn onKeep(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
@@ -345,7 +345,7 @@ pub const PrefsDialog = struct {
     }
 
     fn touched(self: *PrefsDialog) anyerror!u32 {
-        return self.app.cache_touched.get();
+        return self.app.cache.touched.get();
     }
 
     /// The map fetched something, so the cache may have grown: measure it once things settle.
@@ -357,7 +357,7 @@ pub const PrefsDialog = struct {
     fn onMeasure(data: ?*anyopaque) callconv(.c) c.gboolean {
         const self = of(data);
         self.timer = 0;
-        if (self.app.net) |net| ui.report(net.measure());
+        if (self.app.cache.net) |net| ui.report(net.measure());
         return 0;
     }
 

@@ -100,7 +100,7 @@ pub const Overview = struct {
     // The window publishes this at the start of the frame. Invalidate this
     // view before the write returns, while GTK can still paint it this frame.
     fn repaintLook(self: *Overview) anyerror!void {
-        _ = try self.app.look_shown.get();
+        _ = try self.app.looks.shown.get();
         c.gtk_widget_queue_draw(self.area);
     }
 
@@ -126,7 +126,7 @@ pub const Overview = struct {
     fn onDraw(_: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, w: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         const size: geo.Size = .{ .w = @floatFromInt(w), .h = @floatFromInt(h) };
-        const look = self.app.look_shown.getUntracked() catch prefs.Look{};
+        const look = self.app.looks.shown.getUntracked() catch prefs.Look{};
         if (self.base == null or !std.meta.eql(self.base_size, size) or !std.meta.eql(self.base_look, look)) {
             if (self.base) |old| c.cairo_surface_destroy(old);
             // Match the window's pixel density so the cached map stays sharp.
@@ -188,6 +188,6 @@ pub const Overview = struct {
     }
 
     fn onClose(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        ui.report(of(data).app.show_overview.set(false));
+        ui.report(of(data).app.layout.overview.set(false));
     }
 };

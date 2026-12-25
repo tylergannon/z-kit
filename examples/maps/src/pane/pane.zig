@@ -1,13 +1,14 @@
 //! One map view: a drawing area with pan, zoom and pins, plus its floating controls.
 //!
-//! Pointer and key handlers only write this pane's signals or the app's inputs.
+//! Owns the order everything is painted in and which marks and names get room
+//! first (`onSnapshot`); a new layer is added there and nowhere else. The hand
+//! is `gestures.zig`, movement `motion.zig`, hits `pick.zig`, marks `marks.zig`.
 //! Painting, the readout, the scale bar and the cursor each follow from effects.
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
 const geo = @import("../geo.zig");
 const route = @import("../trips/route.zig");
-const mapdata = @import("../portland/mapdata.zig");
 const pins = @import("../portland/pins.zig");
 const render = @import("../portland/render.zig");
 const state = @import("../state.zig");
@@ -16,29 +17,14 @@ const prefs = @import("../prefs.zig");
 const canvas = @import("canvas.zig");
 const layer_mod = @import("../ground/layer.zig");
 const names_mod = @import("../ground/names.zig");
-const transit = @import("../ground/transit.zig");
-const carto = @import("../ground/carto.zig");
 const marks_mod = @import("marks.zig");
-const tools_mod = @import("../points/tools.zig");
+const Pick = @import("pick.zig").Pick;
+const Motion = @import("motion.zig").Motion;
+const Gestures = @import("gestures.zig").Gestures;
+const TransitKey = @import("transit_key.zig").TransitKey;
 const tools_ui = @import("../points/tools_ui.zig");
-const guides_ui = @import("../guides/guides_ui.zig");
-const guides_mod = @import("../guides/guides.zig");
 const Overlay = @import("../offline/overlay.zig").Overlay;
 const Camera = geo.Camera;
-const Point = geo.Point;
-
-const Anim = union(enum) {
-    /// Zoom toward `zoom`, keeping the world point under `anchor` still.
-    zoom: struct { anchor: Point, zoom: f32 },
-    /// Rise, travel and come down. `t` runs 0 to 1.
-    fly: struct { flight: geo.Flight, t: f32 = 0 },
-    /// Coasting after a flick, in screen pixels per second.
-    fling: Point,
-    /// With animations off: stay put while the pictures for `to` are fetched,
-    /// then cut to it, so the cut never lands on empty ground. `left` is the
-    /// longest it waits, in seconds.
-    wait: struct { to: Camera, left: f32 },
-};
 
 pub const MapPane = struct {
     gpa: std.mem.Allocator,
@@ -51,47 +37,27 @@ pub const MapPane = struct {
     corner: *c.GtkWidget,
     scale_area: *c.GtkWidget,
     scale_label: *c.GtkWidget,
-    /// The key to the transit look's lines. There only while that look is shown.
-    key: *c.GtkWidget,
-    key_rows: [transit.Mode.all.len]KeyRow = undefined,
+    key: TransitKey = undefined,
 
     signals: ui.Connections = .{},
 
-    drag_from: Camera = .{},
-    drag_last: Point = .{},
-    drag_velocity: Point = .{},
-    drag_time: i64 = 0,
-    /// The camera and the fingers' midpoint when a pinch began.
-    pinch_from: Camera = .{},
-    pinch_at: Point = .{},
-    /// When the last two-finger slide moved the map, to tell a flick from a stop.
-    slide_time: i64 = 0,
-    anim: ?Anim = null,
-    tick: c.guint = 0,
-    tick_time: i64 = 0,
     draws: u64 = 0,
     draw_micros: i64 = 0,
     /// Ready-drawn labels and pins. Only the draw callback touches them.
     sprites: render.Sprites,
     use_sprites: bool = true,
-    /// Screen width on the left that a floating card covers; fly-to aims clear of it.
-    covered_left: f32 = 0,
-    /// How much of this map's left a place-of-the-world card covers when it is open here.
-    card_cover: f32 = 0,
-    /// The star on a saved world place. Made on first use, dropped with the pane.
-    star: ?*c.PangoLayout = null,
-    /// The symbols of guides, shaped once each.
-    badges: [guides_mod.symbols.len]?*c.PangoLayout = @splat(null),
     /// The offline areas outlined over this map.
     areas: Overlay = undefined,
     /// The user's own marks on this map: pins, the measured line, the menu's point.
     marks: marks_mod.Marks = undefined,
     /// The menu for a point of this map.
     menu: tools_ui.Menu = undefined,
-    /// What a press on the map took hold of: the map itself, a measured point, or the open pin.
-    held: Held = .map,
-    /// From the pointer to the foot of what is held, so it does not jump to the pointer when taken.
-    grip: Point = .{ .x = 0, .y = 0 },
+    /// What is under a point of this map.
+    pick: Pick = undefined,
+    /// How the map moves by itself.
+    motion: Motion = undefined,
+    /// What the hand does to it.
+    gestures: Gestures = undefined,
     busy: g.Suspense = undefined,
     busy_pill: *c.GtkWidget,
     busy_spinner: *c.GtkWidget,
@@ -108,13 +74,9 @@ pub const MapPane = struct {
     gaps: usize = 0,
     /// Gaps of a tenth of a second or more while the map was moving.
     stalls: usize = 0,
-    was_moving: bool = false,
     clocked_frames: usize = 0,
     last_frame: i64 = 0,
     const stat_samples = 8192;
-    const Held = union(enum) { map, point: u8, pin: u32 };
-    /// How far down the view that card can reach when it is at its tallest.
-    const card_reach = 560;
 
     pub fn create(gpa: std.mem.Allocator, app: *state.App, index: u8, camera: Camera, fonts: *const render.Fonts) !*MapPane {
         const self = try gpa.create(MapPane);
@@ -133,7 +95,6 @@ pub const MapPane = struct {
             .corner = ui.box(c.GTK_ORIENTATION_VERTICAL, 6),
             .scale_area = ui.widget(c.gtk_drawing_area_new()),
             .scale_label = ui.label("", "scale-label"),
-            .key = ui.box(c.GTK_ORIENTATION_VERTICAL, 2),
             .busy_pill = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 7),
             .busy_spinner = ui.widget(c.gtk_spinner_new()),
             .sprites = .init(gpa),
@@ -146,8 +107,14 @@ pub const MapPane = struct {
         self.use_sprites = sprites_wanted == null or !std.mem.eql(u8, std.mem.span(sprites_wanted), "off");
         _ = c.g_object_ref_sink(self.root);
         errdefer c.g_object_unref(self.root);
+        self.marks = .{ .app = app, .area = self.area, .index = index };
+        self.pick = .{ .app = app, .view = &self.state, .marks = &self.marks };
+        self.motion = .{ .app = app, .view = &self.state, .area = self.area, .ground = &self.world };
+        self.gestures = .{ .app = app, .view = &self.state, .area = self.area, .motion = &self.motion, .pick = &self.pick, .marks = &self.marks, .ground = &self.world };
         self.build(index);
         errdefer self.signals.disconnectAll();
+        self.gestures.connect();
+        errdefer self.gestures.disconnect();
         try self.state.init(app, index, app.map.world.limit(camera, .{}));
         errdefer self.state.deinit();
 
@@ -162,7 +129,6 @@ pub const MapPane = struct {
         _ = try g.RenderEffect.new(owner, self, repaint);
         _ = try g.ImmediateEffect.new(owner, self, repaintLook);
         _ = try g.RenderEffect.new(owner, self, repaintWorldPins);
-        self.marks = .{ .app = app, .area = self.area, .index = index };
         self.menu.build(app, index, self.area);
         try self.menu.watch(owner);
         _ = try g.RenderEffect.new(owner, self, repaintTools);
@@ -173,32 +139,27 @@ pub const MapPane = struct {
         _ = try g.watch(owner, self, chosenLook, onChosen, true);
         _ = try g.RenderEffect.new(owner, self, showReadout);
         _ = try g.RenderEffect.new(owner, self, showScale);
-        _ = try g.RenderEffect.new(owner, self, showKey);
+        try self.key.watch(owner);
         _ = try g.RenderEffect.new(owner, self, showCursor);
-        _ = try g.watch(owner, self, wantedPlace, flyToPlace, false);
-        _ = try g.watch(owner, self, wantedSpot, flyToSpot, false);
-        _ = try g.watch(owner, self, wantedArea, flyToArea, false);
-        _ = try g.watch(owner, self, wantedJump, flyToJump, false);
-        _ = try g.watch(owner, self, steeredCount, onSteered, false);
+        try self.motion.watch(owner);
         return self;
     }
 
     /// Stops the pane's effects, cuts every callback into it, then releases its
     /// widgets and frees it. The caller has already taken `root` out of its parent.
     pub fn destroy(self: *MapPane) void {
-        if (self.tick != 0) c.gtk_widget_remove_tick_callback(self.area, self.tick);
+        self.motion.deinit();
         self.state.deinit();
         self.signals.disconnectAll();
+        self.gestures.disconnect();
         self.menu.deinit();
         self.marks.deinit();
         canvas.detach(self.area);
         self.world.deinit();
         self.sprites.deinit();
-        if (self.star) |layout| c.g_object_unref(layout);
-        for (self.badges) |badge| if (badge) |layout| c.g_object_unref(layout);
         self.areas.deinit();
         c.gtk_drawing_area_set_draw_func(@ptrCast(self.scale_area), null, null, null);
-        for (&self.key_rows) |*row| c.gtk_drawing_area_set_draw_func(@ptrCast(row.area), null, null, null);
+        self.key.deinit();
         c.g_object_unref(self.root);
         self.gpa.destroy(self);
     }
@@ -240,46 +201,6 @@ pub const MapPane = struct {
         c.gtk_widget_set_visible(self.busy_pill, 0);
         c.gtk_overlay_add_overlay(@ptrCast(self.root), self.busy_pill);
 
-        const drag = c.gtk_gesture_drag_new();
-        c.gtk_gesture_single_set_button(@ptrCast(drag), 1);
-        self.signals.connect(drag, "drag-begin", onDragBegin, self);
-        self.signals.connect(drag, "drag-update", onDragUpdate, self);
-        self.signals.connect(drag, "drag-end", onDragEnd, self);
-        c.gtk_widget_add_controller(area, @ptrCast(drag));
-
-        const click = c.gtk_gesture_click_new();
-        c.gtk_gesture_single_set_button(@ptrCast(click), 1);
-        self.signals.connect(click, "pressed", onPressed, self);
-        c.gtk_widget_add_controller(area, @ptrCast(click));
-
-        // The other button opens the menu for the point under it.
-        const other = c.gtk_gesture_click_new();
-        c.gtk_gesture_single_set_button(@ptrCast(other), 3);
-        self.signals.connect(other, "pressed", onOtherPressed, self);
-        c.gtk_widget_add_controller(area, @ptrCast(other));
-
-        // A wheel sends clicks; a trackpad sends the fingers' travel in pixels, and
-        // says how fast they were going when they lifted.
-        const scroll = c.gtk_event_controller_scroll_new(c.GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES | c.GTK_EVENT_CONTROLLER_SCROLL_KINETIC);
-        self.signals.connect(scroll, "scroll-begin", onScrollBegin, self);
-        self.signals.connect(scroll, "scroll", onScroll, self);
-        self.signals.connect(scroll, "decelerate", onDecelerate, self);
-        c.gtk_widget_add_controller(area, scroll);
-
-        const pinch = c.gtk_gesture_zoom_new();
-        self.signals.connect(pinch, "begin", onPinchBegin, self);
-        self.signals.connect(pinch, "scale-changed", onPinch, self);
-        c.gtk_widget_add_controller(area, @ptrCast(pinch));
-
-        const motion = c.gtk_event_controller_motion_new();
-        self.signals.connect(motion, "motion", onMotion, self);
-        self.signals.connect(motion, "leave", onLeave, self);
-        c.gtk_widget_add_controller(area, motion);
-
-        const keys = c.gtk_event_controller_key_new();
-        self.signals.connect(keys, "key-pressed", onKey, self);
-        c.gtk_widget_add_controller(area, keys);
-
         // Zoom buttons, top right.
         const zoom = ui.box(c.GTK_ORIENTATION_VERTICAL, 0);
         ui.addClass(zoom, "card");
@@ -305,27 +226,9 @@ pub const MapPane = struct {
         c.gtk_widget_set_valign(corner, c.GTK_ALIGN_END);
         ui.addClass(corner, "map-corner");
         c.gtk_widget_set_can_target(corner, 0);
-        // The key to the lines, above them: what each kind looks like, and what the map does not know.
-        ui.addClass(self.key, "card");
-        ui.addClass(self.key, "transit-key");
-        c.gtk_widget_set_halign(self.key, c.GTK_ALIGN_START);
-        c.gtk_widget_set_visible(self.key, 0);
-        ui.a11yName(self.key, "Key to the lines");
-        for (&self.key_rows, transit.Mode.all) |*row, mode| {
-            row.* = .{ .pane = self, .mode = mode, .area = ui.widget(c.gtk_drawing_area_new()) };
-            const line = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
-            c.gtk_widget_set_size_request(row.area, 34, 12);
-            c.gtk_widget_set_valign(row.area, c.GTK_ALIGN_CENTER);
-            c.gtk_drawing_area_set_draw_func(@ptrCast(row.area), onDrawKey, row, null);
-            ui.append(line, row.area);
-            ui.append(line, ui.label(mode.word(), null));
-            ui.append(self.key, line);
-        }
-        const told = ui.label("Colours show the kind of line. This map has no service colours or line numbers.", "transit-key-note");
-        c.gtk_label_set_wrap(@ptrCast(told), 1);
-        c.gtk_label_set_max_width_chars(@ptrCast(told), 24);
-        ui.append(self.key, told);
-        ui.append(corner, self.key);
+        // The key to the lines, above them.
+        self.key.build(self.app.looks.shown);
+        ui.append(corner, self.key.root);
         ui.addClass(self.readout, "card");
         ui.append(corner, self.readout);
         const scale = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
@@ -352,21 +255,6 @@ pub const MapPane = struct {
         return @ptrCast(@alignCast(data.?));
     }
 
-    fn scene(self: *MapPane) !pins.View {
-        return .{
-            .map = self.app.map,
-            .cam = try self.state.camera.getUntracked(),
-            .size = try self.state.size.getUntracked(),
-            .shown = try self.app.browse.matching.getUntracked(),
-            .focused = try self.app.browse.focused.getUntracked(),
-            .riding = (try self.app.look_shown.getUntracked()).style == .transit,
-            .selected = try self.app.browse.selected.getUntracked(),
-            .hovered = try self.app.browse.hovered.getUntracked(),
-            .saved = try self.app.browse.saved.getUntracked(),
-            .in_trip = (try self.app.trips.sequence.getUntracked()).places(),
-        };
-    }
-
     // ---- effects: the only code that touches this pane's widgets after build ----
 
     /// The "Finding route" pill. Reading the plan in this pane's own effect is what
@@ -384,7 +272,7 @@ pub const MapPane = struct {
     // The window publishes this at the start of the frame. Invalidate this
     // view before the write returns, while GTK can still paint it this frame.
     fn repaintLook(self: *MapPane) anyerror!void {
-        _ = try self.app.look_shown.get();
+        _ = try self.app.looks.shown.get();
         c.gtk_widget_queue_draw(self.area);
     }
 
@@ -464,7 +352,7 @@ pub const MapPane = struct {
     }
 
     fn offlineWanted(self: *MapPane) anyerror!u32 {
-        return self.app.net_epoch.get();
+        return self.app.cache.epoch.get();
     }
 
     /// The store has gone online or offline, which changes what can be had: ask
@@ -481,18 +369,18 @@ pub const MapPane = struct {
             // With areas saved, their list is the way to one of them.
             if (self.app.areas.infos.len != 0) return ui.report(self.app.areas.openPanel());
             ui.report(self.app.select(null));
-            return ui.report(self.app.jumpTo(self.app.map.lat0, self.app.map.lon0, 15));
+            return ui.report(self.app.camera.jumpTo(self.app.map.lat0, self.app.map.lon0, 15));
         }
         ui.report(self.world.retry());
     }
 
     /// With two maps open, the one the sidebar follows gets a thin frame.
     fn isMarked(self: *MapPane) !bool {
-        return try self.app.show_compare.get() and try self.app.active_pane.get() == self.state.index;
+        return try self.app.layout.compare.get() and try self.app.active_pane.get() == self.state.index;
     }
 
     fn showReadout(self: *MapPane) anyerror!void {
-        const visible = try self.app.show_readout.get();
+        const visible = try self.app.layout.readout.get();
         c.gtk_widget_set_visible(self.readout, @intFromBool(visible));
         if (!visible) return;
         const cam = try self.state.camera.get();
@@ -522,136 +410,12 @@ pub const MapPane = struct {
         c.gtk_widget_queue_draw(self.scale_area);
     }
 
-    /// The key is there with the look it explains, in that look's own colours.
-    fn showKey(self: *MapPane) anyerror!void {
-        const look = try self.app.look_shown.get();
-        c.gtk_widget_set_visible(self.key, @intFromBool(look.style == .transit));
-        for (&self.key_rows) |*row| c.gtk_widget_queue_draw(row.area);
-    }
-
-    const KeyRow = struct { pane: *MapPane, mode: transit.Mode, area: *c.GtkWidget };
-
-    fn onDrawKey(_: ?*c.GtkDrawingArea, cr: ?*c.cairo_t, w: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
-        const row: *KeyRow = @ptrCast(@alignCast(data.?));
-        const look = row.pane.app.look_shown.getUntracked() catch return;
-        // On the ground's own colour, as on the map.
-        const pal = carto.Palette.of(.{ .style = .transit, .dark = look.dark });
-        c.cairo_set_source_rgb(cr, pal.land.r, pal.land.g, pal.land.b);
-        c.cairo_paint(cr);
-        transit.drawKeyLine(cr.?, row.mode, .{ .style = .transit, .dark = look.dark }, 0, @floatFromInt(w), @as(f64, @floatFromInt(h)) / 2);
-    }
-
     fn showCursor(self: *MapPane) anyerror!void {
         const dragging = try self.state.dragging.get();
         const over_pin = try self.state.pin_hover.get() != null;
         // Measuring, or placing a pin: the next click sets a point.
         const placing = (try self.app.tools.measure.get()).on or (if (try self.app.tools.card.get()) |card| card.moving else false);
         c.gtk_widget_set_cursor_from_name(self.area, if (dragging) "grabbing" else if (placing) "crosshair" else if (over_pin) "pointer" else "grab");
-    }
-
-    fn wantedPlace(self: *MapPane) anyerror!?mapdata.PlaceIndex {
-        return self.app.goto.get();
-    }
-
-    /// Runs on each "show on map" request, never on the first subscribe.
-    /// Only the pane the user last touched moves.
-    fn flyToPlace(self: *MapPane, wanted: ?mapdata.PlaceIndex, _: ??mapdata.PlaceIndex) anyerror!void {
-        const place = wanted orelse return;
-        if (try self.app.active_pane.getUntracked() != self.state.index) return;
-        const cam = try self.state.camera.getUntracked();
-        const size = try self.state.size.getUntracked();
-        const target = self.app.map.places[place].at;
-        // Keep the zoom the user chose; only come closer from far out, where pins are dots.
-        const zoom: f32 = if (cam.zoom >= 1.0) cam.zoom else 1.9;
-        // Aim for the part of the map no floating card covers: beside the card when
-        // there is room, otherwise low in the view, under it.
-        var dx: f32 = 0;
-        var dy: f32 = 0;
-        if (self.covered_left > 0) {
-            if (size.w > self.covered_left + 360) {
-                dx = self.covered_left / 2;
-            } else if (size.h > 420) dy = size.h / 2 - 120;
-        }
-        self.flyTo(.{ .x = target.x - dx / zoom, .y = target.y - dy / zoom, .zoom = zoom });
-    }
-
-    fn wantedSpot(self: *MapPane) anyerror!?Point {
-        return self.app.look_at.get();
-    }
-
-    /// A street or a turn: centre it in the part of the map no card covers, close enough to read.
-    fn flyToSpot(self: *MapPane, wanted: ?Point, _: ??Point) anyerror!void {
-        const at = wanted orelse return;
-        if (try self.app.active_pane.getUntracked() != self.state.index) return;
-        const cam = try self.state.camera.getUntracked();
-        const size = try self.state.size.getUntracked();
-        const zoom = @max(cam.zoom, 1.9);
-        const card_open = try self.app.browse.selected.getUntracked() != null;
-        const dx: f32 = if (card_open and self.covered_left > 0 and size.w > self.covered_left + 360) self.covered_left / 2 else 0;
-        self.flyTo(.{ .x = at.x - dx / zoom, .y = at.y, .zoom = zoom });
-    }
-
-    fn wantedJump(self: *MapPane) anyerror!?state.Jump {
-        return self.app.jump.get();
-    }
-
-    /// A city or typed coordinates, anywhere on the planet.
-    fn flyToJump(self: *MapPane, wanted: ?state.Jump, _: ??state.Jump) anyerror!void {
-        const to = wanted orelse return;
-        if (try self.app.active_pane.getUntracked() != self.state.index) return;
-        const world = self.app.map.world;
-        const at = world.fromLatLon(.{ .lat = to.lat, .lon = to.lon });
-        const zoom = world.zoomOf(to.level);
-        // With a card open, arrive beside it when there is room, otherwise below it.
-        const size = try self.state.size.getUntracked();
-        var dx: f32 = 0;
-        var dy: f32 = 0;
-        const cover = try self.cardCover();
-        if (cover > 0) {
-            if (size.w > cover + 360) {
-                dx = cover / 2;
-            } else if (size.h > 420) dy = size.h / 2 - 120;
-        }
-        self.flyTo(.{ .x = at.x - dx / zoom, .y = at.y - dy / zoom, .zoom = zoom });
-    }
-
-    /// How much of the left of this map a card covers now: Portland's, which is
-    /// always over the main map, or the world's, which is over the map it was opened from.
-    fn cardCover(self: *MapPane) !f32 {
-        if (self.state.index == 0 and try self.app.browse.selected.getUntracked() != null) return self.covered_left;
-        if (try self.app.world.card.getUntracked()) |card| if (card.pane == self.state.index) return self.card_cover;
-        if (try self.app.tools.card.getUntracked()) |card| if (card.pane == self.state.index) return self.card_cover;
-        return 0;
-    }
-
-    fn wantedArea(self: *MapPane) anyerror!?state.Area {
-        return self.app.show_area.get();
-    }
-
-    /// The whole trip: fit it into the part of the map no card covers, with room round the pins.
-    fn flyToArea(self: *MapPane, wanted: ?state.Area, _: ??state.Area) anyerror!void {
-        const area = wanted orelse return;
-        if (try self.app.active_pane.getUntracked() != self.state.index) return;
-        const size = try self.state.size.getUntracked();
-        const cover = try self.cardCover();
-        // Beside the card whenever a usable strip is left there, even a narrow one:
-        // a smaller trip in the clear beats a bigger one with a stop under the card.
-        const covered: f32 = if (size.w > cover + 200) cover else 0;
-        const room_w = @max(100, size.w - covered - 140);
-        const room_h = @max(120, size.h - 200);
-        const rect = area.rect;
-        const zoom = std.math.clamp(@min(room_w / @max(1, rect.width()), room_h / @max(1, rect.height())), self.app.map.world.zoomOf(geo.World.min_level), 3.2);
-        self.flyTo(.{ .x = (rect.x0 + rect.x1) / 2 - covered / 2 / zoom, .y = (rect.y0 + rect.y1) / 2, .zoom = zoom });
-    }
-
-    // ---- animation ----
-
-    fn start(self: *MapPane, anim: Anim) void {
-        self.anim = anim;
-        if (self.tick == 0) {
-            self.tick_time = 0;
-            self.tick = c.gtk_widget_add_tick_callback(self.area, onTick, self, null);
-        }
     }
 
     fn arrivals(self: *MapPane) anyerror!u64 {
@@ -680,155 +444,7 @@ pub const MapPane = struct {
     /// And a chosen look that was waiting for them may now be ready to show.
     fn onArrival(self: *MapPane, _: u64, _: ?u64) anyerror!void {
         try self.reportLook();
-        try self.app.cache_touched.set(try self.app.cache_touched.getUntracked() +% 1);
-    }
-
-    fn steeredCount(self: *MapPane) anyerror!u32 {
-        return self.state.steered.get();
-    }
-
-    fn onSteered(self: *MapPane, _: u32, _: ?u32) anyerror!void {
-        self.halt();
-    }
-
-    /// Stops whatever is moving the map. A hand on the map always wins.
-    fn halt(self: *MapPane) void {
-        self.anim = null;
-        self.rested();
-    }
-
-    /// A movement has ended. The wait until the next one is rest, and is not
-    /// counted as a gap between two frames of a moving map.
-    fn rested(self: *MapPane) void {
-        self.was_moving = false;
-    }
-
-    /// Animations are switched off, here or on the desktop.
-    fn calm(self: *MapPane) bool {
-        return self.app.prefs.calm.getUntracked() catch false;
-    }
-
-    /// Goes to `wanted` by rising, travelling and coming down, the short way
-    /// round the planet. With animations off it simply goes.
-    pub fn flyTo(self: *MapPane, wanted: Camera) void {
-        const from = self.state.camera.getUntracked() catch return;
-        const size = self.state.size.getUntracked() catch return;
-        var to = self.state.limit(wanted) catch return;
-        to.x = self.app.map.world.nearest(from.x, to.x);
-        if (self.calm()) {
-            // A short hop over ground already on show can cut at once.
-            if (self.world.whole(to, size, self.displayScale())) {
-                self.halt();
-                return ui.report(self.state.moveTo(to));
-            }
-            return self.start(.{ .wait = .{ .to = to, .left = calm_wait } });
-        }
-        self.start(.{ .fly = .{ .flight = .plan(from, to, size) } });
-    }
-
-    /// Where the map will be once the running animation ends.
-    fn heading(self: *MapPane) Camera {
-        const cam = self.state.camera.getUntracked() catch Camera{};
-        return switch (self.anim orelse return cam) {
-            .fly => |f| f.flight.to,
-            .wait => |w| w.to,
-            else => cam,
-        };
-    }
-
-    fn onTick(_: [*c]c.GtkWidget, clock: ?*c.GdkFrameClock, data: ?*anyopaque) callconv(.c) c.gboolean {
-        const self = of(data);
-        const now = c.gdk_frame_clock_get_frame_time(clock);
-        const dt: f32 = if (self.tick_time == 0) 1.0 / 60.0 else std.math.clamp(@as(f32, @floatFromInt(now - self.tick_time)) / 1e6, 0.001, 0.05);
-        self.tick_time = now;
-        const done = self.step(dt) catch |err| blk: {
-            std.log.err("maps: {t}", .{err});
-            break :blk true;
-        };
-        if (!done) return 1;
-        self.anim = null;
-        self.rested();
-        self.tick = 0;
-        return 0;
-    }
-
-    /// Advances the running animation by writing the camera signal. True when it has settled.
-    fn step(self: *MapPane, dt: f32) !bool {
-        const anim = self.anim orelse return true;
-        const cam = try self.state.camera.getUntracked();
-        const size = try self.state.size.getUntracked();
-        switch (anim) {
-            .zoom => |z| {
-                const gap = @log(z.zoom) - @log(cam.zoom);
-                const settled = @abs(gap) < 0.003;
-                const next = if (settled) z.zoom else @exp(@log(cam.zoom) + gap * (1 - @exp(-dt * 16)));
-                try self.state.moveTo(cam.zoomedAbout(size, z.anchor, next));
-                // Also settled when the map's limits stopped the zoom short of its target.
-                return settled or (try self.state.camera.getUntracked()).zoom == cam.zoom;
-            },
-            .fly => |f| {
-                const t = @min(1, f.t + dt / f.flight.seconds());
-                try self.state.moveTo(f.flight.at(t));
-                self.anim = .{ .fly = .{ .flight = f.flight, .t = t } };
-                return t >= 1;
-            },
-            .wait => |w| {
-                const left = w.left - dt;
-                if (left <= 0 or self.world.whole(w.to, size, self.displayScale())) {
-                    try self.state.moveTo(w.to);
-                    return true;
-                }
-                self.anim = .{ .wait = .{ .to = w.to, .left = left } };
-                // Each frame orders what is still missing over there.
-                c.gtk_widget_queue_draw(self.area);
-                return false;
-            },
-            .fling => |v| {
-                // Coasts on, losing speed evenly, the way a thrown thing slides to rest.
-                const decay = @exp(-dt * fling_drag);
-                const next: Point = .{ .x = v.x * decay, .y = v.y * decay };
-                try self.state.moveTo(cam.panned(v.x * dt, v.y * dt));
-                self.anim = .{ .fling = next };
-                return std.math.hypot(next.x, next.y) < 12 or std.meta.eql(cam, try self.state.camera.getUntracked());
-            },
-        }
-    }
-
-    /// How fast a coasting map loses speed, per second. A flick travels its
-    /// speed divided by this: 1500 px/s carries about 430 px.
-    const fling_drag = 3.5;
-    /// The longest a cut waits for its destination's pictures, in seconds.
-    const calm_wait = 1.5;
-
-    fn fling(self: *MapPane, v: Point) void {
-        if (self.calm()) return;
-        self.start(.{ .fling = v });
-    }
-
-    fn zoomBy(self: *MapPane, factor: f32, anchor: Point) void {
-        const world = self.app.map.world;
-        const from = switch (self.anim orelse Anim{ .fling = .{} }) {
-            .zoom => |z| z.zoom,
-            else => (self.state.camera.getUntracked() catch return).zoom,
-        };
-        const to = std.math.clamp(from * factor, world.zoomOf(geo.World.min_level), world.zoomOf(geo.World.max_level));
-        if (self.calm()) {
-            self.halt();
-            return self.zoomNow(to, anchor);
-        }
-        self.start(.{ .zoom = .{ .anchor = anchor, .zoom = to } });
-    }
-
-    /// Zooms at once, with the ground under `anchor` staying put.
-    fn zoomNow(self: *MapPane, zoom: f32, anchor: Point) void {
-        const cam = self.state.camera.getUntracked() catch return;
-        const size = self.state.size.getUntracked() catch return;
-        ui.report(self.state.moveTo(cam.zoomedAbout(size, anchor, zoom)));
-    }
-
-    fn centre(self: *MapPane) Point {
-        const size = self.state.size.getUntracked() catch geo.Size{};
-        return .{ .x = size.w / 2, .y = size.h / 2 };
+        try self.app.cache.touched.set(try self.app.cache.touched.getUntracked() +% 1);
     }
 
     // ---- GTK handlers: write inputs, nothing else ----
@@ -839,19 +455,14 @@ pub const MapPane = struct {
         const self: *MapPane = @ptrCast(@alignCast(ctx));
         const began = c.g_get_monotonic_time();
         defer self.clocked(began);
-        const view = self.scene() catch return;
+        const view = self.pick.scene() catch return;
         if (view.size.w < 1 or view.size.h < 1) return;
-        const sharp = self.displayScale();
+        const sharp = canvas.scale(self.area);
         const chosen = self.app.prefs.look.getUntracked() catch prefs.Look{};
-        const shown = self.app.look_shown.getUntracked() catch chosen;
+        const shown = self.app.looks.shown.getUntracked() catch chosen;
         // Where the map will be when the running animation ends: pictures are ordered for there.
-        const ahead: ?Camera = if (self.anim) |anim| switch (anim) {
-            .zoom => |z| self.state.limit(view.cam.zoomedAbout(view.size, z.anchor, z.zoom)) catch null,
-            .fly => |f| f.flight.to,
-            .wait => |w| w.to,
-            .fling => null,
-        } else null;
-        const moving = self.anim != null or (self.state.dragging.getUntracked() catch false);
+        const ahead = self.motion.destination(view.cam, view.size);
+        const moving = self.motion.moving();
 
         // Whole device pixels from here: a picture's edge on a half pixel shows as a hairline.
         c.gtk_snapshot_save(snapshot);
@@ -892,7 +503,7 @@ pub const MapPane = struct {
             }
         }
         // The marks for places of the world and the user's pins hold their room too: no map name sits under one.
-        claimed = self.claimMarks(&claims, claimed);
+        claimed = self.marks.claim(&claims, claimed);
         if (self.world.paintNames(snapshot, view.cam, view.size, sharp, self.world.shownLook(), moving, own_places, claims[0..claimed])) c.gtk_widget_queue_draw(self.area);
         c.gtk_snapshot_restore(snapshot);
 
@@ -917,11 +528,11 @@ pub const MapPane = struct {
         const mine: marks_mod.View = .{ .cam = view.cam, .size = view.size };
         const marked_room = self.marks.plan(mine, badges[0..badged], self.app.prefs.units.getUntracked() catch .km);
         self.snapshotPortland(snapshot, view, sharp, marked_room);
-        self.snapshotWorldPins(snapshot, view);
+        self.marks.paintWorldPins(snapshot, mine);
         self.marks.paint(snapshot, mine, shown.dark);
         self.marks.paintStops(snapshot, mine);
         self.areas.paint(snapshot, view.cam, view.size, shown.dark);
-        const marked = (self.app.show_compare.getUntracked() catch false) and (self.app.active_pane.getUntracked() catch 0) == self.state.index;
+        const marked = (self.app.layout.compare.getUntracked() catch false) and (self.app.active_pane.getUntracked() catch 0) == self.state.index;
         if (marked) {
             const rgb = render.activeFrameColor(self.state.index);
             const rgba: c.GdkRGBA = .{ .red = @floatCast(rgb[0]), .green = @floatCast(rgb[1]), .blue = @floatCast(rgb[2]), .alpha = 0.9 };
@@ -932,155 +543,6 @@ pub const MapPane = struct {
                 c.gtk_snapshot_append_color(snapshot, &rgba, &edge);
             }
         }
-    }
-
-    fn claimMarks(self: *MapPane, claims: *[64]names_mod.Claim, taken: usize) usize {
-        var n = taken;
-        const world = self.app.map.world;
-        const marks = self.app.world.pins.getUntracked() catch return n;
-        for (marks.list()) |pin| {
-            if (n == claims.len) return n;
-            const at = world.unit(.{ .x = pin.x, .y = pin.y });
-            claims[n] = .{ .u = at.x, .v = at.y, .dy = 0, .half = pinRadius(pin.kind) + 3 };
-            n += 1;
-        }
-        var guard = self.app.tools.pins.readUntracked() catch return n;
-        defer guard.deinit();
-        for (guard.value.list.slice()) |pin| {
-            if (n == claims.len) return n;
-            const at = world.unit(world.fromLatLon(.{ .lat = pin.lat, .lon = pin.lon }));
-            claims[n] = .{ .u = at.x, .v = at.y, .dy = -marks_mod.stem, .half = marks_mod.head_radius + 4 };
-            n += 1;
-        }
-        // The numbered visits of a trip beyond the bundled map.
-        const seq = self.app.trips.sequence.getUntracked() catch return n;
-        if (seq.far) for (seq.at[0..seq.len]) |maybe| {
-            const here = maybe orelse continue;
-            if (n == claims.len) return n;
-            const at = world.unit(world.fromLatLon(.{ .lat = here.lat, .lon = here.lon }));
-            claims[n] = .{ .u = at.x, .v = at.y, .dy = 0, .half = 14 };
-            n += 1;
-        };
-        return n;
-    }
-
-    const pin_red: c.GdkRGBA = .{ .red = 0.90, .green = 0.26, .blue = 0.27, .alpha = 1 };
-    const pin_gold: c.GdkRGBA = .{ .red = 0.96, .green = 0.62, .blue = 0.04, .alpha = 1 };
-    const pin_white: c.GdkRGBA = .{ .red = 1, .green = 1, .blue = 1, .alpha = 1 };
-    const pin_shade: c.GdkRGBA = .{ .red = 0, .green = 0, .blue = 0, .alpha = 0.35 };
-
-    fn pinRadius(kind: @import("../places/world.zig").Pin.Kind) f32 {
-        return switch (kind) {
-            .result => 7,
-            .saved, .guide => 9,
-            .home, .work => 10,
-            .open => 11,
-        };
-    }
-
-    const pin_blue: c.GdkRGBA = .{ .red = 0.11, .green = 0.45, .blue = 0.91, .alpha = 1 };
-
-    /// Where a world pin stands in this view: the copy of the planet nearest the middle.
-    fn pinOnScreen(self: *MapPane, view: pins.View, pin: @import("../places/world.zig").Pin) Point {
-        const x = self.app.map.world.nearest(view.cam.x, pin.x);
-        return view.cam.spotToScreen(view.size, .{ .x = x, .y = pin.y });
-    }
-
-    /// Search results, saved world places and the open card's place: discs
-    /// drawn by the GPU, so they cost the same anywhere on the planet. A
-    /// result is a red dot, a saved place a gold one with a star, and the
-    /// open place is the large one with a white centre.
-    fn snapshotWorldPins(self: *MapPane, snapshot: *c.GtkSnapshot, view: pins.View) void {
-        const marks = self.app.world.pins.getUntracked() catch return;
-        for (marks.list()) |pin| {
-            const at = self.pinOnScreen(view, pin);
-            const r = pinRadius(pin.kind);
-            if (at.x < -r or at.y < -r or at.x > view.size.w + r or at.y > view.size.h + r) continue;
-            const ring: f32 = if (pin.kind == .open) 3 else 2;
-            const box: c.graphene_rect_t = .{ .origin = .{ .x = at.x - r, .y = at.y - r }, .size = .{ .width = 2 * r, .height = 2 * r } };
-            var disc: c.GskRoundedRect = undefined;
-            // Home, Work and a guide's place stand as rounded squares, so they
-            // are told from results and stars by shape and not by colour alone.
-            const corner: f32 = switch (pin.kind) {
-                .home, .work, .guide => 4,
-                else => r,
-            };
-            _ = c.gsk_rounded_rect_init_from_rect(&disc, &box, corner);
-            c.gtk_snapshot_append_outset_shadow(snapshot, &disc, &pin_shade, 0, 1, 0.5, 3);
-            c.gtk_snapshot_push_rounded_clip(snapshot, &disc);
-            c.gtk_snapshot_append_color(snapshot, switch (pin.kind) {
-                .saved => &pin_gold,
-                .home, .work => &pin_blue,
-                .guide => &guides_ui.tints[pin.tint % guides_ui.tints.len],
-                .result, .open => &pin_red,
-            }, &box);
-            c.gtk_snapshot_pop(snapshot);
-            c.gtk_snapshot_append_border(snapshot, &disc, &[4]f32{ ring, ring, ring, ring }, &[4]c.GdkRGBA{ pin_white, pin_white, pin_white, pin_white });
-            switch (pin.kind) {
-                .result => {},
-                .home, .work => {
-                    const cr = c.gtk_snapshot_append_cairo(snapshot, &box) orelse continue;
-                    defer c.cairo_destroy(cr);
-                    c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
-                    guides_ui.drawSpot(cr, if (pin.kind == .home) .home else .work, at.x, at.y, 0.72);
-                },
-                .guide => {
-                    // Its guide's own symbol, in white on its guide's colour.
-                    const which = pin.symbol % self.badges.len;
-                    const layout = self.badges[which] orelse made: {
-                        const fresh = c.gtk_widget_create_pango_layout(self.area, null) orelse continue;
-                        var markup: [96]u8 = undefined;
-                        const text = std.fmt.bufPrintSentinel(&markup, "<span size=\"8500\" weight=\"bold\">{s}</span>", .{guides_mod.symbols[which]}, 0) catch continue;
-                        c.pango_layout_set_markup(fresh, text.ptr, -1);
-                        self.badges[which] = fresh;
-                        break :made fresh;
-                    };
-                    var w: c_int = 0;
-                    var h: c_int = 0;
-                    c.pango_layout_get_pixel_size(layout, &w, &h);
-                    c.gtk_snapshot_save(snapshot);
-                    c.gtk_snapshot_translate(snapshot, &c.graphene_point_t{ .x = at.x - @as(f32, @floatFromInt(w)) / 2, .y = at.y - @as(f32, @floatFromInt(h)) / 2 });
-                    c.gtk_snapshot_append_layout(snapshot, layout, &pin_white);
-                    c.gtk_snapshot_restore(snapshot);
-                },
-                .open => {
-                    const inner: c.graphene_rect_t = .{ .origin = .{ .x = at.x - 3.5, .y = at.y - 3.5 }, .size = .{ .width = 7, .height = 7 } };
-                    var dot: c.GskRoundedRect = undefined;
-                    _ = c.gsk_rounded_rect_init_from_rect(&dot, &inner, 3.5);
-                    c.gtk_snapshot_push_rounded_clip(snapshot, &dot);
-                    c.gtk_snapshot_append_color(snapshot, &pin_white, &inner);
-                    c.gtk_snapshot_pop(snapshot);
-                },
-                .saved => {
-                    const layout = self.star orelse made: {
-                        const fresh = c.gtk_widget_create_pango_layout(self.area, null) orelse continue;
-                        c.pango_layout_set_markup(fresh, "<span size=\"8500\" weight=\"bold\">\u{2605}</span>", -1);
-                        self.star = fresh;
-                        break :made fresh;
-                    };
-                    var w: c_int = 0;
-                    var h: c_int = 0;
-                    c.pango_layout_get_pixel_size(layout, &w, &h);
-                    c.gtk_snapshot_save(snapshot);
-                    c.gtk_snapshot_translate(snapshot, &c.graphene_point_t{ .x = at.x - @as(f32, @floatFromInt(w)) / 2, .y = at.y - @as(f32, @floatFromInt(h)) / 2 });
-                    c.gtk_snapshot_append_layout(snapshot, layout, &pin_white);
-                    c.gtk_snapshot_restore(snapshot);
-                },
-            }
-        }
-    }
-
-    /// The world pin under a point of the window, the topmost first.
-    fn worldPinAt(self: *MapPane, view: pins.View, at: Point) ?@import("../places/world.zig").Pin {
-        const marks = self.app.world.pins.getUntracked() catch return null;
-        var i: usize = marks.len;
-        while (i != 0) {
-            i -= 1;
-            const pin = marks.items[i];
-            const on = self.pinOnScreen(view, pin);
-            if (std.math.hypot(on.x - at.x, on.y - at.y) <= pinRadius(pin.kind) + 5) return pin;
-        }
-        return null;
     }
 
     /// Close enough in for Portland's pins to stand as badges, or with the bundled
@@ -1167,14 +629,14 @@ pub const MapPane = struct {
         self.draw_micros += now - began;
         // A gap counts when the map was moving at both of its ends, however long
         // it was: a freeze is exactly what this is here to show.
-        const moving = self.anim != null or (self.state.dragging.getUntracked() catch false);
-        if (self.last_frame != 0 and moving and self.was_moving) {
+        const moving = self.motion.moving();
+        if (self.last_frame != 0 and moving and self.motion.was_moving) {
             const gap = began - self.last_frame;
             self.gap_micros[self.gaps % stat_samples] = @intCast(@min(gap, std.math.maxInt(u32)));
             self.gaps += 1;
             if (gap >= 100_000) self.stalls += 1;
         }
-        self.was_moving = moving;
+        self.motion.was_moving = moving;
         self.last_frame = began;
     }
 
@@ -1204,13 +666,6 @@ pub const MapPane = struct {
         });
     }
 
-    /// Device pixels per window unit, so cached tiles are as sharp as direct drawing.
-    fn displayScale(self: *MapPane) f64 {
-        const native = c.gtk_widget_get_native(self.area) orelse return 1;
-        const surface = c.gtk_native_get_surface(native) orelse return 1;
-        return c.gdk_surface_get_scale(surface);
-    }
-
     fn onDrawScale(_: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, _: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         const cam = self.state.camera.getUntracked() catch return;
@@ -1226,308 +681,15 @@ pub const MapPane = struct {
         ui.report(self.state.resize(.{ .w = w, .h = h }));
     }
 
-    fn onDragBegin(_: ?*c.GtkGestureDrag, x: f64, y: f64, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        self.halt();
-        self.drag_from = self.state.camera.getUntracked() catch return;
-        self.drag_last = .{ .x = @floatCast(x), .y = @floatCast(y) };
-        self.drag_velocity = .{};
-        self.drag_time = c.g_get_monotonic_time();
-        _ = c.gtk_widget_grab_focus(self.area);
-        ui.report(self.app.activate(self.state.index));
-        // A press on a measured point, or on the pin whose card is open, takes hold of that and not the map.
-        self.held = .map;
-        self.grip = .{ .x = 0, .y = 0 };
-        if (self.toolsView()) |view| if (self.marks.hit(view, .{ .x = @floatCast(x), .y = @floatCast(y) })) |hit| {
-            switch (hit) {
-                .point => |index| self.held = .{ .point = index },
-                .dropped => |id| if (self.app.tools.card.getUntracked() catch null) |card| {
-                    if (card.id == id) self.held = .{ .pin = id };
-                },
-            }
-            if (self.held != .map) if (self.marks.standing(view, hit)) |foot| {
-                self.grip = .{ .x = foot.x - @as(f32, @floatCast(x)), .y = foot.y - @as(f32, @floatCast(y)) };
-            };
-        };
-        ui.report(self.state.dragging.set(true));
-    }
-
-    fn toolsView(self: *MapPane) ?marks_mod.View {
-        return .{ .cam = self.state.camera.getUntracked() catch return null, .size = self.state.size.getUntracked() catch return null };
-    }
-
-    /// Opens the menu for a point of this view, on whatever is there.
-    fn openMenuAt(self: *MapPane, at: Point) void {
-        const view = self.scene() catch return;
-        const mine: marks_mod.View = .{ .cam = view.cam, .size = view.size };
-        const where = self.marks.latLon(mine, at);
-        var target: tools_mod.Target = .ground;
-        if (self.marks.hit(mine, at)) |hit| switch (hit) {
-            .point => |index| target = .{ .point = index },
-            .dropped => |id| target = .{ .dropped = id },
-        } else if (self.worldPinAt(view, at)) |pin| {
-            if (self.app.world.pinPlace(pin)) |place| target = .{ .place = place };
-        } else if (state.Pane.pinsVisible(self.app.map.world, view.cam)) {
-            if (pins.Layout.compute(view).hit(at)) |place| target = .{ .portland = place };
-        }
-        _ = c.gtk_widget_grab_focus(self.area);
-        ui.report(self.app.tools.openMenu(self.state.index, where, at.x, at.y, target));
-    }
-
-    /// The Menu key and Shift+F10: at the pointer when it is over this map, else at the middle.
-    pub fn openMenuByKey(self: *MapPane) void {
-        const size = self.state.size.getUntracked() catch return;
-        const pointer = self.state.pointer.getUntracked() catch null;
-        self.openMenuAt(pointer orelse .{ .x = size.w / 2, .y = size.h / 2 });
-    }
-
-    fn onOtherPressed(_: ?*c.GtkGestureClick, _: c_int, x: f64, y: f64, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        self.halt();
-        self.openMenuAt(.{ .x = @floatCast(x), .y = @floatCast(y) });
-    }
-
-    fn onDragUpdate(gesture: ?*c.GtkGestureDrag, dx: f64, dy: f64, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        const from = self.drag_from;
-        const off: Point = .{ .x = @floatCast(dx), .y = @floatCast(dy) };
-        if (self.held != .map) {
-            var x: f64 = 0;
-            var y: f64 = 0;
-            _ = c.gtk_gesture_drag_get_start_point(gesture, &x, &y);
-            const view = self.toolsView() orelse return;
-            const to = self.marks.latLon(view, .{ .x = @as(f32, @floatCast(x + dx)) + self.grip.x, .y = @as(f32, @floatCast(y + dy)) + self.grip.y });
-            switch (self.held) {
-                .point => |index| ui.report(self.app.tools.movePoint(index, to)),
-                // The pin follows the hand; it is put down, and its address asked for, when let go.
-                .pin => |id| if (std.math.hypot(dx, dy) >= 4) {
-                    self.marks.carried = .{ .id = id, .at = to };
-                    c.gtk_widget_queue_draw(self.area);
-                },
-                .map => {},
-            }
-            return;
-        }
-        const now = c.g_get_monotonic_time();
-        const dt = @as(f32, @floatFromInt(now - self.drag_time)) / 1e6;
-        if (dt > 0.004) {
-            const blend: f32 = 0.6;
-            self.drag_velocity = .{
-                .x = self.drag_velocity.x * (1 - blend) + (off.x - self.drag_last.x) / dt * blend,
-                .y = self.drag_velocity.y * (1 - blend) + (off.y - self.drag_last.y) / dt * blend,
-            };
-            self.drag_last = off;
-            self.drag_time = now;
-        }
-        ui.report(self.state.moveTo(from.panned(off.x, off.y)));
-    }
-
-    /// Which route (false the first, true the alternate) is the one not on show and
-    /// passes within `reach` map metres of `at`. Null when there is none.
-    fn otherRouteAt(self: *MapPane, at: Point, reach: f32) ?bool {
-        const trips = &self.app.trips;
-        const legs = trips.legs.getUntracked() catch return null;
-        if (!legs.has_alternate or legs.stale) return null;
-        var guard = trips.plan.read() catch return null;
-        defer guard.deinit();
-        const outcome = guard.value.* orelse return null;
-        const plan = switch (outcome) {
-            .ok => |*found| found,
-            .err => return null,
-        };
-        // Where the two share a street the click is on both: that is not a choice.
-        if (route.distanceToLine(plan.choice(legs.alternate).line, at) <= reach) return null;
-        if (route.distanceToLine(plan.choice(!legs.alternate).line, at) > reach) return null;
-        return !legs.alternate;
-    }
-
-    fn onDragEnd(gesture: ?*c.GtkGestureDrag, dx: f64, dy: f64, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        ui.report(self.state.dragging.set(false));
-        self.rested();
-        const held = self.held;
-        self.held = .map;
-        if (self.marks.carried) |carried| {
-            // The pin was dragged: it is put down where the hand let go.
-            self.marks.carried = null;
-            return ui.report(self.app.tools.move(carried.id, carried.at));
-        }
-        if (held == .point and std.math.hypot(dx, dy) >= 4) return;
-        if (std.math.hypot(dx, dy) < 4) {
-            // A press and release in place is a click: pick the place under it, or clear the selection.
-            var x: f64 = 0;
-            var y: f64 = 0;
-            _ = c.gtk_gesture_drag_get_start_point(gesture, &x, &y);
-            const view = self.scene() catch return;
-            const tools = &self.app.tools;
-            const mine: marks_mod.View = .{ .cam = view.cam, .size = view.size };
-            const spot: Point = .{ .x = @floatCast(x + dx), .y = @floatCast(y + dy) };
-            const own = self.marks.hit(mine, spot);
-            // Measuring has the clicks: each one is a point, and no card opens.
-            if ((tools.measure.getUntracked() catch tools_mod.Measure{}).on) {
-                if (own == null or own.? != .point) ui.report(tools.addPoint(self.marks.latLon(mine, spot)));
-                return;
-            }
-            // "Move" was chosen on a pin's card: this click is where it goes.
-            if (tools.card.getUntracked() catch null) |card| if (card.moving) {
-                return ui.report(tools.move(card.id, self.marks.latLon(mine, spot)));
-            };
-            if (own) |hit| switch (hit) {
-                .dropped => |id| return ui.report(tools.openPin(id)),
-                .point => {},
-            };
-            // A world place's mark is on top of everything else on the map.
-            if (self.worldPinAt(view, .{ .x = @floatCast(x + dx), .y = @floatCast(y + dy) })) |pin| {
-                return ui.report(self.app.world.openPin(pin));
-            }
-            const hit = if (state.Pane.pinsVisible(self.app.map.world, view.cam)) pins.Layout.compute(view).hit(.{ .x = @floatCast(x + dx), .y = @floatCast(y + dy) }) else null;
-            const place = hit orelse {
-                // A click on the line of the other route switches to it.
-                if (self.marks.otherWayAt(.{ .cam = view.cam, .size = view.size }, .{ .x = @floatCast(x + dx), .y = @floatCast(y + dy) })) |alternate| {
-                    return ui.report(self.app.trips.chooseAlternate(alternate));
-                }
-                if (self.otherRouteAt(view.cam.toWorld(view.size, .{ .x = @floatCast(x + dx), .y = @floatCast(y + dy) }), 9 / view.cam.zoom)) |alternate| {
-                    return ui.report(self.app.trips.chooseAlternate(alternate));
-                }
-                // A name of the world's on the map is the place it names.
-                if (self.world.nameAt(view.cam, view.size, self.displayScale(), spot)) |named| {
-                    const where = self.app.map.world.latLon(self.app.map.world.fromUnit(.{ .x = named.u, .y = named.v }));
-                    var place: @import("../places/world.zig").Place = .{ .lat = where.lat, .lon = where.lon, .level = @floatCast(self.app.map.world.level(view.cam.zoom)) };
-                    place.name.set(named.text());
-                    place.kind.set(named.word());
-                    // Brought out from under the card it is about to open, when it would be there.
-                    const hidden = spot.x < self.card_cover + 40 and spot.y < card_reach;
-                    return ui.report(self.app.world.openNamed(place, hidden));
-                }
-                ui.report(self.app.world.close());
-                ui.report(tools.closeCard());
-                return ui.report(self.app.select(null));
-            };
-            // A pin whose card would open on top of it is brought out from under the card.
-            const at = view.cam.toScreen(view.size, self.app.map.places[place].at);
-            const hidden = self.covered_left > 0 and at.x < self.covered_left + 40 and at.y < card_reach;
-            ui.report(if (hidden) self.app.showOnMap(place) else self.app.select(place));
-            return;
-        }
-        const idle = @as(f32, @floatFromInt(c.g_get_monotonic_time() - self.drag_time)) / 1e6;
-        const v = self.drag_velocity;
-        if (idle < 0.08 and std.math.hypot(v.x, v.y) > 200) self.fling(v);
-    }
-
-    fn onPressed(_: ?*c.GtkGestureClick, n_press: c_int, x: f64, y: f64, data: ?*anyopaque) callconv(.c) void {
-        if (n_press == 2) of(data).zoomBy(2, .{ .x = @floatCast(x), .y = @floatCast(y) });
-    }
-
-    fn onScrollBegin(_: ?*c.GtkEventControllerScroll, data: ?*anyopaque) callconv(.c) void {
-        // Fingers on the trackpad stop a coasting or flying map, like a hand on it.
-        of(data).halt();
-    }
-
-    fn onScroll(controller: ?*c.GtkEventControllerScroll, dx: f64, dy: f64, data: ?*anyopaque) callconv(.c) c.gboolean {
-        const self = of(data);
-        ui.report(self.app.activate(self.state.index));
-        const anchor = (self.state.pointer.getUntracked() catch null) orelse self.centre();
-        const mods = c.gtk_event_controller_get_current_event_state(@ptrCast(controller));
-        const ctrl = mods & c.GDK_CONTROL_MASK != 0;
-        const cam = self.state.camera.getUntracked() catch return 1;
-        if (c.gtk_event_controller_scroll_get_unit(controller) == c.GDK_SCROLL_UNIT_SURFACE) {
-            // Two fingers on a trackpad: the map goes with them, pixel for pixel.
-            self.halt();
-            if (ctrl) {
-                self.zoomNow(cam.zoom * @exp(@as(f32, @floatCast(-dy)) * 0.01), anchor);
-            } else {
-                self.slide_time = c.g_get_monotonic_time();
-                ui.report(self.state.moveTo(cam.panned(-dx, -dy)));
-            }
-            return 1;
-        }
-        // A mouse wheel, in clicks. It zooms at the pointer unless the user prefers it to move the map.
-        const pans = (self.app.prefs.wheel.getUntracked() catch .zoom) == .pan;
-        if (pans != ctrl) {
-            if (self.anim) |anim| if (anim != .zoom) self.halt();
-            const shift = mods & c.GDK_SHIFT_MASK != 0;
-            const notch = 90.0;
-            const to = self.heading().panned(if (shift) -dy * notch else -dx * notch, if (shift) 0 else -dy * notch);
-            if (self.calm()) ui.report(self.state.moveTo(to)) else self.flyTo(to);
-            return 1;
-        }
-        self.zoomBy(@exp(@as(f32, @floatCast(-dy)) * 0.36), anchor);
-        return 1;
-    }
-
-    /// The fingers left the trackpad still moving: the map coasts on.
-    fn onDecelerate(_: ?*c.GtkEventControllerScroll, vx: f64, vy: f64, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        const idle = @as(f32, @floatFromInt(c.g_get_monotonic_time() - self.slide_time)) / 1e6;
-        if (idle > 0.08 or std.math.hypot(vx, vy) < 200) return;
-        self.fling(.{ .x = @floatCast(-vx), .y = @floatCast(-vy) });
-    }
-
-    fn pinchCentre(self: *MapPane, gesture: ?*c.GtkGesture) Point {
-        var x: f64 = 0;
-        var y: f64 = 0;
-        if (c.gtk_gesture_get_bounding_box_center(gesture, &x, &y) == 0) return self.centre();
-        return .{ .x = @floatCast(x), .y = @floatCast(y) };
-    }
-
-    fn onPinchBegin(gesture: ?*c.GtkGesture, _: ?*c.GdkEventSequence, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        self.halt();
-        self.pinch_from = self.state.camera.getUntracked() catch return;
-        self.pinch_at = self.pinchCentre(gesture);
-        ui.report(self.app.activate(self.state.index));
-    }
-
-    /// Pinch: the ground between the fingers stays between the fingers, and
-    /// follows them if they move while pinching.
-    fn onPinch(gesture: ?*c.GtkGestureZoom, scale: f64, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        const size = self.state.size.getUntracked() catch return;
-        const world = self.app.map.world;
-        const at = self.pinchCentre(@ptrCast(gesture));
-        const zoom = std.math.clamp(self.pinch_from.zoom * @as(f32, @floatCast(scale)), world.zoomOf(geo.World.min_level), world.zoomOf(geo.World.max_level));
-        const cam = self.pinch_from.zoomedAbout(size, self.pinch_at, zoom).panned(at.x - self.pinch_at.x, at.y - self.pinch_at.y);
-        ui.report(self.state.moveTo(cam));
-    }
-
-    fn onMotion(_: ?*c.GtkEventControllerMotion, x: f64, y: f64, data: ?*anyopaque) callconv(.c) void {
-        ui.report(of(data).state.pointer.set(.{ .x = @floatCast(x), .y = @floatCast(y) }));
-    }
-
-    fn onLeave(_: ?*c.GtkEventControllerMotion, data: ?*anyopaque) callconv(.c) void {
-        ui.report(of(data).state.pointer.set(null));
-    }
-
-    fn onKey(_: ?*c.GtkEventControllerKey, keyval: c.guint, _: c.guint, mods: c.GdkModifierType, data: ?*anyopaque) callconv(.c) c.gboolean {
-        const self = of(data);
-        if (mods & (c.GDK_CONTROL_MASK | c.GDK_ALT_MASK) != 0) return 0;
-        const target = self.heading();
-        const nudge = 140 / target.zoom;
-        switch (keyval) {
-            c.GDK_KEY_plus, c.GDK_KEY_equal, c.GDK_KEY_KP_Add => self.zoomBy(1.6, self.centre()),
-            c.GDK_KEY_minus, c.GDK_KEY_underscore, c.GDK_KEY_KP_Subtract => self.zoomBy(1.0 / 1.6, self.centre()),
-            c.GDK_KEY_Left => self.flyTo(.{ .x = target.x - nudge, .y = target.y, .zoom = target.zoom }),
-            c.GDK_KEY_Right => self.flyTo(.{ .x = target.x + nudge, .y = target.y, .zoom = target.zoom }),
-            c.GDK_KEY_Up => self.flyTo(.{ .x = target.x, .y = target.y - nudge, .zoom = target.zoom }),
-            c.GDK_KEY_Down => self.flyTo(.{ .x = target.x, .y = target.y + nudge, .zoom = target.zoom }),
-            c.GDK_KEY_0, c.GDK_KEY_Home => self.flyTo(state.App.home),
-            c.GDK_KEY_Menu => self.openMenuByKey(),
-            c.GDK_KEY_F10 => if (mods & c.GDK_SHIFT_MASK != 0) self.openMenuByKey() else return 0,
-            else => return 0,
-        }
-        ui.report(self.app.activate(self.state.index));
-        return 1;
-    }
-
     fn onZoomIn(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         ui.report(self.app.activate(self.state.index));
-        self.zoomBy(1.6, self.centre());
+        self.motion.zoomBy(1.6, self.motion.centre());
     }
 
     fn onZoomOut(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
         const self = of(data);
         ui.report(self.app.activate(self.state.index));
-        self.zoomBy(1.0 / 1.6, self.centre());
+        self.motion.zoomBy(1.0 / 1.6, self.motion.centre());
     }
 };

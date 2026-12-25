@@ -175,10 +175,10 @@ pub const Header = struct {
         const popover, const box = menu();
         c.gtk_widget_set_size_request(box, 240, -1);
         const app = self.app;
-        ui.connect(self.compare, "toggled", onCheck, &app.show_compare);
-        ui.connect(self.overview, "toggled", onCheck, &app.show_overview);
-        ui.connect(self.readout, "toggled", onCheck, &app.show_readout);
-        ui.connect(self.regions, "toggled", onCheck, &app.show_regions);
+        ui.connect(self.compare, "toggled", onCheck, &app.layout.compare);
+        ui.connect(self.overview, "toggled", onCheck, &app.layout.overview);
+        ui.connect(self.readout, "toggled", onCheck, &app.layout.readout);
+        ui.connect(self.regions, "toggled", onCheck, &app.layout.regions);
         c.gtk_widget_set_tooltip_text(self.regions, "Keeps the Offline Areas button in the header, for keeping parts of the map on this computer");
         for ([_]*c.GtkWidget{ self.compare, self.overview, self.readout, self.regions }) |check| ui.append(box, check);
         ui.append(box, ui.widget(c.gtk_separator_new(c.GTK_ORIENTATION_HORIZONTAL)));
@@ -194,12 +194,12 @@ pub const Header = struct {
 
     fn showSwitches(self: *Header) anyerror!void {
         const app = self.app;
-        c.gtk_toggle_button_set_active(@ptrCast(self.sidebar), @intFromBool(try app.sidebarOn()));
+        c.gtk_toggle_button_set_active(@ptrCast(self.sidebar), @intFromBool(try app.layout.sidebarOn()));
         c.gtk_toggle_button_set_active(@ptrCast(self.directions), @intFromBool(try app.trips.show.get()));
-        c.gtk_check_button_set_active(@ptrCast(self.compare), @intFromBool(try app.show_compare.get()));
-        c.gtk_check_button_set_active(@ptrCast(self.overview), @intFromBool(try app.show_overview.get()));
-        c.gtk_check_button_set_active(@ptrCast(self.readout), @intFromBool(try app.show_readout.get()));
-        c.gtk_check_button_set_active(@ptrCast(self.regions), @intFromBool(try app.show_regions.get()));
+        c.gtk_check_button_set_active(@ptrCast(self.compare), @intFromBool(try app.layout.compare.get()));
+        c.gtk_check_button_set_active(@ptrCast(self.overview), @intFromBool(try app.layout.overview.get()));
+        c.gtk_check_button_set_active(@ptrCast(self.readout), @intFromBool(try app.layout.readout.get()));
+        c.gtk_check_button_set_active(@ptrCast(self.regions), @intFromBool(try app.layout.regions.get()));
     }
 
     fn showStyle(self: *Header) anyerror!void {
@@ -213,7 +213,7 @@ pub const Header = struct {
 
     fn onSidebar(button: ?*c.GtkToggleButton, data: ?*anyopaque) callconv(.c) void {
         const app = of(data).app;
-        const shown = (app.show_sidebar.getUntracked() catch return) and ((app.sidebar_room.getUntracked() catch return) or (app.sidebar_forced.getUntracked() catch return));
+        const shown = (app.layout.sidebar.getUntracked() catch return) and ((app.layout.room.getUntracked() catch return) or (app.layout.forced.getUntracked() catch return));
         // Set from the effect, the button already agrees and there is nothing to do.
         if ((c.gtk_toggle_button_get_active(button) != 0) != shown) ui.report(app.toggleSidebar());
     }

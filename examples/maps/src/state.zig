@@ -1,4 +1,5 @@
 //! Everything the Maps window knows, as reactive values. No GTK in here.
+//! Each feature keeps its own signals in a struct of its own; a new one goes there, not here.
 //!
 //! Event handlers call the small `App`/`Pane` methods, which only write signals.
 //! Every view reads these through its own effects; no view reaches into another.
@@ -11,20 +12,20 @@ const search = @import("portland/search.zig");
 const route = @import("trips/route.zig");
 const Browse = @import("portland/browse.zig").Browse;
 const Trail = @import("trips/trail.zig").Trail;
+const Layout = @import("shell/layout.zig").Layout;
+const Requests = @import("pane/requests.zig").Requests;
+const Looks = @import("ground/lookgate.zig").Looks;
+const Cache = @import("offline/netctl.zig").Cache;
+const Status = @import("session/saving.zig").Status;
 const areas = @import("offline/areas.zig");
 const pins = @import("portland/pins.zig");
 const prefs_mod = @import("prefs.zig");
 pub const Prefs = prefs_mod.Prefs;
 const Map = mapdata.Map;
-const PlaceSet = mapdata.PlaceSet;
 const PlaceIndex = mapdata.PlaceIndex;
 const Camera = geo.Camera;
 
 /// Test knobs read from the environment by `main`; all zero in normal use.
-/// `serial` makes asking for the same spot twice a new request.
-pub const Jump = struct { lat: f64, lon: f64, level: f32, serial: u32 };
-pub const Area = struct { rect: geo.Rect, serial: u32 };
-
 pub const Config = struct {
     search_delay: search.Delay = .{},
     /// Makes every route take this much longer, so an edit or a closed pane mid-load can be tried.
@@ -49,7 +50,7 @@ pub const Pane = struct {
     /// the view stops whatever animation was moving it.
     steered: g.RwSignal(u32),
     /// This map's own report: the look it can show whole right now, when that
-    /// is the look chosen; null while it cannot. The app's `looks_ready` is
+    /// is the look chosen; null while it cannot. The app's `looks.ready` is
     /// derived from these, so a change of look waits for every map on screen.
     look_ready: g.RwSignal(?prefs_mod.Look),
     viewport: g.Memo(geo.Rect),
@@ -120,7 +121,7 @@ pub const Pane = struct {
             .size = try pane.size.get(),
             .shown = try app.browse.matching.get(),
             .focused = try app.browse.focused.get(),
-            .riding = (try app.look_shown.get()).style == .transit,
+            .riding = (try app.looks.shown.get()).style == .transit,
             .selected = try app.browse.selected.get(),
             .saved = try app.browse.saved.get(),
             .in_trip = (try app.trips.sequence.get()).places(),
@@ -151,136 +152,32 @@ pub const Pane = struct {
     }
 };
 
-/// What the tile store has been told about its size. `in_force_mb` is zero
-/// until a limit has been taken; `refused_mb` is a limit it would not take.
-pub const CacheLimit = struct { in_force_mb: u32 = 0, refused_mb: ?u32 = null };
-
-/// Whether what the user keeps is being written to the session file, and if
-/// not, why not. The one place that says so: the session sets it, the window shows it.
-pub const Saving = enum {
-    fine,
-    /// The last write did not arrive. The next change tries again.
-    not_written,
-    /// The file is there and could not be opened.
-    unreadable,
-    /// The file, or something in it, could not be understood.
-    damaged,
-    /// The file was written by a later version.
-    newer,
-    /// The file is from an older version and no whole copy of it could be put beside it.
-    no_copy,
-    /// Somebody else wrote the file after this run read it.
-    changed_elsewhere,
-
-    /// Whether nothing more is written this run.
-    pub fn locks(saving: Saving) bool {
-        return saving != .fine and saving != .not_written;
-    }
-
-    /// What a Save button says of something saved. What the file already
-    /// holds is saved whatever happens next. Something saved since is only
-    /// "Saved" once it is written: while nothing is written it is kept until
-    /// the window closes, and after a write that did not arrive it waits for the next.
-    pub fn savedLabel(saving: Saving, in_file: bool) [*:0]const u8 {
-        return if (in_file or saving == .fine) "\u{2605} Saved" else if (saving.locks()) "\u{2605} Not on disk" else "\u{2605} Not saved yet";
-    }
-
-    /// The same, for the line of a card that says what the thing is.
-    pub fn keptWords(saving: Saving, in_file: bool, saved: [:0]const u8) [:0]const u8 {
-        return if (in_file or saving == .fine) saved else if (saving.locks()) "Kept in this window only" else "Not saved yet";
-    }
-
-    pub fn tip(saving: Saving, in_file: bool, otherwise: [*:0]const u8) [*:0]const u8 {
-        return if (in_file or saving == .fine) otherwise else if (saving.locks()) kept_here else waiting;
-    }
-
-    pub const kept_here = "Kept in this window only: saved places are not being written to disk. Click to remove";
-    pub const waiting = "Not saved yet: the last write did not arrive. The next change tries again. Click to remove";
-};
-
-/// What the session file held when it was last read or written whole.
-pub const InFile = struct {
-    /// Dropped pins and kept world places with a number below these are in the file.
-    pins: u32 = 0,
-    places: u32 = 0,
-    saved: PlaceSet = .empty,
-};
-
 pub const App = struct {
     map: *const Map,
     owner: g.Owner,
     worker: *g.Worker,
-    service_switching: g.RwSignal(bool),
-    saving: g.RwSignal(Saving),
-    /// What the session file holds, so a card can tell a thing saved there from one saved since.
-    in_file: g.RwSignal(InFile),
-    /// Where the session file is, for the window to say when it is not being
-    /// written. Set once, before the window is built.
-    session_file: ?[*:0]const u8 = null,
-    /// Offline Only was turned on for this run because the session file could not say. Set once, likewise.
-    offline_forced: bool = false,
     config: Config,
     /// What the user chose in Preferences.
     prefs: Prefs,
     /// What of downtown Portland is looked for, listed and picked.
     browse: Browse,
-
-    show_readout: g.RwSignal(bool),
-    show_overview: g.RwSignal(bool),
-    show_compare: g.RwSignal(bool),
+    /// Which parts of the window are on show.
+    layout: Layout,
+    /// Where the map in front is asked to go.
+    camera: Requests,
+    /// The look on screen, which trails the look chosen.
+    looks: Looks = undefined,
+    /// The tile store's disk and network, as the window shows them.
+    cache: Cache,
+    /// Whether what the user keeps is on disk.
+    saving: Status,
     /// Which pane the sidebar follows and "show on map" moves: the one last touched.
     active_pane: g.RwSignal(u8),
     panes: [pane_count]g.RwSignal(?*Pane),
-    /// The place most recently asked to be brought into view. Each write is a new request.
-    goto: g.RwSignal(?PlaceIndex),
-    /// A spot on the map (a street, a turn) asked to be brought into view. Each write is a new request.
-    look_at: g.RwSignal(?geo.Point),
-    /// A part of the map asked to be fitted into view. The serial makes each ask a new one.
-    show_area: g.RwSignal(?Area),
     /// The simulated GPS trail along the trip's route.
     trail: Trail,
     /// Where map views get the world's ground from. Set by `main`.
     world_hub: ?*@import("ground/worldview.zig").Hub = null,
-    /// Carries the offline switch and the cache limit to the tile store. Set by
-    /// `main` when there is a store.
-    net: ?*@import("offline/netctl.zig").Net = null,
-    /// Bytes of disk the temporary map cache holds, as last measured.
-    cache_used: g.RwSignal(u64),
-    /// The cache's last change (its limit, or emptying it) failed.
-    cache_problem: g.RwSignal(bool),
-    /// Counts each time a map view has had a picture arrive, which is when
-    /// the cache on disk may have grown.
-    cache_touched: g.RwSignal(u32),
-    /// The look on screen: what the window, the Overview and every map are
-    /// drawn in. It trails `prefs.look`, the look chosen, by the moment the
-    /// maps need to have the new one whole. See `lookgate.zig`.
-    look_shown: g.RwSignal(prefs_mod.Look),
-    /// The look the maps are ready for and the window is to change to. The
-    /// gate writes it; the window takes it up at the start of its next frame
-    /// by writing `look_shown` and its own colours together, so the map and
-    /// the window around it change in that one frame.
-    look_due: g.RwSignal(prefs_mod.Look),
-    /// Whether every map on screen reports itself ready for the look chosen.
-    looks_ready: g.Memo(bool) = undefined,
-    /// The cache limit the store has in force, and one it refused, told together.
-    cache_limit: g.RwSignal(CacheLimit),
-    gate: @import("ground/lookgate.zig").Gate = undefined,
-    /// Counts each time the tile store has finished going online or offline.
-    net_epoch: g.RwSignal(u32),
-    /// Somewhere on the planet to fly the active map to: a typed city or coordinates.
-    jump: g.RwSignal(?Jump),
-    /// The header shows the Offline Areas button even when there are no areas yet.
-    show_regions: g.RwSignal(bool),
-    /// The sidebar is open.
-    show_sidebar: g.RwSignal(bool),
-    /// How wide the window is, in window units; zero until it is on screen.
-    /// A narrow window folds the sidebar away to keep the map and its controls in reach.
-    window_width: g.RwSignal(u16),
-    /// The window has room for the sidebar beside a usable map and whatever else is open.
-    sidebar_room: g.RwSignal(bool),
-    /// The user opened the sidebar in a window too narrow for it; it shows anyway.
-    sidebar_forced: g.RwSignal(bool),
-    /// Offline region packs.
     /// The parts of the world map kept on this computer.
     areas: areas.Areas,
 
@@ -304,43 +201,24 @@ pub const App = struct {
             .map = map,
             .owner = owner,
             .worker = worker,
-            .service_switching = try .new(owner, false),
-            .saving = try .new(owner, .fine),
-            .in_file = try .new(owner, .{}),
             .config = config,
             .prefs = undefined,
             .browse = undefined,
-            .show_readout = try .new(owner, false),
-            .show_overview = try .new(owner, false),
-            .show_compare = try .new(owner, false),
-            .cache_used = try .new(owner, 0),
-            .net_epoch = try .new(owner, 0),
-            .cache_problem = try .new(owner, false),
-            .cache_touched = try .new(owner, 0),
-            .look_shown = try .new(owner, .{}),
-            .look_due = try .new(owner, .{}),
-            .cache_limit = try .new(owner, .{}),
-            .jump = try .new(owner, null),
-            .show_regions = try .new(owner, false),
-            .show_sidebar = try .new(owner, true),
-            .window_width = try .new(owner, 0),
-            .sidebar_room = try .new(owner, true),
-            .sidebar_forced = try .new(owner, false),
+            .layout = try .init(owner),
+            .camera = try .init(owner),
+            .cache = try .init(owner),
+            .saving = try .init(owner),
             .active_pane = try .new(owner, 0),
             .panes = .{ try .new(owner, null), try .new(owner, null) },
-            .goto = try .new(owner, null),
-            .look_at = try .new(owner, null),
-            .show_area = try .new(owner, null),
             .trips = undefined,
             .areas = undefined,
             .trail = undefined,
         };
         try app.prefs.init(owner);
-        app.looks_ready = try .new(owner, app, computeLooksReady);
-        try app.gate.start(owner, app.prefs.look, app.looks_ready, app.look_due);
+        try app.looks.init(app, owner);
         try app.browse.init(app, owner, worker, config.search_delay);
         try app.areas.init(app, owner);
-        try app.trips.init(rt.allocator, owner, map, .{ .worker = worker, .box = box, .route_delay_ms = config.route_delay_ms, .offline = app.prefs.offline_only, .service_switching = app.service_switching });
+        try app.trips.init(rt.allocator, owner, map, .{ .worker = worker, .box = box, .route_delay_ms = config.route_delay_ms, .offline = app.prefs.offline_only, .service_switching = app.cache.switching });
         _ = try g.watch(owner, app, routeLanded, frameRoute, false);
         try app.trail.init(rt.allocator, owner, map, &app.trips);
         app.rt = rt;
@@ -349,25 +227,10 @@ pub const App = struct {
         try app.tools.init(app, owner, worker);
     }
 
-    /// Every published pane has reported the chosen look. A pane that closes
-    /// leaves `panes`, and with that this stops depending on it.
-    fn computeLooksReady(app: *App) anyerror!bool {
-        const want = try app.prefs.look.get();
-        var all = true;
-        for (app.panes) |slot| if (try slot.get()) |pane| {
-            const can = try pane.look_ready.get() orelse {
-                all = false;
-                continue;
-            };
-            if (!std.meta.eql(can, want)) all = false;
-        };
-        return all;
-    }
-
     pub fn deinit(app: *App) void {
         app.tools.deinit();
         app.world.deinit();
-        app.gate.deinit();
+        app.looks.deinit();
         app.trips.deinit();
         app.owner.deinit();
         app.areas.deinit();
@@ -375,12 +238,6 @@ pub const App = struct {
     }
 
     // ---- what event handlers are allowed to do: write inputs ----
-
-    /// Flies the active map to a spot anywhere on the planet.
-    pub fn jumpTo(app: *App, lat: f64, lon: f64, level: f32) !void {
-        const serial = if (try app.jump.getUntracked()) |last| last.serial +% 1 else 0;
-        try app.jump.set(.{ .lat = lat, .lon = lon, .level = level, .serial = serial });
-    }
 
     /// The middle of the map in front, as a point on the earth.
     pub fn middle(app: *App) !?@import("world_services").LatLon {
@@ -390,24 +247,19 @@ pub const App = struct {
         return .{ .lat = at.lat, .lon = at.lon };
     }
 
-    /// Whether the sidebar is on show: switched on, and either fitting or insisted on.
-    pub fn sidebarOn(app: *App) !bool {
-        return try app.show_sidebar.get() and (try app.sidebar_room.get() or try app.sidebar_forced.get());
-    }
-
     /// The header's sidebar button. In a window too narrow for the sidebar it
     /// opens over the directions, which close to make the room.
     pub fn toggleSidebar(app: *App) !void {
-        const room = try app.sidebar_room.getUntracked();
-        const open = try app.show_sidebar.getUntracked() and (room or try app.sidebar_forced.getUntracked());
+        const room = try app.layout.room.getUntracked();
+        const open = try app.layout.sidebar.getUntracked() and (room or try app.layout.forced.getUntracked());
         if (open) {
-            if (room) try app.show_sidebar.set(false) else try app.sidebar_forced.set(false);
+            if (room) try app.layout.sidebar.set(false) else try app.layout.forced.set(false);
             return;
         }
-        try Prefs.choose(app.show_sidebar, true);
+        try Prefs.choose(app.layout.sidebar, true);
         if (!room) {
             try Prefs.choose(app.trips.show, false);
-            try app.sidebar_forced.set(true);
+            try app.layout.forced.set(true);
         }
     }
 
@@ -420,16 +272,10 @@ pub const App = struct {
         if (try app.browse.selected.getUntracked() != place) try app.browse.selected.set(place);
     }
 
-    /// Selects a place and asks the active pane to bring it into view.
-    /// Asks the active pane to bring a spot on the map into view.
-    pub fn lookAt(app: *App, at: geo.Point) !void {
-        try app.look_at.set(at);
-    }
-
     /// Goes to a street from the search list and marks it.
     pub fn showStreet(app: *App, street: search.Street) !void {
         try app.browse.marked_street.set(street.line);
-        try app.look_at.set(street.at);
+        try app.camera.look_at.set(street.at);
     }
 
     /// The directions of a trip beyond the bundled map, each time new ones land
@@ -493,18 +339,13 @@ pub const App = struct {
                 .err => {},
             };
         }
-        try app.showArea(.{ .x0 = @floatCast(whole[0]), .y0 = @floatCast(whole[1]), .x1 = @floatCast(whole[2]), .y1 = @floatCast(whole[3]) });
+        try app.camera.showArea(.{ .x0 = @floatCast(whole[0]), .y0 = @floatCast(whole[1]), .x1 = @floatCast(whole[2]), .y1 = @floatCast(whole[3]) });
     }
 
-    /// Asks the active pane to fit a box of the map into view.
-    pub fn showArea(app: *App, whole: geo.Rect) !void {
-        const serial = if (try app.show_area.getUntracked()) |last| last.serial +% 1 else 0;
-        try app.show_area.set(.{ .rect = whole, .serial = serial });
-    }
-
+    /// Selects a place and asks the active pane to bring it into view.
     pub fn showOnMap(app: *App, place: PlaceIndex) !void {
         try app.select(place);
-        try app.goto.set(place);
+        try app.camera.goto.set(place);
     }
 
     pub fn activate(app: *App, pane: u8) !void {

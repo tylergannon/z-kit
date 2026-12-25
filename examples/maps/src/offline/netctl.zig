@@ -1,3 +1,5 @@
+//! Its own file so the tile store's network and disk switches are thrown in one place, off the lock's thread.
+//!
 //! Carries the user's network and disk choices to the tile store.
 //!
 //! Offline is closed at once, in the switch's own handler on the window's thread: the store's switch only
@@ -11,6 +13,41 @@ const std = @import("std");
 const g = @import("reactive_graph");
 const wt = @import("world_tiles");
 const state = @import("../state.zig");
+
+/// What the tile store has been told about its size. `in_force_mb` is zero
+/// until a limit has been taken; `refused_mb` is a limit it would not take.
+pub const CacheLimit = struct { in_force_mb: u32 = 0, refused_mb: ?u32 = null };
+
+/// What the app holds of the tile store: its size, its trouble, its network.
+pub const Cache = struct {
+    /// Carries the offline switch and the cache limit to the tile store. Set by
+    /// `main` when there is a store.
+    net: ?*Net = null,
+    /// Bytes of disk the temporary map cache holds, as last measured.
+    used: g.RwSignal(u64),
+    /// The cache's last change (its limit, or emptying it) failed.
+    problem: g.RwSignal(bool),
+    /// Counts each time a map view has had a picture arrive, which is when
+    /// the cache on disk may have grown.
+    touched: g.RwSignal(u32),
+    /// The cache limit the store has in force, and one it refused, told together.
+    limit: g.RwSignal(CacheLimit),
+    /// Counts each time the tile store has finished going online or offline.
+    epoch: g.RwSignal(u32),
+    /// The search and routing services are still changing between online and offline.
+    switching: g.RwSignal(bool),
+
+    pub fn init(owner: g.Owner) !Cache {
+        return .{
+            .used = try .new(owner, 0),
+            .problem = try .new(owner, false),
+            .touched = try .new(owner, 0),
+            .limit = try .new(owner, .{}),
+            .epoch = try .new(owner, 0),
+            .switching = try .new(owner, false),
+        };
+    }
+};
 
 pub const Net = struct {
     app: *state.App,
@@ -63,7 +100,7 @@ pub const Net = struct {
         net.store.setOffline(offline);
         net.offline = offline;
         // Views may now ask again for what was refused, or stop asking.
-        try net.app.net_epoch.set(try net.app.net_epoch.getUntracked() +% 1);
+        try net.app.cache.epoch.set(try net.app.cache.epoch.getUntracked() +% 1);
     }
 
     /// Empties the temporary map cache. Saved offline regions are not touched.
@@ -72,7 +109,7 @@ pub const Net = struct {
         try net.sync();
     }
 
-    /// Asks how much disk the cache holds now; `App.cache_used` gets the answer.
+    /// Asks how much disk the cache holds now; `App.cache.used` gets the answer.
     pub fn measure(net: *Net) !void {
         net.want_measure = true;
         try net.sync();
@@ -80,9 +117,9 @@ pub const Net = struct {
 
     /// Tells the app what the store has in force and what it refused, together.
     fn publish(net: *Net) !void {
-        const limit: state.CacheLimit = .{ .in_force_mb = net.cap_mb, .refused_mb = net.cap_refused };
-        if (!std.meta.eql(limit, try net.app.cache_limit.getUntracked())) try net.app.cache_limit.set(limit);
-        try state.Prefs.choose(net.app.cache_problem, net.cap_refused != null or net.failed);
+        const limit: CacheLimit = .{ .in_force_mb = net.cap_mb, .refused_mb = net.cap_refused };
+        if (!std.meta.eql(limit, try net.app.cache.limit.getUntracked())) try net.app.cache.limit.set(limit);
+        try state.Prefs.choose(net.app.cache.problem, net.cap_refused != null or net.failed);
     }
 
     fn sync(net: *Net) !void {
@@ -128,7 +165,7 @@ pub const Net = struct {
                     net.cap_refused = null;
                 }
                 net.failed = false;
-                try state.Prefs.choose(net.app.cache_used, bytes);
+                try state.Prefs.choose(net.app.cache.used, bytes);
                 // A limit the store refused stays refused, and stays said, until the
                 // user picks one it takes or goes back to the one in force:
                 // measuring the cache does not make it so.

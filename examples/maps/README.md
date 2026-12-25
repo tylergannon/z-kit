@@ -460,8 +460,12 @@ the query and what was changed. Place details are copied from OSM tags; nothing 
 
 | File | Job |
 | --- | --- |
-| `src/state.zig` | All app state as signals and memos. No GTK. |
-| `src/pane/pane.zig` | One map view: pointer and key handlers, animation, its effects |
+| `src/state.zig` | The app: one field for each feature's own state, the open panes, and what crosses features. No GTK. |
+| `src/shell/layout.zig` | Which parts of the window are on show |
+| `src/pane/pane.zig` | One map view: its floating controls, its effects, and the order everything is painted in |
+| `src/pane/gestures.zig`, `src/pane/motion.zig`, `src/pane/pick.zig` | What the hand does to a map; how it moves; what is under a point |
+| `src/pane/marks.zig`, `src/pane/transit_key.zig` | Pins, places and the measured line, drawn and hit by the same numbers; the key to the transit look |
+| `src/pane/requests.zig` | What the rest of the app asks the map in front to show |
 | `src/shell/shell.zig` | Window, comparison pane, window keys, and the one stylesheet: `src/theme.css` and then each directory's own, in a fixed order |
 | `src/shell/sidebar.zig`, `src/shell/overview.zig`, `src/shell/save_notice.zig` | Search, chips and lists; the small world map; the message when saving stops |
 | `src/portland/browse.zig`, `src/portland/place_card.zig` | What is searched for, filtered, chosen and listed; the card of a chosen place |
@@ -485,7 +489,10 @@ the query and what was changed. Place details are copied from OSM tags; nothing 
 | `src/trips/trip.zig` | The trip as a `reactive_stores` Store, its directions, the trip file format. No GTK. |
 | `src/trips/trip_panel.zig`, `src/trips/trip_file.zig` | Trip panel and inspector; reading and writing the trip file |
 | `src/portland/hours.zig`, `src/portland/clock.zig` | Opening hours, and the Portland clock they are checked against |
-| `src/session/persist.zig` | Autosave |
+| `src/session/session.zig` | Autosave: whether the file may be written, its version, the copy set aside |
+| `src/session/check.zig` | The strict reader, and every key the file may hold |
+| `src/session/settings.zig`, `src/session/kept.zig` | Preferences and window switches in the file; stars, pins, places and guides, checked together |
+| `src/session/saving.zig` | Whether what the user keeps is on disk, and the words for it |
 | `src/portland/mapdata.zig`, `tools/` | Fixture reader and the script that builds the fixture |
 
 The rule the code follows: a GTK event handler only writes signals. Each view updates

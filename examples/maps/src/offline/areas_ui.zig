@@ -155,7 +155,7 @@ pub const Panel = struct {
         const list = try model.list();
         const loaded = try model.loaded.get();
         const totals = try model.totals.get();
-        const browsed = try self.app.cache_used.get();
+        const browsed = try self.app.cache.used.get();
         const said = try model.said.get();
 
         const open_ = model.closed == .open;
@@ -351,7 +351,7 @@ pub const Panel = struct {
         const self: *Panel = @ptrCast(@alignCast(data.?));
         ui.report(self.model.panel_open.set(true));
         ui.report(self.model.refresh());
-        if (self.app.net) |net| ui.report(net.measure());
+        if (self.app.cache.net) |net| ui.report(net.measure());
     }
 
     fn onClosed(_: ?*c.GtkWidget, data: ?*anyopaque) callconv(.c) void {

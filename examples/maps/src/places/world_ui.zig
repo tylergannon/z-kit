@@ -400,7 +400,7 @@ pub const Panel = struct {
         const t = &self.app.tools;
         const pin = (t.pinById(id) catch null) orelse return;
         ui.report(t.openPin(id));
-        ui.report(self.app.jumpTo(pin.lat, pin.lon, 16));
+        ui.report(self.app.camera.jumpTo(pin.lat, pin.lon, 16));
     }
 
     /// Enter with the highlight on a row. False when there is no highlight.
@@ -668,11 +668,11 @@ pub const Card = struct {
 
     fn showSaved(self: *Card) anyerror!void {
         const saved = try self.app.world.card_saved.get();
-        const saving = try self.app.saving.get();
+        const saving = try self.app.saving.now.get();
         const in_file = held: {
             const card = try self.app.world.card.get() orelse break :held false;
             const id = try self.app.world.keptAs(card.place.id()) orelse break :held false;
-            break :held id < (try self.app.in_file.get()).places;
+            break :held id < (try self.app.saving.in_file.get()).places;
         };
         c.gtk_button_set_label(@ptrCast(self.save), if (saved) saving.savedLabel(in_file) else "\u{2606} Save");
         c.gtk_widget_set_tooltip_text(self.save, if (!saved) "Keep this place in Saved, on this computer" else saving.tip(in_file, "Remove from your saved places"));

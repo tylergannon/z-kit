@@ -565,7 +565,7 @@ pub const Sidebar = struct {
         // Typed coordinates are a place: the map goes there and its card opens.
         if (jump.coordinates(std.mem.trim(u8, (self.app.browse.query.getUntracked() catch return).text(), " \t")) != null) {
             ui.report(self.app.world.visit(.fromCoordinates(hit.at.lat, hit.at.lon)));
-        } else ui.report(self.app.jumpTo(hit.at.lat, hit.at.lon, hit.level));
+        } else ui.report(self.app.camera.jumpTo(hit.at.lat, hit.at.lon, hit.level));
         // The typed city has done its work; left there it would go on offering the same jump.
         c.gtk_editable_set_text(@ptrCast(self.search), "");
     }

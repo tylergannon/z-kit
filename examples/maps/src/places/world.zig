@@ -905,7 +905,7 @@ pub const World = struct {
     /// Opens a place's card and flies the map to it.
     pub fn visit(world: *World, place: Place) !void {
         try world.open(place);
-        try world.app.jumpTo(place.lat, place.lon, place.level);
+        try world.app.camera.jumpTo(place.lat, place.lon, place.level);
     }
 
     /// Every result on the map at once, clear of the panels.
@@ -927,8 +927,8 @@ pub const World = struct {
             y0 = @min(y0, at.y);
             y1 = @max(y1, at.y);
         }
-        const serial = if (try app.show_area.getUntracked()) |last| last.serial +% 1 else 0;
-        try app.show_area.set(.{ .rect = .{ .x0 = @floatCast(x0), .y0 = @floatCast(y0), .x1 = @floatCast(x1), .y1 = @floatCast(y1) }, .serial = serial });
+        const serial = if (try app.camera.show_area.getUntracked()) |last| last.serial +% 1 else 0;
+        try app.camera.show_area.set(.{ .rect = .{ .x0 = @floatCast(x0), .y0 = @floatCast(y0), .x1 = @floatCast(x1), .y1 = @floatCast(y1) }, .serial = serial });
     }
 
     /// Opens a row of the answer on show, flies there, and remembers the search.
@@ -1241,7 +1241,7 @@ pub const World = struct {
 
     fn tellClient(world: *World) !void {
         const client = (world.backend orelse return).client orelse return;
-        if (try world.app.service_switching.getUntracked()) return;
+        if (try world.app.cache.switching.getUntracked()) return;
         const offline = try world.app.prefs.offline_only.getUntracked();
         if (offline == world.offline_told) return;
         const Order = struct { client: *ws.Client, offline: bool };
@@ -1251,14 +1251,14 @@ pub const World = struct {
             }
         }.work, struct {
             fn land(told: Told, result: anyerror!void) anyerror!void {
-                try told.world.app.service_switching.set(false);
+                try told.world.app.cache.switching.set(false);
                 result catch return;
                 told.world.offline_told = told.offline;
                 // The switch may have moved again meanwhile.
                 try told.world.tellClient();
             }
         }.land);
-        try world.app.service_switching.set(true);
+        try world.app.cache.switching.set(true);
     }
 
     /// Call once the client exists, before the first frame. `offline` is how the client was opened.

@@ -1,6 +1,8 @@
+//! Its own file so a mark's size is written once, for drawing it, naming it, keeping names off it and hitting it.
+//!
 //! Draws what the user's own tools leave on a map (`tools.zig`): dropped pins,
 //! the line being measured, the point a menu was opened at, and the names
-//! beside pins. It also answers what is under the pointer, from the same
+//! beside pins; and the places of the world marked there. It also answers what is under the pointer, from the same
 //! numbers it draws with, so a click and the picture always agree.
 //!
 //! Every mark is drawn by the GPU from a few shapes, at the copy of the planet
@@ -17,6 +19,7 @@ const tools_mod = @import("../points/tools.zig");
 const world_mod = @import("../places/world.zig");
 const far = @import("../trips/far.zig");
 const trip = @import("../trips/trip.zig");
+const names_mod = @import("../ground/names.zig");
 const guides_mod = @import("../guides/guides.zig");
 const guides_ui = @import("../guides/guides_ui.zig");
 
@@ -24,8 +27,8 @@ const Point = geo.Point;
 const Camera = geo.Camera;
 
 /// A dropped pin: a round head on a stem, the foot of the stem on the spot.
-pub const head_radius: f32 = 9;
-pub const stem: f32 = 22;
+const head_radius: f32 = 9;
+const stem: f32 = 22;
 const point_radius: f32 = 6.5;
 
 pub const Hit = union(enum) {
@@ -42,6 +45,8 @@ const shade: Rgba = .{ .red = 0, .green = 0, .blue = 0, .alpha = 0.35 };
 const berry: Rgba = .{ .red = 0.76, .green = 0.13, .blue = 0.44, .alpha = 1 };
 /// The blue of Home and Work, as on a place of the world.
 const spot_blue: Rgba = .{ .red = 0.11, .green = 0.45, .blue = 0.91, .alpha = 1 };
+const result_red: Rgba = .{ .red = 0.90, .green = 0.26, .blue = 0.27, .alpha = 1 };
+const saved_gold: Rgba = .{ .red = 0.96, .green = 0.62, .blue = 0.04, .alpha = 1 };
 const line_blue: Rgba = .{ .red = 0.04, .green = 0.48, .blue = 1.0, .alpha = 1 };
 /// The measured line: a colour no map style draws roads, rails or water in.
 const line_measure: Rgba = .{ .red = 1.0, .green = 0.33, .blue = 0.10, .alpha = 1 };
@@ -55,6 +60,16 @@ const stop_start: Rgba = .{ .red = 0.13, .green = 0.63, .blue = 0.29, .alpha = 1
 const stop_end: Rgba = .{ .red = 0.85, .green = 0.23, .blue = 0.19, .alpha = 1 };
 const line_edge: Rgba = .{ .red = 1, .green = 1, .blue = 1, .alpha = 0.95 };
 const line_edge_dark: Rgba = .{ .red = 0.05, .green = 0.07, .blue = 0.10, .alpha = 0.9 };
+
+/// How big the disc of a place of the world is, for drawing, for names and for the pointer.
+fn worldRadius(kind: world_mod.Pin.Kind) f32 {
+    return switch (kind) {
+        .result => 7,
+        .saved, .guide => 9,
+        .home, .work => 10,
+        .open => 11,
+    };
+}
 
 pub const Marks = struct {
     app: *state.App,
@@ -71,6 +86,10 @@ pub const Marks = struct {
     /// What the user's own marks and their names take of this frame.
     taken: Taken = .{},
     planned: Plan = .{},
+    /// The star on a saved world place. Made on first use, dropped with the map.
+    star: ?*c.PangoLayout = null,
+    /// The symbols of guides, shaped once each.
+    badges: [guides_mod.symbols.len]?*c.PangoLayout = @splat(null),
 
     const Plate = struct { set: Text, box: geo.Rect };
     const Plan = struct {
@@ -103,6 +122,8 @@ pub const Marks = struct {
     pub fn deinit(self: *Marks) void {
         self.clearPlates();
         self.forget();
+        if (self.star) |layout| c.g_object_unref(layout);
+        for (self.badges) |badge| if (badge) |layout| c.g_object_unref(layout);
     }
 
     /// Drops the kept texts: the fonts or the scale changed.
@@ -163,6 +184,19 @@ pub const Marks = struct {
         return null;
     }
 
+    /// The world pin under a point of the window, the topmost first.
+    pub fn worldPinAt(self: *const Marks, view: View, at: Point) ?world_mod.Pin {
+        const marks = self.app.world.pins.getUntracked() catch return null;
+        var i: usize = marks.len;
+        while (i != 0) {
+            i -= 1;
+            const pin = marks.items[i];
+            const on = self.worldPinOnScreen(view, pin);
+            if (std.math.hypot(on.x - at.x, on.y - at.y) <= worldRadius(pin.kind) + 5) return pin;
+        }
+        return null;
+    }
+
     /// Where on the view the thing that was hit stands: a pin's foot, a point's middle.
     pub fn standing(self: *const Marks, view: View, what: Hit) ?Point {
         const tools = &self.app.tools;
@@ -178,6 +212,124 @@ pub const Marks = struct {
                 for (guard.value.list.slice()) |*pin| if (pin.id == id) return self.onScreen(view, self.pinAt(pin));
                 return null;
             },
+        }
+    }
+
+    // ---- places of the world, and the room marks hold ----
+
+    /// The room every mark holds against the map's own names, added after the
+    /// `taken` claims already there. How many there are then.
+    pub fn claim(self: *const Marks, claims: *[64]names_mod.Claim, taken: usize) usize {
+        var n = taken;
+        const world = self.app.map.world;
+        const marks = self.app.world.pins.getUntracked() catch return n;
+        for (marks.list()) |pin| {
+            if (n == claims.len) return n;
+            const at = world.unit(.{ .x = pin.x, .y = pin.y });
+            claims[n] = .{ .u = at.x, .v = at.y, .dy = 0, .half = worldRadius(pin.kind) + 3 };
+            n += 1;
+        }
+        var guard = self.app.tools.pins.readUntracked() catch return n;
+        defer guard.deinit();
+        for (guard.value.list.slice()) |pin| {
+            if (n == claims.len) return n;
+            const at = world.unit(world.fromLatLon(.{ .lat = pin.lat, .lon = pin.lon }));
+            claims[n] = .{ .u = at.x, .v = at.y, .dy = -stem, .half = head_radius + 4 };
+            n += 1;
+        }
+        // The numbered visits of a trip beyond the bundled map.
+        const seq = self.app.trips.sequence.getUntracked() catch return n;
+        if (seq.far) for (seq.at[0..seq.len]) |maybe| {
+            const here = maybe orelse continue;
+            if (n == claims.len) return n;
+            const at = world.unit(world.fromLatLon(.{ .lat = here.lat, .lon = here.lon }));
+            claims[n] = .{ .u = at.x, .v = at.y, .dy = 0, .half = 14 };
+            n += 1;
+        };
+        return n;
+    }
+
+    /// Search results, saved world places and the open card's place: discs
+    /// drawn by the GPU, so they cost the same anywhere on the planet. A
+    /// result is a red dot, a saved place a gold one with a star, and the
+    /// open place is the large one with a white centre.
+    pub fn paintWorldPins(self: *Marks, snapshot: *c.GtkSnapshot, view: View) void {
+        const marks = self.app.world.pins.getUntracked() catch return;
+        for (marks.list()) |pin| {
+            const at = self.worldPinOnScreen(view, pin);
+            const r = worldRadius(pin.kind);
+            if (at.x < -r or at.y < -r or at.x > view.size.w + r or at.y > view.size.h + r) continue;
+            const ring: f32 = if (pin.kind == .open) 3 else 2;
+            const box: c.graphene_rect_t = .{ .origin = .{ .x = at.x - r, .y = at.y - r }, .size = .{ .width = 2 * r, .height = 2 * r } };
+            var round: c.GskRoundedRect = undefined;
+            // Home, Work and a guide's place stand as rounded squares, so they
+            // are told from results and stars by shape and not by colour alone.
+            const corner: f32 = switch (pin.kind) {
+                .home, .work, .guide => 4,
+                else => r,
+            };
+            _ = c.gsk_rounded_rect_init_from_rect(&round, &box, corner);
+            c.gtk_snapshot_append_outset_shadow(snapshot, &round, &shade, 0, 1, 0.5, 3);
+            c.gtk_snapshot_push_rounded_clip(snapshot, &round);
+            c.gtk_snapshot_append_color(snapshot, switch (pin.kind) {
+                .saved => &saved_gold,
+                .home, .work => &spot_blue,
+                .guide => &guides_ui.tints[pin.tint % guides_ui.tints.len],
+                .result, .open => &result_red,
+            }, &box);
+            c.gtk_snapshot_pop(snapshot);
+            c.gtk_snapshot_append_border(snapshot, &round, &[4]f32{ ring, ring, ring, ring }, &[4]c.GdkRGBA{ white, white, white, white });
+            switch (pin.kind) {
+                .result => {},
+                .home, .work => {
+                    const cr = c.gtk_snapshot_append_cairo(snapshot, &box) orelse continue;
+                    defer c.cairo_destroy(cr);
+                    c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
+                    guides_ui.drawSpot(cr, if (pin.kind == .home) .home else .work, at.x, at.y, 0.72);
+                },
+                .guide => {
+                    // Its guide's own symbol, in white on its guide's colour.
+                    const which = pin.symbol % self.badges.len;
+                    const layout = self.badges[which] orelse made: {
+                        const fresh = c.gtk_widget_create_pango_layout(self.area, null) orelse continue;
+                        var markup: [96]u8 = undefined;
+                        const text = std.fmt.bufPrintSentinel(&markup, "<span size=\"8500\" weight=\"bold\">{s}</span>", .{guides_mod.symbols[which]}, 0) catch continue;
+                        c.pango_layout_set_markup(fresh, text.ptr, -1);
+                        self.badges[which] = fresh;
+                        break :made fresh;
+                    };
+                    var w: c_int = 0;
+                    var h: c_int = 0;
+                    c.pango_layout_get_pixel_size(layout, &w, &h);
+                    c.gtk_snapshot_save(snapshot);
+                    c.gtk_snapshot_translate(snapshot, &c.graphene_point_t{ .x = at.x - @as(f32, @floatFromInt(w)) / 2, .y = at.y - @as(f32, @floatFromInt(h)) / 2 });
+                    c.gtk_snapshot_append_layout(snapshot, layout, &white);
+                    c.gtk_snapshot_restore(snapshot);
+                },
+                .open => {
+                    const inner: c.graphene_rect_t = .{ .origin = .{ .x = at.x - 3.5, .y = at.y - 3.5 }, .size = .{ .width = 7, .height = 7 } };
+                    var dot: c.GskRoundedRect = undefined;
+                    _ = c.gsk_rounded_rect_init_from_rect(&dot, &inner, 3.5);
+                    c.gtk_snapshot_push_rounded_clip(snapshot, &dot);
+                    c.gtk_snapshot_append_color(snapshot, &white, &inner);
+                    c.gtk_snapshot_pop(snapshot);
+                },
+                .saved => {
+                    const layout = self.star orelse made: {
+                        const fresh = c.gtk_widget_create_pango_layout(self.area, null) orelse continue;
+                        c.pango_layout_set_markup(fresh, "<span size=\"8500\" weight=\"bold\">\u{2605}</span>", -1);
+                        self.star = fresh;
+                        break :made fresh;
+                    };
+                    var w: c_int = 0;
+                    var h: c_int = 0;
+                    c.pango_layout_get_pixel_size(layout, &w, &h);
+                    c.gtk_snapshot_save(snapshot);
+                    c.gtk_snapshot_translate(snapshot, &c.graphene_point_t{ .x = at.x - @as(f32, @floatFromInt(w)) / 2, .y = at.y - @as(f32, @floatFromInt(h)) / 2 });
+                    c.gtk_snapshot_append_layout(snapshot, layout, &white);
+                    c.gtk_snapshot_restore(snapshot);
+                },
+            }
         }
     }
 
@@ -313,12 +465,7 @@ pub const Marks = struct {
         const world_marks = self.app.world.pins.getUntracked() catch world_mod.Pins{};
         for (world_marks.list()) |mark| {
             const at = self.worldPinOnScreen(view, mark);
-            const r: f32 = switch (mark.kind) {
-                .result => 7,
-                .saved, .guide => 9,
-                .home, .work => 10,
-                .open => 11,
-            };
+            const r = worldRadius(mark.kind);
             taken.take(.{ .x0 = at.x - r, .y0 = at.y - r, .x1 = at.x + r, .y1 = at.y + r });
         }
         var guard = tools.pins.readUntracked() catch return &.{};
@@ -743,13 +890,7 @@ pub const Marks = struct {
                 },
                 .result => if (mark.index < rows.len) rows.items[mark.index].name.text() else "",
             };
-            const r: f32 = switch (kind) {
-                .result => 7,
-                .saved, .guide => 9,
-                .home, .work => 10,
-                .open => 11,
-            };
-            self.name(view, words, kind == .open, at, r + 1);
+            self.name(view, words, kind == .open, at, worldRadius(kind) + 1);
         };
     }
 

@@ -1,3 +1,5 @@
+//! Its own file so the GTK widget class is written once and knows nothing of maps.
+//!
 //! A bare GTK widget whose picture is built from GPU nodes by its host.
 //!
 //! `GtkDrawingArea` hands out one window-sized Cairo picture that is uploaded
@@ -70,4 +72,11 @@ pub fn new(host: *const Host) *c.GtkWidget {
 pub fn detach(widget: *c.GtkWidget) void {
     const self: *Canvas = @ptrCast(@alignCast(widget));
     self.host = null;
+}
+
+/// Device pixels per window unit, so cached tiles are as sharp as direct drawing.
+pub fn scale(area: *c.GtkWidget) f64 {
+    const native = c.gtk_widget_get_native(area) orelse return 1;
+    const surface = c.gtk_native_get_surface(native) orelse return 1;
+    return c.gdk_surface_get_scale(surface);
 }
