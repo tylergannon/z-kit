@@ -111,7 +111,16 @@ const Parser = struct {
             if (p.take("<")) {
                 node.data = .{ .tag = try p.tag(depth) };
             } else if (p.bytes[p.i] == '{') {
-                if (std.mem.indexOfScalar(u8, "#@:/", p.bytes[p.i + 1]) != null) return p.s.unsupported(start, "template block");
+                // A Zig expression can start with //, a builtin or a quoted identifier.
+                const rest = p.bytes[p.i + 1 ..];
+                const block = switch (rest[0]) {
+                    '#', ':' => true,
+                    '/' => rest[1] != '/',
+                    '@' => std.mem.startsWith(u8, rest, "@render") and
+                        (std.ascii.isWhitespace(rest["@render".len]) or rest["@render".len] == '}'),
+                    else => false,
+                };
+                if (block) return p.s.unsupported(start, "template block");
                 node.data = .{ .expr = try p.expr() };
             } else {
                 p.i = std.mem.findAnyPos(u8, p.bytes, p.i, "<{") orelse p.bytes.len;

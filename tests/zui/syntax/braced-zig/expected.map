@@ -1,0 +1,14 @@
+zui-map 1
+tests/zui/syntax/braced-zig/input.zui
+16:58-16:76 1:17 exact
+11:1-18:1 1:17 start
+23:43-28:1 1:38 exact
+18:1-31:1 1:38 start
+36:43-39:2 6:3 exact
+31:1-42:1 6:3 start
+50:1-52:1 1:2 start
+52:1-53:1 1:17 start
+53:1-55:1 1:37 start
+55:1-56:1 1:38 start
+56:1-58:1 6:2 start
+58:1-59:1 6:3 start
