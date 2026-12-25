@@ -1,0 +1,102 @@
+{
+  "version": 0.6,
+  "generator": "Overpass API via overpass-rust v.0.3.6",
+  "osm3s": {
+    "timestamp_osm_base": "2026-12-25T05:52:50Z",
+    "copyright": "The data included in this document is from www.openstreetmap.org. The data is made available under ODbL."
+  },
+  "elements": [
+
+{
+  "type": "node",
+  "id": 5058269727,
+  "lat": 30.2752811,
+  "lon": -97.7408088,
+  "tags": {
+    "artwork_type": "statue",
+    "material": "stone",
+    "memorial": "stele",
+    "name": "The Ten Commandments",
+    "name:en": "The Ten Commandments",
+    "tourism": "artwork"
+  }
+},
+{
+  "type": "node",
+  "id": 14134049593,
+  "lat": 30.2752737,
+  "lon": -97.7413102,
+  "tags": {
+    "board_type": "history",
+    "information": "board",
+    "name": "Bicentenial Star",
+    "tourism": "information"
+  }
+},
+{
+  "type": "node",
+  "id": 9024161396,
+  "lat": 30.2739841,
+  "lon": -97.7401255,
+  "tags": {
+    "amenity": "fountain",
+    "description": "Artesian well-fed drinking fountain preserved to the Southeast of the Capitol Building",
+    "drinking_water": "yes",
+    "fountain": "drinking",
+    "lit": "yes",
+    "name": "East Drinking Fountain"
+  }
+},
+{
+  "type": "node",
+  "id": 6879997373,
+  "lat": 30.2746740,
+  "lon": -97.7403430,
+  "tags": {
+    "artwork_subject": "figurative",
+    "artwork_type": "statue",
+    "name": "Goddess of Liberty",
+    "tourism": "artwork"
+  }
+},
+{
+  "type": "node",
+  "id": 13427163566,
+  "lat": 30.2754646,
+  "lon": -97.7401503,
+  "tags": {
+    "level": "-1",
+    "name": "Capitol Gift Shop",
+    "opening_hours": "Mo-Fr 08:30-17:00; Sa 10:00-17:00; Su 12:00-17:00",
+    "shop": "gift"
+  }
+},
+{
+  "type": "way",
+  "id": 269074930,
+  "center": {
+    "lat": 30.2758882,
+    "lon": -97.7399149
+  },
+  "tags": {
+    "leisure": "garden",
+    "name": "Lady Bird Johnson Texas Capitol Flower Gardens"
+  }
+},
+{
+  "type": "relation",
+  "id": 13105661,
+  "center": {
+    "lat": 30.2748146,
+    "lon": -97.7404281
+  },
+  "tags": {
+    "leisure": "park",
+    "name": "Capitol Square",
+    "opening_hours": "Mo-Su 07:00-19:00",
+    "type": "multipolygon"
+  }
+}
+
+  ]
+}
