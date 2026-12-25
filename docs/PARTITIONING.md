@@ -14,11 +14,23 @@ editor is fine. A short file that two lanes must both edit is the problem.
 
 ## Status
 
-The rules and the acceptance test apply now. The lane map describes the
-layout the reorganization lands, starting from `main` at `27f9249`. A lane
-is open only once the files it names exist on `main` and its split has
-passed the [two-worktree acceptance test](#the-two-worktree-acceptance-test).
-Until then that area has one owner and its work is sequenced.
+The rules, the acceptance test, and the `reactive_graph`, `reactive_stores`,
+`world_tiles`, and `examples/maps` lane maps are **live on `main`**. Both
+required two-worktree acceptance trials passed with zero overlap across all
+eight categories:
+
+- **`packages/reactive_graph`:** `subscribers.zig` (O(N) in-place gap compaction)
+  and `push.zig` (zero-alloc iterative DFS invalidation) ran concurrently in
+  separate worktrees and merged cleanly with 0 overlapping files, fields,
+  tests, build edits, or new `pub`s.
+- **`examples/maps`:** Transit (`ground/transit.zig`, `pane/transit_key.zig`)
+  and Gestures & Motion (`pane/gestures.zig`, `pane/motion.zig`) ran
+  concurrently in separate worktrees and merged cleanly with 0 overlapping
+  files, fields, CSS, tests, build edits, or new `pub`s.
+
+Day-1 lanes for `examples/sheets` and `src/zui` open once each area lands its
+initial contract commit and passes the
+[two-worktree acceptance test](#the-two-worktree-acceptance-test).
 
 ## The diagnosis: rosters and shared invariants
 
@@ -36,10 +48,10 @@ A roster can be fixed by partitioning.
 | Build and fixture tables | `build.zig`, `examples/maps/build.zig` | One new tile fixture is listed in up to four places across the root and package builds. |
 | Maps test list | `examples/maps/src/main.zig` | A hand-kept import list. A file left off it has tests that never run. |
 | `state.App` fields and `init` | `examples/maps/src/state.zig` | One flat struct. Every new feature signal edits the struct and its `init`. |
-| `MapPane` struct and callbacks | `examples/maps/src/pane.zig` | Gestures, animation, caches, overlays and click rules share one struct. |
-| Shell views | `examples/maps/src/shell.zig` | Four separate view structs live in one file. |
-| Session keys | `examples/maps/src/persist.zig` | One saved field is written in four places. |
-| One stylesheet | `examples/maps/src/style.css` | Selectors grouped across views. |
+| `MapPane` struct and callbacks | `examples/maps/src/pane/` (formerly flat `src/pane.zig`) | Gestures, animation, caches, overlays and click rules shared one struct. |
+| Shell views | `examples/maps/src/shell/` (formerly flat `src/shell.zig`) | Four separate view structs lived in one file. |
+| Session keys | `examples/maps/src/session/` (formerly flat `src/persist.zig`) | One saved field was written in four places. |
+| One stylesheet | `examples/maps/src/theme.css` + per-dir `.css` (formerly `src/style.css`) | Selectors were grouped across views. |
 | Append-only test files | `reactive_graph` and `reactive_stores` `tests.zig`, `world_tiles` `store.zig` | Every lane adds its tests at the bottom of the same file. |
 
 **A shared invariant is a rule that several pieces of code must keep
@@ -52,8 +64,8 @@ owner and its work is done in sequence.
 |---|---|---|
 | `Node` transaction state machine | `packages/reactive_graph/src/graph.zig` | Track, refresh, commit and rollback share `state`, `last_push`, `version`, `source_marks` and `running`. |
 | `Store` mutex | `packages/world_tiles/src/store.zig` | One lock guards `cache`, `catalog`, `runs`, `slots` and `template`, and the repair and publication transaction. |
-| `onSnapshot` paint and label-claim order | `examples/maps/src/pane.zig` | Ground, trip lines, world names and pin claim boxes interleave in one strict order. |
-| Session format and kept-item IDs | `examples/maps/src/persist.zig`, `guides.zig` | `data_version`, the single refusal and backup rule, and the references between pins, book and guides. |
+| `onSnapshot` paint and label-claim order | `examples/maps/src/pane/pane.zig` | Ground, trip lines, world names and pin claim boxes interleave in one strict order. |
+| Session format and kept-item IDs | `examples/maps/src/session/session.zig`, `session/kept.zig`, `guides/guides.zig` | `data_version`, the single refusal and backup rule, and the references between pins, book and guides. |
 
 A **fake split** is the third failure. It moves functions to a new file
 without moving the state they use or giving them an interface. The two files
