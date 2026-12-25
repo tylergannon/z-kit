@@ -335,6 +335,19 @@ pub const App = struct {
         if (try app.search_refused.getUntracked()) try app.search_refused.set(false);
     }
 
+    /// The answer to show for the typed text: the current one, or while a new one is
+    /// on its way the previous one if it was for an earlier stage of the same typing
+    /// (one text begins with the other). An answer to something else is not shown.
+    fn shown(app: *App) !?search.Results {
+        const query = try app.query.get();
+        if (query.len == 0 or try app.answer() == .failed) return null;
+        const results = try app.found() orelse return null;
+        const old = results.query.text();
+        const new = query.text();
+        if (!std.mem.startsWith(u8, new, old) and !std.mem.startsWith(u8, old, new)) return null;
+        return results;
+    }
+
     const Answer = enum { none, current, waiting, failed };
 
     /// Where the typed text stands: answered, on its way, or given up on. Older
@@ -366,8 +379,7 @@ pub const App = struct {
         // Typed words look in every category; the chips only narrow browsing.
         if (query.len != 0) {
             // The old answer stays while the new one is on its way, but not once that failed.
-            if (try app.answer() == .failed) return .empty;
-            return if (try app.found()) |results| results.places else .empty;
+            return if (try app.shown()) |results| results.places else .empty;
         }
         const categories = try app.categories.get();
         const any_category = categories.count() == 0;
@@ -380,8 +392,7 @@ pub const App = struct {
 
     fn computeStreets(app: *App) anyerror!Streets {
         var streets: Streets = .{};
-        if ((try app.query.get()).len == 0 or try app.answer() == .failed) return streets;
-        const results = try app.found() orelse return streets;
+        const results = try app.shown() orelse return streets;
         for (results.streetList(), 0..) |street, i| streets.items[i] = street;
         streets.len = results.street_count;
         return streets;
@@ -656,4 +667,40 @@ test "a search that cannot start says so instead of searching for ever" {
     try std.testing.expect(!try app.searching.get());
     try std.testing.expect(!try app.search_failed.get());
     try std.testing.expect((try app.matching.get()).count() > 0);
+}
+
+test "an answer to an unrelated earlier search is not shown while the new one is on its way" {
+    const gpa = std.testing.allocator;
+    var map = try Map.load(gpa, Map.embedded);
+    defer map.deinit();
+    var box: route.Box = .{};
+    defer box.deinit();
+    var host: testing.Host = undefined;
+    host.init();
+    defer host.deinit();
+    var app: App = undefined;
+    try app.init(&host.rt, &map, &host.worker, &box, .{ .search_delay = .{ .ms = 40, .only = .from("po") } });
+    defer app.deinit();
+
+    try app.query.set(.from("burnside"));
+    try host.settle();
+    try std.testing.expect((try app.streets.get()).len != 0);
+    try app.query.set(.from(""));
+    try host.settle();
+    try app.query.set(.from("po"));
+    try host.turn();
+    try std.testing.expect(try app.searching.get());
+    try std.testing.expectEqual(0, (try app.streets.get()).len);
+    try std.testing.expectEqual(0, (try app.matching.get()).count());
+    try host.settle();
+    try std.testing.expect((try app.matching.get()).count() != 0);
+    // Typing on keeps the earlier stage's answer in place until the new one lands.
+    try app.query.set(.from("pow"));
+    try host.settle();
+    const pow = (try app.matching.get()).count();
+    try app.query.set(.from("po"));
+    try host.turn();
+    try std.testing.expect(try app.searching.get());
+    try std.testing.expectEqual(pow, (try app.matching.get()).count());
+    try host.settle();
 }
