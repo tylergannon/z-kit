@@ -6,49 +6,34 @@ const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
 const native = @import("z_kit").native;
-const Embedded = @import("../zui_embed.zig").Embedded;
+const SurfaceBinding = @import("../zui_embed.zig").SurfaceBinding;
 const component = @import("pane/TransitKey.zui");
 const carto = @import("../ground/carto.zig");
 const transit = @import("../ground/transit.zig");
 const ui = @import("../ui.zig");
 const Look = @import("../prefs.zig").Look;
 
-/// Must stay at its address from `build` to `deinit`: each row's drawing keeps it.
+/// The pane keeps these swatches at a stable address until its host closes.
 pub const TransitKey = struct {
-    shown: g.RwSignal(Look),
-    root: *c.GtkWidget,
-    embedded: Embedded = .{},
-    lines: [transit.Mode.all.len]component.Line = undefined,
-    rows: [transit.Mode.all.len]Row = undefined,
+    lines: [transit.Mode.all.len]component.Line,
+    rows: [transit.Mode.all.len]Row,
 
     const Row = struct { look: g.ReadSignal(Look), mode: transit.Mode, area: ?*c.GtkWidget = null };
 
-    /// The pane places this mount point before its Owner exists. Hide the
-    /// whole slot with the key, so the corner box adds no gap while hidden.
-    pub fn build(self: *TransitKey, shown: g.RwSignal(Look)) void {
-        self.* = .{ .shown = shown, .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0) };
-        c.gtk_widget_set_visible(self.root, 0);
-    }
-
-    pub fn watch(self: *TransitKey, owner: g.Owner) !void {
-        for (&self.rows, &self.lines, transit.Mode.all) |*row, *line, mode| {
-            row.* = .{ .look = self.shown.split()[0], .mode = mode };
+    pub fn init(look: g.ReadSignal(Look)) TransitKey {
+        var key: TransitKey = undefined;
+        for (&key.rows, &key.lines, transit.Mode.all) |*row, *line, mode| {
+            row.* = .{ .look = look, .mode = mode };
             line.* = .{ .label = mode.word() };
         }
-        // The legend is static. Only the pane's slot and canvas ink change.
-        const legend = try self.embedded.openWithSurfaces(owner, null, component, .{
-            .lines = &self.lines,
-        }, &.{.{
-            .kind = "transit-swatch",
-            .surface = .{ .context = self, .create = createSample, .destroy = dropSample },
-        }});
-        errdefer self.embedded.close();
-        ui.append(self.root, legend);
-        _ = try g.RenderEffect.new(self.embedded.owner, self, show);
+        return key;
     }
 
-    pub fn deinit(self: *TransitKey) void {
-        self.embedded.close();
+    pub fn surface(self: *TransitKey) SurfaceBinding {
+        return .{
+            .kind = "transit-swatch",
+            .surface = .{ .context = self, .create = createSample, .destroy = dropSample },
+        };
     }
 
     // bind:this records the actual nodes before the host receives the batch.
@@ -73,10 +58,7 @@ pub const TransitKey = struct {
         row.area = null;
     }
 
-    /// The key is there with the look it explains, in that look's own colours.
-    fn show(self: *TransitKey) anyerror!void {
-        const look = try self.shown.get();
-        c.gtk_widget_set_visible(self.root, @intFromBool(look.style == .transit));
+    pub fn repaint(self: *const TransitKey) void {
         for (self.rows) |row| {
             if (row.area) |area| c.gtk_widget_queue_draw(area);
         }

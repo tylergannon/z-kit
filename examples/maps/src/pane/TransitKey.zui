@@ -1,4 +1,5 @@
 <script lang="zig">
+const g = @import("reactive_graph");
 const ui = @import("z_kit").native;
 
 pub const Line = struct {
@@ -6,10 +7,13 @@ pub const Line = struct {
     swatch: ?ui.Node = null,
 };
 
-pub const Props = struct { lines: []Line };
+pub const Props = struct {
+    lines: []Line,
+    visible: g.Memo(bool),
+};
 </script>
 
-<column class="card transit-key" gap="2" justify="start" a11y_label="Key to the lines">
+<column class="card transit-key" gap="2" justify="start" a11y_label="Key to the lines" hidden={!try visible.get()}>
     {#each props.lines as line, i (line.label)}
         <row gap="8">
             <surface kind="transit-swatch" min_width="34" min_height="12"

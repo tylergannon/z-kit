@@ -4,6 +4,7 @@ const g = @import("reactive_graph");
 const ui = @import("z_kit").native;
 const zui = @import("zui_rt");
 const PointMenu = @import("PointMenu.zui");
+const TransitKey = @import("TransitKey.zui");
 
 pub const Notice = enum { areas, areas_in_part, not_saved, bundled, no_server };
 pub const Action = enum { zoom_in, zoom_out, notice };
@@ -21,7 +22,7 @@ pub const Props = struct {
     notice: g.Memo(?Notice),
     busy: g.Memo(bool),
     room: g.Memo(Room),
-    transit: g.Memo(bool),
+    transit_key: TransitKey.Props,
     readout: g.Memo(?Readout),
     scale: g.Memo(Scale),
     on_action: zui.Callback(Action),
@@ -94,7 +95,7 @@ fn scaleText(self: *Self, scale: Scale) ![]const u8 {
 
     <column class="map-corner" class:narrow={try props.room.get() != .wide} class:slim={try props.room.get() == .slim}
             gap="6" justify="start" align="end" passthrough>
-        <surface kind="transit-key" hidden={!try props.transit.get()} />
+        <TransitKey lines={props.transit_key.lines} visible={props.transit_key.visible} />
         <label class="card readout" justify="start" hidden={try props.readout.get() == null}>
             {try readoutText(try props.readout.get())}
         </label>

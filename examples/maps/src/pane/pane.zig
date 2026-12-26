@@ -85,6 +85,7 @@ pub const MapPane = struct {
             .root = ui.widget(c.gtk_overlay_new()),
             .area = undefined,
             .scale_area = ui.widget(c.gtk_drawing_area_new()),
+            .key = .init(app.looks.shown.split()[0]),
             .sprites = .init(gpa),
         };
         errdefer self.sprites.deinit();
@@ -123,7 +124,6 @@ pub const MapPane = struct {
         _ = try g.watch(owner, self, chosenLook, onChosen, true);
         _ = try g.RenderEffect.new(owner, self, repaintScale);
         try self.openChrome(owner);
-        try self.key.watch(owner);
         try self.motion.watch(owner);
         return self;
     }
@@ -140,7 +140,6 @@ pub const MapPane = struct {
         self.sprites.deinit();
         self.areas.deinit();
         c.gtk_drawing_area_set_draw_func(@ptrCast(self.scale_area), null, null, null);
-        self.key.deinit();
         self.releaseWidgets();
         self.gpa.destroy(self);
     }
@@ -151,7 +150,6 @@ pub const MapPane = struct {
 
     /// Puts the map and what floats over it into `root`. The pane's owner closes it again.
     fn openChrome(self: *MapPane, owner: g.Owner) !void {
-        self.key.build(self.app.looks.shown);
         const app = self.app;
         const chrome = try self.chrome.openWithSurfaces(owner, Bridge.fromWorker(app.worker), Chrome, .{
             .name = if (self.state.index == 0) "Map" else "Comparison map",
@@ -161,7 +159,10 @@ pub const MapPane = struct {
             .notice = try .new(owner, self, noticeNow),
             .busy = try .new(owner, self.busy, g.Suspense.pending),
             .room = try .new(owner, self, roomNow),
-            .transit = try .new(owner, app, transitShown),
+            .transit_key = .{
+                .lines = &self.key.lines,
+                .visible = try .new(owner, app, transitShown),
+            },
             .readout = try .new(owner, self, readoutNow),
             .scale = try .new(owner, self, scaleShown),
             .on_action = try .init(owner, self, act),
@@ -172,7 +173,7 @@ pub const MapPane = struct {
         }, &.{
             .{ .kind = "map-canvas", .surface = .{ .context = self.area, .create = hand } },
             .{ .kind = "scale-bar", .surface = .{ .context = self.scale_area, .create = hand } },
-            .{ .kind = "transit-key", .surface = .{ .context = self.key.root, .create = hand } },
+            self.key.surface(),
         });
         c.gtk_overlay_set_child(@ptrCast(self.root), chrome);
     }
@@ -196,6 +197,7 @@ pub const MapPane = struct {
     fn repaintLook(self: *MapPane) anyerror!void {
         _ = try self.app.looks.shown.get();
         c.gtk_widget_queue_draw(self.area);
+        self.key.repaint();
     }
 
     /// World places marked on the map changed: results came, a card opened, one was saved.
