@@ -13,6 +13,64 @@ pub fn emit(s: *src.Source, module: plan.Module) src.Error!out.Output {
     var w = try Writer.init(s);
     try state.declarations(&w, module.script);
     try body(&w, .declarations, module.body, "zui_fragment", "null");
+    if (singleWindow(module.body)) |window| {
+        for (module.script.symbols) |symbol| {
+            if (symbol.kind != .module and symbol.kind != .handler) continue;
+            const name = symbol.name.text(s);
+            if (std.mem.eql(u8, name, "mountRoot") or std.mem.eql(u8, name, "@\"mountRoot\""))
+                return s.fail(symbol.name.start, "'mountRoot' is reserved for generated window components", .{});
+        }
+        try windowMount(&w, window);
+    } else try fragmentMount(&w, module.body);
+    return .{ .zig = w.code.items, .map = w.mappings.items };
+}
+
+// Snippet declarations emit no siblings. Other dynamic output must still
+// use a fragment because there may be zero or multiple top-level nodes.
+fn singleWindow(ops: plan.Body) ?plan.Op {
+    var window: ?plan.Op = null;
+    for (ops) |op| {
+        if (op.data == .snippet) continue;
+        if (window != null or op.data != .element or op.data.element.kind != .window) return null;
+        window = op;
+    }
+    return window;
+}
+
+// A window is its own staging tree. Both entry points attach it only after
+// the component has initialized, with Owner cleanup preceding node disposal.
+fn windowMount(w: *Writer, window: plan.Op) src.Error!void {
+    try w.write(
+        \\pub fn mountRoot(zui_owner: zui_g.Owner, zui_doc: *zui_ui.Document, zui_props: Props) anyerror!void {
+        \\    try zui_mountWindow(zui_owner, zui_doc, null, null, zui_props);
+        \\}
+        \\pub fn mount(zui_owner: zui_g.Owner, zui_doc: *zui_ui.Document, zui_parent: zui_ui.Node, zui_before: ?zui_ui.Node, zui_props: Props) anyerror!void {
+        \\    try zui_mountWindow(zui_owner, zui_doc, zui_parent, zui_before, zui_props);
+        \\}
+        \\fn zui_mountWindow(zui_owner: zui_g.Owner, zui_doc: *zui_ui.Document, zui_parent: ?zui_ui.Node, zui_before: ?zui_ui.Node, zui_props: Props) anyerror!void {
+        \\    var zui_stage: ?zui_ui.Node = null;
+        \\    errdefer if (zui_stage) |zui_node| zui_doc.discardTree(zui_node);
+        \\    errdefer zui_owner.deinit();
+        \\    const zui_state = try zui_init(zui_owner, zui_props);
+        \\    _ = &zui_state;
+        \\
+    );
+    const first = w.pos;
+    const name = window.site.name;
+    try w.print("    const zui_{s} = try zui_doc.createElement(.window);\n    zui_stage = zui_{s};\n", .{ name, name });
+    try w.mark(first, window.data.element.tag.start, .start);
+    try contents(w, .mount, window.site, window.data.element);
+    try w.print(
+        \\    if (zui_parent) |zui_into|
+        \\        try zui_doc.insert(zui_into, zui_{s}, zui_before)
+        \\    else
+        \\        try zui_doc.mount(zui_{s});
+        \\}}
+        \\
+    , .{ name, name });
+}
+
+fn fragmentMount(w: *Writer, ops: plan.Body) src.Error!void {
     try w.write(
         \\pub fn mount(zui_owner: zui_g.Owner, zui_doc: *zui_ui.Document, zui_parent: zui_ui.Node, zui_before: ?zui_ui.Node, zui_props: Props) anyerror!void {
         \\    var zui_stage: ?zui_ui.Node = null;
@@ -24,10 +82,9 @@ pub fn emit(s: *src.Source, module: plan.Module) src.Error!out.Output {
         \\    _ = &zui_state;
         \\
     );
-    try body(&w, .mount, module.body, "zui_fragment", "null");
+    try body(w, .mount, ops, "zui_fragment", "null");
     try w.write("    try zui_doc.insert(zui_parent, zui_fragment, zui_before);\n");
     try w.write("}\n");
-    return .{ .zig = w.code.items, .map = w.mappings.items };
 }
 
 fn body(w: *Writer, pass: out.Pass, ops: plan.Body, parent: []const u8, before: []const u8) src.Error!void {
@@ -41,15 +98,7 @@ fn body(w: *Writer, pass: out.Pass, ops: plan.Body, parent: []const u8, before: 
                     try insert(w, site, parent, before);
                     try w.mark(first, e.tag.start, .start);
                 }
-                for (e.args) |arg| switch (arg) {
-                    .attr => |prop| if (pass == .mount) try attribute(w, site, prop),
-                    .effect_attr => |prop| try effect(w, pass, site, .{ .attr = prop }),
-                    .class => |classes| try effect(w, pass, site, .{ .classes = classes }),
-                    .event => |ev| try listeners.event(w, pass, site, ev),
-                    .bind_checked, .bind_value, .bind_this => |binding| try listeners.binding(w, pass, site, binding),
-                };
-                const name = try std.fmt.allocPrint(w.source.arena, "zui_{s}", .{site.name});
-                try body(w, pass, e.children, name, "null");
+                try contents(w, pass, site, e);
             },
             .text, .effect_text, .text_run => {
                 if (pass == .mount) {
@@ -69,6 +118,18 @@ fn body(w: *Writer, pass: out.Pass, ops: plan.Body, parent: []const u8, before: 
             .render => |expr| try blocks.render(w, pass, site, expr, parent, before),
         }
     }
+}
+
+fn contents(w: *Writer, pass: out.Pass, site: plan.Site, e: plan.Element) src.Error!void {
+    for (e.args) |arg| switch (arg) {
+        .attr => |prop| if (pass == .mount) try attribute(w, site, prop),
+        .effect_attr => |prop| try effect(w, pass, site, .{ .attr = prop }),
+        .class => |classes| try effect(w, pass, site, .{ .classes = classes }),
+        .event => |ev| try listeners.event(w, pass, site, ev),
+        .bind_checked, .bind_value, .bind_this => |binding| try listeners.binding(w, pass, site, binding),
+    };
+    const name = try std.fmt.allocPrint(w.source.arena, "zui_{s}", .{site.name});
+    try body(w, pass, e.children, name, "null");
 }
 
 fn insert(w: *Writer, site: plan.Site, parent: []const u8, before: []const u8) src.Error!void {

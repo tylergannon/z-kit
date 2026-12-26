@@ -61,6 +61,7 @@ fn element(s: *Source, scope: plan.Scope, tag: syntax.Tag) src.Error!plan.Elemen
         .column, .row, .grid, .list, .overlay, .header, .label => null,
     };
     var count: usize = 0;
+    var has_header = false;
     var excess: ?usize = null;
     var words_only = true;
     for (tag.children) |child| {
@@ -70,6 +71,11 @@ fn element(s: *Source, scope: plan.Scope, tag: syntax.Tag) src.Error!plan.Elemen
             if (kind == .label or kind == .heading) return s.fail(child.span.start, "<{s}> takes only text", .{@tagName(kind)});
             // Component and block output is checked when Document inserts it.
             if (child.data.tag.element(s)) |item| {
+                if (kind == .window and item == .header) {
+                    if (has_header) return s.fail(child.span.start, "<window> takes at most one <header>", .{});
+                    has_header = true;
+                    continue;
+                }
                 if (kind == .list and item != .list_item)
                     return s.fail(child.span.start, "<list> takes only <list_item> children", .{});
                 if (item == .list_item and kind != .list)
@@ -78,14 +84,15 @@ fn element(s: *Source, scope: plan.Scope, tag: syntax.Tag) src.Error!plan.Elemen
                     .column, .row, .grid, .button, .toggle, .overlay => continue,
                     else => return s.fail(child.span.start, "invalid {s} parent <{s}>", .{ @tagName(item), @tagName(kind) }),
                 };
-            }
-        }
+            } else if (kind == .window) continue;
+        } else if (kind == .window and child.data != .text and child.data != .expr) continue;
         if (child.data != .text and child.data != .expr) words_only = false;
         if (limit == count) excess = child.span.start;
         count += 1;
     }
     const merge = words_only and count > 1 and (kind == .button or kind == .heading or kind == .toggle or kind == .link);
     if (excess) |at| {
+        if (kind == .window) return s.fail(at, "<window> takes at most one content child besides its <header>", .{});
         if (limit == 0) return s.fail(at, "<{s}> takes no children", .{@tagName(kind)});
         if (!merge) return s.fail(at, "<{s}> takes at most {d} children", .{ @tagName(kind), limit.? });
     }
