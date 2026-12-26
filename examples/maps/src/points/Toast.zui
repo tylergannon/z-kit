@@ -22,6 +22,6 @@ fn words(kind: ?Kind) []const u8 {
 </script>
 
 <row gap="8" class="card map-notice tool-toast" hidden={try notice.get() == null}>
-    <label id="notice-text" wrap="word" justify="start">{words(try notice.get())}</label>
-    <button class="flat" hidden={try notice.get() != .pin_removed} onclick={try undo.call({})}><label justify="center">Undo</label></button>
+    <label max_width="368" wrap="word" justify="start">{words(try notice.get())}</label>
+    <button class="flat" hidden={try notice.get() != .pin_removed} onclick={try undo.call({})}>Undo</button>
 </row>

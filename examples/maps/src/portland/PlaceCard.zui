@@ -57,81 +57,83 @@ fn tripTip(state: Trip) []const u8 {
 }
 </script>
 
-<scroll class="place-info" grow>
-    <column gap="3">
-        <row gap="8">
-            <label class="title" wrap="word_char" grow>{(try place.get()).name}</label>
-            <button class="close" align="start" tooltip="Close (Esc)" a11y_label="Close details"
-                    onclick={try action.call(.close)}><label justify="center">✕</label></button>
-        </row>
-        <label class={(try place.get()).category} wrap="word_char">{(try place.get()).kind}</label>
-        {#if (try place.get()).chips.len != 0}
-            <row gap="5" class="amenities">
-                {#each (try place.get()).chips as chip (chip)}
-                    <label class="chip">{chip}</label>
-                {/each}
+<column gap="3" grow>
+    <scroll class="place-info" max_height="440" grow>
+        <column gap="3">
+            <row gap="8">
+                <label id="place-title" class="title" wrap="word_char" grow>{(try place.get()).name}</label>
+                <button class="close" align="start" tooltip="Close (Esc)" a11y_label="Close details"
+                        onclick={try action.call(.close)}>✕</button>
             </row>
-        {/if}
-        {#if (try place.get()).expects_hours or (try place.get()).hours.len != 0}
-            <label class="section">HOURS</label>
-            {#if (try status.get()).text().len != 0}
-                <label class="status" class:open={(try status.get()).open}
-                       class:closed={!(try status.get()).open}>{(try status.get()).text()}</label>
+            <label class={(try place.get()).category} wrap="word_char">{(try place.get()).kind}</label>
+            {#if (try place.get()).chips.len != 0}
+                <row gap="5" class="amenities">
+                    {#each (try place.get()).chips as chip (chip)}
+                        <label class="chip">{chip}</label>
+                    {/each}
+                </row>
             {/if}
-            <label class="body" class:missing={(try place.get()).hours.len == 0} selectable wrap="word_char">
-                {if ((try place.get()).hours.len == 0) "Hours not listed" else (try place.get()).hours}
-            </label>
-        {/if}
-        {#if (try place.get()).street.len != 0 or (try place.get()).city.len != 0}
-            <label class="section">ADDRESS</label>
-            <label class="body" selectable wrap="word_char">
-                {(try place.get()).street}
-                {if ((try place.get()).street.len != 0 and (try place.get()).city.len != 0) "\n" else ""}
-                {(try place.get()).city}
-            </label>
-        {/if}
-        {#if (try place.get()).phone.len != 0 or (try place.get()).website.len != 0}
-            <label class="section">CONTACT</label>
-            {#if (try place.get()).phone.len != 0}
-                <label class="body" selectable wrap="word_char">{(try place.get()).phone}</label>
+            {#if (try place.get()).expects_hours or (try place.get()).hours.len != 0}
+                <label class="section">HOURS</label>
+                {#if (try status.get()).text().len != 0}
+                    <label class="status" class:open={(try status.get()).open}
+                           class:closed={!(try status.get()).open}>{(try status.get()).text()}</label>
+                {/if}
+                <label class="body" class:missing={(try place.get()).hours.len == 0} selectable wrap="word_char">
+                    {if ((try place.get()).hours.len == 0) "Hours not listed" else (try place.get()).hours}
+                </label>
             {/if}
-            {#if (try place.get()).website.len != 0}
-                <button class="link" justify="start" tooltip={(try place.get()).website} onclick={try action.call(.website)}>
-                    <label ellipsize="end">{websiteLabel((try place.get()).website)}</label>
-                </button>
+            {#if (try place.get()).street.len != 0 or (try place.get()).city.len != 0}
+                <label class="section">ADDRESS</label>
+                <label class="body" selectable wrap="word_char">
+                    {(try place.get()).street}
+                    {if ((try place.get()).street.len != 0 and (try place.get()).city.len != 0) "\n" else ""}
+                    {(try place.get()).city}
+                </label>
             {/if}
-        {/if}
-    </column>
-</scroll>
-<separator class="details-rule" />
-<row gap="8" class="actions">
-    <button class="save" class:saved={(try saved.get()).active} grow
-            tooltip={if ((try saved.get()).active) (try saved.get()).tip else "Keep this place in Saved"}
-            onclick={try action.call(.save)}>
-        <label justify="center">{if ((try saved.get()).active) (try saved.get()).label else "☆ Save"}</label>
+            {#if (try place.get()).phone.len != 0 or (try place.get()).website.len != 0}
+                <label class="section">CONTACT</label>
+                {#if (try place.get()).phone.len != 0}
+                    <label class="body" selectable wrap="word_char">{(try place.get()).phone}</label>
+                {/if}
+                {#if (try place.get()).website.len != 0}
+                    <button class="link" justify="start" tooltip={(try place.get()).website} onclick={try action.call(.website)}>
+                        <label ellipsize="end">{websiteLabel((try place.get()).website)}</label>
+                    </button>
+                {/if}
+            {/if}
+        </column>
+    </scroll>
+    <separator class="details-rule" />
+    <row equal gap="8" class="actions">
+        <button class="save" class:saved={(try saved.get()).active} grow
+                tooltip={if ((try saved.get()).active) (try saved.get()).tip else "Keep this place in Saved"}
+                onclick={try action.call(.save)}>
+            {if ((try saved.get()).active) (try saved.get()).label else "☆ Save"}
+        </button>
+        <button tooltip="Bring this place back into view" grow onclick={try action.call(.show)}>
+            Show on Map
+        </button>
+    </row>
+    <button class="add-to-trip" tooltip={tripTip(try trip.get())} disabled={try trip.get() == .full}
+            onclick={try action.call(.add)}>
+        {switch (try trip.get()) {
+            .first => "+ Add to Trip",
+            .another => "+ Add Another Visit",
+            .full => "Trip Is Full",
+        }}
     </button>
-    <button tooltip="Bring this place back into view" grow onclick={try action.call(.show)}>
-        <label justify="center">Show on Map</label>
-    </button>
-</row>
-<button class="add-to-trip" tooltip={tripTip(try trip.get())} disabled={try trip.get() == .full}
-        onclick={try action.call(.add)}>
-    <label justify="center">{switch (try trip.get()) {
-        .first => "+ Add to Trip",
-        .another => "+ Add Another Visit",
-        .full => "Trip Is Full",
-    }}</label>
-</button>
-<column class="guide-picker" />
-<!-- Keep both controls in place as the longer caption changes to “Copied”. -->
-<row gap="8" class="actions copies" min_width="292">
-    <button grow tooltip="Copy the street address to the clipboard" disabled={(try place.get()).street.len == 0}
-            onclick={try action.call(.copy_address)}>
-        <label justify="center">{if (try notice.get() == .address) "✓ Copied" else "Copy Address"}</label>
-    </button>
-    <button grow tooltip="Copy latitude and longitude to the clipboard"
-            onclick={try action.call(.copy_coords)}>
-        <label justify="center">{if (try notice.get() == .coordinates) "✓ Copied" else "Copy Coordinates"}</label>
-    </button>
-</row>
-<label class="osm">{(try place.get()).osm}</label>
+    <surface kind="guide-keeper" grow="false" />
+    <!-- Keep both controls in place as the longer caption changes to “Copied”. -->
+    <row equal gap="8" class="actions copies" min_width="292">
+        <button grow tooltip="Copy the street address to the clipboard" disabled={(try place.get()).street.len == 0}
+                onclick={try action.call(.copy_address)}>
+            {if (try notice.get() == .address) "✓ Copied" else "Copy Address"}
+        </button>
+        <button grow tooltip="Copy latitude and longitude to the clipboard"
+                onclick={try action.call(.copy_coords)}>
+            {if (try notice.get() == .coordinates) "✓ Copied" else "Copy Coordinates"}
+        </button>
+    </row>
+    <label class="osm">{(try place.get()).osm}</label>
+</column>

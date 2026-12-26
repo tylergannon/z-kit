@@ -39,7 +39,7 @@ fn detailText(self: *Self, value: Measurement) []const u8 {
         <label class="measure-total" justify="start">{totalText(try measure.get())}</label>
         <label class="measure-detail" justify="start">{detailText(try measure.get())}</label>
     </column>
-    <button tooltip="Take back the last point" disabled={(try measure.get()).count == 0} onclick={try action.call(.undo)}><label justify="center">Undo</label></button>
-    <button tooltip="Take away every point and start again" disabled={(try measure.get()).count == 0} onclick={try action.call(.clear)}><label justify="center">Clear</label></button>
-    <button class="suggested-action" tooltip="Stop measuring (Esc)" onclick={try action.call(.done)}><label justify="center">Done</label></button>
+    <button tooltip="Take back the last point" disabled={(try measure.get()).count == 0} onclick={try action.call(.undo)}>Undo</button>
+    <button tooltip="Take away every point and start again" disabled={(try measure.get()).count == 0} onclick={try action.call(.clear)}>Clear</button>
+    <button class="suggested-action" tooltip="Stop measuring (Esc)" onclick={try action.call(.done)}>Done</button>
 </row>

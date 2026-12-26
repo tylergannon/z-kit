@@ -38,6 +38,12 @@ pub const Props = struct {
     width: u32,
 };
 
+too_long: g.RwSignal(bool) = undefined,
+
+fn init(self: *Self, owner: g.Owner) !void {
+    self.too_long = try .new(owner, false);
+}
+
 fn download(self: *Self) !void {
     const p = self.props;
     if (!(try p.preview.getUntracked()).canSave() or try p.saving.getUntracked()) return;
@@ -45,26 +51,31 @@ fn download(self: *Self) !void {
 }
 
 fn key(self: *Self, event: ui.Event) !void {
-    if (event.data.keydown.key == .enter) try download(self);
+    if (event.data.keydown.key != .escape) return;
+    event.preventDefault();
+    try self.props.action.call(.cancel);
 }
 </script>
 
 {#snippet point(sign, words)}
     <row gap="7">
         <label align="start" min_width="12">{sign}</label>
-        <label wrap="word">{words}</label>
+        <label max_width="320" wrap="word">{words}</label>
     </row>
 {/snippet}
 <column class="card frame-card" class:low={(try preview.get()).low} min_width={width}
-        gap="6" a11y_label="New offline area">
+        gap="6" a11y_label="New offline area" onkeydown={key}>
     <label class="frame-title">New Offline Area</label>
-    <label class="dim" wrap="word">Move and zoom the map until the frame holds what you want to keep.</label>
-    <field id="name" placeholder="Name (optional)" a11y_label="Area name" bind:value={draft} onkeydown={key} />
+    <label class="dim" max_width="320" wrap="word">Move and zoom the map until the frame holds what you want to keep.</label>
+    <field id="name" placeholder="Name (optional)" a11y_label="Area name" bind:value={draft}
+           max_bytes={@sizeOf(@FieldType(Name, "buffer"))} onreject={try too_long.set(true)} oninput={try too_long.set(false)}
+           class:error={try too_long.get()} tooltip={if (try too_long.get()) "No room for that: it would not fit whole, so nothing was added." else ""}
+           onblur={try too_long.set(false)} onactivate={try download()} />
     <label class="frame-cost">{if ((try preview.get()).ground) std.mem.sliceTo(&(try preview.get()).estimate, 0) else "No map to frame here"}</label>
-    <label class="dim" wrap="word">Zoom levels 0–14. Closer views, 15 to 19, are drawn sharp from level 14.</label>
+    <label class="dim" max_width="320" wrap="word">Zoom levels 0–14. Closer views, 15 to 19, are drawn sharp from level 14.</label>
     <label class="dim">{std.mem.sliceTo(&(try preview.get()).disk, 0)}</label>
-    <label class="dim" wrap="word">One area may hold up to 3,000 tiles and 50 MB: the free map service's limit for a guest.</label>
-    <label class="problem" wrap="word" hidden={(try preview.get()).problem(try offline_only.get()).len == 0}>{(try preview.get()).problem(try offline_only.get())}</label>
+    <label class="dim" max_width="320" wrap="word">One area may hold up to 3,000 tiles and 50 MB: the free map service's limit for a guest.</label>
+    <label class="problem" max_width="320" wrap="word" hidden={(try preview.get()).problem(try offline_only.get()).len == 0}>{(try preview.get()).problem(try offline_only.get())}</label>
     <label class="frame-section">What works there offline</label>
     {@render point("✓", "The map, and your saved places and guides")}
     {@render point("≈", "Search by the names on the downloaded map: a street is found at about the right spot; house numbers and some businesses are not")}

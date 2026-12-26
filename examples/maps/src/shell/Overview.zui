@@ -5,11 +5,11 @@ pub const Props = struct { on_close: rt.Callback(void) };
 </script>
 
 <overlay class="card overview">
-    <surface kind="overview-canvas" min_height="204" a11y_label="Overview map"
+    <surface kind="overview-canvas" cursor="crosshair" min_height="204" a11y_label="Overview map"
              tooltip="Click or drag to move the map" />
     <row class="card" justify="end" align="start">
         <label class="readout" align="center">Overview</label>
         <button tooltip="Close the overview" a11y_label="Close overview"
-                onclick={try props.on_close.call({})}><label justify="center">✕</label></button>
+                onclick={try props.on_close.call({})}>✕</button>
     </row>
 </overlay>

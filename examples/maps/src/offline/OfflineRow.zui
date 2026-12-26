@@ -28,6 +28,7 @@ pub const Action = union(enum) {
     update: u64,
     cancel: u64,
     delete: u64,
+    focus_name: ui.Node,
     rename: struct { id: u64, name: Name },
 };
 pub const Props = struct {
@@ -35,7 +36,6 @@ pub const Props = struct {
     records: g.Memo(Snapshot),
     offline_only: g.ReadSignal(bool),
     action: rt.Callback(Action),
-    doc: *ui.Document,
 };
 
 area: g.Memo(Area) = undefined,
@@ -44,6 +44,7 @@ editing: g.RwSignal(bool) = undefined,
 confirming: g.RwSignal(bool) = undefined,
 too_long: g.RwSignal(bool) = undefined,
 entry: ui.Node = undefined,
+focus_request: g.RwSignal(?ui.Node) = undefined,
 message: [512]u8 = undefined,
 
 fn readArea(p: Props) !Area {
@@ -57,6 +58,12 @@ fn init(self: *Self, owner: g.Owner) !void {
     self.editing = try .new(owner, false);
     self.confirming = try .new(owner, false);
     self.too_long = try .new(owner, false);
+    self.focus_request = try .new(owner, null);
+    _ = try g.RenderEffect.new(owner, self, focusName);
+}
+
+fn focusName(self: *Self) !void {
+    if (try self.focus_request.get()) |node| try self.props.action.call(.{ .focus_name = node });
 }
 
 fn status(self: *Self) ![]const u8 {
@@ -102,28 +109,23 @@ fn rename(self: *Self) !void {
     try self.draft.set(title);
     try self.too_long.set(false);
     try self.editing.set(true);
-    // Focus and selection must follow the value and visibility ops in this batch.
-    try self.props.doc.setAttribute(self.entry, .value, title.slice());
-    try self.props.doc.setAttribute(self.entry, .hidden, false);
-    try self.props.doc.perform(self.entry, .focus);
-    try self.props.doc.perform(self.entry, .select_all);
+    // Queue this row's focus effect after the bound value and visibility.
+    try self.focus_request.set(self.entry);
 }
 </script>
 
 <column class="area" gap="3">
-    <label class="row-name" ellipsize="end" hidden={try editing.get()}>{(try area.get()).title.slice()}</label>
+    <label class="row-name" max_width="352" ellipsize="end" hidden={try editing.get()}>{(try area.get()).title.slice()}</label>
     <field a11y_label="Area name" bind:this={entry} hidden={!try editing.get()} bind:value={draft}
-           oninput={try too_long.set(event.data.edit.len > @sizeOf(@FieldType(Name, "buffer")))}
+           max_bytes={@sizeOf(@FieldType(Name, "buffer"))} onreject={try too_long.set(true)} oninput={try too_long.set(false)}
            class:error={try too_long.get()} tooltip={if (try too_long.get()) "No room for that: it would not fit whole, so nothing was added." else ""}
-           onkeydown={if (event.data.keydown.key == .enter) try rename()} />
+           onactivate={try rename()} />
     <label class="dim">{std.mem.sliceTo(&(try area.get()).detail, 0)}</label>
-    <row class="area-track" hidden={(try area.get()).phase == .ready}>
-        <column class="area-fill" min_width={@as(u32, @intFromFloat(406 * std.math.clamp((try area.get()).fraction, 0.02, 1.0)))} />
-    </row>
-    <label class="dim" wrap="word" class:problem={(try area.get()).phase == .failed}>{try status()}</label>
+    <progress fraction={(try area.get()).fraction} hidden={(try area.get()).phase == .ready} />
+    <label class="dim" max_width="390" wrap="word" class:problem={(try area.get()).phase == .failed}>{try status()}</label>
     {#if try confirming.get()}
         <column class="area-confirm" gap="6">
-            <label wrap="word_char">{try confirmation()}</label>
+            <label max_width="390" wrap="word_char">{try confirmation()}</label>
             <row gap="6">
                 <button onclick={try confirming.set(false)}>Keep</button>
                 <button class="destructive-action" onclick={try action.call(.{ .delete = id })}>Delete Area</button>

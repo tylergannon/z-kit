@@ -11,6 +11,8 @@ const trip = @import("../trips/trip.zig");
 const ui = @import("../ui.zig");
 const World = @import("../places/world.zig").World;
 const App = @import("../state.zig").App;
+const native = @import("z_kit").native;
+const Bridge = @import("../bridge.zig").Bridge;
 const Embedded = @import("../zui_embed.zig").Embedded;
 const Card = @import("portland/PlaceCard.zui");
 
@@ -23,7 +25,6 @@ pub const Details = struct {
     embedded: Embedded = .{},
     owner: ?g.Owner = null,
     keeper: guides_ui.Keeper = undefined,
-    scroll_offset: ?*c.GtkAdjustment = null,
     notice_timer: c.guint = 0,
 
     // The map owns the raw strings. These formatted slices live as long as
@@ -47,34 +48,19 @@ pub const Details = struct {
         const owner = try self.app.owner.child();
         self.owner = owner;
         errdefer self.deinit();
-        const content = try self.embedded.open(self.app, Card, .{
+        const content = try self.embedded.openWithSurfaces(self.app.owner, Bridge.fromWorker(self.app.worker), Card, .{
             .place = try .new(owner, self, placeOf),
             .status = try .new(owner, self.app, statusOf),
             .saved = try .new(owner, self.app, savedOf),
             .trip = try .new(owner, self.app, tripOf),
             .notice = try .new(owner, self.app, noticeOf),
             .action = try .init(owner, Actions{ .view = self }, act),
-        });
+        }, &.{.{
+            .kind = "guide-keeper",
+            .surface = .{ .context = self, .create = createKeeper },
+        }});
         ui.append(self.root, content);
-
-        // These direct children are permanent. Until the guide picker is a
-        // component it occupies its own empty box, outside all dynamic ranges.
-        c.gtk_box_set_spacing(@ptrCast(content), 3);
-        var child = c.gtk_widget_get_first_child(content);
-        while (child) |widget| : (child = c.gtk_widget_get_next_sibling(widget)) {
-            if (c.gtk_widget_has_css_class(widget, "guide-picker") != 0) {
-                self.keeper.build(self.app, self, subject);
-                ui.append(widget, self.keeper.root);
-                try self.keeper.watch(owner);
-            } else if (c.gtk_widget_has_css_class(widget, "actions") != 0) {
-                c.gtk_box_set_homogeneous(@ptrCast(widget), 1);
-            } else if (c.gtk_widget_has_css_class(widget, "place-info") != 0) {
-                c.gtk_scrolled_window_set_propagate_natural_height(@ptrCast(widget), 1);
-                // An overlay scrollbar covers the close button on short windows.
-                c.gtk_scrolled_window_set_overlay_scrolling(@ptrCast(widget), 0);
-                self.scroll_offset = c.gtk_scrolled_window_get_vadjustment(@ptrCast(widget));
-            }
-        }
+        try self.keeper.watch(owner);
         _ = try g.RenderEffect.new(owner, self, show);
     }
 
@@ -93,8 +79,18 @@ pub const Details = struct {
 
     fn show(self: *Details) !void {
         const selected = try self.app.browse.selected.get();
-        if (self.scroll_offset) |offset| c.gtk_adjustment_set_value(offset, 0);
         c.gtk_widget_set_visible(self.root, @intFromBool(selected != null));
+        if (selected != null) {
+            const doc = &self.embedded.doc;
+            try doc.perform(doc.getElementById("place-title") orelse return error.MissingPlaceTitle, .scroll_into_view);
+        }
+    }
+
+    // Temporary native surface until the Guides component can be composed directly.
+    fn createKeeper(raw: ?*anyopaque, _: native.sdk.Ref, _: [*:0]const u8, _: *?*anyopaque) callconv(.c) ?*c.GtkWidget {
+        const self: *Details = @ptrCast(@alignCast(raw.?));
+        self.keeper.build(self.app, self, subject);
+        return self.keeper.root;
     }
 
     fn subject(ctx: *anyopaque) anyerror!guides.Subject {

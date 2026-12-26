@@ -730,3 +730,67 @@ test "a void callback can capture a view pointer" {
     try assert(view.closed);
     try f.close();
 }
+
+test "failed branch selection or mount retires the invalid arm before queued reads" {
+    const Model = struct {
+        selected: g.RwSignal(?u32),
+        count: g.RwSignal(u32),
+        fail_select: bool,
+        arm: g.Owner = undefined,
+        reads: usize = 0,
+        var reported: ?anyerror = null;
+
+        fn report(err: anyerror) void {
+            reported = err;
+        }
+
+        fn select(self: *@This()) !?usize {
+            if (try self.selected.get() != null) return 0;
+            if (self.fail_select) return error.SelectionFailed;
+            return 1;
+        }
+
+        fn render(self: *@This(), tag: usize, at: z.Mount) !void {
+            try at.insert(try at.doc.createText("content"));
+            if (tag == 1) return error.MountFailed;
+            self.arm = at.owner;
+            _ = try g.RenderEffect.new(at.owner, self, read);
+        }
+
+        fn read(self: *@This()) !void {
+            _ = try self.count.get();
+            _ = try self.selected.get() orelse return error.StaleOptional;
+            self.reads += 1;
+        }
+
+        fn click(self: *@This(), _: *z.Document, _: ui.Event) !void {
+            try self.count.set(1);
+            try self.selected.set(null);
+        }
+    };
+    for ([_]bool{ false, true }) |fail_select| {
+        var f: Fixture = undefined;
+        try f.init(a);
+        defer f.deinit();
+        var model = Model{ .selected = try .new(f.owner, 1), .count = try .new(f.owner, 0), .fail_select = fail_select };
+        Model.reported = null;
+        f.doc.hooks = z.hooksWithReport(&f.rt, Model.report);
+        const button = try f.doc.createElement(.button);
+        try f.at().insert(button);
+        try z.listen(f.owner, &f.doc, button, .click, &model, Model.click);
+        try z.IfBlock.mount(f.at(), &model, Model.select, Model.render);
+        try f.doc.commit();
+        try f.doc.dispatch(try f.doc.inputFor(button, .click));
+        try eq(if (fail_select) error.SelectionFailed else error.MountFailed, Model.reported.?);
+        try assert(!f.doc.stopped);
+        try f.rt.executor.runUntilIdle();
+        try assert(model.arm.isDisposed());
+        try eq(1, model.reads);
+        try eq(3, f.doc.storage().live); // root, button and block anchor
+        try model.selected.set(2);
+        try f.rt.executor.runUntilIdle();
+        try assert(model.arm.isActive());
+        try eq(2, model.reads);
+        try f.close();
+    }
+}
