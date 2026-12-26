@@ -609,12 +609,17 @@ static bool within(GtkWidget *widget, GtkWidget *outer) {
     return widget && (widget == outer || gtk_widget_is_ancestor(widget, outer));
 }
 
-/* The keyboard goes back to where it was. GTK would try the anchor only, which often cannot take it. */
+/*
+ * The keyboard goes back to where it was. GTK would try the anchor only, which
+ * often cannot take it. It still names what had the keyboard a moment after
+ * that was destroyed.
+ */
 static void give_back_focus(Node *node) {
     GtkWidget *widget = node->widget;
     GtkRoot *root = gtk_widget_get_root(widget);
     GtkWidget *focus = root ? gtk_root_get_focus(root) : NULL;
-    if (node->before && root && gtk_widget_get_root(node->before) == root && (!focus || within(focus, widget)))
+    if (node->before && root && gtk_widget_get_root(node->before) == root &&
+        (!focus || within(focus, widget) || gtk_widget_get_root(focus) != root))
         gtk_widget_grab_focus(node->before);
     remember(node, NULL);
 }
