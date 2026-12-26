@@ -55,7 +55,7 @@ fn key(self: *Self, event: Event) !void {
 }
 
 fn closed(self: *Self, event: Event) !void {
-    // Switches and grouped buttons also send toggle events up to the window.
+    // Switches also send toggle events up to the window.
     if (event.target.eql(event.currentTarget) and !event.data.toggle)
         try self.props.action.call(.close);
 }
@@ -138,12 +138,8 @@ fn areasNote(self: *Self) ![]const u8 {
             <column class="rows">
                 <row class="row" gap="16">
                     <label class="row-title" grow align="center">Distances</label>
-                    <row class="linked" align="center" a11y_label="Distances">
-                        <toggle group="units" checked={try units.index.get() == 0}
-                                onchange={if (event.data.toggle) try action.call(.{ .units = 0 })}>Kilometres</toggle>
-                        <toggle group="units" checked={try units.index.get() == 1}
-                                onchange={if (event.data.toggle) try action.call(.{ .units = 1 })}>Miles</toggle>
-                    </row>
+                    <select id="units" a11y_label="Distances" align="center" choices={units.names}
+                            selected_index={try units.index.get()} onchange={try action.call(.{ .units = event.data.change.index })} />
                 </row>
                 <row class="row" gap="16">
                     {@render caption("Mouse wheel", "A trackpad always moves the map with two fingers and zooms with a pinch.")}

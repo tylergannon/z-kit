@@ -256,7 +256,7 @@ fn key(self: *Self, id: u32, event: ui.Event) !void {
                                 {:else}
                                     <button class="guide-note-read" class:unset={entry.note[0] == 0} id={nodeId(&id_buffer, "read", entry.id)}
                                             a11y_label={try noteLabel(entry)} tooltip="Change this note" onclick={try edit(entry, true)}>
-                                        <label wrap="word_char" max_width="80">{if (entry.note[0] == 0) "Add a note for this guide" else std.mem.sliceTo(&entry.note, 0)}</label>
+                                        <label justify="fill" wrap="word_char" max_width="80">{if (entry.note[0] == 0) "Add a note for this guide" else std.mem.sliceTo(&entry.note, 0)}</label>
                                     </button>
                                 {/if}
                             </column>

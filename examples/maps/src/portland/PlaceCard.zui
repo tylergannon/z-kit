@@ -106,7 +106,6 @@ fn tripTip(state: Trip) []const u8 {
             {/if}
         </column>
     </scroll>
-    <separator class="details-rule" />
     <row equal gap="8" class="actions">
         <button class="save" class:saved={(try saved.get()).active} grow
                 tooltip={if ((try saved.get()).active) (try saved.get()).tip else "Keep this place in Saved"}

@@ -43,8 +43,8 @@ fn highlighted(self: *Self) !bool {
         <surface kind="sidebar-world-dot" class="row-dot" hidden={(try row()).target != .result}
                  grow="false" align="start" min_width="12" min_height="16" passthrough />
         <column gap="1" grow>
-            <label class="row-name" ellipsize="end" max_width="10" justify="fill">{std.mem.sliceTo(&(try row()).title, 0)}</label>
-            <label class="dim" ellipsize="end" max_width="10" justify="fill">{std.mem.sliceTo(&(try row()).subtitle, 0)}</label>
+            <label class="row-name" ellipsize="end" max_width="80" justify="fill">{std.mem.sliceTo(&(try row()).title, 0)}</label>
+            <label class="dim" ellipsize="end" max_width="208" justify="fill">{std.mem.sliceTo(&(try row()).subtitle, 0)}</label>
         </column>
         <label class="row-dist" align="center" hidden={(try row()).distance[0] == 0}>{std.mem.sliceTo(&(try row()).distance, 0)}</label>
     </row>

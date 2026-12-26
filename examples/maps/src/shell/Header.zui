@@ -32,8 +32,9 @@ fn init(self: *Self, owner: g.Owner) !void {
 }
 
 // The header's buttons matter more than the app's name.
-fn showTitle(width: u16) bool {
-    return width == 0 or width >= 560;
+fn showTitle(width: u16, regions: bool) bool {
+    // Leave space for the Offline Areas button and its download status.
+    return width >= (if (regions) @as(u16, 720) else 600);
 }
 
 fn setMenu(self: *Self, which: Menu, open: bool) !void {
@@ -69,7 +70,7 @@ fn preferences(self: *Self) !void {
         tooltip="Show or hide the sidebar" checked={try sidebar.get()} ontoggle={try action.call(.sidebar)}>
     <icon name="sidebar-show-symbolic" icon_fallback="☰" />
 </toggle>
-<label justify="center" class="title" hidden={!showTitle(try width.get())}>Maps</label>
+<label justify="center" class="title" hidden={!showTitle(try width.get(), try regions.get())}>Maps</label>
 
 <row justify="end" align="center" class="flat-tool" grow="false">
     <toggle checked={try menu.get() == .style} ontoggle={try setMenu(.style, event.data.toggle)}

@@ -22,5 +22,3 @@
 .details .kind.parks { color: #2c6b33; }
 .details .kind.transit { color: #1b539c; }
 .details .link label { color: #1c88ed; text-decoration-line: underline; }
-.details .details-rule { margin-top: 5px; }
-.details .details-rule + .actions { margin-top: 3px; }

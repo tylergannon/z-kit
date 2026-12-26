@@ -252,6 +252,11 @@ test "Preferences confirms the current cache usage and distinguishes switch and 
     try doc.dispatch(try doc.inputFor(clear, .click));
     try t.expect(probe.last.? == .clear);
 
+    const units = doc.getElementById("units").?;
+    try t.expectEqualStrings("Kilometres\nMiles", (try doc.getAttribute(units, .choices)).?);
+    try doc.dispatch(try doc.inputFor(units, .{ .change = .{ .index = 1 } }));
+    try t.expectEqual(1, probe.last.?.units);
+
     const offline = doc.getElementById("offline").?;
     try doc.dispatch(try doc.inputFor(offline, .{ .toggle = true }));
     try doc.dispatch(try doc.inputFor(offline, .{ .toggle = false }));
