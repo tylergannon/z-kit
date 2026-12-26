@@ -37,11 +37,13 @@ cat zig-out/zui/tests/zui/props/reactive/input.zig
 cat zig-out/zui/tests/zui/props/reactive/input.map
 ```
 
-### What the initial compiler accepts
+### Native elements
 
 - `column`, `row`, `heading`, `scroll`, `button`, `field` and `checkbox`,
   plus `label`, `toggle`, `separator`, `spinner`, `icon`, `overlay`, `split`,
-  `popover`, `header` and `surface`. Use self-closing tags, comments,
+  `popover`, `header` and `surface`. The [Tier-2 example](../tests/zui/syntax/tier-two/input.zui)
+  covers `switch`, `select`, `number`, `search`, `progress`, `link`, `grid`,
+  `list`, `list_item` and `window`. Use self-closing tags, comments,
   static text and [braced Zig expressions](../tests/zui/syntax/braced-zig/input.zui).
   The parser balances nested delimiters and skips braces in comments,
   strings and character literals. Indentation between elements is ignored.
@@ -52,8 +54,18 @@ cat zig-out/zui/tests/zui/props/reactive/input.map
   and `grow` follows the parent axis. IDs are unique among attached nodes.
 - The [Tier-1 example](../tests/zui/syntax/tier-one/input.zui) combines
   `class="editor"` and `class:active={try props.active.get()}` into one
-  attribute. Mixed captions in buttons, headings and toggles update a
+  attribute. Mixed captions in buttons, headings, links and toggles update a
   single text node. Labels accept several text nodes.
+- A `grid` lays out its children in a positive number of `columns`.
+  A `list` takes `list_item` rows, each with one child at most.
+  A `link` or `window` also accepts one child at most. A `window` or
+  `popover` floats outside the normal layout and can belong to a column,
+  row, grid, button, toggle or overlay. Use `open` to show it.
+- The controls `switch`, `select`, `number`, `search` and `progress` take
+  no children. Use `choices={"Miles\nKilometres"}` for newline-separated
+  options and `selected_index="0"` for the first choice. A number accepts
+  signed, finite `min`, `max` and `amount` values and a positive `step`.
+  Use `fraction` for progress and `max_bytes` to limit field or search input.
 - A leaf `<surface kind="canvas" />` selects a registered drawing surface.
   The compiler maps `kind` to `surface_kind` and accepts that spelling too.
   Put controls and status labels in siblings inside an overlay.
@@ -64,14 +76,26 @@ cat zig-out/zui/tests/zui/props/reactive/input.map
 - Named event handlers such as `<button onclick={add}>Add</button>`.
   Declare `fn add(self: *State, event: ui.Event) !void` with
   `const ui = @import("z_kit").native;`. The handler runs on delivery.
-  `onclick`, `oninput`, `onchange` and `onkeydown` select click, edit,
-  toggle and keydown. They bubble through the logical Document tree.
+  `onclick`, `oninput` and `onkeydown` select click, edit and keydown.
+  They bubble through the logical Document tree. Use `event.preventDefault()`
+  to consume a key or prevent a link from opening.
   `event.target` stays fixed, `event.currentTarget` follows the listener
   and `event.stopPropagation()` stops further ancestors. Copy any
   borrowed event payload needed after the call.
   [Focus and blur](../tests/zui/bindings/field-focus/input.zui) use
-  `onfocus` and `onblur` on buttons, fields and checkboxes. They run
-  only on the target.
+  `onfocus` and `onblur` on buttons, fields, checkboxes, toggles, switches,
+  selects, numbers, searches, links and list items. They run only on the target.
+- `onactivate` handles activation of a field, search, number or list item.
+  `onreject` handles an input refused by a field or search. Both bubble.
+  A list can handle activation and selection on behalf of its rows.
+
+| Listener | Event payload |
+| --- | --- |
+| `onchange` on `select` or `split` | `event.data.change.index` holds the selected index or divider position. |
+| `onchange` on `number` | `event.data.change.amount` is an `f64`. |
+| `onchange` on `list` or `list_item` | `event.data.change.selected` gives the new state of the row in `event.target`. |
+| `onchange` on `checkbox`, `switch` or `toggle` | `event.data.toggle` gives the checked state. |
+| `ontoggle` on `popover` or `window` | `event.data.toggle` gives the open state. |
 
 The compiler reports unsupported features at their authored sites. The
 remaining language contract below guides the implementation lanes.

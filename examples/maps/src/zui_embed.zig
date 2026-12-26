@@ -73,16 +73,16 @@ pub const Embedded = struct {
     }
 
     fn input(raw: ?*anyopaque, version: u32, event: *const native.sdk.Input) callconv(.c) c_int {
-        if (version != native.sdk.version) return 1;
+        if (version != native.sdk.version) return @backingInt(native.sdk.Answer.stop);
         const self: *Embedded = @ptrCast(@alignCast(raw.?));
         // Dispatch settles the shared graph and flushes the event target.
         // Sibling documents may now have pending writes but no queued work.
         defer if (self.bridge) |bridge| bridge.commitDocuments() catch |err| std.log.err("Maps document commit failed: {t}", .{err});
-        self.doc.dispatch(event.*) catch |err| {
-            std.log.err("Maps component input failed: {t}", .{err});
-            return 1;
-        };
-        return 0;
+        const result = self.doc.answer(event);
+        if (result == .stop) {
+            if (self.doc.failure) |err| std.log.err("Maps component input failed: {t}", .{err});
+        }
+        return @backingInt(result);
     }
 };
 
@@ -111,6 +111,10 @@ test "input settles a sibling even when the executor has no work left for GLib" 
             try self.value.set(true);
         }
 
+        fn key(_: void, _: *native.Document, event: native.Event) !void {
+            if (event.data.keydown.key == .escape) event.preventDefault();
+        }
+
         fn render(self: @This()) !void {
             try self.doc.setAttribute(self.node, .hidden, try self.value.get());
         }
@@ -120,9 +124,12 @@ test "input settles a sibling even when the executor has no work left for GLib" 
     const update = Update{ .value = try .new(owner, false), .doc = &sibling, .node = label };
     _ = try g.RenderEffect.new(owner, update, Update.render);
     try zui.listen(owner, &view.doc, button, .click, update, Update.click);
+    try zui.listen(owner, &view.doc, button, .keydown, {}, Update.key);
     try bridge.commitDocuments();
+    const escape = try view.doc.inputFor(button, .{ .keydown = .{ .key = .escape } });
+    try t.expectEqual(@backingInt(native.sdk.Answer.prevent), Embedded.input(&view, native.sdk.version, &escape));
     const event = try view.doc.inputFor(button, .click);
-    try t.expectEqual(0, Embedded.input(&view, native.sdk.version, &event));
+    try t.expectEqual(@backingInt(native.sdk.Answer.proceed), Embedded.input(&view, native.sdk.version, &event));
     try t.expect((try sibling.getAttribute(label, .hidden)).?);
     try t.expect(!rt.executor.hasWork());
     try t.expectEqual(0, sibling.batch.ops.items.len);
