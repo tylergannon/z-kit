@@ -96,7 +96,6 @@ pub const Shell = struct {
         c.gtk_window_set_default_size(window, 1280, 800);
         try self.header.build(app, self, openPrefs);
         c.gtk_window_set_titlebar(window, self.header.bar);
-        self.prefs_dialog = .init(app, self.window);
 
         const body = self.body;
         // The window may be made narrow in one step (a tile, a snap): narrower than
@@ -110,6 +109,7 @@ pub const Shell = struct {
         c.gtk_scrolled_window_set_propagate_natural_height(@ptrCast(frame), 1);
         // Above everything else, for as long as it is so: what you save is not being kept.
         const column = ui.box(c.GTK_ORIENTATION_VERTICAL, 0);
+        self.prefs_dialog = .init(app, column);
         c.gtk_widget_set_vexpand(body, 1);
         ui.append(column, body);
         c.gtk_scrolled_window_set_child(@ptrCast(frame), column);
