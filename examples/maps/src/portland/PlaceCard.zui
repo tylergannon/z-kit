@@ -1,0 +1,137 @@
+<script lang="zig">
+const std = @import("std");
+const g = @import("reactive_graph");
+const rt = @import("zui_rt");
+
+pub const Place = struct {
+    index: ?u16 = null,
+    name: []const u8 = "",
+    kind: []const u8 = "",
+    category: []const u8 = "",
+    chips: []const []const u8 = &.{},
+    expects_hours: bool = false,
+    hours: []const u8 = "",
+    street: []const u8 = "",
+    city: []const u8 = "",
+    phone: []const u8 = "",
+    website: []const u8 = "",
+    osm: []const u8 = "",
+};
+
+pub const Status = struct {
+    line: [64]u8 = @splat(0),
+    open: bool = false,
+
+    pub fn text(self: *const Status) []const u8 {
+        return std.mem.sliceTo(&self.line, 0);
+    }
+};
+
+pub const Saved = struct { active: bool = false, label: []const u8 = "", tip: []const u8 = "" };
+pub const Trip = enum { first, another, full };
+pub const Notice = enum { none, address, coordinates };
+pub const Action = enum { close, save, show, add, website, copy_address, copy_coords };
+pub const Props = struct {
+    place: g.Memo(Place),
+    status: g.Memo(Status),
+    saved: g.Memo(Saved),
+    trip: g.Memo(Trip),
+    notice: g.Memo(Notice),
+    action: rt.Callback(Action),
+};
+
+fn websiteLabel(uri: []const u8) []const u8 {
+    var label = uri;
+    inline for (.{ "https://", "http://", "www." }) |prefix| {
+        if (std.mem.startsWith(u8, label, prefix)) label = label[prefix.len..];
+    }
+    return std.mem.trimEnd(u8, label, "/");
+}
+
+fn tripTip(state: Trip) []const u8 {
+    return switch (state) {
+        .first => "Add a visit to this place at the end of the trip",
+        .another => "This place is already in the trip. Add one more visit to it.",
+        .full => "A trip holds 24 visits",
+    };
+}
+</script>
+
+<scroll class="place-info" grow>
+    <column gap="3">
+        <row gap="8">
+            <label class="title" wrap="word_char" grow>{(try place.get()).name}</label>
+            <button class="close" align="start" tooltip="Close (Esc)" a11y_label="Close details"
+                    onclick={try action.call(.close)}><label justify="center">✕</label></button>
+        </row>
+        <label class={(try place.get()).category} wrap="word_char">{(try place.get()).kind}</label>
+        {#if (try place.get()).chips.len != 0}
+            <row gap="5" class="amenities">
+                {#each (try place.get()).chips as chip (chip)}
+                    <label class="chip">{chip}</label>
+                {/each}
+            </row>
+        {/if}
+        {#if (try place.get()).expects_hours or (try place.get()).hours.len != 0}
+            <label class="section">HOURS</label>
+            {#if (try status.get()).text().len != 0}
+                <label class="status" class:open={(try status.get()).open}
+                       class:closed={!(try status.get()).open}>{(try status.get()).text()}</label>
+            {/if}
+            <label class="body" class:missing={(try place.get()).hours.len == 0} selectable wrap="word_char">
+                {if ((try place.get()).hours.len == 0) "Hours not listed" else (try place.get()).hours}
+            </label>
+        {/if}
+        {#if (try place.get()).street.len != 0 or (try place.get()).city.len != 0}
+            <label class="section">ADDRESS</label>
+            <label class="body" selectable wrap="word_char">
+                {(try place.get()).street}
+                {if ((try place.get()).street.len != 0 and (try place.get()).city.len != 0) "\n" else ""}
+                {(try place.get()).city}
+            </label>
+        {/if}
+        {#if (try place.get()).phone.len != 0 or (try place.get()).website.len != 0}
+            <label class="section">CONTACT</label>
+            {#if (try place.get()).phone.len != 0}
+                <label class="body" selectable wrap="word_char">{(try place.get()).phone}</label>
+            {/if}
+            {#if (try place.get()).website.len != 0}
+                <button class="link" justify="start" tooltip={(try place.get()).website} onclick={try action.call(.website)}>
+                    <label ellipsize="end">{websiteLabel((try place.get()).website)}</label>
+                </button>
+            {/if}
+        {/if}
+    </column>
+</scroll>
+<separator class="details-rule" />
+<row gap="8" class="actions">
+    <button class="save" class:saved={(try saved.get()).active} grow
+            tooltip={if ((try saved.get()).active) (try saved.get()).tip else "Keep this place in Saved"}
+            onclick={try action.call(.save)}>
+        <label justify="center">{if ((try saved.get()).active) (try saved.get()).label else "☆ Save"}</label>
+    </button>
+    <button tooltip="Bring this place back into view" grow onclick={try action.call(.show)}>
+        <label justify="center">Show on Map</label>
+    </button>
+</row>
+<button class="add-to-trip" tooltip={tripTip(try trip.get())} disabled={try trip.get() == .full}
+        onclick={try action.call(.add)}>
+    <label justify="center">{switch (try trip.get()) {
+        .first => "+ Add to Trip",
+        .another => "+ Add Another Visit",
+        .full => "Trip Is Full",
+    }}</label>
+</button>
+<column class="guide-picker" />
+<!-- Keep both controls in place as the longer caption changes to “Copied”. -->
+<row gap="8" class="actions copies" min_width="292">
+    <button grow tooltip="Copy the street address to the clipboard" disabled={(try place.get()).street.len == 0}
+            onclick={try action.call(.copy_address)}>
+        <label justify="center">{if (try notice.get() == .address) "✓ Copied" else "Copy Address"}</label>
+    </button>
+    <button grow tooltip="Copy latitude and longitude to the clipboard"
+            onclick={try action.call(.copy_coords)}>
+        <label justify="center">{if (try notice.get() == .coordinates) "✓ Copied" else "Copy Coordinates"}</label>
+    </button>
+</row>
+<label class="osm">{(try place.get()).osm}</label>
