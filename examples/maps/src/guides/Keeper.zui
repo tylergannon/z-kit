@@ -83,7 +83,7 @@ fn summary(self: *Self) ![]const u8 {
                             </row>
                         </button>
                     {/each}
-                    <button class="item" onclick={try choose(.create)}><label>New Guide with This…</label></button>
+                    <button class="item" onclick={try choose(.create)}><label justify="start">New Guide with This…</label></button>
                     {#if (try model.notice.get()).len != 0}
                         <label class="dim spot-hint" wrap="word_char" max_width="80">{try model.notice.get()}</label>
                     {/if}

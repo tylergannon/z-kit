@@ -39,7 +39,7 @@ button.guide-look:hover { background: alpha(var(--ink), 0.08); }
 button.guide-pick { border: 2px solid transparent; box-shadow: none; background: none; min-width: 30px; min-height: 30px; padding: 0; border-radius: 9px; font-size: 16px; }
 button.guide-pick:hover { background: alpha(var(--ink), 0.08); }
 button.guide-pick.chosen { border-color: #0a84ff; }
-.guide-entry.dropping, .guide-tail.dropping { box-shadow: inset 0 2px 0 0 #0a84ff; }
+.guide-entry:drop(active), .guide-tail:drop(active) { box-shadow: inset 0 2px 0 0 #0a84ff; }
 /* The same six tints used by the pins on the map. */
 label.guide-teal { color: #0e9aa7; }
 label.guide-purple { color: #7a5cc8; }
