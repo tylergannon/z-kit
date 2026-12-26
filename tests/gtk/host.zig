@@ -81,6 +81,18 @@ extern fn g_signal_emit_by_name(*Widget, [*:0]const u8, ...) void;
 extern fn g_find_program_in_path([*:0]const u8) ?[*:0]u8;
 extern fn g_spawn_command_line_async([*:0]const u8, ?*?*anyopaque) c_int;
 extern fn g_free(?*anyopaque) void;
+extern fn g_file_set_contents([*:0]const u8, [*:0]const u8, isize, ?*?*anyopaque) c_int;
+extern fn g_file_test([*:0]const u8, c_int) c_int;
+extern fn g_signal_connect_data(*Widget, [*:0]const u8, *const fn (*Widget, ?*anyopaque) callconv(.c) void, ?*anyopaque, ?*anyopaque, c_int) c_ulong;
+extern fn g_signal_handler_disconnect(*Widget, c_ulong) void;
+extern fn gtk_widget_observe_controllers(*Widget) *anyopaque;
+extern fn g_list_model_get_n_items(*anyopaque) c_uint;
+extern fn g_object_unref(*anyopaque) void;
+extern fn g_getenv([*:0]const u8) ?[*:0]const u8;
+extern fn gtk_widget_compute_bounds(*Widget, *Widget, *[4]f32) c_int;
+extern fn gtk_window_get_titlebar(*Widget) ?*Widget;
+extern fn gtk_window_set_titlebar(*Widget, ?*Widget) void;
+extern fn gtk_header_bar_new() *Widget;
 
 const Act = enum { none, destroy_self, remove_self, destroy_other, disable_other };
 
@@ -820,6 +832,7 @@ const Diary = struct {
             else
                 std.fmt.bufPrint(rest, "key {t};", .{key.key}),
             .toggle => |on| std.fmt.bufPrint(rest, "toggle {};", .{on}),
+            .drop => |drop| std.fmt.bufPrint(rest, "drop {s};", .{drop.payload}),
             else => std.fmt.bufPrint(rest, "{t};", .{event.data}),
         };
         self.len += line.len;
@@ -1337,4 +1350,470 @@ test "Raw operations: what no document would send is refused" {
         defer desktop.zv_gtk_free(host);
         try equal(1, desktop.zv_gtk_apply(host, ui.sdk.version, &ops, 2));
     }
+}
+
+/// A mouse in the private Sway, which `keyboard.py --native` works for whoever asks.
+const Mouse = struct {
+    fn ask(comptime format: []const u8, args: anytype) !void {
+        const file = g_getenv("ZKIT_MOUSE") orelse return error.SkipZigTest;
+        var buffer: [64]u8 = undefined;
+        try equal(1, g_file_set_contents(file, try std.fmt.bufPrintSentinel(&buffer, format, args, 0), -1, null));
+        for (0..2000) |_| {
+            gtk.zv_gtk_tick();
+            // Done, and time for Sway to pass it on.
+            if (g_file_test(file, 1 << 4) == 0) break;
+        } else return error.NoMouse;
+        for (0..60) |_| gtk.zv_gtk_tick();
+    }
+
+    fn plug() !void {
+        try ask("plug", .{});
+    }
+
+    fn unplug() void {
+        ask("unplug", .{}) catch {};
+    }
+
+    /// The window fills the screen, so its coordinates are the screen's.
+    fn to(widget: *Widget) !void {
+        var box: [4]f32 = undefined;
+        try expect(gtk_widget_compute_bounds(widget, gtk_widget_get_root(widget).?, &box) != 0);
+        try ask("move {d} {d}", .{ @as(i32, @trunc(box[0] + box[2] / 2)), @as(i32, @trunc(box[1] + box[3] / 2)) });
+    }
+
+    fn away() !void {
+        try ask("move 830 630", .{});
+    }
+
+    fn down() !void {
+        try ask("button 1", .{});
+    }
+
+    fn up() !void {
+        try ask("button 0", .{});
+    }
+
+    /// GTK takes it for a drag once the pointer has gone some way.
+    fn carry(from: *Widget, over: *Widget) !void {
+        try to(from);
+        try down();
+        try to(over);
+        try away();
+        try to(over);
+    }
+};
+
+/// Two cards one above the other, the first of them to drag.
+const Cards = struct {
+    from: Node,
+    onto: Node,
+
+    fn add(stage: *Stage, kind: ui.Element) !Cards {
+        const from = try stage.add(stage.root, kind);
+        _ = try stage.words(from, "Carry me");
+        const onto = try stage.add(stage.root, .row);
+        for ([_]Node{ from, onto }) |card| try stage.doc.setAttribute(card, .min_height, 60);
+        try stage.doc.setAttribute(from, .draggable, "place:7");
+        try stage.doc.commit();
+        turn();
+        return .{ .from = from, .onto = onto };
+    }
+};
+
+/// Does one thing to a node the first time it hears of an event.
+const Once = struct {
+    act: enum { destroy, remove, hide, disable },
+    on: Node,
+    done: bool = false,
+
+    fn call(context: ?*anyopaque, doc: *Document, _: ui.Event) !void {
+        const self: *Once = @ptrCast(@alignCast(context.?));
+        if (self.done) return;
+        self.done = true;
+        switch (self.act) {
+            .destroy => try doc.destroyTree(self.on),
+            .remove => try doc.remove(self.on),
+            .hide => try doc.setAttribute(self.on, .hidden, true),
+            .disable => try doc.setAttribute(self.on, .disabled, true),
+        }
+    }
+};
+
+test "Pointer: entering and leaving is heard once each, by what listens and while it does" {
+    try Mouse.plug();
+    defer Mouse.unplug();
+    try Mouse.away();
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    const doc = &stage.doc;
+    const card = try stage.add(stage.root, .row);
+    const inside = try stage.add(card, .button);
+    _ = try stage.words(inside, "In the card");
+    const below = try stage.add(stage.root, .button);
+    _ = try stage.words(below, "Below");
+    var diary: Diary = .{};
+    try diary.listen(&stage, card, &.{ .pointerenter, .pointerleave });
+    try doc.commit();
+    turn();
+    try Mouse.to(stage.widget(inside));
+    try strings("pointerenter;", diary.take());
+    try Mouse.to(stage.widget(card));
+    try strings("", diary.take());
+    try Mouse.to(stage.widget(below));
+    try strings("pointerleave;", diary.take());
+
+    const enter = try doc.addEventListener(below, .pointerenter, Diary.call, &diary, null);
+    try doc.commit();
+    try Mouse.away();
+    try Mouse.to(stage.widget(below));
+    try strings("pointerenter;", diary.take());
+    try doc.removeEventListener(enter);
+    try doc.commit();
+    try Mouse.away();
+    try Mouse.to(stage.widget(below));
+    try strings("", diary.take());
+}
+
+test "Pointer: what goes from under it is left, and a handler may take it away" {
+    try Mouse.plug();
+    defer Mouse.unplug();
+    for (std.enums.values(@FieldType(Once, "act"))) |act| {
+        try Mouse.away();
+        var stage: Stage = undefined;
+        try stage.open(false);
+        defer stage.close();
+        const doc = &stage.doc;
+        const card = try stage.add(stage.root, .row);
+        try doc.setAttribute(card, .min_height, 60);
+        var once: Once = .{ .act = act, .on = card };
+        var diary: Diary = .{};
+        _ = try doc.addEventListener(card, .pointerenter, Once.call, &once, null);
+        try diary.listen(&stage, card, &.{ .pointerenter, .pointerleave });
+        try doc.commit();
+        turn();
+        try Mouse.to(stage.widget(card));
+        try Mouse.away();
+        try expect(once.done);
+        const heard = diary.take();
+        // Once it is out of the document it hears no more.
+        const left = act == .hide or act == .disable;
+        try equal(@as(usize, @intFromBool(left)), std.mem.count(u8, heard, "pointerleave;"));
+    }
+}
+
+test "Drag: text is carried from one element to another, and a press is still a click" {
+    try Mouse.plug();
+    defer Mouse.unplug();
+    for ([_]ui.Element{ .row, .button }) |kind| {
+        try Mouse.away();
+        var stage: Stage = undefined;
+        try stage.open(false);
+        defer stage.close();
+        const doc = &stage.doc;
+        const cards = try Cards.add(&stage, kind);
+        var diary: Diary = .{};
+        if (kind == .button) try diary.listen(&stage, cards.from, &.{.click});
+        try diary.listen(&stage, cards.onto, &.{.drop});
+        try diary.listen(&stage, stage.root, &.{.drop});
+        try doc.commit();
+        try Mouse.carry(stage.widget(cards.from), stage.widget(cards.onto));
+        try strings("", diary.take());
+        try Mouse.up();
+        // The one it was let go over, and what that is in. The root's own target takes nothing twice.
+        try strings("drop place:7;drop place:7;", diary.take());
+        if (kind == .button) {
+            try Mouse.to(stage.widget(cards.from));
+            try Mouse.down();
+            try Mouse.up();
+            try strings("click;", diary.take());
+        }
+        // The text is as it stands when the drag begins, and empty text is nothing to drag.
+        try doc.setAttribute(cards.from, .draggable, "place:8");
+        try doc.commit();
+        try Mouse.carry(stage.widget(cards.from), stage.widget(cards.onto));
+        try Mouse.up();
+        try strings("drop place:8;drop place:8;", diary.take());
+        try doc.setAttribute(cards.from, .draggable, "");
+        try doc.commit();
+        try Mouse.carry(stage.widget(cards.from), stage.widget(cards.onto));
+        try Mouse.up();
+        try strings("", diary.take());
+    }
+}
+
+test "Drag: either end may go, stop taking part or be taken down while something is carried" {
+    try Mouse.plug();
+    defer Mouse.unplug();
+    for (0..8) |way| {
+        try Mouse.away();
+        var stage: Stage = undefined;
+        try stage.open(false);
+        var open = true;
+        defer if (open) stage.close();
+        const doc = &stage.doc;
+        const cards = try Cards.add(&stage, .row);
+        var diary: Diary = .{};
+        try diary.listen(&stage, stage.first, &.{.drop});
+        const listener = try doc.addEventListener(cards.onto, .drop, Diary.call, &diary, null);
+        try doc.commit();
+        try Mouse.carry(stage.widget(cards.from), stage.widget(cards.onto));
+        switch (way) {
+            0 => try doc.destroyTree(cards.from),
+            1 => try doc.remove(cards.from),
+            2 => try doc.removeAttribute(cards.from, .draggable),
+            3 => try doc.destroyTree(cards.onto),
+            4 => try doc.remove(cards.onto),
+            5 => try doc.removeEventListener(listener),
+            6 => try doc.setAttribute(stage.root, .disabled, true),
+            else => {
+                stage.close();
+                open = false;
+            },
+        }
+        if (open) try doc.commit();
+        turn();
+        try Mouse.up();
+        const heard = diary.take();
+        if (way >= 3) try strings("", heard);
+    }
+}
+
+fn controllers(widget: *Widget) c_uint {
+    const list = gtk_widget_observe_controllers(widget);
+    defer g_object_unref(list);
+    return g_list_model_get_n_items(list);
+}
+
+test "Pointer and drag: GTK is asked to look out only for what is wanted" {
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    const doc = &stage.doc;
+    const card = try stage.add(stage.root, .row);
+    try doc.commit();
+    const plain = controllers(stage.widget(card));
+    var diary: Diary = .{};
+    var listeners: [3]ui.Listener = undefined;
+    for (&listeners, [_]ui.events.Kind{ .drop, .pointerenter, .pointerleave }) |*listener, kind|
+        listener.* = try doc.addEventListener(card, kind, Diary.call, &diary, null);
+    try doc.setAttribute(card, .draggable, "place:7");
+    try doc.commit();
+    // Entering and leaving share one.
+    try equal(plain + 3, controllers(stage.widget(card)));
+    try doc.setAttribute(card, .draggable, "");
+    try doc.removeEventListener(listeners[0]);
+    try doc.removeEventListener(listeners[1]);
+    try doc.commit();
+    try equal(plain + 1, controllers(stage.widget(card)));
+    try doc.removeEventListener(listeners[2]);
+    try doc.commit();
+    try equal(plain, controllers(stage.widget(card)));
+}
+
+test "Drop: the handler may take away either end" {
+    try Mouse.plug();
+    defer Mouse.unplug();
+    for (0..4) |way| {
+        try Mouse.away();
+        var stage: Stage = undefined;
+        try stage.open(false);
+        defer stage.close();
+        const cards = try Cards.add(&stage, .row);
+        var once: Once = .{ .act = if (way < 2) .destroy else .remove, .on = if (way % 2 == 0) cards.from else cards.onto };
+        _ = try stage.doc.addEventListener(cards.onto, .drop, Once.call, &once, null);
+        try stage.doc.commit();
+        try Mouse.carry(stage.widget(cards.from), stage.widget(cards.onto));
+        try Mouse.up();
+        turn();
+        try expect(once.done);
+    }
+}
+
+var unmapped: usize = 0;
+fn countUnmap(_: *Widget, _: ?*anyopaque) callconv(.c) void {
+    unmapped += 1;
+}
+
+fn titlebar(stage: *Stage) ?*Widget {
+    return gtk_window_get_titlebar(gtk_widget_get_root(stage.widget(stage.root)).?);
+}
+
+test "Title bar: a header in the one document is its window's, and the rest keeps its order" {
+    var stage: Stage = undefined;
+    try stage.begin(false);
+    defer stage.close();
+    const doc = &stage.doc;
+    const header = try doc.createElement(.header);
+    try doc.setAttribute(header, .titlebar, true);
+    try doc.insert(stage.root, header, stage.first);
+    const inside = try stage.add(header, .button);
+    var diary: Diary = .{};
+    try diary.listen(&stage, stage.root, &.{ .click, .keydown });
+    try doc.commit();
+    try stage.show();
+    Mouse.plug() catch {};
+    defer Mouse.unplug();
+    const window = gtk_widget_get_root(stage.widget(stage.root)).?;
+    try equal(stage.widget(header), titlebar(&stage).?);
+    // Its events still go up the document it is in.
+    _ = gtk_widget_activate(stage.widget(inside));
+    for (0..60) |_| turn();
+    try strings("click;", diary.take());
+
+    // Placed after it, before it, and with it moved.
+    const next = try doc.createElement(.label);
+    try doc.insert(stage.root, next, stage.first);
+    try doc.commit();
+    try equal(stage.widget(next), gtk_widget_get_prev_sibling(stage.widget(stage.first)).?);
+    try doc.insert(stage.root, header, null);
+    try doc.commit();
+    try equal(stage.widget(header), titlebar(&stage).?);
+    try expect(gtk.zv_gtk_mapped(window));
+
+    // Put back in its place when it is no longer wanted there, and taken up again.
+    try doc.setAttribute(header, .titlebar, false);
+    try doc.commit();
+    try equal(@as(?*Widget, null), titlebar(&stage));
+    try equal(stage.widget(stage.root), gtk_widget_get_parent(stage.widget(header)).?);
+    try equal(stage.widget(stage.second), gtk_widget_get_prev_sibling(stage.widget(header)).?);
+    try settle(stage.widget(header));
+    try doc.setAttribute(header, .titlebar, true);
+    try doc.commit();
+    try equal(stage.widget(header), titlebar(&stage).?);
+    try settle(stage.widget(header));
+
+    // The keyboard stays where it was, and nobody hears of it going.
+    try doc.perform(stage.first, .focus);
+    try doc.commit();
+    _ = stage.take();
+
+    // One takes over from another in the same batch. A second one shows where it is.
+    const other = try stage.add(stage.root, .header);
+    try doc.setAttribute(other, .titlebar, true);
+    try doc.commit();
+    try equal(stage.widget(header), titlebar(&stage).?);
+    try settle(stage.widget(other));
+    unmapped = 0;
+    const count = g_signal_connect_data(window, "unmap", countUnmap, null, null, 0);
+    try doc.destroyTree(header);
+    try doc.commit();
+    try equal(stage.widget(other), titlebar(&stage).?);
+    // The window stayed on screen for that.
+    try equal(0, unmapped);
+    g_signal_handler_disconnect(window, count);
+    try settle(stage.widget(stage.first));
+    try expect(gtk.zv_gtk_focused(stage.host, stage.widget(stage.first)));
+    try strings("", stage.take());
+    try doc.destroyTree(other);
+    try doc.commit();
+    try equal(@as(?*Widget, null), titlebar(&stage));
+    try settle(stage.widget(stage.first));
+
+    // The last one is left for the host to take down, on screen.
+    const last = try stage.add(stage.root, .header);
+    try doc.setAttribute(last, .titlebar, true);
+    try doc.commit();
+    try settle(stage.widget(last));
+}
+
+test "Title bar: a header in a window element and one anywhere but a column or row" {
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    const doc = &stage.doc;
+    const window = try stage.add(stage.root, .window);
+    const body = try stage.add(window, .column);
+    const header = try stage.add(body, .header);
+    const field = try stage.add(body, .field);
+    const overlay = try stage.add(body, .overlay);
+    const plain = try stage.add(overlay, .header);
+    for ([_]Node{ header, plain }) |node| try doc.setAttribute(node, .titlebar, true);
+    try doc.setAttribute(window, .open, true);
+    try doc.commit();
+    try settle(stage.widget(field));
+    try equal(stage.widget(header), gtk_window_get_titlebar(stage.widget(window)).?);
+    try equal(stage.widget(overlay), gtk_widget_get_parent(stage.widget(plain)).?);
+    try equal(@as(?*Widget, null), titlebar(&stage));
+    // Out of the window with what it is in.
+    try doc.remove(body);
+    try doc.commit();
+    try equal(@as(?*Widget, null), gtk_window_get_titlebar(stage.widget(window)));
+    try doc.insert(window, body, null);
+    try doc.commit();
+    try equal(stage.widget(header), gtk_window_get_titlebar(stage.widget(window)).?);
+    try doc.destroyTree(window);
+    try doc.commit();
+}
+
+test "Title bar: an embedded document's goes to the window it is put in, and comes out cleanly" {
+    // The host first, the window first, or the document taken out before either.
+    for (0..3) |way| {
+        var stage: Stage = undefined;
+        try stage.begin(true);
+        const doc = &stage.doc;
+        const header = try stage.add(stage.root, .header);
+        const search = try stage.add(header, .search);
+        try doc.setAttribute(header, .titlebar, true);
+        var diary: Diary = .{};
+        try diary.listen(&stage, stage.root, &.{.keydown});
+        try doc.commit();
+        const window = gtk_window_new();
+        gtk_window_set_child(window, zv_gtk_root(stage.host));
+        gtk_window_present(window);
+        try settle(stage.widget(search));
+        try equal(stage.widget(header), gtk_window_get_titlebar(window).?);
+        if (g_find_program_in_path("wtype")) |found| {
+            g_free(found);
+            _ = gtk_widget_grab_focus(stage.widget(search));
+            _ = diary.take();
+            try press("wtype -s 100 a");
+            try strings("key a;", diary.take());
+        }
+        if (way == 2) {
+            gtk_window_set_child(window, null);
+            turn();
+            try equal(@as(?*Widget, null), gtk_window_get_titlebar(window));
+        }
+        if (way == 1) gtk_window_destroy(window);
+        stage.close();
+        if (way != 1) gtk_window_destroy(window);
+        turn();
+    }
+    // An embedder's own stays, and one it had put a header of the document's in is given up.
+    var stage: Stage = undefined;
+    try stage.begin(true);
+    const header = try stage.add(stage.root, .header);
+    try stage.doc.setAttribute(header, .titlebar, true);
+    try stage.doc.commit();
+    const window = gtk_window_new();
+    const own = gtk_header_bar_new();
+    gtk_window_set_titlebar(window, own);
+    gtk_window_set_child(window, zv_gtk_root(stage.host));
+    gtk_window_present(window);
+    try settle(stage.widget(header));
+    try equal(own, gtk_window_get_titlebar(window).?);
+    stage.close();
+    try equal(own, gtk_window_get_titlebar(window).?);
+    gtk_window_destroy(window);
+    turn();
+}
+
+test "Title bar: a document whose root is a header leaves a window that is on screen without a warning" {
+    var doc: Document = .init(std.testing.allocator);
+    defer doc.deinit();
+    var stage: Stage = .{ .doc = undefined };
+    const host = zv_gtk_new_embedded(ui.sdk.version, Stage.input, &stage) orelse return error.NoGtkDisplay;
+    try doc.bind(.{ .context = host, .apply = desktop.zv_gtk_apply });
+    const root = try doc.createElement(.header);
+    try doc.mount(root);
+    try doc.commit();
+    const window = gtk_window_new();
+    defer gtk_window_destroy(window);
+    gtk_window_set_titlebar(window, zv_gtk_root(host));
+    gtk_window_present(window);
+    try settle(window);
+    desktop.zv_gtk_free(host);
+    try equal(@as(?*Widget, null), gtk_window_get_titlebar(window));
+    try settle(window);
 }

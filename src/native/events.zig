@@ -10,6 +10,9 @@ pub const KeyEvent = struct {
 /// What the user picked. The element says which: `select` and `split` give a
 /// number, a `number` field an amount, a list item whether it is now chosen.
 pub const Change = union(enum) { index: u32, amount: f64, selected: bool };
+/// Text let go over an element. Anything can be dragged in, from other programs
+/// too, so it is no more to be trusted than what is typed.
+pub const Drop = struct { payload: []const u8 };
 pub const Data = union(Kind) {
     click,
     edit: []const u8,
@@ -20,6 +23,9 @@ pub const Data = union(Kind) {
     change: Change,
     activate,
     reject,
+    pointerenter,
+    pointerleave,
+    drop: Drop,
 };
 
 const std = @import("std");

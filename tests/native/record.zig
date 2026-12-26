@@ -63,6 +63,7 @@ pub const Record = struct {
                 }
             },
             .perform => try out.print(" {s}", .{@tagName(@as(sdk.Command, @fromBackingInt(op.detail)))}),
+            .listen => try out.print(" {s} {d}", .{ @tagName(@as(sdk.InputKind, @fromBackingInt(op.detail))), op.value }),
             .attachment => try out.print(" {d}", .{op.attachment}),
             .mount, .remove, .destroy => {},
         }

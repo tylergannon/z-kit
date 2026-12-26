@@ -9,7 +9,7 @@ pub const Ref = extern struct {
         return a.slot == b.slot and a.generation == b.generation;
     }
 };
-pub const Code = enum(u32) { create = 1, place, mount, text, attr, perform, remove, destroy, attachment };
+pub const Code = enum(u32) { create = 1, place, mount, text, attr, perform, remove, destroy, attachment, listen };
 /// What an author can create. The numbers continue `Widget`, whose first member is a text node.
 pub const Element = enum(u32) {
     column = 2,
@@ -120,6 +120,8 @@ pub const Attribute = enum(u32) {
     title,
     width,
     height,
+    draggable,
+    titlebar,
 };
 /// `align` is vertical and `justify` horizontal, as `align-self` and `justify-self` are in CSS Grid.
 pub const Align = enum(u32) { fill = 0, start, center, end };
@@ -127,7 +129,7 @@ pub const Wrap = enum(u32) { none = 0, word, word_char };
 pub const Ellipsize = enum(u32) { none = 0, start, middle, end };
 pub const Cursor = enum(u32) { default = 0, none, pointer, text, crosshair, grab, grabbing, wait, not_allowed, col_resize, row_resize };
 pub const Command = enum(u32) { focus = 1, select_all, scroll_into_view, invalidate };
-pub const InputKind = enum(u32) { click = 1, edit, toggle, keydown, focus, blur, change, activate, reject };
+pub const InputKind = enum(u32) { click = 1, edit, toggle, keydown, focus, blur, change, activate, reject, pointerenter, pointerleave, drop };
 /// What a dispatch callback returns to its host. Any other number is `stop`.
 pub const Answer = enum(c_int) { proceed = 0, stop = 1, prevent = 2 };
 /// Every host's fields hold this much.
@@ -264,16 +266,16 @@ fn tags(comptime Tag: type, comptime first: u32, comptime names: []const []const
 comptime {
     @setEvalBranchQuota(20_000);
     const elements = [_][]const u8{ "column", "row", "button", "field", "checkbox", "scroll", "heading", "label", "toggle", "separator", "spinner", "icon", "overlay", "split", "popover", "header", "surface", "switch", "select", "number", "search", "progress", "link", "grid", "list", "list_item", "window" };
-    tags(Code, 1, &.{ "create", "place", "mount", "text", "attr", "perform", "remove", "destroy", "attachment" });
+    tags(Code, 1, &.{ "create", "place", "mount", "text", "attr", "perform", "remove", "destroy", "attachment", "listen" });
     tags(Widget, 1, &([_][]const u8{"text"} ++ elements));
     tags(Element, 2, &elements);
-    tags(Attribute, 0, &.{ "id", "value", "checked", "disabled", "class", "hidden", "tooltip", "a11y_label", "gap", "align", "justify", "grow", "min_width", "min_height", "placeholder", "open", "focusable", "selectable", "wrap", "ellipsize", "surface_kind", "name", "group", "selected", "selected_index", "choices", "amount", "min", "max", "step", "fraction", "max_bytes", "max_width", "max_height", "position", "columns", "equal", "uri", "icon_fallback", "cursor", "passthrough", "anchor_x", "anchor_y", "anchor_w", "anchor_h", "title", "width", "height" });
+    tags(Attribute, 0, &.{ "id", "value", "checked", "disabled", "class", "hidden", "tooltip", "a11y_label", "gap", "align", "justify", "grow", "min_width", "min_height", "placeholder", "open", "focusable", "selectable", "wrap", "ellipsize", "surface_kind", "name", "group", "selected", "selected_index", "choices", "amount", "min", "max", "step", "fraction", "max_bytes", "max_width", "max_height", "position", "columns", "equal", "uri", "icon_fallback", "cursor", "passthrough", "anchor_x", "anchor_y", "anchor_w", "anchor_h", "title", "width", "height", "draggable", "titlebar" });
     tags(Cursor, 0, &.{ "default", "none", "pointer", "text", "crosshair", "grab", "grabbing", "wait", "not_allowed", "col_resize", "row_resize" });
     tags(Align, 0, &.{ "fill", "start", "center", "end" });
     tags(Wrap, 0, &.{ "none", "word", "word_char" });
     tags(Ellipsize, 0, &.{ "none", "start", "middle", "end" });
     tags(Command, 1, &.{ "focus", "select_all", "scroll_into_view", "invalidate" });
-    tags(InputKind, 1, &.{ "click", "edit", "toggle", "keydown", "focus", "blur", "change", "activate", "reject" });
+    tags(InputKind, 1, &.{ "click", "edit", "toggle", "keydown", "focus", "blur", "change", "activate", "reject", "pointerenter", "pointerleave", "drop" });
     tags(Key, 0, &.{ "none", "enter", "escape", "tab", "backspace", "up", "down", "left", "right", "other", "character", "delete", "insert", "home", "end", "page_up", "page_down", "menu", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12" });
     tags(InputSource, 0, &.{ "test_input", "native" });
     tags(Answer, 0, &.{ "proceed", "stop", "prevent" });

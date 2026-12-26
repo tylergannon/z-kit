@@ -13,8 +13,8 @@ pub const Command = sdk.Command;
 
 pub fn AttributeValue(comptime key: Attribute) type {
     return switch (key) {
-        .disabled, .checked, .hidden, .grow, .open, .focusable, .selectable, .selected, .equal, .passthrough => bool,
-        .value, .id, .class, .tooltip, .a11y_label, .placeholder, .surface_kind, .name, .group, .choices, .uri, .icon_fallback, .title => []const u8,
+        .disabled, .checked, .hidden, .grow, .open, .focusable, .selectable, .selected, .equal, .passthrough, .titlebar => bool,
+        .value, .id, .class, .tooltip, .a11y_label, .placeholder, .surface_kind, .name, .group, .choices, .uri, .icon_fallback, .title, .draggable => []const u8,
         .gap, .min_width, .min_height, .max_width, .max_height, .max_bytes, .selected_index, .position, .columns => u32,
         .anchor_x, .anchor_y, .anchor_w, .anchor_h, .width, .height => u32,
         .amount, .min, .max, .step, .fraction => f64,
@@ -29,6 +29,12 @@ pub fn AttributeValue(comptime key: Attribute) type {
 /// no place among its siblings and is shown by `open` alone.
 fn floats(element: Element) bool {
     return element == .popover or element == .window;
+}
+
+/// Whether a host has to make itself ready for an event of this kind, and so
+/// is told when someone starts and stops listening for it.
+fn announced(kind: events.Kind) bool {
+    return kind == .pointerenter or kind == .pointerleave or kind == .drop;
 }
 
 /// Whether the keyboard can be in it.
@@ -48,7 +54,8 @@ pub fn supports(element: Element, key: Attribute) bool {
         .gap, .equal => element == .column or element == .row or element == .grid or (key == .gap and element == .header),
         .columns => element == .grid,
         .open => floats(element),
-        .hidden, .cursor, .passthrough => !floats(element),
+        .hidden, .cursor, .passthrough, .draggable => !floats(element),
+        .titlebar => element == .header,
         .focusable => takesFocus(element) or element == .label or element == .surface,
         .selectable, .wrap, .ellipsize, .max_width => element == .label,
         .max_height => element == .scroll,
@@ -190,6 +197,8 @@ const Slot = struct {
     title: ?[]const u8 = null,
     width: ?u32 = null,
     height: ?u32 = null,
+    draggable: ?[]const u8 = null,
+    titlebar: ?bool = null,
 
     fn visible(slot: Slot) bool {
         return slot.kind == .element or slot.kind == .text;
@@ -235,6 +244,11 @@ pub const Document = struct {
     retired_first: ?Index = null,
     retired_last: ?Index = null,
     free_slot: ?Index = null,
+    /// Live registrations of the kinds a host is told of. `unheard` always has
+    /// room for each of them, as the last one to go is noted there.
+    announced_listeners: usize = 0,
+    /// Elements someone has stopped listening at, for the next batch to tell the host.
+    unheard: std.ArrayList(struct { target: Node, kind: events.Kind }) = .empty,
     hooks: Hooks = .{},
     /// Why the document stopped, once it has.
     failure: ?anyerror = null,
@@ -275,6 +289,7 @@ pub const Document = struct {
             if (registration.cleanup) |cleanup| cleanup(registration.context);
         }
         self.listeners.deinit(self.allocator);
+        self.unheard.deinit(self.allocator);
         for (self.slots.items) |slot| self.freeStrings(slot);
         self.slots.deinit(self.allocator);
         self.batch.reset();
@@ -769,7 +784,7 @@ pub const Document = struct {
         const previous = &@field(slot, @tagName(key));
         if (AttributeValue(key) == []const u8) {
             try validText(value);
-            if (key == .value and value.len > sdk.max_field_bytes) return error.TextTooLong;
+            if ((key == .value or key == .draggable) and value.len > sdk.max_field_bytes) return error.TextTooLong;
             if (key == .id and value.len == 0) return error.InvalidId;
             if (previous.*) |old| if (std.mem.eql(u8, old, value)) return;
             if (key == .id and self.connected(id) and self.getElementById(value) != null)
@@ -875,6 +890,9 @@ pub const Document = struct {
         const serial = std.math.add(u64, self.next_listener, 1) catch return error.ListenerLimit;
         const place_at = self.free_listener orelse std.math.cast(Index, self.listeners.items.len) orelse return error.ListenerLimit;
         if (self.free_listener == null) try self.listeners.ensureUnusedCapacity(self.allocator, 1);
+        const first = announced(kind) and !self.listening(id, kind);
+        if (announced(kind)) try self.unheard.ensureUnusedCapacity(self.allocator, self.announced_listeners + 1);
+        if (first) try self.batch.reserve(1);
         const registration: Registration = .{
             .serial = serial,
             .target = target,
@@ -891,6 +909,8 @@ pub const Document = struct {
         if (slot.last_listener) |last| self.listeners.items[last].next = place_at else slot.first_listener = place_at;
         slot.last_listener = place_at;
         self.next_listener = serial;
+        if (announced(kind)) self.announced_listeners += 1;
+        if (first) self.batch.append(.{ .code = .listen, .detail = @backingInt(kind), .target = target.nativeRef(), .value = 1 });
         return .{ .owner = self.owner, .index = place_at, .serial = serial };
     }
 
@@ -913,6 +933,32 @@ pub const Document = struct {
         registration.chain = null;
         if (self.retired_last) |last| self.listeners.items[last].chain = i else self.retired_first = i;
         self.retired_last = i;
+        if (!announced(registration.kind)) return;
+        self.announced_listeners -= 1;
+        // Its node takes the rest with it.
+        if (registration.orphan) return;
+        if (!self.listening(registration.target.nativeRef().slot, registration.kind))
+            self.unheard.appendAssumeCapacity(.{ .target = registration.target, .kind = registration.kind });
+    }
+
+    fn listening(self: *const Document, id: Index, kind: events.Kind) bool {
+        var listener = self.slots.items[id].first_listener;
+        while (listener) |i| : (listener = self.listeners.items[i].next) {
+            const registration = self.listeners.items[i];
+            if (registration.kind == kind and registration.state == .live) return true;
+        }
+        return false;
+    }
+
+    /// Someone may be listening again by now, or the node be gone.
+    fn tellUnheard(self: *Document) !void {
+        try self.batch.reserve(self.unheard.items.len);
+        for (self.unheard.items) |gone| {
+            const id = self.index(gone.target) catch continue;
+            if (!self.listening(id, gone.kind))
+                self.batch.append(.{ .code = .listen, .detail = @backingInt(gone.kind), .target = gone.target.nativeRef() });
+        }
+        self.unheard.clearRetainingCapacity();
     }
 
     fn sweepListeners(self: *Document) void {
@@ -946,6 +992,8 @@ pub const Document = struct {
             .edit, .reject => slot.element == .field or slot.element == .search,
             // Comes from what holds the keyboard, or from the root when nothing does.
             .keydown => true,
+            // From wherever someone listens.
+            .pointerenter, .pointerleave, .drop => true,
             .toggle => supports(slot.element, .checked) or supports(slot.element, .open),
             .focus, .blur => takesFocus(slot.element),
             .change => switch (slot.element) {
@@ -961,21 +1009,26 @@ pub const Document = struct {
 
     fn bubbles(kind: events.Kind) bool {
         return switch (kind) {
-            .click, .edit, .toggle, .keydown, .change, .activate, .reject => true,
-            .focus, .blur => false,
+            .click, .edit, .toggle, .keydown, .change, .activate, .reject, .drop => true,
+            .focus, .blur, .pointerenter, .pointerleave => false,
         };
     }
 
     pub fn inputFor(self: *const Document, target: Node, data: events.Data) !sdk.Input {
         const id = try self.index(target);
         if (!self.connected(id)) return error.DetachedNode;
+        const text: ?[]const u8 = switch (data) {
+            .edit => |bytes| bytes,
+            .drop => |drop| drop.payload,
+            else => null,
+        };
         return .{
             .kind = @backingInt(std.meta.activeTag(data)),
             .target = target.nativeRef(),
             .attachment = self.slots.items[id].attachment,
             .checked = if (data == .toggle) @intFromBool(data.toggle) else 0,
-            .bytes = if (data == .edit) data.edit.ptr else null,
-            .len = if (data == .edit) data.edit.len else 0,
+            .bytes = if (text) |bytes| bytes.ptr else null,
+            .len = if (text) |bytes| bytes.len else 0,
             .key = if (data == .keydown) @backingInt(data.keydown.key) else @backingInt(sdk.Key.none),
             .modifiers = if (data == .keydown) data.keydown.modifiers.toBits() else 0,
             .value = switch (data) {
@@ -1012,11 +1065,11 @@ pub const Document = struct {
         if ((input.modifiers & ~sdk.Modifiers.valid_mask) != 0) return;
         if (kind != .keydown and kind != .change and input.value != 0) return;
         if (input.real != 0 and !(kind == .change and self.slots.items[id].element == .number)) return;
-        if (kind != .edit and (input.bytes != null or input.len != 0)) return;
+        if (kind != .edit and kind != .drop and (input.bytes != null or input.len != 0)) return;
         switch (kind) {
-            .edit => {
+            .edit, .drop => {
                 if (input.checked != 0 or input.len > sdk.max_field_bytes or
-                    (input.bytes == null and input.len != 0)) return;
+                    (input.bytes == null and input.len != 0) or (kind == .drop and input.len == 0)) return;
                 validText(input.payload()) catch return;
             },
             .toggle => if (input.checked > 1) return,
@@ -1033,7 +1086,7 @@ pub const Document = struct {
                     else => if (input.value > std.math.maxInt(c_int)) return,
                 }
             },
-            .click, .focus, .blur, .activate, .reject => if (input.checked != 0) return,
+            .click, .focus, .blur, .activate, .reject, .pointerenter, .pointerleave => if (input.checked != 0) return,
         }
         self.queue.push(self.allocator, input) catch |err| {
             self.stop(err);
@@ -1071,8 +1124,8 @@ pub const Document = struct {
         }
         // The widget has changed whether or not anyone may hear of it.
         if (!simulated or !disabled) try self.adopt(origin, kind, input);
-        // Disabling the focused widget is itself a way to lose focus.
-        if (disabled and kind != .blur) return;
+        // Disabling a widget is itself a way to lose focus, and the pointer still leaves it.
+        if (disabled and kind != .blur and kind != .pointerleave) return;
         const should_bubble = bubbles(kind);
         const path_len: usize = if (should_bubble) depth else 1;
         var local_path: [16]Node = undefined;
@@ -1102,6 +1155,9 @@ pub const Document = struct {
             } },
             .activate => .activate,
             .reject => .reject,
+            .pointerenter => .pointerenter,
+            .pointerleave => .pointerleave,
+            .drop => .{ .drop = .{ .payload = input.payload() } },
         };
         const source: sdk.InputSource = @fromBackingInt(input.source);
         // Listeners added from here on wait for the next event.
@@ -1233,11 +1289,12 @@ pub const Document = struct {
     /// batch it does nothing, as that sends the changes itself.
     pub fn commitPending(self: *Document) !void {
         try self.running();
-        if (self.busy or self.batch.ops.items.len == 0) return;
+        if (self.busy or (self.batch.ops.items.len == 0 and self.unheard.items.len == 0)) return;
         try self.commit();
     }
 
     fn flush(self: *Document) !void {
+        if (self.unheard.items.len != 0) try self.tellUnheard();
         self.flushing = true;
         self.has_committed = true;
         defer self.flushing = false;
