@@ -40,7 +40,20 @@ pub fn lower(s: *src.Source, scope: plan.Scope, kind: ui.Element, attrs: []const
             continue;
         }
         if (std.mem.startsWith(u8, name, "on")) {
-            const event = std.meta.stringToEnum(enum { onclick, oninput, onchange, onkeydown, onfocus, onblur, ontoggle, onactivate, onreject }, name) orelse
+            const event = std.meta.stringToEnum(enum {
+                onclick,
+                oninput,
+                onchange,
+                onkeydown,
+                onfocus,
+                onblur,
+                ontoggle,
+                onactivate,
+                onreject,
+                onpointerenter,
+                onpointerleave,
+                ondrop,
+            }, name) orelse
                 return s.fail(at, "unknown event '{s}'", .{name});
             const input: ui.events.Kind = switch (event) {
                 .onclick => .click,
@@ -55,6 +68,9 @@ pub fn lower(s: *src.Source, scope: plan.Scope, kind: ui.Element, attrs: []const
                 .onkeydown => .keydown,
                 .onfocus => .focus,
                 .onblur => .blur,
+                .onpointerenter => .pointerenter,
+                .onpointerleave => .pointerleave,
+                .ondrop => .drop,
             };
             // Only bubbling events can be delegated to an ancestor.
             const possible = switch (input) {
@@ -62,7 +78,7 @@ pub fn lower(s: *src.Source, scope: plan.Scope, kind: ui.Element, attrs: []const
                     .button, .field, .checkbox, .toggle, .@"switch", .select, .number, .search, .link, .list_item => true,
                     else => false,
                 },
-                .keydown => true,
+                .keydown, .pointerenter, .pointerleave, .drop => true,
                 else => switch (kind) {
                     .field, .search => input == .edit or input == .activate or input == .reject,
                     .checkbox, .@"switch" => input == .toggle,
