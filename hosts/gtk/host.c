@@ -318,10 +318,22 @@ static void sensitivity_changed(GtkWidget *widget, GtkStateFlags before, Node *n
     if (!gtk_widget_is_sensitive(widget)) pointer_left(NULL, node);
 }
 
+static gpointer copy_dragged(gpointer text) { return g_strdup(text); }
+
+/*
+ * What a dragged element carries, as a type of its own. GTK's text boxes take
+ * any string let go over them, and would type out what is meant for `drop` alone.
+ */
+static GType dragged_type(void) {
+    static GType type;
+    if (!type) type = g_boxed_type_register_static("ZvDraggedText", copy_dragged, g_free);
+    return type;
+}
+
 /* GTK has still to finish the drop, and to tell the source of it. */
 static gboolean dropped(GtkDropTarget *target, const GValue *value, double x, double y, Node *node) {
     (void)target, (void)x, (void)y;
-    const char *text = g_value_get_string(value);
+    const char *text = g_value_get_boxed(value);
     const size_t len = text ? strlen(text) : 0;
     if (!len || len > ZV_FIELD_MAX_BYTES || !g_utf8_validate_len(text, len, NULL)) return FALSE;
     queue_notice(node->host, (Notice){.target = node->stamp, .kind = ZV_DROP, .text = g_strdup(text)});
@@ -332,7 +344,7 @@ static GdkContentProvider *drag_prepared(GtkDragSource *source, double x, double
     (void)source;
     node->drag_x = x;
     node->drag_y = y;
-    return gdk_content_provider_new_typed(G_TYPE_STRING, node->drag_text);
+    return gdk_content_provider_new_typed(dragged_type(), node->drag_text);
 }
 
 /* A picture of it as it is now, so that it can change or go while it is dragged. */
@@ -363,7 +375,7 @@ static bool listen_for(Node *node, uint32_t kind, uint32_t on) {
     if (kind == ZV_DROP) {
         if (!on) remove_controller(node, &node->drop);
         else if (!node->drop) {
-            node->drop = GTK_EVENT_CONTROLLER(gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_MOVE));
+            node->drop = GTK_EVENT_CONTROLLER(gtk_drop_target_new(dragged_type(), GDK_ACTION_MOVE));
             g_signal_connect(node->drop, "drop", G_CALLBACK(dropped), node);
             gtk_widget_add_controller(node->widget, node->drop);
         }

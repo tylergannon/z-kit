@@ -441,11 +441,16 @@ pub const Shell = struct {
     }
 
     fn focusSearch(self: *Shell, serial: u32, _: ?u32) anyerror!void {
-        if (serial == 0) return;
-        if (!try self.app.layout.sidebarOn()) try self.app.toggleSidebar();
         // Not this instant: the menu is still closing, and when it has closed
         // the keyboard is handed back to the map it was opened on.
-        if (self.focus_later == 0) self.focus_later = c.g_idle_add_full(c.G_PRIORITY_LOW, focusSearchNow, self, null);
+        if (serial != 0) try self.revealSearch(c.G_PRIORITY_LOW);
+    }
+
+    /// Opens the sidebar if it is not on show, then gives its search box the keyboard.
+    /// That waits for the main loop, since a box still hidden cannot take it.
+    fn revealSearch(self: *Shell, priority: c_int) !void {
+        if (!try self.app.layout.sidebarOn()) try self.app.toggleSidebar();
+        if (self.focus_later == 0) self.focus_later = c.g_idle_add_full(priority, focusSearchNow, self, null);
     }
 
     fn focusSearchNow(data: ?*anyopaque) callconv(.c) c.gboolean {
@@ -469,7 +474,8 @@ pub const Shell = struct {
     fn onKey(self: *Shell, event: native.Event) anyerror!void {
         const app = self.app;
         switch (try shortcuts.of(&self.window.doc, event) orelse return) {
-            .search => self.sidebar.focusSearch(),
+            // Ahead of the next key, which is the first letter of what to look for.
+            .search => if (try app.layout.sidebarOn()) self.sidebar.focusSearch() else try self.revealSearch(c.G_PRIORITY_HIGH),
             .preferences => try self.prefs_dialog.open(),
             // On the Guides tab: puts back what was last taken out of a guide.
             .undo => if (try app.browse.list_mode.getUntracked() != .guides or !try app.guides.undo()) return,

@@ -55,6 +55,7 @@ extern fn gtk_header_bar_get_title_widget(*Widget) ?*Widget;
 extern fn gtk_switch_set_active(*Widget, c_int) void;
 extern fn gtk_drop_down_set_selected(*Widget, c_uint) void;
 extern fn gtk_drop_down_get_selected(*Widget) c_uint;
+extern fn gtk_editable_get_text(*Widget) [*:0]const u8;
 extern fn gtk_spin_button_set_value(*Widget, f64) void;
 extern fn gtk_editable_get_width_chars(*Widget) c_int;
 extern fn gtk_label_get_xalign(*Widget) f32;
@@ -1567,6 +1568,31 @@ test "Drag: text is carried from one element to another, and a press is still a 
         try Mouse.carry(stage.widget(cards.from), stage.widget(cards.onto));
         try Mouse.up();
         try strings("", diary.take());
+    }
+}
+
+test "Drag: what is carried is for a drop to hear of, and a text box does not type it" {
+    try Mouse.plug();
+    defer Mouse.unplug();
+    for ([_]ui.Element{ .field, .search }) |kind| {
+        try Mouse.away();
+        var stage: Stage = undefined;
+        try stage.open(false);
+        defer stage.close();
+        const doc = &stage.doc;
+        const box = try stage.add(stage.root, kind);
+        const cards = try Cards.add(&stage, .row);
+        var diary: Diary = .{};
+        try diary.listen(&stage, box, &.{.edit});
+        try diary.listen(&stage, cards.onto, &.{.drop});
+        try doc.commit();
+        try Mouse.carry(stage.widget(cards.from), stage.widget(box));
+        try Mouse.up();
+        try strings("", diary.take());
+        try strings("", std.mem.span(gtk_editable_get_text(stage.widget(box))));
+        try Mouse.carry(stage.widget(cards.from), stage.widget(cards.onto));
+        try Mouse.up();
+        try strings("drop place:7;", diary.take());
     }
 }
 
