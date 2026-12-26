@@ -1244,7 +1244,7 @@ test "Windows: one hangs from its parent, takes no place there and tells of bein
     var doc: Document = .init(allocator);
     defer doc.deinit();
     try doc.bind(record.consumer());
-    try fails(error.InvalidRoot, doc.mount(try doc.createElement(.window)));
+    try fails(error.InvalidRoot, doc.mount(try doc.createElement(.popover)));
     const root = try doc.createElement(.column);
     const window = try addTo(&doc, root, .window);
     const after = try addTo(&doc, root, .button);
@@ -1362,21 +1362,49 @@ test "Pointer and drop: entering is the target's own news, a drop is passed up w
     try send(&doc, card, .pointerleave);
     try strings("l", state.calls[0..state.count]);
 
-    // Nothing reaches an element by a word from before it was taken out.
-    const stale = try doc.inputFor(card, .pointerleave);
+    // Taken out from under the pointer, it is told so then or when it is back. Entering is no news by then.
+    try doc.setAttribute(root, .disabled, false);
+    const left = try doc.inputFor(card, .pointerleave);
+    const entered = try doc.inputFor(card, .pointerenter);
     try doc.remove(card);
+    try doc.dispatch(left);
+    try doc.dispatch(entered);
     try doc.insert(root, card, null);
-    try doc.dispatch(stale);
-    try equal(1, state.count);
+    try doc.dispatch(left);
+    try doc.dispatch(entered);
+    try strings("lll", state.calls[0..state.count]);
+    try doc.destroyTree(card);
+    try doc.dispatch(left);
+    try equal(3, state.count);
 }
 
-test "Attributes: what is dragged fits a field, and only a header is a title bar" {
+test "Attributes: what is dragged fits a field" {
     var doc = Document.init(allocator);
     defer doc.deinit();
     const row = try doc.createElement(.row);
     const long: [ui.sdk.max_field_bytes + 1]u8 = @splat('x');
     try doc.setAttribute(row, .draggable, long[1..]);
     try fails(error.TextTooLong, doc.setAttribute(row, .draggable, &long));
-    try expect(ui.supports(.header, .titlebar) and !ui.supports(.row, .titlebar));
     try expect(!ui.supports(.popover, .draggable) and !ui.supports(.window, .draggable));
+}
+
+test "Windows: one can be the root, and holds one header besides one other element" {
+    var doc = Document.init(allocator);
+    defer doc.deinit();
+    const window = try doc.createElement(.window);
+    const body = try doc.createElement(.column);
+    try doc.insert(window, body, null);
+    const header = try doc.createElement(.header);
+    try doc.insert(window, header, body);
+    try fails(error.ChildLimit, doc.insert(window, try doc.createElement(.header), null));
+    try fails(error.ChildLimit, doc.insert(window, try doc.createElement(.row), null));
+    const both = try doc.createFragment();
+    for ([_]ui.Element{ .header, .header }) |kind| try doc.insert(both, try doc.createElement(kind), null);
+    try fails(error.ChildLimit, doc.insert(try doc.createElement(.window), both, null));
+    try doc.insert(window, body, header);
+    try doc.mount(window);
+    try doc.commit();
+    var other = Document.init(allocator);
+    defer other.deinit();
+    try fails(error.InvalidRoot, other.mount(try other.createElement(.popover)));
 }

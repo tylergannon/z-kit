@@ -13,7 +13,7 @@ pub const Command = sdk.Command;
 
 pub fn AttributeValue(comptime key: Attribute) type {
     return switch (key) {
-        .disabled, .checked, .hidden, .grow, .open, .focusable, .selectable, .selected, .equal, .passthrough, .titlebar => bool,
+        .disabled, .checked, .hidden, .grow, .open, .focusable, .selectable, .selected, .equal, .passthrough => bool,
         .value, .id, .class, .tooltip, .a11y_label, .placeholder, .surface_kind, .name, .group, .choices, .uri, .icon_fallback, .title, .draggable => []const u8,
         .gap, .min_width, .min_height, .max_width, .max_height, .max_bytes, .selected_index, .position, .columns => u32,
         .anchor_x, .anchor_y, .anchor_w, .anchor_h, .width, .height => u32,
@@ -55,7 +55,6 @@ pub fn supports(element: Element, key: Attribute) bool {
         .columns => element == .grid,
         .open => floats(element),
         .hidden, .cursor, .passthrough, .draggable => !floats(element),
-        .titlebar => element == .header,
         .focusable => takesFocus(element) or element == .label or element == .surface,
         .selectable, .wrap, .ellipsize, .max_width => element == .label,
         .max_height => element == .scroll,
@@ -198,7 +197,6 @@ const Slot = struct {
     width: ?u32 = null,
     height: ?u32 = null,
     draggable: ?[]const u8 = null,
-    titlebar: ?bool = null,
 
     fn visible(slot: Slot) bool {
         return slot.kind == .element or slot.kind == .text;
@@ -515,7 +513,7 @@ pub const Document = struct {
         try self.writable();
         const id = try self.index(node);
         const slot = self.slots.items[id];
-        if (self.root != null or slot.parent != null or slot.kind != .element or floats(slot.element) or slot.element == .list_item)
+        if (self.root != null or slot.parent != null or slot.kind != .element or slot.element == .popover or slot.element == .list_item)
             return error.InvalidRoot;
         try self.validateIds(id, false);
         try self.batch.reserve(1);
@@ -582,6 +580,11 @@ pub const Document = struct {
         };
     }
 
+    /// A window holds a title bar besides what it is for.
+    fn isTitleBar(parent: Slot, child: Slot) bool {
+        return parent.is(.window) and child.is(.header);
+    }
+
     fn validateChild(self: *const Document, parent: Index, child: Index) !void {
         const slots = self.slots.items;
         if (self.root == child) return error.InvalidChild;
@@ -623,6 +626,7 @@ pub const Document = struct {
         var required: usize = 0;
         var incoming_text: usize = 0;
         var incoming_visible: usize = 0;
+        var title_bars: usize = 0;
         var current = first;
         while (current) |id| : (current = if (fragment) slots[id].next else null) {
             try self.validateChild(parent, id);
@@ -630,19 +634,19 @@ pub const Document = struct {
                 if (destination.kind != .fragment or
                     (slots[id].parent != null and slots[slots[id].parent.?].kind != .fragment)) required += 1;
                 if (slots[id].parent != parent) {
-                    if (slots[id].flows()) incoming_visible += 1;
+                    if (isTitleBar(destination, slots[id])) title_bars += 1 else if (slots[id].flows()) incoming_visible += 1;
                     if (slots[id].kind == .text) incoming_text += slots[id].text.?.len;
                 }
             }
             if (!parent_connected and self.connected(id)) required += try self.attachmentOps(id);
         }
-        if (childLimit(destination)) |limit| if (incoming_visible != 0) {
+        if (childLimit(destination)) |limit| if (incoming_visible + title_bars != 0) {
             var count = incoming_visible;
             current = destination.first;
             while (current) |id| : (current = slots[id].next) {
-                if (slots[id].flows()) count += 1;
+                if (isTitleBar(destination, slots[id])) title_bars += 1 else if (slots[id].flows()) count += 1;
             }
-            if (count > limit) return error.ChildLimit;
+            if (count > limit or title_bars > 1) return error.ChildLimit;
         };
         if (parent_connected) try self.validateIds(first, fragment);
         const left = if (slots[child].parent != parent) try self.prepareJoin(slots[child].parent, 0) else null;
@@ -1045,9 +1049,12 @@ pub const Document = struct {
         };
     }
 
-    fn liveInput(self: *const Document, target: Node, attachment: u64) ?Index {
+    /// The element, unless what was done to it was done before it was last put
+    /// in. That the pointer has left is so wherever the element is by now.
+    fn liveInput(self: *const Document, target: Node, input: sdk.Input) ?Index {
         const id = self.index(target) catch return null;
-        if (self.slots.items[id].attachment != attachment or !self.connected(id)) return null;
+        if (input.kind == @backingInt(events.Kind.pointerleave)) return id;
+        if (self.slots.items[id].attachment != input.attachment or !self.connected(id)) return null;
         return id;
     }
 
@@ -1055,7 +1062,7 @@ pub const Document = struct {
         try self.running();
         const target: Node = .init(self.owner, input.target);
         // Stale input never needs payload storage.
-        const id = self.liveInput(target, input.attachment) orelse return;
+        const id = self.liveInput(target, input) orelse return;
         const kind = std.enums.fromInt(events.Kind, input.kind) orelse return;
         if (!canOriginate(self.slots.items[id], kind)) return;
         const key = std.enums.fromInt(sdk.Key, input.key) orelse return;
@@ -1110,7 +1117,7 @@ pub const Document = struct {
 
     fn deliver(self: *Document, input: sdk.Input, prevented: *bool) !void {
         const target: Node = .init(self.owner, input.target);
-        const origin = self.liveInput(target, input.attachment) orelse return;
+        const origin = self.liveInput(target, input) orelse return;
         const kind: events.Kind = @fromBackingInt(@intCast(input.kind));
         const simulated = input.source == @backingInt(sdk.InputSource.test_input);
         var cursor = origin;
@@ -1181,7 +1188,7 @@ pub const Document = struct {
                 }) catch |err| try self.report(err);
                 delivered = true;
                 try self.running();
-                if (self.liveInput(target, input.attachment) == null) break :propagation;
+                if (self.liveInput(target, input) == null) break :propagation;
             }
             if (stopped) break;
         }

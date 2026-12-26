@@ -121,7 +121,6 @@ pub const Attribute = enum(u32) {
     width,
     height,
     draggable,
-    titlebar,
 };
 /// `align` is vertical and `justify` horizontal, as `align-self` and `justify-self` are in CSS Grid.
 pub const Align = enum(u32) { fill = 0, start, center, end };
@@ -269,7 +268,7 @@ comptime {
     tags(Code, 1, &.{ "create", "place", "mount", "text", "attr", "perform", "remove", "destroy", "attachment", "listen" });
     tags(Widget, 1, &([_][]const u8{"text"} ++ elements));
     tags(Element, 2, &elements);
-    tags(Attribute, 0, &.{ "id", "value", "checked", "disabled", "class", "hidden", "tooltip", "a11y_label", "gap", "align", "justify", "grow", "min_width", "min_height", "placeholder", "open", "focusable", "selectable", "wrap", "ellipsize", "surface_kind", "name", "group", "selected", "selected_index", "choices", "amount", "min", "max", "step", "fraction", "max_bytes", "max_width", "max_height", "position", "columns", "equal", "uri", "icon_fallback", "cursor", "passthrough", "anchor_x", "anchor_y", "anchor_w", "anchor_h", "title", "width", "height", "draggable", "titlebar" });
+    tags(Attribute, 0, &.{ "id", "value", "checked", "disabled", "class", "hidden", "tooltip", "a11y_label", "gap", "align", "justify", "grow", "min_width", "min_height", "placeholder", "open", "focusable", "selectable", "wrap", "ellipsize", "surface_kind", "name", "group", "selected", "selected_index", "choices", "amount", "min", "max", "step", "fraction", "max_bytes", "max_width", "max_height", "position", "columns", "equal", "uri", "icon_fallback", "cursor", "passthrough", "anchor_x", "anchor_y", "anchor_w", "anchor_h", "title", "width", "height", "draggable" });
     tags(Cursor, 0, &.{ "default", "none", "pointer", "text", "crosshair", "grab", "grabbing", "wait", "not_allowed", "col_resize", "row_resize" });
     tags(Align, 0, &.{ "fill", "start", "center", "end" });
     tags(Wrap, 0, &.{ "none", "word", "word_char" });

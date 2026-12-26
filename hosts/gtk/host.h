@@ -6,7 +6,14 @@
 typedef struct ZvGtk ZvGtk;
 typedef struct _GtkWidget GtkWidget;
 
-/* A host with its own window and main loop. */
+/*
+ * A host with a main window and loop. The root element goes in that window, or
+ * is it: a root `window` is the main window, and the title and size here are
+ * for one that gives none. It is open unless it says otherwise. Once it is
+ * closed, by the user or the document, and the document has heard of it and
+ * not opened it again, zv_gtk_run returns. Commit the document before
+ * presenting: GTK has to know of a title bar before the window is on screen.
+ */
 ZvGtk *zv_gtk_new(uint32_t version, ZvDispatchInput, void *user, const char *title, int width, int height);
 void zv_gtk_present(ZvGtk *);
 void zv_gtk_run(ZvGtk *);
@@ -16,11 +23,6 @@ void zv_gtk_run(ZvGtk *);
  * mounts the document, zv_gtk_root gives its root widget, which the caller puts
  * wherever it likes. zv_gtk_free takes it out again. Call that while the
  * containers around it are alive or after they have let go of it.
- *
- * A `titlebar` header in the document becomes the title bar of that window, if
- * the window has none. Put it there before the window is shown. GTK cannot give
- * a window its first title bar, or take away its only one, while it is on
- * screen, so such a window goes away for a moment and comes back.
  */
 ZvGtk *zv_gtk_new_embedded(uint32_t version, ZvDispatchInput, void *user);
 GtkWidget *zv_gtk_root(ZvGtk *);
