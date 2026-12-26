@@ -95,6 +95,18 @@ pub fn hooks(rt: *g.Runtime) ui.Hooks {
     }.afterEvent };
 }
 
+/// Report application errors and continue delivery. A rejected host batch
+/// still stops the Document. The reporter receives one error at a time.
+pub fn hooksWithReport(rt: *g.Runtime, comptime report: anytype) ui.Hooks {
+    var result = hooks(rt);
+    result.report = struct {
+        fn onError(_: ?*anyopaque, err: anyerror) void {
+            report(err);
+        }
+    }.onError;
+    return result;
+}
+
 /// Document flushes once after this hook returns. A running executor owns its turn.
 pub fn settle(rt: *g.Runtime) !void {
     if (!rt.executor.running) try rt.executor.runUntilIdle();

@@ -6,8 +6,17 @@ const native = @import("z_kit").native;
 const zui = @import("zui_rt");
 const Bridge = @import("bridge.zig").Bridge;
 const App = @import("state.zig").App;
+const ui = @import("ui.zig");
+
+pub const Surface = extern struct {
+    create: *const fn (?*anyopaque, native.sdk.Ref, [*:0]const u8, *?*anyopaque) callconv(.c) ?*c.GtkWidget,
+    destroy: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void = null,
+    context: ?*anyopaque = null,
+};
+pub const SurfaceBinding = struct { kind: [*:0]const u8, surface: Surface };
 
 const Host = opaque {};
+extern fn zv_gtk_register_surface(*Host, [*:0]const u8, Surface) void;
 extern fn zv_gtk_new_embedded(u32, *const fn (?*anyopaque, u32, *const native.sdk.Input) callconv(.c) c_int, ?*anyopaque) ?*Host;
 extern fn zv_gtk_root(*Host) ?*c.GtkWidget;
 extern fn zv_gtk_free(*Host) void;
@@ -16,20 +25,26 @@ extern fn zv_gtk_apply(?*anyopaque, u32, [*]const native.sdk.Op, usize) c_int;
 /// Keep this value and any borrowed props at stable addresses until close.
 /// The shell closes remaining views on shutdown and construction rollback.
 pub const Embedded = struct {
-    bridge: *Bridge = undefined,
+    bridge: ?*Bridge = null,
     doc: native.Document = undefined,
     owner: g.Owner = undefined,
     host: ?*Host = null,
 
     pub fn open(self: *Embedded, app: *App, comptime Component: type, props: Component.Props) !*c.GtkWidget {
+        return self.openWithSurfaces(app.owner, Bridge.fromWorker(app.worker), Component, props, &.{});
+    }
+
+    /// Pass null only for static content that needs no later executor commits.
+    pub fn openWithSurfaces(self: *Embedded, owner: g.Owner, bridge: ?*Bridge, comptime Component: type, props: Component.Props, surfaces: []const SurfaceBinding) !*c.GtkWidget {
         if (self.host != null) return error.AlreadyMounted;
-        self.bridge = Bridge.fromWorker(app.worker);
-        self.doc = .init(app.rt.allocator);
+        self.bridge = bridge;
+        self.doc = .init(owner.rt.allocator);
         errdefer self.doc.deinit();
-        self.doc.hooks = zui.hooks(app.rt);
+        self.doc.hooks = zui.hooksWithReport(owner.rt, ui.report);
         const host = zv_gtk_new_embedded(native.sdk.version, input, self) orelse return error.NoGtkDisplay;
         errdefer zv_gtk_free(host);
-        self.owner = try app.owner.child();
+        for (surfaces) |binding| zv_gtk_register_surface(host, binding.kind, binding.surface);
+        self.owner = try owner.child();
         errdefer self.owner.deinit();
 
         try self.doc.bind(.{ .context = host, .apply = zv_gtk_apply });
@@ -38,8 +53,8 @@ pub const Embedded = struct {
         try Component.mount(try self.owner.child(), &self.doc, root, null, props);
         try self.doc.commit();
         const widget = zv_gtk_root(host) orelse return error.MissingEmbeddedRoot;
-        try self.bridge.addDocument(&self.doc, self.owner);
-        errdefer self.bridge.removeDocument(&self.doc);
+        if (bridge) |b| try b.addDocument(&self.doc, self.owner);
+        errdefer if (bridge) |b| b.removeDocument(&self.doc);
         try self.owner.onCleanup(self, release);
         self.host = host;
         return widget;
@@ -53,7 +68,7 @@ pub const Embedded = struct {
     fn release(self: *Embedded) void {
         zv_gtk_free(self.host.?);
         self.doc.deinit();
-        self.bridge.removeDocument(&self.doc);
+        if (self.bridge) |b| b.removeDocument(&self.doc);
         self.* = .{};
     }
 
@@ -62,7 +77,7 @@ pub const Embedded = struct {
         const self: *Embedded = @ptrCast(@alignCast(raw.?));
         // Dispatch settles the shared graph and flushes the event target.
         // Sibling documents may now have pending writes but no queued work.
-        defer self.bridge.commitDocuments() catch |err| std.log.err("Maps document commit failed: {t}", .{err});
+        defer if (self.bridge) |bridge| bridge.commitDocuments() catch |err| std.log.err("Maps document commit failed: {t}", .{err});
         self.doc.dispatch(event.*) catch |err| {
             std.log.err("Maps component input failed: {t}", .{err});
             return 1;

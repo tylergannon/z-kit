@@ -584,3 +584,42 @@ test "narrow setter errors restore native text before reporting and leave later 
     try std.testing.expectEqualStrings("x", (try f.doc.getAttribute(field, .value)).?);
     try f.close();
 }
+
+test "reporting hooks deliver subsequent input and still settle effects" {
+    var f: Fixture = undefined;
+    try f.init(a);
+    defer f.deinit();
+    const Action = struct {
+        count: g.RwSignal(usize),
+        rendered: usize = 0,
+        var reported: ?anyerror = null;
+
+        fn report(err: anyerror) void {
+            reported = err;
+        }
+
+        fn click(self: *@This(), _: *z.Document, _: ui.Event) !void {
+            const n = try self.count.getUntracked();
+            try self.count.set(n + 1);
+            if (n == 0) return error.Rejected;
+        }
+
+        fn show(self: *@This()) !void {
+            self.rendered = try self.count.get();
+        }
+    };
+    var action = Action{ .count = try .new(f.owner, 0) };
+    f.doc.hooks = z.hooksWithReport(&f.rt, Action.report);
+    const button = try f.doc.createElement(.button);
+    try f.at().insert(button);
+    try z.listen(f.owner, &f.doc, button, .click, &action, Action.click);
+    _ = try g.RenderEffect.new(f.owner, &action, Action.show);
+    const event = try f.doc.inputFor(button, .click);
+    try f.doc.dispatch(event);
+    try eq(error.Rejected, Action.reported.?);
+    try eq(1, action.rendered);
+    try f.doc.dispatch(event);
+    try eq(2, action.rendered);
+    try assert(f.doc.failure == null);
+    try f.close();
+}

@@ -37,7 +37,7 @@ fn body(w: *Writer, pass: out.Pass, ops: plan.Body, parent: []const u8, before: 
             .element => |e| {
                 if (pass == .mount) {
                     const first = w.pos;
-                    try w.print("    const zui_{s} = try zui_doc.createElement(.{s});\n", .{ site.name, @tagName(e.kind) });
+                    try w.print("    const zui_{s} = try zui_doc.createElement(.{f});\n", .{ site.name, std.zig.fmtId(@tagName(e.kind)) });
                     try insert(w, site, parent, before);
                     try w.mark(first, e.tag.start, .start);
                 }
@@ -87,6 +87,7 @@ fn attribute(w: *Writer, site: plan.Site, prop: plan.Attribute) src.Error!void {
                     []const u8 => try w.print("\"{f}\"", .{std.zig.fmtString(bytes)}),
                     bool => try w.copy(span),
                     u32 => try w.print("{d}", .{std.fmt.parseInt(u32, bytes, 10) catch unreachable}),
+                    f64 => try w.print("{d}", .{std.fmt.parseFloat(f64, bytes) catch unreachable}),
                     else => try w.print(".{f}", .{std.zig.fmtId(bytes)}),
                 },
             }
@@ -157,9 +158,11 @@ fn effect(w: *Writer, pass: out.Pass, site: plan.Site, update: Update) src.Error
                 if (classes.base) |base| try stringValue(w, base) else try w.write("\"\"");
                 try w.write(", &.{\n");
                 for (classes.toggles) |toggle| {
+                    const assignment = w.pos;
                     try w.print("        .{{ .name = \"{f}\", .enabled = ", .{std.zig.fmtString(toggle.name.text(w.source))});
                     try state.expression(w, toggle.target);
                     try w.write(" },\n");
+                    try w.mark(assignment, toggle.target.span.start, .start);
                 }
                 try w.write("    }");
             },
@@ -169,7 +172,7 @@ fn effect(w: *Writer, pass: out.Pass, site: plan.Site, update: Update) src.Error
     const origin = switch (update) {
         .attr => |prop| prop.value.expr.span,
         .text => |expr| expr.span,
-        .classes => |classes| classes.toggles[0].name,
+        .classes => site.span,
         .parts => site.span,
     };
     try w.mark(first, origin.start, .start);
