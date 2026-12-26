@@ -16,6 +16,7 @@ pub const Node = struct {
         each_block: Each,
         snippet: Snippet,
         render: Span,
+        constant: Constant,
     },
 };
 
@@ -39,6 +40,7 @@ pub const Attribute = struct {
         return std.meta.stringToEnum(ui.Attribute, name);
     }
 };
+pub const Constant = struct { name: Span, value: Span };
 pub const Arm = struct { condition: ?Span, body: Body };
 pub const Each = struct { items: Span, item: Span, index: ?Span, key: Span, body: Body, fallback: Body };
 pub const Snippet = struct { name: Span, params: Span, body: Body };

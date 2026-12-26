@@ -77,14 +77,45 @@ pub fn declarations(w: *Writer, script: plan.Script) src.Error!void {
 }
 
 pub fn expression(w: *Writer, expr: plan.Expr) src.Error!void {
-    return emitExpression(w, expr, false);
+    return emitExpression(w, expr, .{});
 }
 
-fn emitExpression(w: *Writer, expr: plan.Expr, in_callback: bool) src.Error!void {
+pub const Reads = struct {
+    captures: ?[]const plan.Reference = null,
+    callback: bool = false,
+    event_param: bool = false,
+    locals: []const u8 = "zui_locals",
+};
+
+pub fn localIndex(refs: []const plan.Reference, ref: plan.Reference) ?usize {
+    for (refs, 0..) |other, i| if (ref.symbol.name.start == other.symbol.name.start) return i;
+    return null;
+}
+
+pub fn local(w: *Writer, symbol: plan.Symbol, locals: []const u8) src.Error!void {
+    try w.write(locals);
+    if (symbol.frame) |frame| try w.print(".enclosing({s})", .{frame});
+    try w.print(".get(\"{f}\")", .{std.zig.fmtString(symbol.name.text(w.source))});
+}
+
+pub fn constants(w: *Writer, defs: []const plan.Symbol, indent: []const u8, reads: Reads) src.Error!void {
+    for (defs) |sym| {
+        const first = w.pos;
+        try w.print("{s}const ", .{indent});
+        if (sym.alias) |alias| try w.write(alias) else try w.copy(sym.name);
+        try w.write(" = ");
+        try emitExpression(w, sym.initializer.?.*, reads);
+        try w.write(";\n");
+        try w.mark(first, sym.name.start, .start);
+    }
+}
+
+pub fn emitExpression(w: *Writer, expr: plan.Expr, reads: Reads) src.Error!void {
     var cursor = expr.span.start;
     for (expr.refs) |ref| {
         const token = ref.token;
-        if (ref.symbol.kind == .module or (in_callback and std.mem.eql(u8, token.text(w.source), "event"))) continue;
+        if (ref.symbol.kind == .module or (reads.event_param and std.mem.eql(u8, token.text(w.source), "event"))) continue;
+        if (ref.symbol.kind == .constant and ref.symbol.alias == null) continue;
         if (ref.symbol.kind == .handler) {
             // A bare function is still a function. Insert a receiver only at
             // the opening paren of a direct call, preserving intervening trivia.
@@ -103,11 +134,19 @@ fn emitExpression(w: *Writer, expr: plan.Expr, in_callback: bool) src.Error!void
         switch (ref.symbol.kind) {
             .field => try w.write("zui_pin.get()."),
             .props => try w.write("zui_pin.get().props."),
+            .constant => {
+                try w.write(ref.symbol.alias.?);
+                cursor = token.end;
+            },
             .item, .index, .parameter => {
-                const read = ref.symbol.kind != .parameter;
-                if (read) try w.write("(try ");
-                try w.print("zui_locals.get(\"{f}\")", .{std.zig.fmtString(ref.symbol.name.text(w.source))});
-                if (read) try w.write(if (in_callback) ".getUntracked())" else ".get())");
+                if (reads.captures) |captures| {
+                    try w.print("zui_local_{d}", .{localIndex(captures, ref).?});
+                } else {
+                    const read = ref.symbol.kind != .parameter;
+                    if (read) try w.write("(try ");
+                    try local(w, ref.symbol, reads.locals);
+                    if (read) try w.write(if (reads.callback) ".getUntracked())" else ".get())");
+                }
                 cursor = token.end;
             },
             .module, .handler => unreachable,
@@ -167,6 +206,13 @@ pub fn component(w: *Writer, pass: output.Pass, site: plan.Site, child: plan.Com
             \\        errdefer zui_child.deinit();
             \\
         );
+        var defs: plan.Constants = .{};
+        for (child.args) |arg| switch (arg) {
+            .prop => |prop| if (prop.value == .expr) try defs.add(w.source.arena, prop.value.expr),
+            .bind_prop => |bind| try defs.add(w.source.arena, bind.target),
+            .callback, .bind_this => {},
+        };
+        try constants(w, defs.ordered.items, "        ", .{});
         try w.write("        const zui_args = ");
         try w.copy(child.tag);
         try w.write(".Props{\n");
@@ -269,8 +315,16 @@ fn callback(w: *Writer, site: plan.Site, tag: src.Span, cb: plan.Callback) src.E
         },
         .deferred => |expr| {
             if (w.locals != null) try w.write("    const zui_locals = zui_ctx.locals;\n    _ = &zui_locals;\n");
-            try w.write("    const props = zui_pin.get().props;\n    _ = &props;\n    _ = &event;\n    return ");
-            try emitExpression(w, expr, true);
+            try w.write("    const props = zui_pin.get().props;\n    _ = &props;\n    _ = &event;\n");
+            var defs: plan.Constants = .{};
+            // The callback parameter shadows any template binding named event.
+            for (expr.refs) |ref| {
+                if (!std.mem.eql(u8, ref.token.text(w.source), "event"))
+                    try defs.addReference(w.source.arena, ref);
+            }
+            try constants(w, defs.ordered.items, "    ", .{ .callback = true });
+            try w.write("    return ");
+            try emitExpression(w, expr, .{ .callback = true, .event_param = true });
             try w.write(";\n");
         },
     }

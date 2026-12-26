@@ -197,6 +197,22 @@ fn effect(w: *Writer, pass: out.Pass, site: plan.Site, update: Update) src.Error
             \\    _ = &props;
             \\
         );
+        var defs: plan.Constants = .{};
+        const arena = w.source.arena;
+        switch (update) {
+            .attr => |prop| try defs.add(arena, prop.value.expr),
+            .text => |expr| try defs.add(arena, expr),
+            .parts => |parts| for (parts) |part| {
+                if (part == .expr) try defs.add(arena, part.expr);
+            },
+            .classes => |classes| {
+                if (classes.base) |base| {
+                    if (base == .expr) try defs.add(arena, base.expr);
+                }
+                for (classes.toggles) |toggle| try defs.add(arena, toggle.target);
+            },
+        }
+        try state.constants(w, defs.ordered.items, "    ", .{});
         switch (update) {
             .attr => |prop| {
                 try w.print("    try zui_ctx.doc.setAttribute(zui_ctx.node, .{f}, ", .{std.zig.fmtId(name)});

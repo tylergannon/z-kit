@@ -151,15 +151,33 @@ const Parser = struct {
         return arms.items;
     }
 
-    fn blockHeader(p: *Parser, block: src.Span) src.Error!Header {
+    fn blockHeader(p: *Parser, opener: usize) src.Error!Header {
         var tokens: std.ArrayList(std.zig.Token) = .empty;
-        const span = try zig.braced(p.s, block.start - 2, p.i, &tokens);
+        const span = try zig.braced(p.s, opener, p.i, &tokens);
         p.i = span.end + 1;
         return .{ .s = p.s, .tokens = tokens.items, .start = span.start };
     }
 
+    // Recognize a whole keyword, including malformed @const(...), while
+    // leaving Zig builtins such as @constCast to expression parsing.
+    fn isConstant(bytes: [:0]const u8) bool {
+        if (!std.mem.startsWith(u8, bytes, "@const")) return false;
+        const next = bytes["@const".len];
+        return !std.ascii.isAlphanumeric(next) and next != '_';
+    }
+
+    fn constant(p: *Parser, opener: usize) src.Error!ast.Constant {
+        p.i += "@const".len;
+        var header = try p.blockHeader(opener);
+        const ident = try header.expect(.identifier, "expected an identifier after @const");
+        _ = try header.expect(.equal, "expected '=' after @const name");
+        const value = src.Span{ .start = header.tokens[0].loc.start, .end = p.i - 1 };
+        if (value.start == value.end) return p.s.fail(value.start, "expected an expression after '='", .{});
+        return .{ .name = ident, .value = value };
+    }
+
     fn each(p: *Parser, block: src.Span, depth: usize) src.Error!ast.Each {
-        var header = try p.blockHeader(block);
+        var header = try p.blockHeader(block.start - 2);
         const items = try header.collection();
         const item = try header.expect(.identifier, "expected item name after 'as'");
         const index = if (header.take(.comma) != null)
@@ -181,7 +199,7 @@ const Parser = struct {
     }
 
     fn snippet(p: *Parser, block: src.Span, depth: usize) src.Error!ast.Snippet {
-        var header = try p.blockHeader(block);
+        var header = try p.blockHeader(block.start - 2);
         const id = try header.expect(.identifier, "expected snippet name");
         const params = try header.parentheses("expected '(parameters)' after snippet name");
         const children = try p.body(.{ .block = block }, depth);
@@ -236,6 +254,8 @@ const Parser = struct {
                         .each => .{ .each_block = try p.each(block, depth + 1) },
                         .snippet => .{ .snippet = try p.snippet(block, depth + 1) },
                     };
+                } else if (isConstant(p.bytes[p.i..])) {
+                    node.data = .{ .constant = try p.constant(start) };
                 } else if (p.keyword("@render")) {
                     node.data = .{ .render = try p.expr(start) };
                 } else {
@@ -250,7 +270,7 @@ const Parser = struct {
                     // Only an inline space between expressions contributes text.
                     const prev = nodes.getLastOrNull() orelse continue;
                     if (multiline or prev.data != .expr or p.bytes[p.i] != '{') continue;
-                    if (p.boundary() or p.bytes[p.i + 1] == '#') continue;
+                    if (p.boundary() or p.bytes[p.i + 1] == '#' or isConstant(p.bytes[p.i + 1 ..])) continue;
                 }
                 const offset = if (multiline) start + raw.len - std.mem.trimStart(u8, raw, white).len else start;
                 node.data = .{ .text = .{ .start = offset, .end = offset + text.len } };

@@ -198,17 +198,30 @@ const Lexical = struct {
     }
 };
 
-fn lookup(s: *src.Source, scope: plan.Scope, name: []const u8) src.Error!?plan.Symbol {
+fn lookup(s: *src.Source, scope: plan.Scope, name: []const u8, capture: bool) src.Error!?plan.Symbol {
     var layer: ?*const plan.Scope = &scope;
     while (layer) |current| : (layer = current.parent) {
         for (current.symbols) |sym| {
-            if (std.mem.eql(u8, try identifier(s, sym.name), name)) return sym;
+            if (!std.mem.eql(u8, try identifier(s, sym.name), name)) continue;
+            var result = sym;
+            if (capture) result.frame = current.frame;
+            return result;
         }
     }
     return null;
 }
 
 pub fn expression(s: *src.Source, scope: plan.Scope, span: src.Span) src.Error!plan.Expr {
+    return resolve(s, scope, span, false);
+}
+
+/// A template initializer may be emitted in a descendant which shadows a
+/// captured name. Keep its original row/snippet frame and pin explicit props.
+pub fn initializer(s: *src.Source, scope: plan.Scope, span: src.Span) src.Error!plan.Expr {
+    return resolve(s, scope, span, true);
+}
+
+fn resolve(s: *src.Source, scope: plan.Scope, span: src.Span, capture: bool) src.Error!plan.Expr {
     const ast = try zig.tree(s, span, .zon);
     const marks = try s.arena.alloc(Lexical.Mark, ast.tokens.len);
     @memset(marks, .{});
@@ -230,7 +243,8 @@ pub fn expression(s: *src.Source, scope: plan.Scope, span: src.Span) src.Error!p
         if (std.mem.eql(u8, raw, "_") or std.zig.primitives.isPrimitive(raw)) continue;
         const name = try identifier(s, token);
         if ((active.get(name) orelse 0) != 0) continue;
-        const sym = try lookup(s, scope, name) orelse continue;
+        const sym = try lookup(s, scope, name, capture) orelse
+            if (capture and std.mem.eql(u8, name, "props")) plan.Symbol{ .name = token, .kind = .field } else continue;
         try refs.append(s.arena, .{ .token = token, .symbol = sym });
     }
     return .{ .span = span, .refs = refs.items };
