@@ -25,6 +25,7 @@ pub const Question = union(enum) {
     trip: struct { replaces: u8, places: u8, fits: u8 },
 };
 pub const Fate = struct { id: u32, leave: u8, stay: u8 };
+pub const Drop = struct { payload: []const u8, before: ?u32 = null };
 pub const Move = struct { id: u32, down: bool };
 pub const Action = union(enum) {
     fresh, import, export_file, undo, yes, no, show, trip, delete, back,
@@ -45,7 +46,7 @@ pub const Props = struct {
     undo: g.Memo(Undo),
     offline: g.ReadSignal(bool),
     confirmation: g.ReadSignal(?Fate),
-    drop: g.ReadSignal(?u32),
+    drop: rt.Callback(Drop),
     action: rt.Callback(Action),
 };
 
@@ -60,6 +61,7 @@ ask_buffer: [512]u8 = undefined,
 answer_buffer: [64]u8 = undefined,
 delete_buffer: [200]u8 = undefined,
 id_buffer: [32]u8 = undefined,
+drag_buffer: [32]u8 = undefined,
 note_buffer: [260]u8 = undefined,
 title_buffer: [81]u8 = undefined,
 
@@ -128,6 +130,11 @@ fn rename(self: *Self, event: ui.Event) !void {
 
 pub fn nodeId(buffer: []u8, role: []const u8, id: u32) []const u8 {
     return std.fmt.bufPrint(buffer, "guide-{s}-{d}", .{ role, id }) catch unreachable;
+}
+
+// Entry numbers are local to a guide. Two decimal u32s need at most 20 digits.
+pub fn dragPayload(buffer: *[32]u8, guide: u32, id: u32) []const u8 {
+    return std.fmt.bufPrint(buffer, "guide-item:{d}:{d}", .{ guide, id }) catch unreachable;
 }
 
 fn noteLabel(self: *Self, entry: Entry) ![]const u8 {
@@ -226,44 +233,41 @@ fn key(self: *Self, id: u32, event: ui.Event) !void {
             <scroll grow>
                 <column a11y_label="Places in this guide">
                     {#each try entries.get() as entry, i (entry.key())}
-                        <overlay class="guide-entry" class:dropping={try drop.get() == entry.id}>
-                            <column gap="3">
-                                <row gap="2">
-                                    <overlay grow>
-                                        <button class="guide-go" id={nodeId(&id_buffer, "go", entry.id)}
-                                                tooltip="Show it on the map. Alt+Up and Alt+Down move it in the guide."
-                                                onclick={try action.call(.{ .go = entry.id })} onkeydown={try key(entry.id, event)}>
-                                            <column gap="1">
-                                                <label class="row-name" ellipsize="end" max_width="48">{std.mem.sliceTo(&entry.name, 0)}</label>
-                                                <label class="dim" ellipsize="end" max_width="48" hidden={entry.about[0] == 0}>{std.mem.sliceTo(&entry.about, 0)}</label>
-                                            </column>
-                                        </button>
-                                        <surface kind="guide-zone" passthrough id={nodeId(&id_buffer, "drag", entry.id)} />
-                                    </overlay>
-                                    <button class="guide-out" align="center" tooltip="Move up" a11y_label="Move up" disabled={i == 0}
-                                            onclick={try action.call(.{ .move = .{ .id = entry.id, .down = false } })}>↑</button>
-                                    <button class="guide-out" align="center" tooltip="Move down" a11y_label="Move down" disabled={i + 1 == (try head.get()).count}
-                                            onclick={try action.call(.{ .move = .{ .id = entry.id, .down = true } })}>↓</button>
-                                    <button class="guide-out" align="center" tooltip="Take it out of this guide" a11y_label="Take out of this guide"
-                                            onclick={try action.call(.{ .out = entry.id })}>×</button>
-                                </row>
-                                {#if try editing.get() == entry.key()}
-                                    <field class="guide-note" id={nodeId(&id_buffer, "note", entry.id)} placeholder="Add a note for this guide"
-                                           max_bytes="200" a11y_label="Note in this guide" value={std.mem.sliceTo(&entry.note, 0)}
-                                           oninput={try changeNote(entry.id, event.data.edit)} onreject={try rejected.set(entry.key())}
-                                           class:error={try rejected.get() == entry.key()} tooltip={if (try rejected.get() == entry.key()) rejected_text else ""}
-                                           onactivate={try edit(entry, false)} onblur={try editing.set(null)} />
-                                {:else}
-                                    <button class="guide-note-read" class:unset={entry.note[0] == 0} id={nodeId(&id_buffer, "read", entry.id)}
-                                            a11y_label={try noteLabel(entry)} tooltip="Change this note" onclick={try edit(entry, true)}>
-                                        <label justify="fill" wrap="word_char" max_width="80">{if (entry.note[0] == 0) "Add a note for this guide" else std.mem.sliceTo(&entry.note, 0)}</label>
-                                    </button>
-                                {/if}
-                            </column>
-                            <surface kind="guide-zone" passthrough id={nodeId(&id_buffer, "drop", entry.id)} />
-                        </overlay>
+                        <column class="guide-entry" gap="3" id={nodeId(&id_buffer, "drop", entry.id)}
+                                ondrop={try drop.call(.{ .payload = event.data.drop.payload, .before = entry.id })}>
+                            <row gap="2">
+                                <button class="guide-go" grow id={nodeId(&id_buffer, "go", entry.id)}
+                                        draggable={dragPayload(&drag_buffer, entry.guide, entry.id)}
+                                        tooltip="Show it on the map. Alt+Up and Alt+Down move it in the guide."
+                                        onclick={try action.call(.{ .go = entry.id })} onkeydown={try key(entry.id, event)}>
+                                    <column gap="1">
+                                        <label class="row-name" ellipsize="end" max_width="48">{std.mem.sliceTo(&entry.name, 0)}</label>
+                                        <label class="dim" ellipsize="end" max_width="48" hidden={entry.about[0] == 0}>{std.mem.sliceTo(&entry.about, 0)}</label>
+                                    </column>
+                                </button>
+                                <button class="guide-out" align="center" tooltip="Move up" a11y_label="Move up" disabled={i == 0}
+                                        onclick={try action.call(.{ .move = .{ .id = entry.id, .down = false } })}>↑</button>
+                                <button class="guide-out" align="center" tooltip="Move down" a11y_label="Move down" disabled={i + 1 == (try head.get()).count}
+                                        onclick={try action.call(.{ .move = .{ .id = entry.id, .down = true } })}>↓</button>
+                                <button class="guide-out" align="center" tooltip="Take it out of this guide" a11y_label="Take out of this guide"
+                                        onclick={try action.call(.{ .out = entry.id })}>×</button>
+                            </row>
+                            {#if try editing.get() == entry.key()}
+                                <field class="guide-note" id={nodeId(&id_buffer, "note", entry.id)} placeholder="Add a note for this guide"
+                                       max_bytes="200" a11y_label="Note in this guide" value={std.mem.sliceTo(&entry.note, 0)}
+                                       oninput={try changeNote(entry.id, event.data.edit)} onreject={try rejected.set(entry.key())}
+                                       class:error={try rejected.get() == entry.key()} tooltip={if (try rejected.get() == entry.key()) rejected_text else ""}
+                                       onactivate={try edit(entry, false)} onblur={try editing.set(null)} />
+                            {:else}
+                                <button class="guide-note-read" class:unset={entry.note[0] == 0} id={nodeId(&id_buffer, "read", entry.id)}
+                                        a11y_label={try noteLabel(entry)} tooltip="Change this note" onclick={try edit(entry, true)}>
+                                    <label justify="start" wrap="word_char" max_width="80">{if (entry.note[0] == 0) "Add a note for this guide" else std.mem.sliceTo(&entry.note, 0)}</label>
+                                </button>
+                            {/if}
+                        </column>
                     {/each}
-                    <surface class="guide-tail" class:dropping={try drop.get() == 0} min_height="18" kind="guide-zone" id="guide-drop-0" passthrough />
+                    <column class="guide-tail" min_height="18" grow id="guide-drop-0"
+                            ondrop={try drop.call(.{ .payload = event.data.drop.payload })} />
                 </column>
             </scroll>
         {/if}

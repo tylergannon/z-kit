@@ -1,5 +1,5 @@
 //! Typed projections of the guide store for the cards and sidebar.
-//! The sidebar also hosts the guide icons, drag targets and file dialogs.
+//! The sidebar also hosts the guide icons and file dialogs.
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
@@ -197,20 +197,15 @@ pub const Panel = struct {
     root: *c.GtkWidget,
     doc: *native.Document,
     confirm: g.RwSignal(?View.Fate) = undefined,
-    highlight: g.RwSignal(?u32) = undefined,
     focus: g.RwSignal(?Focus) = undefined,
     choosing: ?*c.GCancellable = null,
     exporting: u32 = 0,
-    gestures: ui.ConnectionsOf(6) = .{},
-    zones: std.DoublyLinkedList = .{},
-    dragging: ?struct { guide: u32, entry: u32 } = null,
 
     const Focus = struct { id: u32, role: []const u8 };
 
     pub fn props(self: *Panel, owner: g.Owner) !View.Props {
         const all = &self.app.guides;
         self.confirm = try .new(owner, null);
-        self.highlight = try .new(owner, null);
         self.focus = try .new(owner, null);
         return .{
             .index = try .new(owner, all, index),
@@ -224,27 +219,26 @@ pub const Panel = struct {
             .undo = try .new(owner, all, undo),
             .offline = self.app.prefs.offline_only.split()[0],
             .confirmation = self.confirm.split()[0],
-            .drop = self.highlight.split()[0],
+            .drop = try .init(owner, self, reorder),
             .action = try .init(owner, self, act),
         };
     }
 
-    pub fn surfaces(self: *Panel) [3]embed.SurfaceBinding {
+    pub fn surfaces(_: *Panel) [3]embed.SurfaceBinding {
         return .{
             .{ .kind = "home", .surface = .{ .create = Spots.icon } },
             .{ .kind = "work", .surface = .{ .create = Spots.icon } },
-            .{ .kind = "guide-zone", .surface = .{ .context = self, .create = createZone, .destroy = destroyZone } },
+            // The embedded sidebar still reserves three slots until the shell owns these icons.
+            .{ .kind = "guide-zone", .surface = .{ .create = unusedSlot } },
         };
     }
 
     pub fn watch(self: *Panel, owner: g.Owner) !void {
         _ = try g.RenderEffect.new(owner, self, disarmOnChange);
         _ = try g.Effect.new(owner, self, focusEditor);
-        self.attachGestures();
     }
 
     pub fn deinit(self: *Panel) void {
-        self.gestures.disconnectAll();
         if (self.choosing) |cancel| {
             // The completion may already be queued, including a successful one.
             c.g_object_set_data(@ptrCast(cancel), "guide-panel", null);
@@ -408,145 +402,35 @@ pub const Panel = struct {
         return @ptrCast(@alignCast(data.?));
     }
 
-    // Only these explicit, transparent surface guests participate in hit
-    // testing. GTK gestures attach to the sidebar frame.
-    // New keyed rows may be staged before the previous guide's rows retire.
-    const Zone = struct { link: std.DoublyLinkedList.Node = .{}, ref: native.sdk.Ref, widget: *c.GtkWidget };
-    const type_uint: c.GType = 7 << 2;
-
-    fn createZone(raw: ?*anyopaque, ref: native.sdk.Ref, _: [*:0]const u8, guest: *?*anyopaque) callconv(.c) ?*c.GtkWidget {
-        const self = of(raw);
-        const zone = self.app.rt.allocator.create(Zone) catch return null;
-        zone.* = .{ .widget = ui.widget(c.gtk_drawing_area_new()), .ref = ref };
-        self.zones.prepend(&zone.link);
-        guest.* = zone;
-        return zone.widget;
-    }
-
-    fn destroyZone(raw: ?*anyopaque, guest: ?*anyopaque) callconv(.c) void {
-        const self = of(raw);
-        const zone: *Zone = @ptrCast(@alignCast(guest.?));
-        self.zones.remove(&zone.link);
-        self.app.rt.allocator.destroy(zone);
-    }
-
-    fn attachGestures(self: *Panel) void {
-        const source = c.gtk_drag_source_new();
-        c.gtk_drag_source_set_actions(source, c.GDK_ACTION_MOVE);
-        c.gtk_event_controller_set_propagation_phase(@ptrCast(source), c.GTK_PHASE_CAPTURE);
-        self.gestures.connect(source, "prepare", onDrag, self);
-        self.gestures.connect(source, "drag-begin", onDragBegin, self);
-        self.gestures.connect(source, "drag-end", onDragEnd, self);
-        c.gtk_widget_add_controller(self.root, @ptrCast(source));
-        const target = c.gtk_drop_target_new(type_uint, c.GDK_ACTION_MOVE);
-        self.gestures.connect(target, "motion", onMotion, self);
-        self.gestures.connect(target, "leave", onLeave, self);
-        self.gestures.connect(target, "drop", onDrop, self);
-        c.gtk_widget_add_controller(self.root, @ptrCast(target));
-    }
-
-    fn rect(self: *Panel, role: []const u8, id: u32) ?c.graphene_rect_t {
-        var buf: [32]u8 = undefined;
-        const node = self.doc.getElementById(View.nodeId(&buf, role, id)) orelse return null;
-        var cursor = self.zones.first;
-        while (cursor) |link| : (cursor = link.next) {
-            const zone: *Zone = @fieldParentPtr("link", link);
-            if (!zone.ref.eql(node.nativeRef())) continue;
-            var box: c.graphene_rect_t = undefined;
-            if (c.gtk_widget_compute_bounds(zone.widget, self.root, &box) == 0) return null;
-            return box;
-        }
+    fn unusedSlot(_: ?*anyopaque, _: native.sdk.Ref, _: [*:0]const u8, _: *?*anyopaque) callconv(.c) ?*c.GtkWidget {
         return null;
     }
 
-    fn hit(self: *Panel, role: []const u8, x: f64, y: f64) ?u32 {
-        if ((self.app.browse.list_mode.getUntracked() catch return null) != .guides) return null;
+    fn reorder(self: *Panel, drop: View.Drop) !void {
+        if (try self.app.browse.list_mode.getUntracked() != .guides) return;
         const all = &self.app.guides;
-        const id = (all.open.getUntracked() catch return null) orelse return null;
-        var held = all.store.field(.list).atKey(id).field(.entries).readUntracked() catch return null;
-        defer held.deinit();
-        const point = c.graphene_point_t{ .x = @floatCast(x), .y = @floatCast(y) };
-        for (held.value.slice()) |*entry| {
-            const box = self.rect(role, entry.id) orelse continue;
-            if (c.graphene_rect_contains_point(&box, &point)) return entry.id;
-        }
-        if (std.mem.eql(u8, role, "drop")) {
-            const tail = self.rect(role, 0) orelse return null;
-            if (c.graphene_rect_contains_point(&tail, &point)) return 0;
-        }
-        return null;
-    }
-
-    fn onDrag(_: ?*c.GtkDragSource, x: f64, y: f64, data: ?*anyopaque) callconv(.c) ?*c.GdkContentProvider {
-        const self = of(data);
-        const id = self.hit("drag", x, y) orelse return null;
-        const guide = (self.app.guides.open.getUntracked() catch return null) orelse return null;
-        self.dragging = .{ .guide = guide, .entry = id };
-        var value: c.GValue = std.mem.zeroes(c.GValue);
-        _ = c.g_value_init(&value, type_uint);
-        defer c.g_value_unset(&value);
-        c.g_value_set_uint(&value, id);
-        return c.gdk_content_provider_new_for_value(&value);
-    }
-
-    fn onDragBegin(source: ?*c.GtkDragSource, _: ?*c.GdkDrag, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        const bounds = self.rect("drop", (self.dragging orelse return).entry) orelse return;
-        const picture = c.gtk_widget_paintable_new(self.root) orelse return;
-        defer c.g_object_unref(picture);
-        const snap = c.gtk_snapshot_new();
-        const offset = c.graphene_point_t{ .x = -bounds.origin.x, .y = -bounds.origin.y };
-        c.gtk_snapshot_translate(snap, &offset);
-        c.gtk_snapshot_push_clip(snap, &bounds);
-        c.gdk_paintable_snapshot(picture, @ptrCast(snap), @floatFromInt(c.gtk_widget_get_width(self.root)), @floatFromInt(c.gtk_widget_get_height(self.root)));
-        c.gtk_snapshot_pop(snap);
-        const icon = c.gtk_snapshot_free_to_paintable(snap, &bounds.size) orelse return;
-        defer c.g_object_unref(icon);
-        c.gtk_drag_source_set_icon(source, icon, 24, 16);
-    }
-
-    fn onDragEnd(_: ?*c.GtkDragSource, _: ?*c.GdkDrag, _: c.gboolean, data: ?*anyopaque) callconv(.c) void {
-        of(data).dragging = null;
-    }
-
-    fn onMotion(_: ?*c.GtkDropTarget, x: f64, y: f64, data: ?*anyopaque) callconv(.c) c.GdkDragAction {
-        const self = of(data);
-        if (self.dragging == null) return 0;
-        const target = self.hit("drop", x, y);
-        if ((self.highlight.getUntracked() catch null) != target) ui.report(self.highlight.set(target));
-        return if (target != null) c.GDK_ACTION_MOVE else 0;
-    }
-
-    fn onLeave(_: ?*c.GtkDropTarget, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        ui.report(self.highlight.set(null));
-    }
-
-    fn onDrop(_: ?*c.GtkDropTarget, value: ?*const c.GValue, x: f64, y: f64, data: ?*anyopaque) callconv(.c) c.gboolean {
-        const self = of(data);
-        const all = &self.app.guides;
-        const id = c.g_value_get_uint(value orelse return 0);
-        const before = self.hit("drop", x, y) orelse return 0;
-        if (id == before) return 0;
-        const guide = (all.open.getUntracked() catch return 0) orelse return 0;
-        const drag = self.dragging orelse return 0;
-        if (drag.guide != guide or drag.entry != id) return 0;
-        const destination = blk: {
-            var held = all.store.field(.list).atKey(guide).field(.entries).readUntracked() catch return 0;
+        const guide = try all.open.getUntracked() orelse return;
+        const id, const destination = blk: {
+            var held = try all.store.field(.list).atKey(guide).field(.entries).readUntracked();
             defer held.deinit();
+            const items = held.value.slice();
             var from: ?usize = null;
-            var target: ?usize = if (before == 0) held.value.len else null;
-            for (held.value.slice(), 0..) |*entry, i| {
-                if (entry.id == id) from = i;
-                if (entry.id == before) target = i;
+            var target: ?usize = if (drop.before == null) items.len else null;
+            // A drop may come from another app. Accept only the exact payload
+            // of a current row in this guide, including both numeric IDs.
+            var buffer: [32]u8 = undefined;
+            for (items, 0..) |*item, i| {
+                if (std.mem.eql(u8, drop.payload, View.dragPayload(&buffer, guide, item.id))) from = i;
+                if (drop.before == item.id) target = i;
             }
-            const start = from orelse return 0;
-            const end = target orelse return 0;
-            break :blk if (start < end) end - 1 else end;
+            const start = from orelse return;
+            const end = target orelse return;
+            const to = if (start < end) end - 1 else end;
+            if (to == start) return;
+            break :blk .{ items[start].id, to };
         };
-        ui.report(self.confirm.set(null));
-        ui.report(all.move(guide, id, destination));
-        return 1;
+        try self.confirm.set(null);
+        try all.move(guide, id, destination);
     }
 
     fn chooser(self: *Panel, title: [*:0]const u8) ?*c.GtkFileDialog {
@@ -636,6 +520,7 @@ test "the mounted guide editor follows its entry and drops late input after remo
     const id = (try all.create("Walk")).?;
     try t.expect(try all.add(id, .{ .place = .fromCoordinates(10, 20) }));
     try t.expect(try all.add(id, .{ .place = .fromCoordinates(11, 20) }));
+    try rig.app.browse.list_mode.set(.guides);
     try all.open.set(id);
     const places = all.store.field(.list).atKey(id).field(.entries);
     const second = (try places.getUntracked()).slice()[1].id;
@@ -670,6 +555,24 @@ test "the mounted guide editor follows its entry and drops late input after remo
     const moved = try places.getUntracked();
     try t.expectEqual(second, moved.slice()[0].id);
     try t.expectEqualStrings("still B", moved.slice()[0].note.text());
+
+    // An untrusted text drop must match a live entry of this guide.
+    const tail = doc.getElementById("guide-drop-0").?;
+    const first = moved.slice()[1].id;
+    const before = doc.getElementById(View.nodeId(&buf, "drop", first)).?;
+    var payload_buf: [32]u8 = undefined;
+    const payload = View.dragPayload(&payload_buf, id, second);
+    try t.expectEqualStrings(payload, (try doc.getAttribute(go, .draggable)).?);
+    var other_buf: [32]u8 = undefined;
+    for ([_][]const u8{ "trip-item:2", "guide-item:1:02", "guide-item:1:2x", View.dragPayload(&other_buf, id + 1, second) }) |invalid| {
+        try doc.dispatch(try doc.inputFor(tail, .{ .drop = .{ .payload = invalid } }));
+        try t.expectEqual(second, (try places.getUntracked()).slice()[0].id);
+    }
+    try doc.dispatch(try doc.inputFor(tail, .{ .drop = .{ .payload = payload } }));
+    try t.expectEqual(second, (try places.getUntracked()).slice()[1].id);
+    try doc.dispatch(try doc.inputFor(before, .{ .drop = .{ .payload = payload } }));
+    try t.expectEqual(second, (try places.getUntracked()).slice()[0].id);
+    try t.expectEqual(field, doc.getElementById(View.nodeId(&buf, "note", second)).?);
 
     const late = try doc.inputFor(field, .{ .edit = "too late" });
     try all.remove(id, second);
