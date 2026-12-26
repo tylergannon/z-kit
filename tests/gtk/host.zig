@@ -15,7 +15,7 @@ const strings = std.testing.expectEqualStrings;
 extern fn zv_gtk_new_embedded(u32, *const fn (?*anyopaque, u32, *const ui.sdk.Input) callconv(.c) c_int, ?*anyopaque) ?*Host;
 extern fn zv_gtk_root(*Host) ?*Widget;
 const Surface = extern struct {
-    create: *const fn (?*anyopaque, [*:0]const u8, *?*anyopaque) callconv(.c) ?*Widget,
+    create: *const fn (?*anyopaque, ui.sdk.Ref, [*:0]const u8, *?*anyopaque) callconv(.c) ?*Widget,
     destroy: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void,
     context: ?*anyopaque,
 };
@@ -36,6 +36,7 @@ extern fn gtk_toggle_button_set_group(*Widget, ?*Widget) void;
 extern fn gtk_widget_activate(*Widget) c_int;
 extern fn gtk_widget_get_parent(*Widget) ?*Widget;
 extern fn gtk_widget_get_visible(*Widget) c_int;
+extern fn gtk_widget_set_visible(*Widget, c_int) void;
 extern fn gtk_widget_get_prev_sibling(*Widget) ?*Widget;
 extern fn gtk_widget_get_ancestor(*Widget, usize) ?*Widget;
 extern fn gtk_viewport_get_type() usize;
@@ -77,6 +78,11 @@ const Stage = struct {
     }
 
     fn open(self: *Stage, embedded: bool) !void {
+        try self.begin(embedded);
+        if (!embedded) try self.show();
+    }
+
+    fn begin(self: *Stage, embedded: bool) !void {
         self.* = .{ .doc = .init(std.testing.allocator) };
         self.host = (if (embedded)
             zv_gtk_new_embedded(ui.sdk.version, input, self)
@@ -91,13 +97,14 @@ const Stage = struct {
         }
         try self.doc.mount(self.root);
         try self.doc.commit();
-        if (!embedded) {
-            desktop.zv_gtk_present(self.host);
-            try settle(self.widget(self.first));
-            // GTK puts the keyboard somewhere of its own choosing.
-            _ = gtk_widget_grab_focus(self.widget(self.second));
-            _ = self.take();
-        }
+    }
+
+    fn show(self: *Stage) !void {
+        desktop.zv_gtk_present(self.host);
+        try settle(self.widget(self.first));
+        // GTK puts the keyboard somewhere of its own choosing.
+        _ = gtk_widget_grab_focus(self.widget(self.second));
+        _ = self.take();
     }
 
     fn close(self: *Stage) void {
@@ -461,17 +468,207 @@ test "Elements: a popover opens with its button and tells the document when the 
     try strings("", toggles(stage.take()));
 }
 
+/// A button with a popover on it, and a field in that.
+const Menu = struct {
+    button: Node,
+    popover: Node,
+    field: Node,
+
+    fn add(stage: *Stage, parent: Node, is_open: bool) !Menu {
+        const button = try stage.add(parent, .button);
+        const popover = try stage.add(button, .popover);
+        const field = try stage.add(popover, .field);
+        _ = try stage.words(button, "Menu");
+        try stage.doc.setAttribute(popover, .open, is_open);
+        return .{ .button = button, .popover = popover, .field = field };
+    }
+};
+
+test "Popover: one that is open from the start opens with its window, inside another too" {
+    var stage: Stage = undefined;
+    try stage.begin(false);
+    defer stage.close();
+    const doc = &stage.doc;
+    const outer = try Menu.add(&stage, stage.root, false);
+    const body = try doc.createElement(.column);
+    try doc.destroyTree(outer.field);
+    try doc.insert(outer.popover, body, null);
+    const inner = try Menu.add(&stage, body, true);
+    const plain = try Menu.add(&stage, stage.root, true);
+    _ = try doc.addEventListener(plain.popover, .toggle, Stage.count, &stage, null);
+    try doc.commit();
+    desktop.zv_gtk_present(stage.host);
+    try settle(stage.widget(plain.popover));
+    try strings("", toggles(stage.take()));
+    try doc.setAttribute(plain.popover, .open, false);
+    try doc.setAttribute(outer.popover, .open, true);
+    try doc.commit();
+    try settle(stage.widget(inner.popover));
+}
+
+test "Popover: it opens again with a window that was hidden, and at once in one already drawn" {
+    var stage: Stage = undefined;
+    try stage.begin(true);
+    defer stage.close();
+    const window = gtk_window_new();
+    defer gtk_window_destroy(window);
+    gtk_window_set_child(window, zv_gtk_root(stage.host));
+    const menu = try Menu.add(&stage, stage.root, false);
+    try stage.doc.commit();
+    gtk_window_present(window);
+    try settle(stage.widget(menu.button));
+    const shown = stage.widget(menu.popover);
+    try stage.doc.setAttribute(menu.popover, .open, true);
+    try stage.doc.perform(menu.field, .focus);
+    try stage.doc.commit();
+    try expect(gtk.zv_gtk_mapped(shown));
+    try expect(gtk.zv_gtk_focused(stage.host, stage.widget(menu.field)));
+    try stage.doc.setAttribute(menu.popover, .open, false);
+    try stage.doc.commit();
+    turn();
+    gtk_widget_set_visible(window, 0);
+    turn();
+    // Asked for while there is no window to show it in.
+    try stage.doc.setAttribute(menu.popover, .open, true);
+    try stage.doc.commit();
+    turn();
+    try expect(!gtk.zv_gtk_mapped(shown));
+    gtk_window_present(window);
+    try settle(shown);
+}
+
+test "Popover: waiting to open ends with the popover, its anchor, its wish to open or the host" {
+    for (0..5) |way| {
+        // At each point on the way to being open.
+        for (0..8) |ticks| {
+            var stage: Stage = undefined;
+            try stage.begin(false);
+            const menu = try Menu.add(&stage, stage.root, true);
+            try stage.doc.commit();
+            desktop.zv_gtk_present(stage.host);
+            for (0..ticks) |_| gtk.zv_gtk_tick();
+            switch (way) {
+                0 => try stage.doc.destroyTree(menu.popover),
+                1 => try stage.doc.destroyTree(menu.button),
+                2 => try stage.doc.remove(menu.button),
+                3 => try stage.doc.setAttribute(menu.popover, .open, false),
+                else => {},
+            }
+            try stage.doc.commit();
+            if (way != 4) turn();
+            if (way == 3) try expect(!gtk.zv_gtk_mapped(stage.widget(menu.popover)));
+            stage.close();
+            turn();
+        }
+    }
+}
+
+test "Popover: the host comes down with popovers still in place, wherever they are" {
+    for ([_]bool{ false, true }) |is_open| {
+        for ([_]bool{ false, true }) |shown| {
+            var stage: Stage = undefined;
+            try stage.begin(false);
+            const outer = try Menu.add(&stage, stage.root, is_open);
+            const body = try stage.doc.createElement(.column);
+            try stage.doc.destroyTree(outer.field);
+            try stage.doc.insert(outer.popover, body, null);
+            const inner = try Menu.add(&stage, body, is_open);
+            // One whose tree is in no window.
+            const loose = try Menu.add(&stage, stage.root, is_open);
+            try stage.doc.commit();
+            try stage.doc.remove(loose.button);
+            try stage.doc.commit();
+            if (shown) {
+                desktop.zv_gtk_present(stage.host);
+                try settle(stage.widget(if (is_open) inner.popover else outer.button));
+            }
+            stage.close();
+            turn();
+        }
+    }
+    // An embedder's window that goes first, with the popover open in it.
+    var stage: Stage = undefined;
+    try stage.begin(true);
+    const window = gtk_window_new();
+    gtk_window_set_child(window, zv_gtk_root(stage.host));
+    const menu = try Menu.add(&stage, stage.root, true);
+    try stage.doc.commit();
+    gtk_window_present(window);
+    try settle(stage.widget(menu.popover));
+    gtk_window_destroy(window);
+    turn();
+    stage.close();
+}
+
+/// Destroys what its context names when the popover says it has closed.
+const Closer = struct {
+    stage: *Stage,
+    doomed: Node,
+
+    fn closed(context: ?*anyopaque, doc: *Document, event: ui.Event) !void {
+        const self: *Closer = @ptrCast(@alignCast(context.?));
+        self.stage.note(if (event.data.toggle) '1' else '0');
+        try doc.destroyTree(self.doomed);
+    }
+};
+
+test "Popover: closing is heard after GTK is done, so the handler may destroy it or what it hangs from" {
+    for (0..3) |which| {
+        var stage: Stage = undefined;
+        try stage.open(false);
+        defer stage.close();
+        const row = try stage.add(stage.root, .row);
+        const menu = try Menu.add(&stage, row, true);
+        var closer: Closer = .{ .stage = &stage, .doomed = ([_]Node{ menu.popover, menu.button, row })[which] };
+        _ = try stage.doc.addEventListener(menu.popover, .toggle, Closer.closed, &closer, null);
+        try stage.doc.commit();
+        const shown = stage.widget(menu.popover);
+        try settle(shown);
+        _ = stage.take();
+        gtk_popover_popdown(shown);
+        try strings("", toggles(stage.log[0..stage.len]));
+        try strings("0", toggles(stage.take()));
+        try equal(@as(?*Widget, null), gtk.zv_gtk_widget(stage.host, menu.popover.nativeRef()));
+    }
+}
+
+test "Popover: a close still waiting to be heard gives way to what the document does next" {
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    const menu = try Menu.add(&stage, stage.root, true);
+    _ = try stage.doc.addEventListener(menu.popover, .toggle, Stage.count, &stage, null);
+    try stage.doc.commit();
+    const shown = stage.widget(menu.popover);
+    try settle(shown);
+    _ = stage.take();
+    gtk_popover_popdown(shown);
+    try stage.doc.setAttribute(menu.popover, .open, false);
+    try stage.doc.setAttribute(menu.popover, .open, true);
+    try stage.doc.commit();
+    try strings("", toggles(stage.take()));
+    try expect(gtk.zv_gtk_mapped(shown));
+    try equal(@as(?bool, true), try stage.doc.getAttribute(menu.popover, .open));
+    // And nothing is heard from one that has been destroyed meanwhile.
+    gtk_popover_popdown(shown);
+    try stage.doc.destroyTree(menu.popover);
+    try stage.doc.commit();
+    try strings("", toggles(stage.take()));
+}
+
 const Guest = struct {
+    targets: [3]ui.sdk.Ref = undefined,
     made: usize = 0,
     gone: usize = 0,
     kind: [16]u8 = undefined,
     kind_len: usize = 0,
 
-    fn create(context: ?*anyopaque, kind: [*:0]const u8, guest: *?*anyopaque) callconv(.c) ?*Widget {
+    fn create(context: ?*anyopaque, target: ui.sdk.Ref, kind: [*:0]const u8, guest: *?*anyopaque) callconv(.c) ?*Widget {
         const self: *Guest = @ptrCast(@alignCast(context.?));
         const name = std.mem.span(kind);
         @memcpy(self.kind[0..name.len], name);
         self.kind_len = name.len;
+        self.targets[self.made] = target;
         self.made += 1;
         guest.* = &self.made;
         return gtk_drawing_area_new();
@@ -510,6 +707,21 @@ test "Elements: a surface shows a registered guest, takes the keyboard and gives
     stage.close();
     try equal(2, guest.made);
     try equal(2, guest.gone);
+}
+
+test "Elements: surfaces of one kind are each told which element they are for" {
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    var guest: Guest = .{};
+    zv_gtk_register_surface(stage.host, "chart", .{ .create = Guest.create, .destroy = null, .context = &guest });
+    var surfaces: [3]Node = undefined;
+    for (&surfaces) |*surface| surface.* = try stage.add(stage.root, .surface);
+    // Not in the order they were made.
+    for ([_]usize{ 2, 0, 1 }) |i| try stage.doc.setAttribute(surfaces[i], .surface_kind, "chart");
+    try stage.doc.commit();
+    try equal(3, guest.made);
+    for (guest.targets, [_]usize{ 2, 0, 1 }) |target, i| try equal(surfaces[i].nativeRef(), target);
 }
 
 test "Commands: focus keeps the caret, select_all selects, and a row scrolls into view" {

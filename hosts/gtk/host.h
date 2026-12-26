@@ -29,13 +29,14 @@ void zv_gtk_style(const char *css);
 
 /*
  * What a `surface` element shows: one widget that draws itself and handles its
- * own gestures. `create` returns the widget, new and in no container, and may
- * set *guest. `destroy` gets that back once the widget is out of the tree. GTK
+ * own gestures. `create` is told which element it is for, the same ref the
+ * document's node gives, so that two surfaces of one kind can show different
+ * things. It returns the widget, new and in no container, and may set *guest. `destroy` gets that back once the widget is out of the tree. GTK
  * may keep the widget a moment longer, so it must no longer need the guest.
  * Register every kind before the batch that uses it; an unknown kind is refused.
  */
 typedef struct {
-    GtkWidget *(*create)(void *context, const char *kind, void **guest);
+    GtkWidget *(*create)(void *context, ZvRef target, const char *kind, void **guest);
     void (*destroy)(void *context, void *guest);
     void *context;
 } ZvGtkSurface;
