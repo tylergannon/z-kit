@@ -1,16 +1,21 @@
-//! Intrusive, coalescing FIFO. Enqueuing and cancellation cannot fail.
+//! Intrusive, coalescing queue. FIFO within each order, including the default.
+//! Enqueuing and cancellation cannot fail.
 //! Task storage must remain stable until popped or cancelled. Wake hooks only
 //! signal the host. Dispatch on a subsequent event-loop turn.
 
 pub const Task = struct {
+    pub const unordered = @import("std").math.maxInt(u32);
     run: *const fn (*Task) anyerror!void,
     next: ?*Task = null,
     queued: bool = false,
+    /// Lower orders run first. Set before enqueue and leave unchanged while queued.
+    order: u32 = unordered,
 };
 
 pub const Executor = struct {
     head: ?*Task = null,
     tail: ?*Task = null,
+    ordered_tail: ?*Task = null,
     pending: usize = 0,
     running: bool = false,
     on_wake: ?*const fn (*anyopaque) void = null,
@@ -37,14 +42,27 @@ pub const Executor = struct {
         if (task.queued) return;
         task.queued = true;
         self.pending += 1;
-        const tail = self.tail;
-        self.tail = task;
-        if (tail) |last| {
-            last.next = task;
+        const empty = self.head == null;
+        if (task.order == Task.unordered) {
+            if (self.tail) |last| last.next = task else self.head = task;
+            self.tail = task;
         } else {
-            self.head = task;
-            if (!self.running) self.wakeHost();
+            // The ordered prefix usually grows by a run of siblings. Append
+            // those in constant time even with ordinary tasks waiting behind.
+            var link = &self.head;
+            if (self.ordered_tail) |last| {
+                if (last.order <= task.order) link = &last.next;
+            }
+            while (link.*) |next| {
+                if (next.order > task.order) break;
+                link = &next.next;
+            }
+            task.next = link.*;
+            link.* = task;
+            if (task.next == null) self.tail = task;
+            if (task.next == null or task.next.?.order == Task.unordered) self.ordered_tail = task;
         }
+        if (empty and !self.running) self.wakeHost();
     }
 
     fn wakeHost(self: *Executor) void {
@@ -59,6 +77,7 @@ pub const Executor = struct {
             if (item == task) {
                 if (prev) |p| p.next = item.next else self.head = item.next;
                 if (self.tail == task) self.tail = prev;
+                if (self.ordered_tail == task) self.ordered_tail = prev;
                 task.next = null;
                 task.queued = false;
                 self.pending -= 1;
@@ -96,3 +115,33 @@ pub const Executor = struct {
         while (self.hasWork()) try self.drain();
     }
 };
+
+test "ordered tasks coalesce, cancel and preserve FIFO at each depth" {
+    const t = @import("std").testing;
+    const Job = struct {
+        fn run(_: *Task) !void {}
+    };
+    var queue: Executor = .{};
+    var first: Task = .{ .run = Job.run };
+    var second: Task = .{ .run = Job.run };
+    var deep: Task = .{ .run = Job.run, .order = 2 };
+    var left: Task = .{ .run = Job.run, .order = 1 };
+    var right: Task = .{ .run = Job.run, .order = 1 };
+    var outer: Task = .{ .run = Job.run, .order = 0 };
+    queue.enqueue(&first);
+    queue.enqueue(&deep);
+    queue.enqueue(&left);
+    queue.enqueue(&second);
+    queue.enqueue(&outer);
+    queue.enqueue(&right);
+    queue.enqueue(&left);
+    queue.cancel(&deep);
+    queue.enqueue(&deep);
+    try t.expectEqual(6, queue.pending);
+    for ([_]*Task{ &outer, &left, &right, &deep, &first, &second }) |expected| {
+        try t.expect(queue.head == expected);
+        try queue.runFor(1);
+        try t.expect(!expected.queued);
+    }
+    try t.expect(queue.ordered_tail == null and queue.tail == null and !queue.hasWork());
+}

@@ -149,6 +149,7 @@ fn literal(s: *src.Source, key: ui.Attribute, attr: syntax.Attribute) src.Error!
                     const n = std.fmt.parseInt(u32, bytes, 10) catch break :number false;
                     break :number n <= std.math.maxInt(c_int);
                 },
+                f64 => if (std.fmt.parseFloat(f64, bytes)) |n| std.math.isFinite(n) else |_| false,
                 else => std.meta.stringToEnum(T, bytes) != null,
             };
             if (!valid) return s.fail(span.start, "invalid value for '{s}'", .{@tagName(k)});
