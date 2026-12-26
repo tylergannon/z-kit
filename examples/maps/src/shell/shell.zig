@@ -213,6 +213,7 @@ pub const Shell = struct {
         self.compare = null;
         c.gtk_paned_set_start_child(@ptrCast(self.paned), null);
         self.main.destroy();
+        if (c.gtk_widget_get_realized(self.window) != 0) c.gtk_widget_unrealize(self.window);
         Bridge.fromWorker(self.app.worker).closeDocuments();
         self.save_notice.close();
     }
@@ -313,8 +314,6 @@ pub const Shell = struct {
         // Insisting lasts while the window is narrow, and gives way to directions opened after it.
         if (try app.layout.forced.get() and (room or directions)) try app.layout.forced.set(false);
         c.gtk_widget_set_visible(self.sidebar.root, @intFromBool(try app.layout.sidebarOn()));
-        // The header's buttons matter more than the app's name.
-        c.gtk_widget_set_visible(self.header.title, @intFromBool(width == 0 or width >= 560));
     }
 
     /// The least width of map worth keeping a sidebar open beside.

@@ -1,0 +1,154 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+const rt = @import("zui_rt");
+const ui = @import("z_kit").native;
+
+pub const Style = enum { explore, muted, transit };
+pub const Theme = enum { system, light, dark };
+pub const Share = enum { link, coordinates };
+pub const Action = union(enum) { sidebar, style: Style, theme: Theme, preferences, copy: Share };
+pub const Props = struct {
+    width: g.ReadSignal(u16),
+    sidebar: g.Memo(bool),
+    directions: g.RwSignal(bool),
+    compare: g.RwSignal(bool),
+    overview: g.RwSignal(bool),
+    readout: g.RwSignal(bool),
+    regions: g.RwSignal(bool),
+    style: g.Memo(Style),
+    theme: g.Memo(Theme),
+    action: rt.Callback(Action),
+};
+
+const Menu = enum { style, share, view };
+menu: g.RwSignal(?Menu) = undefined,
+link_copied: g.RwSignal(bool) = undefined,
+coordinates_copied: g.RwSignal(bool) = undefined,
+
+fn init(self: *Self, owner: g.Owner) !void {
+    self.menu = try .new(owner, null);
+    self.link_copied = try .new(owner, false);
+    self.coordinates_copied = try .new(owner, false);
+}
+
+// The header's buttons matter more than the app's name.
+fn showTitle(width: u16) bool {
+    return width == 0 or width >= 560;
+}
+
+fn setMenu(self: *Self, which: Menu, open: bool) !void {
+    if (open) return self.menu.set(which);
+    if (try self.menu.getUntracked() == which) try self.menu.set(null);
+    if (which == .share) {
+        try self.link_copied.set(false);
+        try self.coordinates_copied.set(false);
+    }
+}
+
+fn closed(self: *Self, which: Menu, event: ui.Event) !void {
+    // Group choices inside the popover also send bubbling toggle events.
+    if (event.target == event.currentTarget) try setMenu(self, which, false);
+}
+
+fn copy(self: *Self, what: Share) !void {
+    try self.props.action.call(.{ .copy = what });
+    switch (what) {
+        .link => try self.link_copied.set(true),
+        .coordinates => try self.coordinates_copied.set(true),
+    }
+}
+
+fn preferences(self: *Self) !void {
+    try setMenu(self, .view, false);
+    try self.props.action.call(.preferences);
+}
+</script>
+
+<!-- The shell mounts these children directly in its header root. -->
+<toggle justify="start" align="center" class="flat-tool" a11y_label="Sidebar"
+        tooltip="Show or hide the sidebar" checked={try sidebar.get()} ontoggle={try action.call(.sidebar)}>
+    <icon name="sidebar-show-symbolic" icon_fallback="☰" />
+</toggle>
+<label justify="center" class="title" hidden={!showTitle(try width.get())}>Maps</label>
+
+<row justify="end" align="center" class="flat-tool" grow="false">
+    <toggle checked={try menu.get() == .style} ontoggle={try setMenu(.style, event.data.toggle)}
+            tooltip="How the map is coloured" a11y_label="Map Style">
+        <row gap="6"><label>Map Style</label><icon name="pan-down-symbolic" icon_fallback="⌄" /></row>
+    </toggle>
+    <popover open={try menu.get() == .style} ontoggle={try closed(.style, event)}>
+        <column class="menu" min_width="250">
+            <label class="section" justify="start">MAP STYLE</label>
+            <row class="style-cards" gap="6" equal>
+                <toggle group="style" checked={try style.get() == .explore}
+                        ontoggle={if (event.data.toggle) try action.call(.{ .style = .explore })}>Explore</toggle>
+                <toggle group="style" checked={try style.get() == .muted}
+                        ontoggle={if (event.data.toggle) try action.call(.{ .style = .muted })}>Muted</toggle>
+                <toggle group="style" checked={try style.get() == .transit}
+                        ontoggle={if (event.data.toggle) try action.call(.{ .style = .transit })}>Transit</toggle>
+            </row>
+            <separator />
+            <label class="section" justify="start">APPEARANCE</label>
+            <toggle class="item choice" group="theme" a11y_label="Match the System" checked={try theme.get() == .system}
+                    ontoggle={if (event.data.toggle) try action.call(.{ .theme = .system })}>
+                <row gap="4"><label class="radio" align="center" /><label>Match the System</label></row>
+            </toggle>
+            <toggle class="item choice" group="theme" a11y_label="Light" checked={try theme.get() == .light}
+                    ontoggle={if (event.data.toggle) try action.call(.{ .theme = .light })}>
+                <row gap="4"><label class="radio" align="center" /><label>Light</label></row>
+            </toggle>
+            <toggle class="item choice" group="theme" a11y_label="Dark" checked={try theme.get() == .dark}
+                    ontoggle={if (event.data.toggle) try action.call(.{ .theme = .dark })}>
+                <row gap="4"><label class="radio" align="center" /><label>Dark</label></row>
+            </toggle>
+        </column>
+    </popover>
+</row>
+
+<toggle justify="end" align="center" class="flat-tool" bind:checked={directions}
+        tooltip="Plan a trip: visits in order, with directions">Directions</toggle>
+
+<row justify="end" align="center" class="flat-tool" grow="false">
+    <toggle class="image-button" a11y_label="Share" tooltip="Copy a link to this view, or its coordinates"
+            checked={try menu.get() == .share} ontoggle={try setMenu(.share, event.data.toggle)}>
+        <icon name="send-to-symbolic" icon_fallback="Share" />
+    </toggle>
+    <popover open={try menu.get() == .share} ontoggle={try closed(.share, event)}>
+        <column class="menu">
+            <button class="item" onclick={try copy(.link)}>
+                <label class:copied={try link_copied.get()}>{if (try link_copied.get()) "Link Copied ✓" else "Copy Link to This View"}</label>
+            </button>
+            <button class="item" onclick={try copy(.coordinates)}>
+                <label class:copied={try coordinates_copied.get()}>{if (try coordinates_copied.get()) "Coordinates Copied ✓" else "Copy Coordinates"}</label>
+            </button>
+        </column>
+    </popover>
+</row>
+
+<row justify="end" align="center" class="flat-tool" grow="false">
+    <toggle class="image-button" a11y_label="View" tooltip="What the window shows, and Preferences"
+            checked={try menu.get() == .view} ontoggle={try setMenu(.view, event.data.toggle)}>
+        <icon name="open-menu-symbolic" icon_fallback="View" />
+    </toggle>
+    <popover open={try menu.get() == .view} ontoggle={try closed(.view, event)}>
+        <column class="menu" min_width="240">
+            <toggle class="item choice" bind:checked={compare} a11y_label="Compare Two Maps">
+                <row gap="4"><label class="check" align="center">✓</label><label>Compare Two Maps</label></row>
+            </toggle>
+            <toggle class="item choice" bind:checked={overview} a11y_label="Overview Map">
+                <row gap="4"><label class="check" align="center">✓</label><label>Overview Map</label></row>
+            </toggle>
+            <toggle class="item choice" bind:checked={readout} a11y_label="Coordinates Readout">
+                <row gap="4"><label class="check" align="center">✓</label><label>Coordinates Readout</label></row>
+            </toggle>
+            <toggle class="item choice" bind:checked={regions} a11y_label="Offline Areas"
+                    tooltip="Keeps the Offline Areas button in the header, for keeping parts of the map on this computer">
+                <row gap="4"><label class="check" align="center">✓</label><label>Offline Areas</label></row>
+            </toggle>
+            <separator />
+            <button class="item" onclick={try preferences()}>
+                <row gap="18"><label grow>Preferences…</label><label class="keys">Ctrl+,</label></row>
+            </button>
+        </column>
+    </popover>
+</row>

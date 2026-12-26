@@ -36,6 +36,11 @@ pub const Embedded = struct {
 
     /// Pass null only for static content that needs no later executor commits.
     pub fn openWithSurfaces(self: *Embedded, owner: g.Owner, bridge: ?*Bridge, comptime Component: type, props: Component.Props, surfaces: []const SurfaceBinding) !*c.GtkWidget {
+        return self.openWithRoot(owner, bridge, .column, Component, props, surfaces);
+    }
+
+    /// Mount the component's children directly into the container the shell needs.
+    pub fn openWithRoot(self: *Embedded, owner: g.Owner, bridge: ?*Bridge, root_kind: native.Element, comptime Component: type, props: Component.Props, surfaces: []const SurfaceBinding) !*c.GtkWidget {
         if (self.host != null) return error.AlreadyMounted;
         self.bridge = bridge;
         self.doc = .init(owner.rt.allocator);
@@ -48,7 +53,7 @@ pub const Embedded = struct {
         errdefer self.owner.deinit();
 
         try self.doc.bind(.{ .context = host, .apply = zv_gtk_apply });
-        const root = try self.doc.createElement(.column);
+        const root = try self.doc.createElement(root_kind);
         try self.doc.mount(root);
         try Component.mount(try self.owner.child(), &self.doc, root, null, props);
         try self.doc.commit();
