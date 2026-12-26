@@ -88,6 +88,7 @@ pub const Shell = struct {
         };
         errdefer self.fonts.deinit();
         errdefer c.gtk_window_destroy(@ptrCast(self.window));
+        errdefer Bridge.fromWorker(app.worker).closeDocuments();
         loadStyle();
 
         const window: *c.GtkWindow = @ptrCast(self.window);
@@ -114,9 +115,8 @@ pub const Shell = struct {
         c.gtk_scrolled_window_set_child(@ptrCast(frame), column);
         c.gtk_window_set_child(window, frame);
         const notice = try self.save_notice.open(app);
-        errdefer self.closeSaveNotice();
+        errdefer self.save_notice.close();
         c.gtk_box_prepend(@ptrCast(column), notice);
-        Bridge.fromWorker(app.worker).document = &self.save_notice.doc;
         try self.sidebar.build(gpa, app, .{ .ctx = self, .call = closeCard });
         errdefer self.sidebar.deinit(gpa);
         ui.append(body, self.sidebar.root);
@@ -213,19 +213,14 @@ pub const Shell = struct {
         self.compare = null;
         c.gtk_paned_set_start_child(@ptrCast(self.paned), null);
         self.main.destroy();
-        self.closeSaveNotice();
-    }
-
-    fn closeSaveNotice(self: *Shell) void {
-        if (self.save_notice.host == null) return;
-        Bridge.fromWorker(self.app.worker).document = null;
+        Bridge.fromWorker(self.app.worker).closeDocuments();
         self.save_notice.close();
     }
 
     /// Destroys the window and frees the shell. The app owner, which holds the
     /// shell's own effects, must already be disposed.
     pub fn destroy(self: *Shell) void {
-        self.closeSaveNotice();
+        self.save_notice.close();
         c.gtk_window_destroy(@ptrCast(self.window));
         self.sidebar.deinit(self.gpa);
         self.fonts.deinit();

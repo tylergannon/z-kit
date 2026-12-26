@@ -218,6 +218,7 @@ test {
     _ = @import("testing.zig");
     _ = @import("ui.zig");
     _ = @import("bridge.zig");
+    _ = @import("zui_embed.zig");
     _ = @import("ground/tests.zig");
     _ = @import("pane/tests.zig");
     _ = @import("shell/tests.zig");

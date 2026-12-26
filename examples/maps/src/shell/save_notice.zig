@@ -1,69 +1,31 @@
 //! Mounts the save-status component in the Maps window.
 const std = @import("std");
 const c = @import("c");
-const g = @import("reactive_graph");
-const native = @import("z_kit").native;
-const zui = @import("zui_rt");
+const Embedded = @import("../zui_embed.zig").Embedded;
 const component = @import("shell/SaveNotice.zui");
 const App = @import("../state.zig").App;
 
-const Host = opaque {};
-extern fn zv_gtk_new_embedded(u32, *const fn (?*anyopaque, u32, *const native.sdk.Input) callconv(.c) c_int, ?*anyopaque) ?*Host;
-extern fn zv_gtk_root(*Host) ?*c.GtkWidget;
-extern fn zv_gtk_free(*Host) void;
-extern fn zv_gtk_apply(?*anyopaque, u32, [*]const native.sdk.Op, usize) c_int;
-
 pub const SaveNotice = struct {
     app: *App = undefined,
-    doc: native.Document = undefined,
-    owner: g.Owner = undefined,
-    host: ?*Host = null,
+    embedded: Embedded = .{},
     display_path: ?[*:0]u8 = null,
     explanation: [1024]u8 = undefined,
     file: [1024]u8 = undefined,
 
     /// The host and the generated component borrow this view at a stable address.
     pub fn open(self: *SaveNotice, app: *App) !*c.GtkWidget {
+        if (self.embedded.host != null) return error.AlreadyMounted;
         self.app = app;
         // GTK file names may contain bytes that cannot be used as Document text.
         self.display_path = if (app.saving.path) |path| c.g_filename_display_name(path) else null;
-        errdefer if (self.display_path) |path| c.g_free(path);
-
-        self.doc = .init(app.rt.allocator);
-        errdefer self.doc.deinit();
-        self.doc.hooks = zui.hooks(app.rt);
-        const host = zv_gtk_new_embedded(native.sdk.version, input, &self.doc) orelse return error.NoGtkDisplay;
-        errdefer zv_gtk_free(host);
-        self.owner = try app.owner.child();
-        errdefer self.owner.deinit();
-
-        try self.doc.bind(.{ .context = host, .apply = zv_gtk_apply });
-        const root = try self.doc.createElement(.column);
-        try self.doc.mount(root);
-        try component.mount(try self.owner.child(), &self.doc, root, null, .{ .context = self, .read = read });
-        try self.doc.commit();
-        const widget = zv_gtk_root(host) orelse return error.MissingSaveNoticeRoot;
-        self.host = host;
-        return widget;
+        errdefer self.close();
+        return self.embedded.open(app, component, .{ .context = self, .read = read });
     }
 
     pub fn close(self: *SaveNotice) void {
-        const host = self.host orelse return;
-        self.owner.deinit();
-        zv_gtk_free(host);
-        self.doc.deinit();
+        self.embedded.close();
         if (self.display_path) |path| c.g_free(path);
         self.* = .{};
-    }
-
-    fn input(raw: ?*anyopaque, version: u32, event: *const native.sdk.Input) callconv(.c) c_int {
-        const doc: *native.Document = @ptrCast(@alignCast(raw.?));
-        if (version != native.sdk.version) return 1;
-        doc.dispatch(event.*) catch |err| {
-            std.log.err("Save Notice input failed: {t}", .{err});
-            return 1;
-        };
-        return 0;
     }
 
     fn read(raw: *anyopaque) anyerror!component.Content {
