@@ -1,4 +1,5 @@
 <script lang="zig">
+const Keeper = @import("guides/Keeper.zui");
 const std = @import("std");
 const g = @import("reactive_graph");
 const Vec = @import("reactive_stores").Vec;
@@ -30,6 +31,7 @@ pub const Save = struct { label: []const u8, tip: []const u8 };
 pub const Note = enum { none, copied_coordinates, copied_address, book_full };
 pub const Action = enum { close, save, to, from, copy_coords, copy_address, website, retry };
 pub const Props = struct {
+    keeper: Keeper.Model,
     place: g.Memo(Place),
     details: g.Memo(Details),
     saved: g.Memo(bool),
@@ -103,83 +105,85 @@ fn noteText(status: Note) []const u8 {
 }
 </script>
 
-<row class="world-heading" gap="8">
-    <label class="title" grow wrap="word_char">{(try place.get()).name.slice()}</label>
-    <button class="close" align="start" tooltip="Close (Esc)" a11y_label="Close details"
-            onclick={try on_action.call(.close)}><label justify="center">✕</label></button>
-</row>
-<label class="kind" ellipsize="end" tooltip={try summary()}>{if ((try place.get()).kind.len + (try place.get()).near.len == 0) "Place" else try summary()}</label>
-<row gap="6" class="actions world-actions">
-    <button class="save" class:saved={try saved.get()}
-            tooltip={if (try saved.get()) (try save_text.get()).tip else "Keep this place in Saved, on this computer"}
-            onclick={try on_action.call(.save)}>
-        <label justify="center">{if (try saved.get()) (try save_text.get()).label else "☆ Save"}</label>
-    </button>
-    <button tooltip="Plan a route that ends here" onclick={try on_action.call(.to)}>
-        <label justify="center">{"Directions\nTo"}</label>
-    </button>
-    <button tooltip="Plan a route that starts here" onclick={try on_action.call(.from)}>
-        <label justify="center">{"Directions\nFrom"}</label>
-    </button>
-</row>
-<row gap="6" class="actions world-actions">
-    <button tooltip="Copy latitude and longitude to the clipboard" onclick={try on_action.call(.copy_coords)}>
-        <label justify="center">{"Copy\nCoordinates"}</label>
-    </button>
-    <button disabled={!try hasAddress()}
-            tooltip={if (try hasAddress()) "Copy the address to the clipboard" else (try why()).address}
-            onclick={try on_action.call(.copy_address)}>
-        <label justify="center">{"Copy\nAddress"}</label>
-    </button>
-    <button disabled={(try details.get()).website.len == 0}
-            tooltip={if ((try details.get()).website.len == 0) (try why()).site else (try details.get()).website.slice()}
-            onclick={try on_action.call(.website)}>
-        <label justify="center">Website</label>
-    </button>
-</row>
-<column class="guide-picker" />
-<scroll class="world-facts" grow>
-    <column gap="3">
-        {#if try note.get() != .none}
-            <label class="world-note" wrap="word_char">{noteText(try note.get())}</label>
-        {/if}
-        {#if (try why()).line.len != 0}
-            <label class="world-more" wrap="word_char">{(try why()).line}</label>
-        {/if}
-        {#if !(try place.get()).coordinates_only}
-            <label class="body world-where" wrap="word_char" selectable>{try location()}</label>
-        {/if}
-        {#if (try details.get()).status == .loading}
-            <row class="world-more-row" gap="6">
-                <spinner align="center" />
-                <label class="world-more" grow wrap="word_char">Loading more details…</label>
-            </row>
-        {:else if (try details.get()).status == .unavailable}
-            <row class="world-more-row" gap="6">
-                <label class="world-more" grow wrap="word_char">More details unavailable</label>
-                <button class="world-tool" align="center" onclick={try on_action.call(.retry)}>Retry</button>
-            </row>
-        {:else if (try details.get()).status == .ready}
-            {#if (try details.get()).hours.len != 0}
-                <label class="section">HOURS</label>
-                <label class="body" selectable wrap="word_char">{(try details.get()).hours.slice()}</label>
+<column gap="3" grow>
+    <row class="world-heading" gap="8">
+        <label class="title" max_width="80" grow wrap="word_char">{(try place.get()).name.slice()}</label>
+        <button class="close" align="start" tooltip="Close (Esc)" a11y_label="Close details"
+                onclick={try on_action.call(.close)}><label justify="center">✕</label></button>
+    </row>
+    <label class="kind" max_width="160" ellipsize="end" tooltip={try summary()}>{if ((try place.get()).kind.len + (try place.get()).near.len == 0) "Place" else try summary()}</label>
+    <row equal gap="6" class="actions world-actions">
+        <button class="save" class:saved={try saved.get()}
+                tooltip={if (try saved.get()) (try save_text.get()).tip else "Keep this place in Saved, on this computer"}
+                onclick={try on_action.call(.save)}>
+            <label justify="center">{if (try saved.get()) (try save_text.get()).label else "☆ Save"}</label>
+        </button>
+        <button tooltip="Plan a route that ends here" onclick={try on_action.call(.to)}>
+            <label justify="center">{"Directions\nTo"}</label>
+        </button>
+        <button tooltip="Plan a route that starts here" onclick={try on_action.call(.from)}>
+            <label justify="center">{"Directions\nFrom"}</label>
+        </button>
+    </row>
+    <row equal gap="6" class="actions world-actions">
+        <button tooltip="Copy latitude and longitude to the clipboard" onclick={try on_action.call(.copy_coords)}>
+            <label justify="center">{"Copy\nCoordinates"}</label>
+        </button>
+        <button disabled={!try hasAddress()}
+                tooltip={if (try hasAddress()) "Copy the address to the clipboard" else (try why()).address}
+                onclick={try on_action.call(.copy_address)}>
+            <label justify="center">{"Copy\nAddress"}</label>
+        </button>
+        <button disabled={(try details.get()).website.len == 0}
+                tooltip={if ((try details.get()).website.len == 0) (try why()).site else (try details.get()).website.slice()}
+                onclick={try on_action.call(.website)}>
+            <label justify="center">Website</label>
+        </button>
+    </row>
+    <Keeper model={keeper} />
+    <scroll class="world-facts" max_height="440" grow>
+        <column gap="3">
+            {#if try note.get() != .none}
+                <label class="world-note" wrap="word_char">{noteText(try note.get())}</label>
             {/if}
-            {#if (try details.get()).phone.len != 0}
-                <label class="section">PHONE</label>
-                <label class="body" selectable wrap="word_char">{(try details.get()).phone.slice()}</label>
+            {#if (try why()).line.len != 0}
+                <label class="world-more" wrap="word_char">{(try why()).line}</label>
             {/if}
-            {#if (try details.get()).cuisine.len != 0}
-                <label class="section">FOOD</label>
-                <label class="body" selectable wrap="word_char">{(try details.get()).cuisine.slice()}</label>
+            {#if !(try place.get()).coordinates_only}
+                <label class="body world-where" wrap="word_char" selectable>{try location()}</label>
             {/if}
-            {#if (try details.get()).wheelchair.len != 0}
-                <label class="section">ACCESS</label>
-                <label class="body" selectable wrap="word_char">{(try details.get()).wheelchair.slice()}</label>
+            {#if (try details.get()).status == .loading}
+                <row class="world-more-row" gap="6">
+                    <spinner align="center" />
+                    <label class="world-more" grow wrap="word_char">Loading more details…</label>
+                </row>
+            {:else if (try details.get()).status == .unavailable}
+                <row class="world-more-row" gap="6">
+                    <label class="world-more" grow wrap="word_char">More details unavailable</label>
+                    <button class="world-tool" align="center" onclick={try on_action.call(.retry)}>Retry</button>
+                </row>
+            {:else if (try details.get()).status == .ready}
+                {#if (try details.get()).hours.len != 0}
+                    <label class="section">HOURS</label>
+                    <label class="body" selectable wrap="word_char">{(try details.get()).hours.slice()}</label>
+                {/if}
+                {#if (try details.get()).phone.len != 0}
+                    <label class="section">PHONE</label>
+                    <label class="body" selectable wrap="word_char">{(try details.get()).phone.slice()}</label>
+                {/if}
+                {#if (try details.get()).cuisine.len != 0}
+                    <label class="section">FOOD</label>
+                    <label class="body" selectable wrap="word_char">{(try details.get()).cuisine.slice()}</label>
+                {/if}
+                {#if (try details.get()).wheelchair.len != 0}
+                    <label class="section">ACCESS</label>
+                    <label class="body" selectable wrap="word_char">{(try details.get()).wheelchair.slice()}</label>
+                {/if}
+                {#if !(try place.get()).has_address and (try details.get()).address.len != 0}
+                    <label class="section">ADDRESS</label>
+                    <label class="body" selectable wrap="word_char">{(try details.get()).address.slice()}</label>
+                {/if}
             {/if}
-            {#if !(try place.get()).has_address and (try details.get()).address.len != 0}
-                <label class="section">ADDRESS</label>
-                <label class="body" selectable wrap="word_char">{(try details.get()).address.slice()}</label>
-            {/if}
-        {/if}
-    </column>
-</scroll>
+        </column>
+    </scroll>
+</column>

@@ -1,5 +1,5 @@
-//! Typed views of the guide store. Only GTK services and the shell mount
-//! points live here. The guide and entry numbers remain the model's own.
+//! Typed projections of the guide store for the cards and sidebar.
+//! The sidebar also hosts the guide icons, drag targets and file dialogs.
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
@@ -11,7 +11,6 @@ const App = state.App;
 
 const native = @import("z_kit").native;
 const embed = @import("../zui_embed.zig");
-const Bridge = @import("../bridge.zig").Bridge;
 const SpotsView = @import("guides/Spots.zui");
 const Picker = @import("guides/Keeper.zui");
 const Row = @import("guides/GuideRow.zui");
@@ -23,29 +22,12 @@ fn copy(dest: []u8, src: []const u8) void {
 }
 
 pub const Spots = struct {
-    app: *App,
-    root: *c.GtkWidget,
-    embedded: embed.Embedded = .{},
-
-    pub fn build(self: *Spots, app: *App) void {
-        self.* = .{ .app = app, .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0) };
-        c.gtk_widget_set_hexpand(self.root, 0);
-    }
-
-    pub fn watch(self: *Spots) !void {
-        const owner = self.app.owner;
-        ui.append(self.root, try self.embedded.openWithSurfaces(owner, Bridge.fromWorker(self.app.worker), SpotsView, .{
-            .home = try .new(owner, Source{ .app = self.app, .spot = .home }, Source.read),
-            .work = try .new(owner, Source{ .app = self.app, .spot = .work }, Source.read),
-            .action = try .init(owner, self.app, act),
-        }, &.{
-            .{ .kind = "home", .surface = .{ .create = icon } },
-            .{ .kind = "work", .surface = .{ .create = icon } },
-        }));
-    }
-
-    pub fn deinit(self: *Spots) void {
-        self.embedded.close();
+    pub fn props(owner: g.Owner, app: *App) !SpotsView.Props {
+        return .{
+            .home = try .new(owner, Source{ .app = app, .spot = .home }, Source.read),
+            .work = try .new(owner, Source{ .app = app, .spot = .work }, Source.read),
+            .action = try .init(owner, app, act),
+        };
     }
 
     const Source = struct {
@@ -208,35 +190,12 @@ pub fn keeperModel(owner: g.Owner, app: *App, context: anytype, comptime subject
     };
 }
 
-/// Compatibility mount for cards that still supply their own picker slot.
-pub const Keeper = struct {
-    app: *App,
-    ctx: *anyopaque,
-    subject: *const fn (*anyopaque) anyerror!guides.Subject,
-    root: *c.GtkWidget,
-    embedded: embed.Embedded = .{},
-
-    pub fn build(self: *Keeper, app: *App, ctx: *anyopaque, subject: *const fn (*anyopaque) anyerror!guides.Subject) void {
-        self.* = .{ .app = app, .ctx = ctx, .subject = subject, .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0) };
-        c.gtk_widget_set_hexpand(self.root, 0);
-    }
-
-    fn current(self: *Keeper) !guides.Subject {
-        return self.subject(self.ctx);
-    }
-
-    pub fn watch(self: *Keeper, owner: g.Owner) !void {
-        const model = try keeperModel(owner, self.app, self, current);
-        ui.append(self.root, try self.embedded.openWithSurfaces(owner, Bridge.fromWorker(self.app.worker), Picker, .{ .model = model }, &.{}));
-    }
-};
-
 const View = @import("guides/GuidesPanel.zui");
 
 pub const Panel = struct {
     app: *App,
     root: *c.GtkWidget,
-    embedded: embed.Embedded = .{},
+    doc: *native.Document,
     confirm: g.RwSignal(?View.Fate) = undefined,
     highlight: g.RwSignal(?u32) = undefined,
     focus: g.RwSignal(?Focus) = undefined,
@@ -248,13 +207,7 @@ pub const Panel = struct {
 
     const Focus = struct { id: u32, role: []const u8 };
 
-    pub fn build(self: *Panel, app: *App) void {
-        self.* = .{ .app = app, .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0) };
-        c.gtk_widget_set_hexpand(self.root, 0);
-        c.gtk_widget_set_vexpand(self.root, 1);
-    }
-
-    fn props(self: *Panel, owner: g.Owner) !View.Props {
+    pub fn props(self: *Panel, owner: g.Owner) !View.Props {
         const all = &self.app.guides;
         self.confirm = try .new(owner, null);
         self.highlight = try .new(owner, null);
@@ -276,13 +229,17 @@ pub const Panel = struct {
         };
     }
 
-    pub fn watch(self: *Panel) !void {
-        const owner = self.app.owner;
-        const zones = [_]embed.SurfaceBinding{.{ .kind = "guide-zone", .surface = .{ .context = self, .create = createZone, .destroy = destroyZone } }};
-        ui.append(self.root, try self.embedded.openWithSurfaces(owner, Bridge.fromWorker(self.app.worker), View, try self.props(owner), &zones));
-        errdefer self.embedded.close();
-        _ = try g.RenderEffect.new(self.embedded.owner, self, showTab);
-        _ = try g.Effect.new(self.embedded.owner, self, focusEditor);
+    pub fn surfaces(self: *Panel) [3]embed.SurfaceBinding {
+        return .{
+            .{ .kind = "home", .surface = .{ .create = Spots.icon } },
+            .{ .kind = "work", .surface = .{ .create = Spots.icon } },
+            .{ .kind = "guide-zone", .surface = .{ .context = self, .create = createZone, .destroy = destroyZone } },
+        };
+    }
+
+    pub fn watch(self: *Panel, owner: g.Owner) !void {
+        _ = try g.RenderEffect.new(owner, self, disarmOnChange);
+        _ = try g.Effect.new(owner, self, focusEditor);
         self.attachGestures();
     }
 
@@ -294,11 +251,9 @@ pub const Panel = struct {
             c.g_cancellable_cancel(cancel);
         }
         self.choosing = null;
-        self.embedded.close();
     }
 
-    fn showTab(self: *Panel) !void {
-        c.gtk_widget_set_visible(self.root, @intFromBool(try self.app.browse.list_mode.get() == .guides));
+    fn disarmOnChange(self: *Panel) !void {
         const id = try self.app.guides.open.get();
         if (try self.confirm.getUntracked()) |armed| {
             if (armed.id != id) try self.confirm.set(null);
@@ -308,7 +263,7 @@ pub const Panel = struct {
     fn focusEditor(self: *Panel) !void {
         // Structural effects mount or move the keyed row before these commands.
         const all = &self.app.guides;
-        const doc = &self.embedded.doc;
+        const doc = self.doc;
         if (try all.naming.get()) |id| {
             if (try all.open.getUntracked() == id) {
                 if (doc.getElementById("guide-name")) |node| {
@@ -454,7 +409,7 @@ pub const Panel = struct {
     }
 
     // Only these explicit, transparent surface guests participate in hit
-    // testing. GTK gestures stay on our own mount, outside the Document.
+    // testing. GTK gestures attach to the sidebar frame.
     // New keyed rows may be staged before the previous guide's rows retire.
     const Zone = struct { link: std.DoublyLinkedList.Node = .{}, ref: native.sdk.Ref, widget: *c.GtkWidget };
     const type_uint: c.GType = 7 << 2;
@@ -492,7 +447,7 @@ pub const Panel = struct {
 
     fn rect(self: *Panel, role: []const u8, id: u32) ?c.graphene_rect_t {
         var buf: [32]u8 = undefined;
-        const node = self.embedded.doc.getElementById(View.nodeId(&buf, role, id)) orelse return null;
+        const node = self.doc.getElementById(View.nodeId(&buf, role, id)) orelse return null;
         var cursor = self.zones.first;
         while (cursor) |link| : (cursor = link.next) {
             const zone: *Zone = @fieldParentPtr("link", link);
@@ -505,6 +460,7 @@ pub const Panel = struct {
     }
 
     fn hit(self: *Panel, role: []const u8, x: f64, y: f64) ?u32 {
+        if ((self.app.browse.list_mode.getUntracked() catch return null) != .guides) return null;
         const all = &self.app.guides;
         const id = (all.open.getUntracked() catch return null) orelse return null;
         var held = all.store.field(.list).atKey(id).field(.entries).readUntracked() catch return null;
@@ -684,9 +640,9 @@ test "the mounted guide editor follows its entry and drops late input after remo
     const places = all.store.field(.list).atKey(id).field(.entries);
     const second = (try places.getUntracked()).slice()[1].id;
 
-    var panel: Panel = .{ .app = &rig.app, .root = undefined };
-    const doc = &panel.embedded.doc;
-    doc.* = .init(t.allocator);
+    var document = native.Document.init(t.allocator);
+    const doc = &document;
+    var panel: Panel = .{ .app = &rig.app, .root = undefined, .doc = doc };
     defer doc.deinit();
     doc.hooks = @import("zui_rt").hooks(rig.app.rt);
     const owner = try rig.app.owner.child();
@@ -722,4 +678,91 @@ test "the mounted guide editor follows its entry and drops late input after remo
     try t.expect(doc.getElementById(View.nodeId(&buf, "note", second)) == null);
     try doc.dispatch(late);
     try t.expectEqualStrings("", (try places.getUntracked()).slice()[0].note.text());
+}
+
+test "Spots and Keeper menu clicks act once without activating the opener" {
+    const t = std.testing;
+    const Probe = struct {
+        calls: usize = 0,
+        all: *guides.Guides,
+
+        fn subject(_: *@This()) anyerror!guides.Subject {
+            return .{ .place = .fromCoordinates(10, 20) };
+        }
+
+        fn spot(self: *@This(), action: SpotsView.Action) !void {
+            self.calls += 1;
+            try t.expectEqual(.home, action.spot);
+            switch (action.request) {
+                .middle => _ = try self.all.set(.home, try self.subject()),
+                .clear => try self.all.clear(.home),
+                else => return error.UnexpectedSpotAction,
+            }
+        }
+
+        fn button(doc: *native.Document, node: native.Node, text: []const u8) !?native.Node {
+            if (try doc.getNodeType(node) == .text and std.mem.eql(u8, std.mem.trim(u8, try doc.getText(node), " "), text)) {
+                var parent = try doc.getParent(node);
+                while (parent) |p| : (parent = try doc.getParent(p)) {
+                    if (try doc.getElement(p) == .button) return p;
+                }
+            }
+            var child = try doc.getFirstChild(node);
+            while (child) |cnode| : (child = try doc.getNextSibling(cnode)) {
+                if (try button(doc, cnode, text)) |found| return found;
+            }
+            return null;
+        }
+
+        fn openCount(doc: *native.Document, node: native.Node) !usize {
+            var count: usize = 0;
+            if (try doc.getNodeType(node) == .element and try doc.getElement(node) == .popover and
+                (try doc.getAttribute(node, .open) orelse false)) count += 1;
+            var child = try doc.getFirstChild(node);
+            while (child) |cnode| : (child = try doc.getNextSibling(cnode)) count += try openCount(doc, cnode);
+            return count;
+        }
+
+        fn click(doc: *native.Document, root: native.Node, text: []const u8, expected_open: usize) !void {
+            const target = try button(doc, root, text) orelse return error.MissingButton;
+            try doc.dispatch(try doc.inputFor(target, .click));
+            // Setting or clearing a spot replaces the opener and its popover.
+            try t.expectEqual(expected_open, try openCount(doc, root));
+        }
+    };
+    var rig: @import("../places/world.zig").TestRig = undefined;
+    try rig.start();
+    defer rig.stop() catch unreachable;
+    var doc = native.Document.init(t.allocator);
+    defer doc.deinit();
+    doc.hooks = @import("zui_rt").hooks(rig.app.rt);
+    const owner = try rig.app.owner.child();
+    defer owner.deinit();
+    const root = try doc.createElement(.column);
+    try doc.mount(root);
+    var probe: Probe = .{ .all = &rig.app.guides };
+    var props = try Spots.props(owner, &rig.app);
+    props.action = try .init(owner, &probe, Probe.spot);
+    try SpotsView.mount(try owner.child(), &doc, root, null, props);
+    try Picker.mount(try owner.child(), &doc, root, null, .{
+        .model = try keeperModel(owner, &rig.app, &probe, Probe.subject),
+    });
+    try doc.commit();
+
+    try Probe.click(&doc, root, "Set Home", 1);
+    try Probe.click(&doc, root, "Use the Middle of the Map", 0);
+    try t.expectEqual(1, probe.calls);
+    try Probe.click(&doc, root, "⋯", 1);
+    try Probe.click(&doc, root, "Use the Middle of the Map", 0);
+    try Probe.click(&doc, root, "⋯", 1);
+    try Probe.click(&doc, root, "Clear", 0);
+    try t.expectEqual(3, probe.calls);
+
+    for ([_][]const u8{ "Set as Home", "Set as Work", "New Guide with This…" }) |item| {
+        try Probe.click(&doc, root, "Add to Guide, Home or Work", 1);
+        try Probe.click(&doc, root, item, 0);
+    }
+    try t.expect(try probe.all.at(.home) != null);
+    try t.expect(try probe.all.at(.work) != null);
+    try t.expect(try probe.all.open.getUntracked() != null);
 }

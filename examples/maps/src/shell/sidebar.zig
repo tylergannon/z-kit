@@ -69,7 +69,6 @@ pub const Sidebar = struct {
     recent_rows: [world.max_recents]sidebar.Line = undefined,
     result_rows: [world.max_results]WorldRow.Entry = undefined,
     saved_rows: [world.max_saved + point_tools.max_pins]WorldRow.Entry = undefined,
-    spots: guides_ui.Spots = undefined,
     guides: guides_ui.Panel = undefined,
     street_timer: c.guint = 0,
 
@@ -80,6 +79,7 @@ pub const Sidebar = struct {
             .arena = .init(gpa),
             .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
         };
+        self.guides = .{ .app = app, .root = self.root, .doc = &self.embedded.doc };
         ui.addClass(self.root, "sidebar");
         c.gtk_widget_set_size_request(self.root, width, -1);
     }
@@ -94,6 +94,8 @@ pub const Sidebar = struct {
         const w = &self.app.world;
         const surfaces = self.surfaceBindings();
         const root = try self.embedded.openWithSurfaces(owner, Bridge.fromWorker(self.app.worker), sidebar, .{
+            .spots = try guides_ui.Spots.props(owner, self.app),
+            .guides = try self.guides.props(owner),
             .search = self.search_text.split()[0],
             .chips = &chips,
             .header = try .new(owner, self.app, header),
@@ -120,13 +122,13 @@ pub const Sidebar = struct {
         _ = try g.RenderEffect.new(owner, self, showMembership);
         _ = try g.watch(owner, self, filterOf, scrollToTop, false);
         _ = try g.watch(owner, self, selectedRow, revealSelection, true);
-        try self.spots.watch();
-        try self.guides.watch();
+        try self.guides.watch(self.embedded.owner);
     }
 
     pub fn stop(self: *Sidebar) void {
         if (self.street_timer != 0) _ = c.g_source_remove(self.street_timer);
         self.street_timer = 0;
+        self.guides.deinit();
         self.embedded.close();
         if (self.owner) |owner| owner.deinit();
         self.owner = null;
@@ -618,38 +620,14 @@ pub const Sidebar = struct {
         return self.saved_rows[0..len];
     }
 
-    fn surfaceBindings(self: *Sidebar) [3 + 2 * Category.count]embed.SurfaceBinding {
-        var result: [3 + 2 * Category.count]embed.SurfaceBinding = undefined;
-        result[0] = .{ .kind = "sidebar-spots", .surface = .{ .create = createSpots, .destroy = destroySpots, .context = self } };
-        result[1] = .{ .kind = "sidebar-guides", .surface = .{ .create = createGuides, .destroy = destroyGuides, .context = self } };
-        result[2] = .{ .kind = "sidebar-world-dot", .surface = .{ .create = createBadge, .context = @ptrFromInt(2 * Category.count + 1) } };
+    fn surfaceBindings(self: *Sidebar) [4 + 2 * Category.count]embed.SurfaceBinding {
+        var result: [1 + 2 * Category.count]embed.SurfaceBinding = undefined;
+        result[0] = .{ .kind = "sidebar-world-dot", .surface = .{ .create = createBadge, .context = @ptrFromInt(2 * Category.count + 1) } };
         for (badges, dots, 0..) |badge, dot, i| {
-            result[3 + i * 2] = .{ .kind = badge, .surface = .{ .create = createBadge, .context = @ptrFromInt(i + 1) } };
-            result[4 + i * 2] = .{ .kind = dot, .surface = .{ .create = createBadge, .context = @ptrFromInt(Category.count + i + 1) } };
+            result[1 + i * 2] = .{ .kind = badge, .surface = .{ .create = createBadge, .context = @ptrFromInt(i + 1) } };
+            result[2 + i * 2] = .{ .kind = dot, .surface = .{ .create = createBadge, .context = @ptrFromInt(Category.count + i + 1) } };
         }
-        return result;
-    }
-
-    fn createSpots(raw: ?*anyopaque, _: native.sdk.Ref, _: [*:0]const u8, _: *?*anyopaque) callconv(.c) ?*c.GtkWidget {
-        const self: *Sidebar = @ptrCast(@alignCast(raw.?));
-        self.spots.build(self.app);
-        return self.spots.root;
-    }
-
-    fn destroySpots(raw: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
-        const self: *Sidebar = @ptrCast(@alignCast(raw.?));
-        self.spots.deinit();
-    }
-
-    fn createGuides(raw: ?*anyopaque, _: native.sdk.Ref, _: [*:0]const u8, _: *?*anyopaque) callconv(.c) ?*c.GtkWidget {
-        const self: *Sidebar = @ptrCast(@alignCast(raw.?));
-        self.guides.build(self.app);
-        return self.guides.root;
-    }
-
-    fn destroyGuides(raw: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
-        const self: *Sidebar = @ptrCast(@alignCast(raw.?));
-        self.guides.deinit();
+        return self.guides.surfaces() ++ result;
     }
 
     fn createBadge(raw: ?*anyopaque, _: native.sdk.Ref, _: [*:0]const u8, _: *?*anyopaque) callconv(.c) ?*c.GtkWidget {

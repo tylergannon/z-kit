@@ -3,6 +3,8 @@ const std = @import("std");
 const g = @import("reactive_graph");
 const zui = @import("zui_rt");
 const native = @import("z_kit").native;
+const Spots = @import("guides/Spots.zui");
+const GuidesPanel = @import("guides/GuidesPanel.zui");
 const PlaceRow = @import("PlaceRow.zui");
 const WorldRow = @import("WorldRow.zui");
 
@@ -53,6 +55,8 @@ pub const Action = union(enum) {
 };
 
 pub const Props = struct {
+    spots: Spots.Props,
+    guides: GuidesPanel.Props,
     search: g.ReadSignal(Text),
     chips: []const Chip,
     header: g.Memo(Header),
@@ -97,7 +101,7 @@ fn ordered(self: *Self) ![]const u16 {
 </script>
 
 <column grow>
-    <surface kind="sidebar-spots" grow="false" />
+    <Spots home={spots.home} work={spots.work} action={spots.action} />
     <search id="sidebar-search" placeholder="Search places, cities or coordinates" a11y_label="Search places"
             value={text(try search.get())} oninput={try action.call(.{ .input = event.data.edit })}
             onkeydown={try action.call(.{ .key = event })}
@@ -118,12 +122,12 @@ fn ordered(self: *Self) ![]const u16 {
     <column class="world">
         <row class="world-status-row" gap="8" hidden={(try world_status.get()).text[0] == 0}>
             <spinner hidden={!(try world_status.get()).busy} />
-            <label class="world-status" wrap="word_char" max_width="10" grow justify="fill">{status(try world_status.get())}</label>
+            <label class="world-status" wrap="word_char" max_width="80" grow justify="fill">{status(try world_status.get())}</label>
             <button class="world-tool" align="center" focusable="false" hidden={!(try world_status.get()).retry} onclick={try action.call(.retry)}>Retry</button>
         </row>
         <column class="local-note" gap="1" hidden={!(try world_status.get()).local}>
             <label class="local-note-title" justify="start">From downloaded maps</label>
-            <label class="dim" justify="fill" wrap="word_char" max_width="10">Search names on the downloaded map. Street locations are approximate. House numbers and some businesses won’t appear.</label>
+            <label class="dim" justify="fill" wrap="word_char" max_width="80">Search names on the downloaded map. Street locations are approximate. House numbers and some businesses won’t appear.</label>
         </column>
         <column a11y_label="Places around the world" hidden={(try world_rows.get()).len == 0}>
             {#each try world_rows.get() as row (row.key)}
@@ -147,7 +151,7 @@ fn ordered(self: *Self) ![]const u16 {
                             onclick={try action.call(.{ .recent = recent.id })}>
                         <row gap="9">
                             <label class="dim">↺</label>
-                            <label class="row-name" grow ellipsize="end" max_width="10" justify="fill">{text(recent.name)}</label>
+                            <label class="row-name" grow ellipsize="end" max_width="80" justify="fill">{text(recent.name)}</label>
                         </row>
                     </button>
                     <button class="world-remove" align="center" focusable="false" tooltip="Remove this search from the list"
@@ -177,7 +181,13 @@ fn ordered(self: *Self) ![]const u16 {
         <toggle group="sidebar-mode" tooltip="Lists of places you made, each with your notes" checked={(try header.get()).mode == .guides}
                 onchange={if (event.data.toggle) try action.call(.{ .mode = .guides })}>Guides</toggle>
     </row>
-    <surface kind="sidebar-guides" grow hidden={(try header.get()).mode != .guides} />
+    <column grow hidden={(try header.get()).mode != .guides}>
+        <GuidesPanel index={guides.index} head={guides.head} entries={guides.entries}
+                     open={guides.open} palette={guides.palette} notice={guides.notice}
+                     said={guides.said} question={guides.question} undo={guides.undo}
+                     offline={guides.offline} confirmation={guides.confirmation}
+                     drop={guides.drop} action={guides.action} />
+    </column>
     <column grow hidden={(try header.get()).mode == .guides}>
         <column class="world" hidden={(try header.get()).mode != .saved or (try world_saved.get()).len == 0}>
             <label class="section world-head" justify="start">SAVED AROUND THE WORLD</label>
@@ -190,13 +200,13 @@ fn ordered(self: *Self) ![]const u16 {
             </scroll>
         </column>
         <label class="count" justify="start" hidden={(try summary.get()).listed == 0}>{text((try summary.get()).count)}</label>
-        <label class="sort-note" justify="fill" max_width="10" ellipsize="end" hidden={(try summary.get()).listed <= 1}
+        <label class="sort-note" justify="fill" max_width="80" ellipsize="end" hidden={(try summary.get()).listed <= 1}
                tooltip="How the list is ordered. Distances are straight lines, not walking routes.">{text((try summary.get()).sort)}</label>
         <column class="streets" hidden={(try streets.get()).len == 0}>
             <label class="section" justify="start">STREETS</label>
             {#each try streets.get() as street (street.id)}
                 <button class="street" tooltip="Show this street on the map" onclick={try action.call(.{ .street = street.id })}>
-                    <label class="row-name" justify="fill" max_width="10" ellipsize="end">{text(street.name)}</label>
+                    <label class="row-name" justify="fill" max_width="80" ellipsize="end">{text(street.name)}</label>
                 </button>
             {/each}
         </column>
@@ -213,8 +223,8 @@ fn ordered(self: *Self) ![]const u16 {
         </scroll>
         <column class="empty" gap="6" grow hidden={!(try summary.get()).empty}>
             <spinner hidden={!(try summary.get()).searching} />
-            <label class="empty-title" max_width="26" wrap="word" justify="start">{text((try summary.get()).title)}</label>
-            <label max_width="26" wrap="word" justify="start">{text((try summary.get()).hint)}</label>
+            <label class="empty-title" max_width="208" wrap="word" justify="start">{text((try summary.get()).title)}</label>
+            <label max_width="208" wrap="word" justify="start">{text((try summary.get()).hint)}</label>
         </column>
     </column>
 </column>

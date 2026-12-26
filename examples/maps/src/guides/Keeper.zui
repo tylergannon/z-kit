@@ -57,7 +57,8 @@ fn summary(self: *Self) ![]const u8 {
                 <label>Add to Guide, Home or Work</label>
                 <icon name="pan-down-symbolic" />
             </row>
-            <popover open={try opened.get()} ontoggle={try opened.set(event.data.toggle)}>
+            <popover open={try opened.get()} onclick={event.stopPropagation()}
+                     ontoggle={try opened.set(event.data.toggle)}>
                 <column class="menu" min_width="250">
                     <button class="item" tooltip={if ((try model.membership.get()).home) "Click to clear" else ""} onclick={try choose(.home)}>
                         <row gap="7">

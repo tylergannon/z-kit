@@ -11,8 +11,6 @@ const trip = @import("../trips/trip.zig");
 const ui = @import("../ui.zig");
 const World = @import("../places/world.zig").World;
 const App = @import("../state.zig").App;
-const native = @import("z_kit").native;
-const Bridge = @import("../bridge.zig").Bridge;
 const Embedded = @import("../zui_embed.zig").Embedded;
 const Card = @import("portland/PlaceCard.zui");
 
@@ -24,7 +22,6 @@ pub const Details = struct {
     root: *c.GtkWidget,
     embedded: Embedded = .{},
     owner: ?g.Owner = null,
-    keeper: guides_ui.Keeper = undefined,
     notice_timer: c.guint = 0,
 
     // The map owns the raw strings. These formatted slices live as long as
@@ -48,19 +45,16 @@ pub const Details = struct {
         const owner = try self.app.owner.child();
         self.owner = owner;
         errdefer self.deinit();
-        const content = try self.embedded.openWithSurfaces(self.app.owner, Bridge.fromWorker(self.app.worker), Card, .{
+        const content = try self.embedded.open(self.app, Card, .{
+            .keeper = try guides_ui.keeperModel(owner, self.app, self, subject),
             .place = try .new(owner, self, placeOf),
             .status = try .new(owner, self.app, statusOf),
             .saved = try .new(owner, self.app, savedOf),
             .trip = try .new(owner, self.app, tripOf),
             .notice = try .new(owner, self.app, noticeOf),
             .action = try .init(owner, Actions{ .view = self }, act),
-        }, &.{.{
-            .kind = "guide-keeper",
-            .surface = .{ .context = self, .create = createKeeper },
-        }});
+        });
         ui.append(self.root, content);
-        try self.keeper.watch(owner);
         _ = try g.RenderEffect.new(owner, self, show);
     }
 
@@ -86,15 +80,7 @@ pub const Details = struct {
         }
     }
 
-    // Temporary native surface until the Guides component can be composed directly.
-    fn createKeeper(raw: ?*anyopaque, _: native.sdk.Ref, _: [*:0]const u8, _: *?*anyopaque) callconv(.c) ?*c.GtkWidget {
-        const self: *Details = @ptrCast(@alignCast(raw.?));
-        self.keeper.build(self.app, self, subject);
-        return self.keeper.root;
-    }
-
-    fn subject(ctx: *anyopaque) anyerror!guides.Subject {
-        const self: *Details = @ptrCast(@alignCast(ctx));
+    fn subject(self: *Details) anyerror!guides.Subject {
         const index = try self.app.browse.selected.get() orelse return .none;
         return .{ .place = World.fromBundled(self.app.map, index) };
     }
@@ -186,14 +172,6 @@ pub const Details = struct {
             .save => try app.browse.toggleSaved(index),
             .show => try app.showOnMap(index),
             .add => try app.addToTrip(index),
-            .website => {
-                if (place.website.len == 0) return;
-                const uri = try app.rt.allocator.dupeSentinel(u8, place.website, 0);
-                defer app.rt.allocator.free(uri);
-                const launcher = c.gtk_uri_launcher_new(uri.ptr);
-                defer c.g_object_unref(launcher);
-                c.gtk_uri_launcher_launch(launcher, @ptrCast(self.display), null, null, null);
-            },
             .copy_address => {
                 var buf: [400]u8 = undefined;
                 const sep: []const u8 = if (place.street.len != 0 and place.city.len != 0) ", " else "";
