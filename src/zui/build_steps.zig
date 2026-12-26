@@ -39,6 +39,26 @@ pub const Component = struct {
     }
 };
 
+const Named = struct { path: String, component: Component };
+
+/// Keep discovery independent of authored script contents. Imports refer
+/// to the same staged module no matter which component imports it.
+fn linkComponents(components: []const Named) void {
+    for (components) |parent| {
+        const mod = parent.component.module;
+        for (components) |child| {
+            if (mod != child.component.module) mod.addImport(child.path, child.component.module);
+        }
+        // A bare sibling name takes precedence over a file at the app root.
+        const dir = std.fs.path.dirname(parent.path) orelse continue;
+        for (components) |child| {
+            if (mod == child.component.module) continue;
+            if (std.mem.eql(u8, dir, std.fs.path.dirname(child.path) orelse continue))
+                mod.addImport(std.fs.path.basename(child.path), child.component.module);
+        }
+    }
+}
+
 pub const Compiler = struct {
     b: *Build,
     tool: *Step.Compile,
@@ -71,25 +91,31 @@ pub const Compiler = struct {
     pub fn addDirectory(c: Compiler, root: Path, authored_root: String, consumers: []const *Step.Compile) void {
         const b = c.b;
         std.debug.assert(root.src_path.owner == b);
-        c.scan(root.src_path.sub_path, authored_root, "", consumers) catch |err| {
+        var components: std.ArrayList(Named) = .empty;
+        c.scan(root.src_path.sub_path, authored_root, "", &components) catch |err| {
             const failure = b.addFail(b.fmt("Scanning {s} for ZUI components failed ({s})", .{ authored_root, @errorName(err) }));
             for (consumers) |consumer| consumer.step.dependOn(&failure.step);
+            return;
         };
+        linkComponents(components.items);
+        for (consumers) |consumer| {
+            for (components.items) |entry| {
+                consumer.root_module.addImport(entry.path, entry.component.module);
+                entry.component.depend(&consumer.step);
+            }
+        }
     }
 
-    fn scan(c: Compiler, dir: String, authored_root: String, prefix: String, consumers: []const *Step.Compile) !void {
+    fn scan(c: Compiler, dir: String, authored_root: String, prefix: String, components: *std.ArrayList(Named)) !void {
         const b = c.b;
         for (try entries(b, dir, .file)) |name| {
             if (!std.mem.endsWith(u8, name, ".zui")) continue;
             const path = b.fmt("{s}{s}", .{ prefix, name });
             const generated = c.componentAt(b.fmt("{s}/{s}", .{ authored_root, path }), b.path(b.pathJoin(&.{ dir, name })));
-            for (consumers) |consumer| {
-                consumer.root_module.addImport(path, generated.module);
-                generated.depend(&consumer.step);
-            }
+            try components.append(b.allocator, .{ .path = path, .component = generated });
         }
         for (try entries(b, dir, .directory)) |name| {
-            try c.scan(b.pathJoin(&.{ dir, name }), authored_root, b.fmt("{s}{s}/", .{ prefix, name }), consumers);
+            try c.scan(b.pathJoin(&.{ dir, name }), authored_root, b.fmt("{s}{s}/", .{ prefix, name }), components);
         }
     }
 
@@ -214,10 +240,15 @@ fn addCase(b: *Build, gate: *Step, compiler: Compiler, checker: *Step.Compile, d
         return;
     }
 
-    const generated = compiler.component(input);
+    var components: std.ArrayList(Named) = .empty;
+    try compiler.scan(dir, dir, "", &components);
+    linkComponents(components.items);
+    const generated = for (components.items) |entry| {
+        if (std.mem.eql(u8, entry.path, "input.zui")) break entry.component;
+    } else return error.MissingInput;
     const check = b.addRunArtifact(checker);
     check.setName(b.fmt("compare {s}", .{dir}));
-    generated.depend(&check.step);
+    for (components.items) |entry| entry.component.depend(&check.step);
     gate.dependOn(&check.step);
     if (type_error) {
         check.addFileArg(b.path(b.fmt("{s}/zig-error.txt", .{dir})));
@@ -225,9 +256,20 @@ fn addCase(b: *Build, gate: *Step, compiler: Compiler, checker: *Step.Compile, d
         check.addFileArg(generated.map);
         check.addArgs(&.{ b.graph.zig_exe, "build-obj", "-fno-emit-bin", "--color", "off", "--dep", "component" });
         check.addPrefixedFileArg("-Mroot=", b.path("tests/zui/reachable.zig"));
-        check.addArgs(&.{ "--dep", "z_kit", "--dep", "reactive_graph", "--dep", "reactive_stores" });
-        check.addArgs(&.{ "--dep", "zui_rt" });
-        check.addPrefixedFileArg("-Mcomponent=", generated.zig);
+        // Mirror the build's exact module aliases in the diagnostic subprocess.
+        for (components.items, 0..) |entry, i| {
+            const mod = entry.component.module;
+            var imports = mod.import_table.iterator();
+            while (imports.next()) |dep| {
+                const name = dep.key_ptr.*;
+                const arg = for (components.items, 0..) |other, j| {
+                    if (other.component.module == dep.value_ptr.*)
+                        break b.fmt("{s}={s}", .{ name, moduleName(b, other, j) });
+                } else name;
+                check.addArgs(&.{ "--dep", arg });
+            }
+            check.addPrefixedFileArg(b.fmt("-M{s}=", .{moduleName(b, entry, i)}), entry.component.zig);
+        }
         check.addArgs(&.{ "--dep", "z_kit", "--dep", "reactive_graph", "--dep", "reactive_stores" });
         check.addPrefixedFileArg("-Mzui_rt=", b.path("src/native/zui_runtime.zig"));
         check.addPrefixedFileArg("-Mz_kit=", b.path("src/root.zig"));
@@ -250,9 +292,16 @@ fn addCase(b: *Build, gate: *Step, compiler: Compiler, checker: *Step.Compile, d
     const runner = if (contains(files, "run.zig")) b.fmt("{s}/run.zig", .{dir}) else "tests/zui/mount.zig";
     const mod = compiler.module(b.path(runner));
     mod.addImport("component", generated.module);
+    for (components.items) |entry| {
+        if (entry.component.module != generated.module) mod.addImport(entry.path, entry.component.module);
+    }
     const tests = b.addTest(.{ .root_module = mod });
-    generated.depend(&tests.step);
+    for (components.items) |entry| entry.component.depend(&tests.step);
     const run = b.addRunArtifact(tests);
     run.setName(b.fmt("run {s}", .{dir}));
     gate.dependOn(&run.step);
+}
+
+fn moduleName(b: *Build, entry: Named, index: usize) String {
+    return if (std.mem.eql(u8, entry.path, "input.zui")) "component" else b.fmt("child_{d}", .{index});
 }
