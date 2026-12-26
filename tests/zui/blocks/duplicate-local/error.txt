@@ -1,0 +1,3 @@
+tests/zui/blocks/duplicate-local/input.zui:1:22: error: duplicate each binding 'item'
+{#each rows as item, item (item.id)}{/each}
+                     ^
