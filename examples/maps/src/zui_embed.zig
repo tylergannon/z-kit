@@ -1,0 +1,114 @@
+//! Mounts a generated component as a GTK subtree in the Maps shell.
+const std = @import("std");
+const c = @import("c");
+const g = @import("reactive_graph");
+const native = @import("z_kit").native;
+const zui = @import("zui_rt");
+const Bridge = @import("bridge.zig").Bridge;
+const App = @import("state.zig").App;
+
+const Host = opaque {};
+extern fn zv_gtk_new_embedded(u32, *const fn (?*anyopaque, u32, *const native.sdk.Input) callconv(.c) c_int, ?*anyopaque) ?*Host;
+extern fn zv_gtk_root(*Host) ?*c.GtkWidget;
+extern fn zv_gtk_free(*Host) void;
+extern fn zv_gtk_apply(?*anyopaque, u32, [*]const native.sdk.Op, usize) c_int;
+
+/// Keep this value and any borrowed props at stable addresses until close.
+/// The shell closes remaining views on shutdown and construction rollback.
+pub const Embedded = struct {
+    bridge: *Bridge = undefined,
+    doc: native.Document = undefined,
+    owner: g.Owner = undefined,
+    host: ?*Host = null,
+
+    pub fn open(self: *Embedded, app: *App, comptime Component: type, props: Component.Props) !*c.GtkWidget {
+        if (self.host != null) return error.AlreadyMounted;
+        self.bridge = Bridge.fromWorker(app.worker);
+        self.doc = .init(app.rt.allocator);
+        errdefer self.doc.deinit();
+        self.doc.hooks = zui.hooks(app.rt);
+        const host = zv_gtk_new_embedded(native.sdk.version, input, self) orelse return error.NoGtkDisplay;
+        errdefer zv_gtk_free(host);
+        self.owner = try app.owner.child();
+        errdefer self.owner.deinit();
+
+        try self.doc.bind(.{ .context = host, .apply = zv_gtk_apply });
+        const root = try self.doc.createElement(.column);
+        try self.doc.mount(root);
+        try Component.mount(try self.owner.child(), &self.doc, root, null, props);
+        try self.doc.commit();
+        const widget = zv_gtk_root(host) orelse return error.MissingEmbeddedRoot;
+        try self.bridge.addDocument(&self.doc, self.owner);
+        errdefer self.bridge.removeDocument(&self.doc);
+        try self.owner.onCleanup(self, release);
+        self.host = host;
+        return widget;
+    }
+
+    pub fn close(self: *Embedded) void {
+        if (self.host != null) self.owner.deinit();
+    }
+
+    // Child scopes (including every generated listener) have already closed.
+    fn release(self: *Embedded) void {
+        zv_gtk_free(self.host.?);
+        self.doc.deinit();
+        self.bridge.removeDocument(&self.doc);
+        self.* = .{};
+    }
+
+    fn input(raw: ?*anyopaque, version: u32, event: *const native.sdk.Input) callconv(.c) c_int {
+        if (version != native.sdk.version) return 1;
+        const self: *Embedded = @ptrCast(@alignCast(raw.?));
+        // Dispatch settles the shared graph and flushes the event target.
+        // Sibling documents may now have pending writes but no queued work.
+        defer self.bridge.commitDocuments() catch |err| std.log.err("Maps document commit failed: {t}", .{err});
+        self.doc.dispatch(event.*) catch |err| {
+            std.log.err("Maps component input failed: {t}", .{err});
+            return 1;
+        };
+        return 0;
+    }
+};
+
+test "input settles a sibling even when the executor has no work left for GLib" {
+    const t = std.testing;
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    var bridge: Bridge = .{ .rt = &rt, .worker = undefined, .source = undefined };
+    var view: Embedded = .{ .bridge = &bridge, .doc = .init(t.allocator) };
+    defer view.doc.deinit();
+    var sibling = native.Document.init(t.allocator);
+    defer sibling.deinit();
+    const owner = try g.Owner.new(&rt);
+    defer owner.deinit();
+    view.doc.hooks = zui.hooks(&rt);
+    try bridge.addDocument(&view.doc, owner);
+    try bridge.addDocument(&sibling, owner);
+    const button = try view.doc.createElement(.button);
+    try view.doc.mount(button);
+    const Update = struct {
+        value: g.RwSignal(bool),
+        doc: *native.Document,
+        node: native.Node,
+
+        fn click(self: @This(), _: *native.Document, _: native.Event) !void {
+            try self.value.set(true);
+        }
+
+        fn render(self: @This()) !void {
+            try self.doc.setAttribute(self.node, .hidden, try self.value.get());
+        }
+    };
+    const label = try sibling.createElement(.label);
+    try sibling.mount(label);
+    const update = Update{ .value = try .new(owner, false), .doc = &sibling, .node = label };
+    _ = try g.RenderEffect.new(owner, update, Update.render);
+    try zui.listen(owner, &view.doc, button, .click, update, Update.click);
+    try bridge.commitDocuments();
+    const event = try view.doc.inputFor(button, .click);
+    try t.expectEqual(0, Embedded.input(&view, native.sdk.version, &event));
+    try t.expect((try sibling.getAttribute(label, .hidden)).?);
+    try t.expect(!rt.executor.hasWork());
+    try t.expectEqual(0, sibling.batch.ops.items.len);
+}
