@@ -19,6 +19,9 @@
  * back to the host's default. Text attributes use `bytes`, those marked `real`
  * use `real`, all others `value`.
  * PERFORM asks for something done once, in its place in the batch.
+ * LISTEN says whether anyone listens at an element for an event that a host has
+ * to make itself ready for: POINTER_ENTER, POINTER_LEAVE and DROP. `detail` is
+ * the event, `value` a boolean. The document tells of no other events.
  */
 #define ZV_ABI_VERSION 1u
 
@@ -30,7 +33,7 @@ typedef struct {
 /* Generation zero is the null reference. Slot zero is a valid live slot. */
 enum {
     ZV_CREATE = 1, ZV_PLACE, ZV_MOUNT, ZV_TEXT, ZV_ATTR, ZV_PERFORM, ZV_REMOVE,
-    ZV_DESTROY, ZV_ATTACHMENT
+    ZV_DESTROY, ZV_ATTACHMENT, ZV_LISTEN
 };
 /* What CREATE makes. */
 enum {
@@ -40,7 +43,7 @@ enum {
     ZV_SELECT, ZV_NUMBER, ZV_SEARCH, ZV_PROGRESS, ZV_LINK, ZV_GRID, ZV_LIST,
     ZV_LIST_ITEM, ZV_WINDOW
 };
-/* Every host's fields hold this much. A longer `value` is refused, not cut. */
+/* Every host's fields hold this much. A longer `value` is refused, not cut. So is a longer `draggable`. */
 enum { ZV_FIELD_MAX_BYTES = 65534 };
 enum {
     ZV_ATTR_VALUE = 1,    /* text */
@@ -89,7 +92,9 @@ enum {
     ZV_ATTR_ANCHOR_H,     /* number */
     ZV_ATTR_TITLE,        /* text */
     ZV_ATTR_WIDTH,        /* number: what a window opens at */
-    ZV_ATTR_HEIGHT        /* number */
+    ZV_ATTR_HEIGHT,       /* number */
+    ZV_ATTR_DRAGGABLE,    /* text: what the user carries off by dragging the element. Empty is as unset. */
+    ZV_ATTR_TITLEBAR      /* boolean: a header in a column or row is the title bar of its window */
 };
 enum {
     ZV_CURSOR_DEFAULT = 0, ZV_CURSOR_NONE, ZV_CURSOR_POINTER, ZV_CURSOR_TEXT,
@@ -106,7 +111,10 @@ enum {
     ZV_CLICK = 1, ZV_EDIT, ZV_TOGGLE, ZV_KEYDOWN, ZV_FOCUS, ZV_BLUR,
     ZV_CHANGE,   /* A choice, amount or position. Of a list item, whether it is chosen. */
     ZV_ACTIVATE, /* Enter in a field, or a list item opened. */
-    ZV_REJECT    /* Text the user entered was refused whole by `max_bytes`. */
+    ZV_REJECT,   /* Text the user entered was refused whole by `max_bytes`. */
+    ZV_POINTER_ENTER, /* The pointer is over the element or something in it, and was not. */
+    ZV_POINTER_LEAVE,
+    ZV_DROP      /* `bytes` was let go here, never empty. It may come from another program. */
 };
 enum {
     ZV_KEY_NONE = 0, ZV_KEY_ENTER, ZV_KEY_ESCAPE, ZV_KEY_TAB, ZV_KEY_BACKSPACE,
@@ -127,12 +135,12 @@ enum { ZV_SOURCE_TEST = 0, ZV_SOURCE_NATIVE };
 
 typedef struct {
     uint32_t code;
-    uint32_t detail; /* Kind for CREATE, key for ATTR, command for PERFORM. */
+    uint32_t detail; /* Kind for CREATE, key for ATTR, command for PERFORM, event for LISTEN. */
     ZvRef target;
     ZvRef parent;
     ZvRef after; /* Previous sibling laid out beside it, or null for first. */
     uint64_t attachment;
-    uint32_t value;   /* ATTR: boolean, number or choice. */
+    uint32_t value;   /* ATTR: boolean, number or choice. LISTEN: boolean. */
     uint32_t present; /* ATTR: zero to unset. */
     const uint8_t *bytes;
     size_t len;

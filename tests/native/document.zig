@@ -1262,3 +1262,121 @@ test "Windows: one hangs from its parent, takes no place there and tells of bein
     try equal(@as(?bool, false), try doc.getAttribute(window, .open));
     try equal(1, heard.count);
 }
+
+test "Listeners: a host is told once when it has to look out for an event, and when it no longer has" {
+    var fault: std.testing.FailingAllocator = .init(allocator, .{});
+    var record: Record = .init(allocator);
+    defer record.deinit();
+    var doc = Document.init(fault.allocator());
+    defer doc.deinit();
+    try doc.bind(record.consumer());
+    const root = try doc.createElement(.column);
+    const card = try doc.createElement(.row);
+    try doc.insert(root, card, null);
+    var count: Count = .{ .doc = &doc };
+    const first = try doc.addEventListener(card, .drop, Count.call, &count, null);
+    const second = try doc.addEventListener(card, .drop, Count.call, &count, null);
+    const enter = try doc.addEventListener(card, .pointerenter, Count.call, &count, null);
+    _ = try doc.addEventListener(card, .keydown, Count.call, &count, null);
+    try doc.mount(root);
+    try doc.commit();
+    const said = struct {
+        fn since(r: *Record, text: []const u8) !void {
+            const trace = r.trace.written();
+            var lines = std.mem.splitScalar(u8, trace, '\n');
+            var got: std.ArrayList(u8) = .empty;
+            defer got.deinit(allocator);
+            while (lines.next()) |line| {
+                if (!std.mem.startsWith(u8, line, "listen")) continue;
+                try got.appendSlice(allocator, line);
+                try got.append(allocator, ';');
+            }
+            try strings(text, got.items);
+            r.trace.clearRetainingCapacity();
+        }
+    }.since;
+    try said(&record, "listen 1 drop 1;listen 1 pointerenter 1;");
+
+    // Taking one off allocates nothing, and is told with the next batch though nothing else changed.
+    fault.fail_index = fault.alloc_index;
+    try doc.removeEventListener(first);
+    try doc.commitPending();
+    try said(&record, "");
+    try doc.removeEventListener(second);
+    try doc.removeEventListener(enter);
+    fault.fail_index = std.math.maxInt(usize);
+    try doc.commitPending();
+    try said(&record, "listen 1 drop 0;listen 1 pointerenter 0;");
+
+    // One swapped for another leaves the host listening. One that goes with its element needs no word.
+    const third = try doc.addEventListener(card, .drop, Count.call, &count, null);
+    try doc.commit();
+    record.trace.clearRetainingCapacity();
+    try doc.removeEventListener(third);
+    const fourth = try doc.addEventListener(card, .drop, Count.call, &count, null);
+    try doc.commit();
+    try said(&record, "listen 1 drop 1;");
+    try doc.removeEventListener(fourth);
+    try doc.destroyTree(card);
+    try doc.commit();
+    try said(&record, "");
+}
+
+test "Pointer and drop: entering is the target's own news, a drop is passed up with its text" {
+    var state: Mutate = .{};
+    var doc = Document.init(allocator);
+    defer doc.deinit();
+    const root = try doc.createElement(.column);
+    const card = try doc.createElement(.row);
+    try doc.insert(root, card, null);
+    try doc.mount(root);
+    const note = struct {
+        fn call(context: ?*anyopaque, inner: *Document, event: ui.Event) !void {
+            const self: *Mutate = @ptrCast(@alignCast(context.?));
+            switch (event.data) {
+                .pointerenter => self.log('e'),
+                .pointerleave => self.log('l'),
+                .drop => |drop| {
+                    try strings("place:7", drop.payload);
+                    self.log('d');
+                },
+                else => unreachable,
+            }
+            _ = inner;
+        }
+    }.call;
+    for ([_]Node{ root, card }) |node| {
+        for ([_]ui.events.Kind{ .pointerenter, .pointerleave, .drop }) |kind| _ = try doc.addEventListener(node, kind, note, &state, null);
+    }
+    try send(&doc, card, .pointerenter);
+    try send(&doc, card, .{ .drop = .{ .payload = "place:7" } });
+    try send(&doc, card, .pointerleave);
+    try strings("eddl", state.calls[0..state.count]);
+
+    // Empty text is no drop. A disabled element only hears that the pointer has gone.
+    state.count = 0;
+    try send(&doc, card, .{ .drop = .{ .payload = "" } });
+    try doc.setAttribute(root, .disabled, true);
+    try send(&doc, card, .pointerenter);
+    try send(&doc, card, .{ .drop = .{ .payload = "place:7" } });
+    try send(&doc, card, .pointerleave);
+    try strings("l", state.calls[0..state.count]);
+
+    // Nothing reaches an element by a word from before it was taken out.
+    const stale = try doc.inputFor(card, .pointerleave);
+    try doc.remove(card);
+    try doc.insert(root, card, null);
+    try doc.dispatch(stale);
+    try equal(1, state.count);
+}
+
+test "Attributes: what is dragged fits a field, and only a header is a title bar" {
+    var doc = Document.init(allocator);
+    defer doc.deinit();
+    const row = try doc.createElement(.row);
+    const long: [ui.sdk.max_field_bytes + 1]u8 = @splat('x');
+    try doc.setAttribute(row, .draggable, long[1..]);
+    try fails(error.TextTooLong, doc.setAttribute(row, .draggable, &long));
+    try expect(ui.supports(.header, .titlebar) and !ui.supports(.row, .titlebar));
+    try expect(!ui.supports(.popover, .draggable) and !ui.supports(.window, .draggable));
+}

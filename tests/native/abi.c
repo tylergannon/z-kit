@@ -8,7 +8,8 @@
 _Static_assert(ZV_ABI_VERSION == 1, "ABI version");
 _Static_assert(ZV_CREATE == 1 && ZV_PLACE == 2 && ZV_MOUNT == 3 &&
                ZV_TEXT == 4 && ZV_ATTR == 5 && ZV_PERFORM == 6 &&
-               ZV_REMOVE == 7 && ZV_DESTROY == 8 && ZV_ATTACHMENT == 9,
+               ZV_REMOVE == 7 && ZV_DESTROY == 8 && ZV_ATTACHMENT == 9 &&
+               ZV_LISTEN == 10,
                "operation tags");
 _Static_assert(ZV_TEXT_NODE == 1 && ZV_COLUMN == 2 && ZV_ROW == 3 &&
                ZV_BUTTON == 4 && ZV_FIELD == 5 && ZV_CHECKBOX == 6 &&
@@ -63,7 +64,9 @@ _Static_assert(ZV_ATTR_VALUE == 1 && ZV_ATTR_CHECKED == 2 &&
                ZV_ATTR_ANCHOR_H == 44 &&
                ZV_ATTR_TITLE == 45 &&
                ZV_ATTR_WIDTH == 46 &&
-               ZV_ATTR_HEIGHT == 47, "attribute tags");
+               ZV_ATTR_HEIGHT == 47 &&
+               ZV_ATTR_DRAGGABLE == 48 &&
+               ZV_ATTR_TITLEBAR == 49, "attribute tags");
 _Static_assert(ZV_CURSOR_DEFAULT == 0 &&
                ZV_CURSOR_NONE == 1 &&
                ZV_CURSOR_POINTER == 2 &&
@@ -87,7 +90,8 @@ _Static_assert(ZV_DO_FOCUS == 1 && ZV_DO_SELECT_ALL == 2 &&
                ZV_DO_SCROLL_INTO_VIEW == 3 && ZV_DO_INVALIDATE == 4, "command tags");
 _Static_assert(ZV_CLICK == 1 && ZV_EDIT == 2 && ZV_TOGGLE == 3 &&
                ZV_KEYDOWN == 4 && ZV_FOCUS == 5 && ZV_BLUR == 6 &&
-               ZV_CHANGE == 7 && ZV_ACTIVATE == 8 && ZV_REJECT == 9, "input tags");
+               ZV_CHANGE == 7 && ZV_ACTIVATE == 8 && ZV_REJECT == 9 &&
+               ZV_POINTER_ENTER == 10 && ZV_POINTER_LEAVE == 11 && ZV_DROP == 12, "input tags");
 _Static_assert(ZV_KEY_NONE == 0 && ZV_KEY_ENTER == 1 && ZV_KEY_ESCAPE == 2 &&
                ZV_KEY_TAB == 3 && ZV_KEY_BACKSPACE == 4 && ZV_KEY_UP == 5 &&
                ZV_KEY_DOWN == 6 && ZV_KEY_LEFT == 7 && ZV_KEY_RIGHT == 8 &&

@@ -16,6 +16,11 @@ void zv_gtk_run(ZvGtk *);
  * mounts the document, zv_gtk_root gives its root widget, which the caller puts
  * wherever it likes. zv_gtk_free takes it out again. Call that while the
  * containers around it are alive or after they have let go of it.
+ *
+ * A `titlebar` header in the document becomes the title bar of that window, if
+ * the window has none. Put it there before the window is shown. GTK cannot give
+ * a window its first title bar, or take away its only one, while it is on
+ * screen, so such a window goes away for a moment and comes back.
  */
 ZvGtk *zv_gtk_new_embedded(uint32_t version, ZvDispatchInput, void *user);
 GtkWidget *zv_gtk_root(ZvGtk *);
