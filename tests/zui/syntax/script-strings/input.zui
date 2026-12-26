@@ -1,0 +1,10 @@
+<!-- The script can follow a leading markup comment. -->
+<script lang="zig">
+const quoted = "literal \"</script>\"";
+// </script> is still part of this Zig comment.
+const lines =
+    \\</script>
+    \\<label>{#if ignored}
+;
+</script>
+<label tooltip={quoted}>{lines}</label>

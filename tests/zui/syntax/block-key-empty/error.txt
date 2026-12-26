@@ -1,0 +1,3 @@
+tests/zui/syntax/block-key-empty/input.zui:1:23: error: expected each key expression
+{#each items as item ()}
+                      ^

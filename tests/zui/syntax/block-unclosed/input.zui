@@ -1,0 +1,4 @@
+<column>
+    {#snippet entry()}
+        <label>Entry</label>
+</column>
