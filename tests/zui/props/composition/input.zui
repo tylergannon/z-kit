@@ -1,0 +1,17 @@
+<script lang="zig">
+const Child = @import("Child.zui");
+const g = @import("reactive_graph");
+pub const Props = struct {
+    title: g.ReadSignal([]const u8),
+    selected: g.RwSignal(bool),
+    clicks: *usize,
+};
+increment: usize = 2,
+fn clicked(self: *Self, value: bool) !void {
+    if (value) self.props.clicks.* += self.increment;
+}
+fn changed(self: *Self, value: bool) !void {
+    if (!value) self.props.clicks.* += 1;
+}
+</script>
+<Child title={title} bind:selected={props.selected} on_click={clicked} on_change={try changed(event)} id="save" enabled />

@@ -1,0 +1,10 @@
+<script lang="zig">
+const Reader = @import("Reader.zui");
+pub const Props = struct { fail: bool = false };
+label: []const u8 = "shared",
+pub fn init(self: *Self, owner: zui_g.Owner) !void {
+    try owner.provideContext(Reader.Theme{ .name = self.label });
+}
+</script>
+<Reader fail={fail} />
+<Reader />

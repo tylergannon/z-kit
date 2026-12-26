@@ -1,0 +1,11 @@
+<script lang="zig">
+pub const Props = struct { fail: bool = false };
+pub const Theme = struct { name: []const u8 };
+theme: Theme = undefined,
+pub fn init(self: *Self, owner: zui_g.Owner) !void {
+    self.theme = owner.useContext(Theme) orelse return error.NoTheme;
+    try owner.provideContext(Theme{ .name = "local" });
+    if (self.props.fail) return error.InitFailed;
+}
+</script>
+<label>{theme.name}</label>

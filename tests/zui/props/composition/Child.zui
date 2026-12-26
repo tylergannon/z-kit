@@ -1,0 +1,20 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+const ui = @import("z_kit").native;
+const rt = @import("zui_rt");
+pub const Props = struct {
+    title: g.ReadSignal([]const u8),
+    selected: g.RwSignal(bool),
+    on_click: rt.Callback(bool),
+    on_change: ?rt.Callback(bool) = null,
+    id: []const u8,
+    enabled: bool = false,
+};
+fn toggle(self: *Self, _: ui.Event) !void {
+    const next = !try self.props.selected.getUntracked();
+    try self.props.selected.set(next);
+    try self.props.on_click.call(next);
+    if (self.props.on_change) |notify| try notify.call(next);
+}
+</script>
+<button id={id} disabled={!enabled} onclick={toggle}>{try title.get()}</button>

@@ -1,0 +1,8 @@
+<script lang="zig">
+const Child = @import("Child.zui");
+pub const Props = struct { content: *?@import("zui_rt").Snippet };
+label: []const u8 = "from parent",
+</script>
+<Child content={content}>
+    <label>{label}</label>
+</Child>
