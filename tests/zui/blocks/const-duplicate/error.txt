@@ -1,0 +1,3 @@
+tests/zui/blocks/const-duplicate/input.zui:3:13: error: duplicate @const binding 'v'
+    {@const v = "two"}
+            ^

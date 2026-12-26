@@ -22,9 +22,22 @@ pub fn compile(s: *Source) src.Error!Output {
 }
 
 fn lowerBody(s: *Source, scope: plan.Scope, nodes: syntax.Body) src.Error!plan.Body {
-    const ops = try s.arena.alloc(plan.Op, nodes.len);
+    var count: usize = 0;
+    for (nodes) |node| if (node.data == .constant) {
+        count += 1;
+    };
+    const ops = try s.arena.alloc(plan.Op, nodes.len - count);
+    const declarations = try s.arena.alloc(plan.Symbol, count);
+    var visible = plan.Scope{ .parent = &scope, .symbols = &.{}, .path = scope.path };
     var counts: std.StringHashMapUnmanaged(usize) = .empty;
-    for (ops, nodes) |*op, node| {
+    for (nodes, 0..) |node, i| {
+        if (node.data == .constant) {
+            const index = visible.symbols.len;
+            declarations[index] = try blocks.constant(s, visible, node.data.constant);
+            visible.symbols = declarations[0 .. index + 1];
+            continue;
+        }
+        const op = &ops[i - visible.symbols.len];
         const stem = if (node.data == .tag) node.data.tag.name.text(s) else @tagName(node.data);
         const counter = try counts.getOrPut(s.arena, stem);
         if (!counter.found_existing) counter.value_ptr.* = 0;
@@ -33,12 +46,13 @@ fn lowerBody(s: *Source, scope: plan.Scope, nodes: syntax.Body) src.Error!plan.B
             .span = node.span,
             .name = try std.fmt.allocPrint(s.arena, "{s}_{s}_{d}", .{ scope.path, stem, counter.value_ptr.* }),
         };
-        var nested = scope;
+        var nested = visible;
         nested.path = site.name;
         op.site = site;
         op.data = switch (node.data) {
+            .constant => unreachable,
             .text => |span| .{ .text = span },
-            .expr => |span| .{ .effect_text = try script.expression(s, scope, span) },
+            .expr => |span| .{ .effect_text = try script.expression(s, visible, span) },
             .tag => |tag| if (std.ascii.isUpper(tag.name.text(s)[0]))
                 .{ .component = try props.lower(s, nested, tag, lowerBody) }
             else
@@ -65,6 +79,7 @@ fn element(s: *Source, scope: plan.Scope, tag: syntax.Tag) src.Error!plan.Elemen
     var excess: ?usize = null;
     var words_only = true;
     for (tag.children) |child| {
+        if (child.data == .constant) continue;
         if (kind == .list and (child.data == .text or child.data == .expr))
             return s.fail(child.span.start, "<list> takes only <list_item> children", .{});
         if (child.data == .tag) {

@@ -1,0 +1,3 @@
+{#each rows as row (row.id)}
+    {@const row = "again"}
+{/each}

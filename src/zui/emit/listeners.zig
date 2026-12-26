@@ -9,16 +9,19 @@ const Writer = output.Writer;
 pub fn event(w: *Writer, pass: output.Pass, site: plan.Site, ev: plan.Event) src.Error!void {
     const first = w.pos;
     const name = ev.name.text(w.source);
+    var defs: plan.Constants = .{};
+    if (ev.handler == .deferred) try defs.add(w.source.arena, ev.handler.deferred);
     const captures = switch (ev.handler) {
         .named => &.{},
-        .deferred => |expr| try locals(w, expr),
+        .deferred => |expr| try locals(w, expr, defs),
     };
     if (pass == .mount) {
         // Capture handles, never a pointer into a row or the position at mount.
         if (captures.len != 0) {
             try w.write("    {\n        const zui_capture = .{ .state = zui_state");
             for (captures, 0..) |ref, i| {
-                try w.print(", .v{d} = zui_locals.get(\"{f}\")", .{ i, std.zig.fmtString(ref.symbol.name.text(w.source)) });
+                try w.print(", .v{d} = ", .{i});
+                try state.local(w, ref.symbol, "zui_locals");
             }
             try w.write(" };\n    ");
         }
@@ -48,7 +51,7 @@ pub fn event(w: *Writer, pass: output.Pass, site: plan.Site, ev: plan.Event) src
                 try w.copy(span);
                 try w.write("(zui_pin.get(), zui_event);\n");
             },
-            .deferred => |expr| try deferred(w, expr, captures, indent),
+            .deferred => |expr| try deferred(w, expr, defs, captures, indent),
         }
         if (captures.len != 0) try w.write("        }\n    };\n");
         try w.write("}\n");
@@ -56,23 +59,23 @@ pub fn event(w: *Writer, pass: output.Pass, site: plan.Site, ev: plan.Event) src
     try w.mark(first, ev.name.start, .start);
 }
 
-fn localIndex(refs: []const plan.Reference, ref: plan.Reference) ?usize {
-    for (refs, 0..) |other, i| if (ref.symbol.name.start == other.symbol.name.start) return i;
-    return null;
+fn locals(w: *Writer, expr: plan.Expr, defs: plan.Constants) src.Error![]const plan.Reference {
+    var result: std.ArrayList(plan.Reference) = .empty;
+    for (defs.ordered.items) |sym| try addLocals(w, &result, sym.initializer.?.*);
+    try addLocals(w, &result, expr);
+    return result.items;
 }
 
-fn locals(w: *Writer, expr: plan.Expr) src.Error![]const plan.Reference {
-    var result: std.ArrayList(plan.Reference) = .empty;
+fn addLocals(w: *Writer, result: *std.ArrayList(plan.Reference), expr: plan.Expr) src.Error!void {
     for (expr.refs) |ref| switch (ref.symbol.kind) {
-        .item, .index, .parameter => if (localIndex(result.items, ref) == null) {
+        .item, .index, .parameter => if (state.localIndex(result.items, ref) == null) {
             try result.append(w.source.arena, ref);
         },
         else => {},
     };
-    return result.items;
 }
 
-fn deferred(w: *Writer, expr: plan.Expr, captures: []const plan.Reference, indent: []const u8) src.Error!void {
+fn deferred(w: *Writer, expr: plan.Expr, defs: plan.Constants, captures: []const plan.Reference, indent: []const u8) src.Error!void {
     try w.print("{s}const props = zui_pin.get().props;\n{s}_ = &props;\n", .{ indent, indent });
     try w.print("{s}const event = zui_event;\n{s}_ = &event;\n", .{ indent, indent });
     // Resolve each live row signal once at dispatch. A stale row skips the
@@ -86,21 +89,9 @@ fn deferred(w: *Writer, expr: plan.Expr, captures: []const plan.Reference, inden
         try w.write(";\n");
         try w.mark(start, ref.token.start, .start);
     }
-    // Use expression context even for block and conditional handler bodies.
-    try w.write(indent);
-    try w.write("return ");
-    var start = expr.span.start;
-    var from: usize = 0;
-    for (expr.refs, 0..) |ref, i| {
-        const which = localIndex(captures, ref) orelse continue;
-        try state.expression(w, .{ .span = .{ .start = start, .end = ref.token.start }, .refs = expr.refs[from..i] });
-        const pos = w.pos;
-        try w.print("zui_local_{d}", .{which});
-        try w.mark(pos, ref.token.start, .start);
-        start = ref.token.end;
-        from = i + 1;
-    }
-    try state.expression(w, .{ .span = .{ .start = start, .end = expr.span.end }, .refs = expr.refs[from..] });
+    try state.constants(w, defs.ordered.items, indent, .{ .captures = captures });
+    try w.print("{s}return ", .{indent});
+    try state.emitExpression(w, expr, .{ .captures = captures });
     try w.write(";\n");
 }
 
@@ -115,6 +106,9 @@ pub fn binding(w: *Writer, pass: output.Pass, site: plan.Site, bind: plan.Bindin
         \\        _ = &props;
         \\
     );
+    var defs: plan.Constants = .{};
+    try defs.add(w.source.arena, bind.target);
+    try state.constants(w, defs.ordered.items, "        ", .{});
     const name = bind.name.text(w.source);
     if (std.mem.eql(u8, name, "this")) {
         try w.write("        ");

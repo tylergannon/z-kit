@@ -75,7 +75,13 @@ pub fn conditional(w: *Writer, pass: out.Pass, site: plan.Site, arms: []const pl
         try w.print("fn zui_select_{s}(zui_ctx: {s}) anyerror!?usize {{\n", .{ site.name, ctx });
         try unpack(w, w.locals);
         try pin(w);
+        // A later arm's reads are conditional too. Emit new dependencies
+        // below preceding returns and reuse those already in scope.
+        var defs: plan.Constants = .{};
         for (arms, 0..) |arm, i| {
+            const prior = defs.ordered.items.len;
+            if (arm.condition) |cond| try defs.add(w.source.arena, cond);
+            try state.constants(w, defs.ordered.items[prior..], "    ", .{});
             try w.write("    ");
             if (arm.condition) |cond| {
                 try w.write("if (");
@@ -192,6 +198,21 @@ fn rowValues(w: *Writer, loop: plan.Each, ty: Str, signal: bool) src.Error!void 
     try w.write(" } }");
 }
 
+// Inference must not run an initializer (or register a read) at mount time.
+fn typeOperand(w: *Writer, expr: plan.Expr, tuple: bool) src.Error!void {
+    var defs: plan.Constants = .{};
+    try defs.add(w.source.arena, expr);
+    if (defs.ordered.items.len != 0) {
+        try w.write("zui_infer: {\n");
+        try state.constants(w, defs.ordered.items, "        ", .{});
+        try w.write("        break :zui_infer ");
+    }
+    if (tuple) try w.write(".{ ");
+    try state.expression(w, expr);
+    if (tuple) try w.write(" }");
+    if (defs.ordered.items.len != 0) try w.write(";\n    }");
+}
+
 // Zig performs all inference. @TypeOf checks authored try expressions in an
 // error-returning context without executing the collection or key expression.
 fn infer(w: *Writer, ty: Str, expr: plan.Expr, locals: ?Str) src.Error!void {
@@ -199,7 +220,7 @@ fn infer(w: *Writer, ty: Str, expr: plan.Expr, locals: ?Str) src.Error!void {
     try w.write("    const zui_pin: zui_g.Arc(State) = undefined;\n    _ = &zui_pin;\n    const props: Props = undefined;\n    _ = &props;\n");
     if (locals) |scope| try w.print("    const zui_locals: {s} = undefined;\n    _ = &zui_locals;\n", .{scope});
     try w.write("    return @TypeOf(");
-    try state.expression(w, expr);
+    try typeOperand(w, expr, false);
     try w.write(");\n}\n");
     try w.print("const {s} = {s}_type() catch unreachable;\n", .{ ty, ty });
 }
@@ -235,6 +256,10 @@ pub fn each(w: *Writer, pass: out.Pass, site: plan.Site, loop: plan.Each, parent
     try w.print("fn zui_collect_{s}(zui_ctx: {s}, zui_scratch: @import(\"std\").mem.Allocator) anyerror![]const {s}.Entry {{\n", .{ site.name, ctx, block });
     try w.print("    const zui_state = {s};\n", .{if (w.locals == null) "zui_ctx" else "zui_ctx.state"});
     try pin(w);
+    var defs: plan.Constants = .{};
+    try defs.add(w.source.arena, loop.items);
+    try defs.add(w.source.arena, key_expr);
+    try state.constants(w, defs.ordered.items, "    ", .{ .locals = "zui_ctx.locals" });
     try w.write("    const zui_items = zui_collection: {\n");
     if (w.locals != null) try w.write("        const zui_locals = zui_ctx.locals;\n        _ = &zui_locals;\n");
     try w.write("        break :zui_collection ");
@@ -325,7 +350,8 @@ pub fn render(w: *Writer, pass: out.Pass, site: plan.Site, expr: plan.Expr, pare
         .end = base + ast.tokenStart(ast.lastToken(call.ast.fn_expr)) + ast.tokenSlice(ast.lastToken(call.ast.fn_expr)).len,
     };
     const first = w.pos;
-    const prop = ast.nodeTag(call.ast.fn_expr) == .field_access or
+    const constant = expr.refs.len != 0 and expr.refs[0].token.start == callee.start and expr.refs[0].symbol.kind == .constant;
+    const prop = constant or ast.nodeTag(call.ast.fn_expr) == .field_access or
         std.mem.eql(u8, callee.text(w.source), "children") or
         (expr.refs.len != 0 and expr.refs[0].token.start == callee.start and expr.refs[0].symbol.kind == .props);
     if (prop) {
@@ -333,9 +359,16 @@ pub fn render(w: *Writer, pass: out.Pass, site: plan.Site, expr: plan.Expr, pare
         try w.write("    {\n");
         try pin(w);
         if (call.ast.params.len != 0) return w.source.fail(callee.start, "snippet props take no arguments", .{});
+        var defs: plan.Constants = .{};
+        try defs.add(w.source.arena, expr);
+        try state.constants(w, defs.ordered.items, "    ", .{});
         try w.write("    const zui_child = ");
-        if (ast.nodeTag(call.ast.fn_expr) == .identifier) try w.write("props.");
-        try w.copy(callee);
+        if (constant) {
+            try state.expression(w, .{ .span = callee, .refs = expr.refs });
+        } else {
+            if (ast.nodeTag(call.ast.fn_expr) == .identifier) try w.write("props.");
+            try w.copy(callee);
+        }
         try w.write(";\n    const zui_optional: ?zui_rt.Snippet = zui_child;\n    if (zui_optional) |zui_content| try zui_content.render(");
         try point(w, parent, before);
         try w.write(");\n");
@@ -353,6 +386,9 @@ pub fn render(w: *Writer, pass: out.Pass, site: plan.Site, expr: plan.Expr, pare
             try w.write("    const zui_state = zui_ctx.state;\n");
             if (w.locals != null) try w.write("    const zui_locals = zui_ctx.locals;\n    _ = &zui_locals;\n");
             try pinState(w);
+            var defs: plan.Constants = .{};
+            try defs.add(w.source.arena, tuple);
+            try state.constants(w, defs.ordered.items, "    ", .{});
             try w.write("    return .{ ");
             try state.expression(w, tuple);
             try w.write(" };\n    }\n    };\n}\n");
@@ -364,9 +400,9 @@ pub fn render(w: *Writer, pass: out.Pass, site: plan.Site, expr: plan.Expr, pare
         try pinState(w);
         try w.write("    try zui_snippet_");
         try w.copy(callee);
-        try w.print("(zui_Thunk_{s}(@TypeOf(.{{ ", .{site.name});
-        try state.expression(w, tuple);
-        try w.write(" }))).run(.{ .state = zui_state");
+        try w.print("(zui_Thunk_{s}(@TypeOf(", .{site.name});
+        try typeOperand(w, tuple, true);
+        try w.write("))).run(.{ .state = zui_state");
         if (w.locals != null) try w.write(", .locals = zui_locals");
         try w.write(" }, ");
         try point(w, parent, before);

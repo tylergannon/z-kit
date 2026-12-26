@@ -1,0 +1,55 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+pub const Status = struct { active: bool, text: []const u8 };
+pub const Row = struct { id: []const u8, title: []const u8 };
+pub const Selection = struct { title: []const u8, index: usize, active: bool };
+pub const Props = struct {
+    sig: g.ReadSignal(Status),
+    rows: g.ReadSignal([]const Row),
+    selected: *?Selection,
+    reads: *usize,
+};
+fn count(self: *Self, text: []const u8) []const u8 {
+    self.props.reads.* += 1;
+    return text;
+}
+fn choose(self: *Self, selection: Selection) !void {
+    self.props.selected.* = selection;
+}
+</script>
+{@const v = try sig.get()}
+{@const title = v.text}
+{@const unused = count("never")}
+<column>
+    {@const active = v.active}
+    <button id="status" disabled={!active} tooltip={title} a11y_label={v.text}
+            class:ready={active} class:waiting={!active}>
+        {@const caption = count(title)}
+        {caption} / {caption}
+    </button>
+    {#if active}
+        {@const title = "Ready"}
+        <label id="branch">{title}</label>
+    {:else}
+        {@const note = title}
+        <label id="branch">{note}</label>
+    {/if}
+</column>
+{#snippet note(value)}
+    {@const caption = value}
+    <label id="note">{caption}</label>
+{/snippet}
+{@render note(title)}
+{@const entries = try rows.get()}
+{#each entries as row, i (row.id)}
+    {@const name = row.title}
+    {@const selection = Selection{ .title = name, .index = i, .active = v.active }}
+    <!-- The parameter shadows row, but name and selection still use the outer row. -->
+    {#snippet entry(row)}
+        <button id={row} onclick={try choose(selection)}>{name}</button>
+    {/snippet}
+    {@render entry(row.id)}
+{:else}
+    {@const empty = "No entries"}
+    <label id="empty">{empty}</label>
+{/each}

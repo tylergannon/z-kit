@@ -25,6 +25,40 @@ fn checkName(s: *src.Source, span: src.Span) src.Error!void {
         return s.fail(span.start, "expected an identifier, found '{s}'", .{name});
 }
 
+/// Declarations extend only the remainder of this body. Resolve the RHS
+/// with a temporary self binding so Zig members and captures are not mistaken
+/// for recursion. No constant is lowered to a mounted node.
+pub fn constant(s: *src.Source, scope: plan.Scope, decl: syntax.Constant) src.Error!plan.Symbol {
+    try checkName(s, decl.name);
+    const ident = decl.name.text(s);
+    for (scope.symbols) |prev| {
+        if (std.mem.eql(u8, prev.name.text(s), ident))
+            return s.fail(decl.name.start, "duplicate @const binding '{s}'", .{ident});
+    }
+    const parent = scope.parent.?;
+    if (parent.frame != null) for (parent.symbols) |param| {
+        if (std.mem.eql(u8, param.name.text(s), ident))
+            return s.fail(decl.name.start, "duplicate binding '{s}'", .{ident});
+    };
+    if (std.mem.startsWith(u8, ident, "zui_") or std.mem.eql(u8, ident, "props"))
+        return s.fail(decl.name.start, "'{s}' is reserved for generated code", .{ident});
+    var symbol = plan.Symbol{ .kind = .constant, .name = decl.name };
+    // Zig forbids shadowing a declaration in an enclosing scope. Preserve
+    // the spelling in normal cases, giving shadowed definitions distinct IDs.
+    if (parent.lookup(s, ident) != null or std.mem.eql(u8, ident, "event") or
+        std.mem.eql(u8, ident, "State") or std.mem.eql(u8, ident, "Props") or std.mem.eql(u8, ident, "Self") or
+        std.mem.eql(u8, ident, "mount") or std.mem.eql(u8, ident, "mountRoot"))
+        symbol.alias = try std.fmt.allocPrint(s.arena, "zui_const_{s}_{s}", .{ scope.path, ident });
+    const value = try s.arena.create(plan.Expr);
+    value.* = try script.initializer(s, .{ .parent = &scope, .path = scope.path, .symbols = &.{symbol} }, decl.value);
+    for (value.refs) |ref| {
+        if (ref.symbol.name.start == decl.name.start)
+            return s.fail(ref.token.start, "@const binding '{s}' references itself", .{ident});
+    }
+    symbol.initializer = value;
+    return symbol;
+}
+
 pub fn each(s: *src.Source, site: plan.Site, scope: plan.Scope, loop: syntax.Each, lower: plan.LowerBody) src.Error!plan.Each {
     if (loop.key.start == loop.key.end) return s.fail(loop.key.start, "each block requires a key", .{});
     const symbols = try s.arena.alloc(plan.Symbol, if (loop.index != null) 2 else 1);
@@ -39,6 +73,7 @@ pub fn each(s: *src.Source, site: plan.Site, scope: plan.Scope, loop: syntax.Eac
     const row = plan.Scope{
         .parent = &scope,
         .symbols = symbols,
+        .frame = try std.fmt.allocPrint(s.arena, "zui_Row_{s}", .{site.name}),
         .path = try std.fmt.allocPrint(s.arena, "{s}_row", .{site.name}),
     };
     var empty = scope;
@@ -78,7 +113,12 @@ pub fn snippet(s: *src.Source, site: plan.Site, scope: plan.Scope, item: syntax.
     return .{
         .name = item.name,
         .params = item.params,
-        .body = try lower(s, .{ .parent = &scope, .symbols = symbols.items, .path = site.name }, item.body),
+        .body = try lower(s, .{
+            .parent = &scope,
+            .symbols = symbols.items,
+            .frame = try std.fmt.allocPrint(s.arena, "zui_Params_{s}", .{site.name}),
+            .path = site.name,
+        }, item.body),
     };
 }
 

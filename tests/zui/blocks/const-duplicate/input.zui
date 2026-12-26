@@ -1,0 +1,4 @@
+<column>
+    {@const v = "one"}
+    {@const v = "two"}
+</column>

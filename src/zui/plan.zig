@@ -17,10 +17,15 @@ pub const Declaration = struct {
 };
 pub const Symbol = struct {
     name: Span,
-    kind: enum { module, handler, field, props, item, index, parameter },
+    kind: enum { module, handler, field, props, item, index, parameter, constant },
+    initializer: ?*const Expr = null,
+    // A constant can outlive the visibility of a row's name in a nested scope.
+    frame: ?[]const u8 = null,
+    alias: ?[]const u8 = null,
 };
 pub const Scope = struct {
     parent: ?*const Scope = null,
+    frame: ?[]const u8 = null,
     symbols: []const Symbol,
     path: []const u8,
 
@@ -34,6 +39,22 @@ pub const Scope = struct {
 };
 pub const Reference = struct { token: Span, symbol: Symbol };
 pub const Expr = struct { span: Span, refs: []const Reference = &.{} };
+/// Per generated function, collect transitive definitions in dependency order.
+/// Only the compiler's arena holds the list. No binding survives a function call.
+pub const Constants = struct {
+    ordered: std.ArrayList(Symbol) = .empty,
+
+    pub fn add(list: *Constants, arena: std.mem.Allocator, expr: Expr) source.Error!void {
+        for (expr.refs) |ref| try list.addReference(arena, ref);
+    }
+
+    pub fn addReference(list: *Constants, arena: std.mem.Allocator, ref: Reference) source.Error!void {
+        const value = ref.symbol.initializer orelse return;
+        for (list.ordered.items) |prev| if (prev.initializer == value) return;
+        try list.add(arena, value.*);
+        try list.ordered.append(arena, ref.symbol);
+    }
+};
 pub const Value = union(enum) { flag, literal: Span, expr: Expr };
 pub const Site = struct { span: Span, name: []const u8 };
 pub const Body = []const Op;
