@@ -12,3 +12,15 @@
   background: #0a84ff; color: white; border-color: #0a6fd6; }
 .details .add-to-trip:hover { background: #2a94ff; }
 .details .add-to-trip:disabled { background: alpha(var(--ink), 0.08); color: alpha(var(--ink), 0.4); border-color: transparent; }
+.details .amenities { margin-top: 8px; }
+.details .kind.coffee { color: #8f3f00; }
+.details .kind.food { color: #a32a14; }
+.details .kind.bars { color: #6b2a99; }
+.details .kind.shops { color: #7a5600; }
+.details .kind.hotels { color: #3340a8; }
+.details .kind.culture { color: #076558; }
+.details .kind.parks { color: #2c6b33; }
+.details .kind.transit { color: #1b539c; }
+.details .link label { color: #1c88ed; text-decoration-line: underline; }
+.details .details-rule { margin-top: 5px; }
+.details .details-rule + .actions { margin-top: 3px; }
