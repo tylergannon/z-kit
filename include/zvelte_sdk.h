@@ -77,7 +77,7 @@ enum {
     ZV_ATTR_STEP,         /* real, above zero */
     ZV_ATTR_FRACTION,     /* real: how much is done, from 0 to 1 */
     ZV_ATTR_MAX_BYTES,    /* number: the user cannot enter more UTF-8 than this */
-    ZV_ATTR_MAX_WIDTH,    /* number: where a label's lines are broken, about */
+    ZV_ATTR_MAX_WIDTH,    /* number: where a label's lines are broken, about, in pixels and not characters */
     ZV_ATTR_MAX_HEIGHT,   /* number: a scroll grows with its content up to this */
     ZV_ATTR_POSITION,     /* number: where a split is divided. The user moves it too. */
     ZV_ATTR_COLUMNS,      /* number, above zero: a grid's children fill its rows in turn */
@@ -93,8 +93,7 @@ enum {
     ZV_ATTR_TITLE,        /* text */
     ZV_ATTR_WIDTH,        /* number: what a window opens at */
     ZV_ATTR_HEIGHT,       /* number */
-    ZV_ATTR_DRAGGABLE,    /* text: what the user carries off by dragging the element. Empty is as unset. */
-    ZV_ATTR_TITLEBAR      /* boolean: a header in a column or row is the title bar of its window */
+    ZV_ATTR_DRAGGABLE     /* text: what the user carries off by dragging the element. Empty is as unset. */
 };
 enum {
     ZV_CURSOR_DEFAULT = 0, ZV_CURSOR_NONE, ZV_CURSOR_POINTER, ZV_CURSOR_TEXT,

@@ -65,8 +65,7 @@ _Static_assert(ZV_ATTR_VALUE == 1 && ZV_ATTR_CHECKED == 2 &&
                ZV_ATTR_TITLE == 45 &&
                ZV_ATTR_WIDTH == 46 &&
                ZV_ATTR_HEIGHT == 47 &&
-               ZV_ATTR_DRAGGABLE == 48 &&
-               ZV_ATTR_TITLEBAR == 49, "attribute tags");
+               ZV_ATTR_DRAGGABLE == 48, "attribute tags");
 _Static_assert(ZV_CURSOR_DEFAULT == 0 &&
                ZV_CURSOR_NONE == 1 &&
                ZV_CURSOR_POINTER == 2 &&

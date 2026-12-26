@@ -34,6 +34,7 @@ typedef struct {
 /* What a number field has been given. GTK would clamp to a range not yet complete. */
 typedef struct {
     double amount, min, max, step;
+    double heard; /* What the document knows of, while a change waits to be heard. */
 } Number;
 
 /* One native counterpart of a document node. Its address is stable. */
@@ -71,14 +72,13 @@ typedef struct {
     Watch *watch;    /* Window. */
     GtkWidget *anchor; /* Popover, window: what it hangs from. */
     bool open;       /* Popover, window: what the document wants, or the user last did. */
+    bool open_given;
     bool ready;      /* Popover, window: the window it hangs from has been drawn. */
     GdkFrameClock *clock; /* Popover, window: set while waiting for that. */
     gulong clock_handler;
     guint ready_source;
     GtkWidget *before; /* Popover: what had the keyboard when it opened, while that lasts. */
     Header *header;
-    bool titlebar;   /* Header: what the document wants. */
-    GtkWidget *stand_in; /* Such a header's place among its siblings, and its home while no window has it on top. */
     GtkEventController *motion, *drag, *drop;
     bool hears_enter, hears_leave, pointer_in;
     char *drag_text;
@@ -89,7 +89,7 @@ typedef struct {
 } Node;
 
 struct ZvGtk {
-    GtkWindow *window; /* Null when embedded, as is the loop. */
+    GtkWindow *window; /* Null when embedded, as is the loop. Not used while the root is a window itself. */
     GMainLoop *loop;
     Node **nodes;
     size_t len, capacity;
@@ -107,9 +107,9 @@ struct ZvGtk {
     guint notice_source;
     Watch watch;
     GPtrArray *windows; /* The window elements. */
-    GPtrArray *titled;  /* The headers with a stand-in. */
     GPtrArray *gaps;    /* The windows a header has just left. */
-    guint title_source;
+    bool presented;
+    guint quit_source;
     GPtrArray *untidy;  /* What waits for the end of this batch: lists and grids to lay out, popovers to open. */
     size_t batches, edits, toggles, suppressed, clicks, keys, focuses, blurs;
 };
@@ -179,7 +179,6 @@ static ZvGtk *new_host(uint32_t version, ZvDispatchInput dispatch, void *user) {
     g_array_set_clear_func(host->notices, clear_notice);
     host->watch.host = host;
     host->windows = g_ptr_array_new();
-    host->titled = g_ptr_array_new();
     host->gaps = g_ptr_array_new_with_free_func(g_object_unref);
     host->untidy = g_ptr_array_new();
     host->surfaces = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
@@ -205,13 +204,16 @@ ZvGtk *zv_gtk_new_embedded(uint32_t version, ZvDispatchInput dispatch, void *use
     return new_host(version, dispatch, user);
 }
 
+static void show_main(ZvGtk *host);
+
 GtkWidget *zv_gtk_root(ZvGtk *host) {
     const Node *root = lookup(host, host->root);
     return root ? root->widget : NULL;
 }
 
 void zv_gtk_present(ZvGtk *host) {
-    if (host->window) gtk_window_present(host->window);
+    host->presented = true;
+    show_main(host);
 }
 
 void zv_gtk_run(ZvGtk *host) {
@@ -513,6 +515,7 @@ static void inserting(GtkEditable *inner, const char *text, int len, int *positi
     const size_t more = len < 0 ? strlen(text) : (size_t)len;
     if (strlen(gtk_editable_get_text(inner)) + more <= (size_t)node->max_bytes) return;
     g_signal_stop_emission_by_name(inner, "insert-text");
+    gtk_widget_error_bell(node->widget);
     announce(node, ZV_REJECT, 0, 0);
 }
 
@@ -548,7 +551,10 @@ static void picked(GtkDropDown *widget, GParamSpec *property, Node *node) {
 }
 
 static void counted(GtkSpinButton *widget, Node *node) {
-    if (!node->host->writing) node->number.amount = gtk_spin_button_get_value(widget);
+    if (!node->host->writing) {
+        if (!waiting(node->host, ZV_CHANGE, node->stamp)) node->number.heard = node->number.amount;
+        node->number.amount = gtk_spin_button_get_value(widget);
+    }
     announce(node, ZV_CHANGE, 0, gtk_spin_button_get_value(widget));
 }
 
@@ -604,18 +610,45 @@ static bool within(GtkWidget *widget, GtkWidget *outer) {
 }
 
 /* The keyboard goes back to where it was. GTK would try the anchor only, which often cannot take it. */
-static void popover_closed(GtkPopover *popover, Node *node) {
-    GtkWidget *widget = GTK_WIDGET(popover);
+static void give_back_focus(Node *node) {
+    GtkWidget *widget = node->widget;
     GtkRoot *root = gtk_widget_get_root(widget);
     GtkWidget *focus = root ? gtk_root_get_focus(root) : NULL;
     if (node->before && root && gtk_widget_get_root(node->before) == root && (!focus || within(focus, widget)))
         gtk_widget_grab_focus(node->before);
     remember(node, NULL);
+}
+
+static void popover_closed(GtkPopover *popover, Node *node) {
+    (void)popover;
+    give_back_focus(node);
     closed(node);
+}
+
+static bool is_root(const Node *node) {
+    return same(node->host->root, node->stamp.ref);
+}
+
+/* The program ends with its main window, unless a handler has opened that again. */
+static gboolean quit_turn(gpointer user) {
+    ZvGtk *host = user;
+    host->quit_source = 0;
+    const Node *root = lookup(host, host->root);
+    if (!root || root->kind != ZV_WINDOW || !root->open) stop(host);
+    return G_SOURCE_REMOVE;
+}
+
+/* After the notices, so that the document has heard of it. */
+static void quit_soon(ZvGtk *host) {
+    if (!host->quit_source) host->quit_source = g_idle_add_full(G_PRIORITY_DEFAULT, quit_turn, host, NULL);
 }
 
 static gboolean window_closed(GtkWindow *window, Node *node) {
     closed(node);
+    if (is_root(node) && node->host->loop) {
+        quit_soon(node->host);
+        return TRUE;
+    }
     gtk_widget_set_visible(GTK_WIDGET(window), FALSE);
     return TRUE;
 }
@@ -1049,11 +1082,34 @@ static void show_floating(Node *node) {
             remember(node, within(focus, node->widget) ? NULL : focus);
             gtk_popover_popup(GTK_POPOVER(node->widget));
         }
+    } else if (node->open && node->ready && is_root(node)) {
+        GtkWindow *window = GTK_WINDOW(node->widget), *own = node->host->window;
+        if (own && !gtk_window_get_title(window)) gtk_window_set_title(window, gtk_window_get_title(own));
+        if (own && node->width < 0 && node->height < 0) {
+            int width, height;
+            gtk_window_get_default_size(own, &width, &height);
+            gtk_window_set_default_size(window, width, height);
+        }
+        gtk_window_present(window);
     } else if (node->open && node->ready) {
         GtkRoot *owner = gtk_widget_get_root(node->anchor);
         gtk_window_set_transient_for(GTK_WINDOW(node->widget), GTK_IS_WINDOW(owner) ? GTK_WINDOW(owner) : NULL);
         gtk_window_present(GTK_WINDOW(node->widget));
-    } else gtk_widget_set_visible(node->widget, FALSE);
+    } else {
+        gtk_widget_set_visible(node->widget, FALSE);
+        if (node->ready && is_root(node) && node->host->loop) quit_soon(node->host);
+    }
+}
+
+/* The root, where that is a window, or else the host's own. */
+static void show_main(ZvGtk *host) {
+    Node *root = lookup(host, host->root);
+    if (!host->presented) return;
+    if (root && root->kind == ZV_WINDOW) {
+        if (host->window) gtk_widget_set_visible(GTK_WIDGET(host->window), FALSE);
+        root->ready = true;
+        show_floating(root);
+    } else if (host->window) gtk_window_present(host->window);
 }
 
 static void stop_waiting(Node *node) {
@@ -1157,8 +1213,9 @@ static void untidy(ZvGtk *host, Node *node) {
 
 /* Once for a batch, however many of the children moved. */
 static void tidy(Node *node) {
-    if (node->kind == ZV_POPOVER) {
-        show_floating(node);
+    if (floats(node)) {
+        if (is_root(node)) show_main(node->host);
+        else show_floating(node);
         return;
     }
     if (node->kind == ZV_LIST) {
@@ -1177,14 +1234,8 @@ static void tidy(Node *node) {
     }
 }
 
-/* What takes the node's place among its siblings. */
-static GtkWidget *outer(const Node *node) {
-    return node->stand_in ? node->stand_in : node->widget;
-}
-
-/* Something stands in the title bar until the batch is over, so that the next header there finds the window open. */
+/* Something stands in the title bar until the batch is over, so that the next header there finds the window as it was. */
 static void leave_title(Node *node) {
-    remove_keys(node);
     GtkWidget *parent = gtk_widget_get_parent(node->widget);
     if (GTK_IS_WINDOW(parent) && !gtk_widget_in_destruction(parent)) {
         GtkWidget *gap = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
@@ -1208,71 +1259,6 @@ static void close_gaps(ZvGtk *host) {
     g_ptr_array_set_size(host->gaps, 0);
 }
 
-static void bring_home(Node *node) {
-    leave_title(node);
-    gtk_box_append(GTK_BOX(node->stand_in), node->widget);
-}
-
-/*
- * Gives each window the header meant for it. A window with a title bar keeps
- * it, so a second header, or one under an embedder's own, shows where it is.
- */
-static void settle_titles(ZvGtk *host) {
-    for (guint i = 0; i < host->titled->len; ++i) {
-        Node *node = g_ptr_array_index(host->titled, i);
-        GtkWidget *parent = gtk_widget_get_parent(node->widget);
-        if (parent != node->stand_in && (!parent || parent != GTK_WIDGET(gtk_widget_get_root(node->stand_in)))) bring_home(node);
-    }
-    for (guint i = 0; i < host->titled->len; ++i) {
-        Node *node = g_ptr_array_index(host->titled, i);
-        GtkRoot *root = gtk_widget_get_root(node->stand_in);
-        if (gtk_widget_get_parent(node->widget) == node->stand_in && GTK_IS_WINDOW(root) &&
-            !gtk_widget_in_destruction(GTK_WIDGET(root)) && title_free(GTK_WINDOW(root))) {
-            unparent(node->widget);
-            set_titlebar(GTK_WINDOW(root), node->widget);
-            /* An embedded root hears only the keys of what is inside it. */
-            if (!host->window && !node_of(host, GTK_WIDGET(root))) node->keys = add_keys(host, node->widget);
-        }
-        gtk_widget_set_visible(node->stand_in, gtk_widget_get_parent(node->widget) == node->stand_in &&
-                                               gtk_widget_get_visible(node->widget));
-    }
-    close_gaps(host);
-}
-
-static gboolean title_turn(gpointer user) {
-    ZvGtk *host = user;
-    host->title_source = 0;
-    host->writing = true;
-    settle_titles(host);
-    host->writing = false;
-    return G_SOURCE_REMOVE;
-}
-
-/* An embedder has put the document in a window or taken it out, and GTK is still at work on it. */
-static void stand_in_moved(GObject *stand_in, GParamSpec *property, Node *node) {
-    (void)stand_in, (void)property;
-    ZvGtk *host = node->host;
-    if (!host->writing && !host->title_source)
-        host->title_source = g_idle_add_full(G_PRIORITY_HIGH, title_turn, host, NULL);
-}
-
-static void add_stand_in(Node *node) {
-    node->stand_in = g_object_ref_sink(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
-    g_object_set_data(G_OBJECT(node->stand_in), "zv-node", node);
-    gtk_box_append(GTK_BOX(node->stand_in), node->widget);
-    g_signal_connect(node->stand_in, "notify::root", G_CALLBACK(stand_in_moved), node);
-    g_ptr_array_add(node->host->titled, node);
-}
-
-static void drop_stand_in(Node *node) {
-    if (!node->stand_in) return;
-    leave_title(node);
-    g_signal_handlers_disconnect_by_data(node->stand_in, node);
-    g_object_set_data(G_OBJECT(node->stand_in), "zv-node", NULL);
-    g_clear_object(&node->stand_in);
-    g_ptr_array_remove(node->host->titled, node);
-}
-
 static void detach(ZvGtk *host, Node *node) {
     Node *parent = lookup(host, node->parent);
     node->parent = (ZvRef){0};
@@ -1284,13 +1270,15 @@ static void detach(ZvGtk *host, Node *node) {
         g_signal_handlers_disconnect_by_func(anchor, anchor_mapped, node);
         g_signal_handlers_disconnect_by_func(anchor, anchor_unmapped, node);
         anchor_unmapped(anchor, node);
-        if (node->kind == ZV_POPOVER) gtk_widget_unparent(widget);
-        else gtk_window_set_transient_for(GTK_WINDOW(widget), NULL);
+        if (node->kind == ZV_POPOVER) {
+            give_back_focus(node);
+            gtk_widget_unparent(widget);
+        } else gtk_window_set_transient_for(GTK_WINDOW(widget), NULL);
         g_clear_object(&node->anchor);
         return;
     }
-    /* A header on top of its window stays there until the batch is over. It may only have moved. */
-    unparent(outer(node));
+    if (node->kind == ZV_HEADER && parent && parent->kind == ZV_WINDOW) leave_title(node);
+    else unparent(widget);
     if (!parent) return;
     switch (parent->kind) {
         case ZV_HEADING: gtk_widget_remove_css_class(widget, "title-3"); break;
@@ -1347,8 +1335,8 @@ static bool place_split(ZvGtk *host, GtkPaned *paned, Node *node, GtkWidget *sib
 }
 
 static bool place_in(ZvGtk *host, Node *parent, Node *node, const Node *after) {
-    GtkWidget *into = parent->widget, *child = outer(node);
-    GtkWidget *sibling = after ? outer(after) : NULL;
+    GtkWidget *into = parent->widget, *child = node->widget;
+    GtkWidget *sibling = after ? after->widget : NULL;
     switch (parent->kind) {
         case ZV_COLUMN:
         case ZV_ROW:
@@ -1392,8 +1380,15 @@ static bool place_in(ZvGtk *host, Node *parent, Node *node, const Node *after) {
             return true;
         }
         case ZV_WINDOW: {
+            if (node->kind == ZV_HEADER) {
+                if (gtk_window_get_titlebar(GTK_WINDOW(into)) == child) return true;
+                if (!title_free(GTK_WINDOW(into))) return false;
+                detach(host, node);
+                set_titlebar(GTK_WINDOW(into), child);
+                return true;
+            }
             GtkWidget *current = gtk_window_get_child(GTK_WINDOW(into));
-            if (sibling || (current && current != child)) return false;
+            if ((after && after->kind != ZV_HEADER) || (current && current != child)) return false;
             if (current == child) return true;
             detach(host, node);
             gtk_window_set_child(GTK_WINDOW(into), child);
@@ -1483,30 +1478,10 @@ static bool place(ZvGtk *host, Node *node, const ZvOp *op) {
         gtk_label_set_xalign(GTK_LABEL(node->widget), 0);
         g_object_set_data(G_OBJECT(node->widget), "zv-node", node);
     }
-    const bool stands_in = node->titlebar && (parent->kind == ZV_COLUMN || parent->kind == ZV_ROW);
-    if (stands_in != (node->stand_in != NULL)) {
-        detach(host, node);
-        if (stands_in) add_stand_in(node);
-        else drop_stand_in(node);
-    }
     if (!place_in(host, parent, node, after)) return false;
     node->parent = op->parent;
     apply_grow(host, node);
     return true;
-}
-
-/* Puts it back where it is, now with a stand-in or without. */
-static bool apply_titlebar(ZvGtk *host, Node *node, bool on) {
-    if (node->kind != ZV_HEADER) return false;
-    node->titlebar = on;
-    const Node *parent = lookup(host, node->parent);
-    if (!parent || (parent->kind != ZV_COLUMN && parent->kind != ZV_ROW)) return true;
-    const Node *after = NULL;
-    for (GtkWidget *before = outer(node); !after && (before = gtk_widget_get_prev_sibling(before));) {
-        const Node *other = g_object_get_data(G_OBJECT(before), "zv-node");
-        if (other && !floats(other)) after = other;
-    }
-    return place(host, node, &(ZvOp){.parent = node->parent, .after = after ? after->stamp.ref : (ZvRef){0}});
 }
 
 static void drop_guest(Node *node) {
@@ -1539,6 +1514,12 @@ static bool show_surface(ZvGtk *host, Node *node, const char *kind) {
 
 static void unmount(ZvGtk *host, Node *node) {
     if (!same(host->root, node->stamp.ref)) return;
+    if (node->kind == ZV_WINDOW) {
+        host->root = (ZvRef){0};
+        node->ready = false;
+        gtk_widget_set_visible(node->widget, FALSE);
+        return;
+    }
     g_signal_handlers_disconnect_by_func(node->widget, root_changed, host);
     host->root = (ZvRef){0};
     remove_keys(node);
@@ -1558,7 +1539,6 @@ static void release(ZvGtk *host, Node *node) {
         g_object_set_data(G_OBJECT(node->widget), "zv-node", NULL);
     }
     detach(host, node);
-    drop_stand_in(node);
     remember(node, NULL);
     drop_guest(node);
     if (node->header) {
@@ -1634,7 +1614,7 @@ static void apply_justify(ZvGtk *host, Node *node, bool given, uint32_t value) {
 static bool valid_attribute(const ZvOp *op) {
     const uint32_t value = op->value;
     if (op->present > 1) return false;
-    if (!op->present) return op->detail >= ZV_ATTR_VALUE && op->detail <= ZV_ATTR_TITLEBAR;
+    if (!op->present) return op->detail >= ZV_ATTR_VALUE && op->detail <= ZV_ATTR_DRAGGABLE;
     switch (op->detail) {
         case ZV_ATTR_VALUE: case ZV_ATTR_DRAGGABLE: return valid_text(op) && op->len <= ZV_FIELD_MAX_BYTES;
         case ZV_ATTR_CLASS: case ZV_ATTR_TOOLTIP: case ZV_ATTR_A11Y_LABEL: case ZV_ATTR_PLACEHOLDER:
@@ -1642,7 +1622,7 @@ static bool valid_attribute(const ZvOp *op) {
         case ZV_ATTR_URI: case ZV_ATTR_ICON_FALLBACK: case ZV_ATTR_TITLE: return valid_text(op);
         case ZV_ATTR_CHECKED: case ZV_ATTR_DISABLED: case ZV_ATTR_HIDDEN: case ZV_ATTR_GROW:
         case ZV_ATTR_OPEN: case ZV_ATTR_FOCUSABLE: case ZV_ATTR_SELECTABLE: case ZV_ATTR_SELECTED:
-        case ZV_ATTR_EQUAL: case ZV_ATTR_PASSTHROUGH: case ZV_ATTR_TITLEBAR: return value <= 1;
+        case ZV_ATTR_EQUAL: case ZV_ATTR_PASSTHROUGH: return value <= 1;
         case ZV_ATTR_ALIGN: case ZV_ATTR_JUSTIFY: return value <= ZV_ALIGN_END;
         case ZV_ATTR_WRAP: return value <= ZV_WRAP_WORD_CHAR;
         case ZV_ATTR_ELLIPSIZE: return value <= ZV_ELLIPSIZE_END;
@@ -1780,14 +1760,15 @@ static bool apply_attribute(ZvGtk *host, Node *node, const ZvOp *op, char *text)
             break;
         case ZV_ATTR_OPEN:
             if (!floats(node)) return false;
-            node->open = number != 0;
+            node->open_given = op->present != 0;
+            node->open = op->present ? number != 0 : node->kind == ZV_WINDOW && is_root(node);
             /* The document has since said, so an earlier closing is no longer news. */
             forget(host, ZV_TOGGLE, node->stamp);
             /*
              * It opens at the size of what is in it, and the keyboard goes to the first thing there that takes
              * it. So the rest of the batch comes first. Some window systems take down a popup that grows.
              */
-            if (node->open && node->kind == ZV_POPOVER) untidy(host, node);
+            if (node->open && (node->kind == ZV_POPOVER || is_root(node))) untidy(host, node);
             else show_floating(node);
             break;
         case ZV_ATTR_FOCUSABLE:
@@ -1889,7 +1870,6 @@ static bool apply_attribute(ZvGtk *host, Node *node, const ZvOp *op, char *text)
             if (floats(node)) return false;
             apply_draggable(node, text);
             break;
-        case ZV_ATTR_TITLEBAR: return apply_titlebar(host, node, number != 0);
         case ZV_ATTR_ANCHOR_X:
         case ZV_ATTR_ANCHOR_Y:
         case ZV_ATTR_ANCHOR_W:
@@ -1948,13 +1928,48 @@ static bool perform(Node *node, uint32_t command) {
     }
 }
 
+/*
+ * What the user did to an element before it was taken out is not heard any
+ * more once it is back, so the widget goes back to what the document has.
+ */
+static void undo_unheard(Node *node) {
+    ZvGtk *host = node->host;
+    const uint32_t kind = node->kind == ZV_SWITCH ? ZV_TOGGLE : ZV_CHANGE;
+    if (!waiting(host, kind, node->stamp)) return;
+    if (node->kind == ZV_SELECT) {
+        node->selected_index = node->heard_index;
+        apply_choice(node);
+    } else if (node->kind == ZV_NUMBER) {
+        node->number.amount = node->number.heard;
+        apply_number(node);
+    } else if (node->kind == ZV_SWITCH) {
+        /* The first of them says what it was not before. */
+        for (guint i = 0; i < host->notices->len; ++i) {
+            const Notice *notice = &g_array_index(host->notices, Notice, i);
+            if (notice->kind != ZV_TOGGLE || !same(notice->target.ref, node->stamp.ref)) continue;
+            set_checked(node->widget, !notice->value);
+            break;
+        }
+    } else return;
+    forget(host, kind, node->stamp);
+}
+
 static bool mount(ZvGtk *host, Node *node) {
-    if (lookup(host, host->root) || !node->widget || floats(node) || gtk_widget_get_parent(node->widget)) return false;
+    if (lookup(host, host->root) || !node->widget || node->kind == ZV_POPOVER || gtk_widget_get_parent(node->widget)) return false;
+    if (node->kind == ZV_WINDOW) {
+        if (node->anchor) return false;
+        host->root = node->stamp.ref;
+        if (!node->open_given) node->open = true;
+        untidy(host, node);
+        return true;
+    }
     if (host->window) {
         if (gtk_window_get_child(host->window)) return false;
         gtk_window_set_child(host->window, node->widget);
     }
     host->root = node->stamp.ref;
+    /* The one before may have been a window itself. */
+    if (host->window && !gtk_widget_get_visible(GTK_WIDGET(host->window))) show_main(host);
     apply_grow(host, node);
     g_signal_connect(node->widget, "notify::root", G_CALLBACK(root_changed), host);
     if (!host->window) {
@@ -2000,6 +2015,7 @@ static bool apply(ZvGtk *host, const ZvOp *op) {
         case ZV_DESTROY: release(host, node); return true;
         case ZV_ATTACHMENT:
             if (!op->attachment) return false;
+            undo_unheard(node);
             node->stamp.attachment = op->attachment;
             return true;
         default: return false;
@@ -2020,7 +2036,7 @@ int zv_gtk_apply(void *context, uint32_t version, const ZvOp *ops, size_t count)
             return 1;
         }
     }
-    settle_titles(host);
+    close_gaps(host);
     for (guint i = 0; i < host->untidy->len; ++i) tidy(g_ptr_array_index(host->untidy, i));
     g_ptr_array_set_size(host->untidy, 0);
     host->writing = false;
@@ -2034,7 +2050,8 @@ void zv_gtk_free(ZvGtk *host) {
     /* Letting go of the window can queue one last blur. */
     follow_root(&host->watch, NULL);
     g_clear_handle_id(&host->notice_source, g_source_remove);
-    g_clear_handle_id(&host->title_source, g_source_remove);
+    g_clear_handle_id(&host->quit_source, g_source_remove);
+    host->presented = false;
     host->writing = true;
     if (host->window) gtk_widget_set_visible(GTK_WIDGET(host->window), FALSE);
     /*
@@ -2063,7 +2080,6 @@ void zv_gtk_free(ZvGtk *host) {
     g_clear_handle_id(&host->notice_source, g_source_remove);
     g_array_unref(host->notices);
     g_ptr_array_unref(host->windows);
-    g_ptr_array_unref(host->titled);
     g_ptr_array_unref(host->gaps);
     g_ptr_array_unref(host->untidy);
     g_hash_table_unref(host->surfaces);

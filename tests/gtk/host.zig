@@ -92,7 +92,7 @@ extern fn g_getenv([*:0]const u8) ?[*:0]const u8;
 extern fn gtk_widget_compute_bounds(*Widget, *Widget, *[4]f32) c_int;
 extern fn gtk_window_get_titlebar(*Widget) ?*Widget;
 extern fn gtk_window_set_titlebar(*Widget, ?*Widget) void;
-extern fn gtk_header_bar_new() *Widget;
+extern fn gtk_window_get_default_size(*Widget, *c_int, *c_int) void;
 
 const Act = enum { none, destroy_self, remove_self, destroy_other, disable_other };
 
@@ -1307,6 +1307,34 @@ test "Popover: it opens on all that its batch put in it, with an arrow only for 
     try equal(1, gtk_popover_get_has_arrow(shown));
 }
 
+test "Popover: one taken away while it has the keyboard gives it back" {
+    for (0..3) |way| {
+        var stage: Stage = undefined;
+        try stage.open(false);
+        defer stage.close();
+        const doc = &stage.doc;
+        const anchor = try stage.add(stage.root, .overlay);
+        const popover = try stage.add(anchor, .popover);
+        const item = try stage.add(popover, .button);
+        try doc.perform(stage.second, .focus);
+        try doc.commit();
+        turn();
+        try doc.setAttribute(popover, .open, true);
+        try doc.commit();
+        try settle(stage.widget(item));
+        try expect(gtk.zv_gtk_focused(stage.host, stage.widget(item)));
+        switch (way) {
+            0 => try doc.destroyTree(popover),
+            1 => try doc.remove(popover),
+            // What it hangs from goes too.
+            else => try doc.destroyTree(anchor),
+        }
+        try doc.commit();
+        turn();
+        try expect(gtk.zv_gtk_focused(stage.host, stage.widget(stage.second)));
+    }
+}
+
 test "Raw operations: what no document would send is refused" {
     const Op = ui.sdk.Op;
     const field: ui.sdk.Ref = .{ .slot = 0, .generation = 1 };
@@ -1496,8 +1524,8 @@ test "Pointer: what goes from under it is left, and a handler may take it away" 
         try Mouse.away();
         try expect(once.done);
         const heard = diary.take();
-        // Once it is out of the document it hears no more.
-        const left = act == .hide or act == .disable;
+        // Once it is gone it hears no more.
+        const left = act != .destroy;
         try equal(@as(usize, @intFromBool(left)), std.mem.count(u8, heard, "pointerleave;"));
     }
 }
@@ -1635,168 +1663,211 @@ fn countUnmap(_: *Widget, _: ?*anyopaque) callconv(.c) void {
     unmapped += 1;
 }
 
-fn titlebar(stage: *Stage) ?*Widget {
-    return gtk_window_get_titlebar(gtk_widget_get_root(stage.widget(stage.root)).?);
-}
+/// A document that is a window: a header, and a column with a field.
+const Main = struct {
+    stage: Stage = .{ .doc = undefined },
+    diary: Diary = .{},
+    window: Node = undefined,
+    header: Node = undefined,
+    body: Node = undefined,
+    field: Node = undefined,
+    reopen: bool = false,
 
-test "Title bar: a header in the one document is its window's, and the rest keeps its order" {
-    var stage: Stage = undefined;
-    try stage.begin(false);
-    defer stage.close();
+    fn open(self: *Main) !void {
+        self.* = .{};
+        const stage = &self.stage;
+        stage.doc = .init(std.testing.allocator);
+        stage.host = desktop.zv_gtk_new(ui.sdk.version, Stage.input, stage, "Given", 410, 310) orelse return error.NoGtkDisplay;
+        const doc = &stage.doc;
+        try doc.bind(.{ .context = stage.host, .apply = desktop.zv_gtk_apply });
+        self.window = try doc.createElement(.window);
+        self.header = try stage.add(self.window, .header);
+        self.body = try stage.add(self.window, .column);
+        self.field = try stage.add(self.body, .field);
+        try self.diary.listen(stage, self.window, &.{ .click, .keydown, .toggle });
+        _ = try doc.addEventListener(self.window, .toggle, toggled, self, null);
+        try doc.mount(self.window);
+    }
+
+    fn show(self: *Main) !void {
+        try self.stage.doc.commit();
+        desktop.zv_gtk_present(self.stage.host);
+        try settle(self.stage.widget(self.field));
+        _ = self.diary.take();
+    }
+
+    fn close(self: *Main) void {
+        self.stage.close();
+    }
+
+    fn toggled(context: ?*anyopaque, doc: *Document, event: ui.Event) !void {
+        const self: *Main = @ptrCast(@alignCast(context.?));
+        if (self.reopen and !event.data.toggle) try doc.setAttribute(self.window, .open, true);
+    }
+
+    fn titlebar(self: *Main) ?*Widget {
+        return gtk_window_get_titlebar(self.stage.widget(self.window));
+    }
+};
+
+test "Window: a root one is the main window, and its header the title bar" {
+    var main: Main = undefined;
+    try main.open();
+    defer main.close();
+    const stage = &main.stage;
     const doc = &stage.doc;
-    const header = try doc.createElement(.header);
-    try doc.setAttribute(header, .titlebar, true);
-    try doc.insert(stage.root, header, stage.first);
-    const inside = try stage.add(header, .button);
-    var diary: Diary = .{};
-    try diary.listen(&stage, stage.root, &.{ .click, .keydown });
+    const inside = try stage.add(main.header, .button);
+    try main.show();
+    const window = stage.widget(main.window);
+    try equal(window, zv_gtk_root(stage.host).?);
+    try equal(stage.widget(main.header), main.titlebar().?);
+    // What the element does not say, the host was told.
+    try strings("Given", std.mem.span(gtk_window_get_title(window).?));
+    try doc.setAttribute(main.window, .title, "Mine");
     try doc.commit();
-    try stage.show();
-    Mouse.plug() catch {};
-    defer Mouse.unplug();
-    const window = gtk_widget_get_root(stage.widget(stage.root)).?;
-    try equal(stage.widget(header), titlebar(&stage).?);
-    // Its events still go up the document it is in.
+    try strings("Mine", std.mem.span(gtk_window_get_title(window).?));
     _ = gtk_widget_activate(stage.widget(inside));
     for (0..60) |_| turn();
-    try strings("click;", diary.take());
+    try strings("click;", main.diary.take());
+    if (g_find_program_in_path("wtype")) |found| {
+        g_free(found);
+        try press("wtype -s 100 -k F5");
+        try strings("key f5;", main.diary.take());
+    }
 
-    // Placed after it, before it, and with it moved.
-    const next = try doc.createElement(.label);
-    try doc.insert(stage.root, next, stage.first);
+    // One header for another leaves the window on screen, and the keyboard where it is.
+    try doc.perform(main.field, .focus);
     try doc.commit();
-    try equal(stage.widget(next), gtk_widget_get_prev_sibling(stage.widget(stage.first)).?);
-    try doc.insert(stage.root, header, null);
-    try doc.commit();
-    try equal(stage.widget(header), titlebar(&stage).?);
-    try expect(gtk.zv_gtk_mapped(window));
-
-    // Put back in its place when it is no longer wanted there, and taken up again.
-    try doc.setAttribute(header, .titlebar, false);
-    try doc.commit();
-    try equal(@as(?*Widget, null), titlebar(&stage));
-    try equal(stage.widget(stage.root), gtk_widget_get_parent(stage.widget(header)).?);
-    try equal(stage.widget(stage.second), gtk_widget_get_prev_sibling(stage.widget(header)).?);
-    try settle(stage.widget(header));
-    try doc.setAttribute(header, .titlebar, true);
-    try doc.commit();
-    try equal(stage.widget(header), titlebar(&stage).?);
-    try settle(stage.widget(header));
-
-    // The keyboard stays where it was, and nobody hears of it going.
-    try doc.perform(stage.first, .focus);
-    try doc.commit();
-    _ = stage.take();
-
-    // One takes over from another in the same batch. A second one shows where it is.
-    const other = try stage.add(stage.root, .header);
-    try doc.setAttribute(other, .titlebar, true);
-    try doc.commit();
-    try equal(stage.widget(header), titlebar(&stage).?);
-    try settle(stage.widget(other));
+    turn();
     unmapped = 0;
     const count = g_signal_connect_data(window, "unmap", countUnmap, null, null, 0);
-    try doc.destroyTree(header);
+    try doc.destroyTree(main.header);
+    const next = try doc.createElement(.header);
+    try doc.insert(main.window, next, main.body);
     try doc.commit();
-    try equal(stage.widget(other), titlebar(&stage).?);
-    // The window stayed on screen for that.
+    try equal(stage.widget(next), main.titlebar().?);
     try equal(0, unmapped);
     g_signal_handler_disconnect(window, count);
-    try settle(stage.widget(stage.first));
-    try expect(gtk.zv_gtk_focused(stage.host, stage.widget(stage.first)));
-    try strings("", stage.take());
-    try doc.destroyTree(other);
-    try doc.commit();
-    try equal(@as(?*Widget, null), titlebar(&stage));
-    try settle(stage.widget(stage.first));
+    try expect(gtk.zv_gtk_focused(stage.host, stage.widget(main.field)));
 
-    // The last one is left for the host to take down, on screen.
-    const last = try stage.add(stage.root, .header);
-    try doc.setAttribute(last, .titlebar, true);
+    // None at all, and one again after what it stands above, with the window on screen.
+    try doc.remove(next);
     try doc.commit();
-    try settle(stage.widget(last));
+    try equal(@as(?*Widget, null), main.titlebar());
+    try settle(stage.widget(main.field));
+    try doc.insert(main.window, next, null);
+    try doc.commit();
+    try equal(stage.widget(next), main.titlebar().?);
+    try settle(stage.widget(main.field));
+    // The other child still goes and comes by itself.
+    try doc.remove(main.body);
+    try doc.commit();
+    try doc.insert(main.window, main.body, null);
+    try doc.commit();
+    try equal(stage.widget(main.body), gtk_window_get_child(window).?);
 }
 
-test "Title bar: a header in a window element and one anywhere but a column or row" {
+test "Window: the program runs until the main one is closed and stays closed" {
+    // Closed by the user, closed by the document, and closed before anything listened.
+    for (0..3) |way| {
+        var main: Main = undefined;
+        try main.open();
+        defer main.close();
+        const doc = &main.stage.doc;
+        if (way == 0) {
+            try doc.setAttribute(main.window, .width, 500);
+            try doc.setAttribute(main.window, .height, 200);
+        }
+        try main.show();
+        const window = main.stage.widget(main.window);
+        var size: [2]c_int = undefined;
+        if (way == 1) {
+            gtk_window_get_default_size(window, &size[0], &size[1]);
+            try expect(gtk.zv_gtk_mapped(window));
+        }
+        main.reopen = true;
+        gtk_window_close(window);
+        try strings("toggle false;", main.diary.take());
+        try expect(gtk.zv_gtk_mapped(window));
+        try equal(@as(?bool, true), try doc.getAttribute(main.window, .open));
+        main.reopen = false;
+        if (way == 1) {
+            try doc.setAttribute(main.window, .open, false);
+            try doc.commit();
+        } else gtk_window_close(window);
+        desktop.zv_gtk_run(main.stage.host);
+        try strings(if (way == 1) "" else "toggle false;", main.diary.take());
+    }
+}
+
+test "Window: one that is not the root has its own title bar, and the root can change for another" {
+    var main: Main = undefined;
+    try main.open();
+    defer main.close();
+    const stage = &main.stage;
+    const doc = &stage.doc;
+    const second = try stage.add(main.body, .window);
+    const body = try stage.add(second, .column);
+    const header = try doc.createElement(.header);
+    try doc.insert(second, header, body);
+    const field = try stage.add(body, .field);
+    try doc.setAttribute(second, .open, true);
+    try main.show();
+    try settle(stage.widget(field));
+    const shown = stage.widget(second);
+    try equal(stage.widget(header), gtk_window_get_titlebar(shown).?);
+    try equal(stage.widget(main.window), gtk_window_get_transient_for(shown).?);
+    try doc.destroyTree(header);
+    try doc.commit();
+    try equal(@as(?*Widget, null), gtk_window_get_titlebar(shown));
+    try settle(stage.widget(field));
+
+    // From a window to what the host's own holds, and back.
+    try doc.remove(main.window);
+    const plain = try doc.createElement(.column);
+    try doc.mount(plain);
+    try doc.commit();
+    turn();
+    try expect(!gtk.zv_gtk_mapped(stage.widget(main.window)));
+    try settle(stage.widget(plain));
+    try doc.remove(plain);
+    try doc.mount(main.window);
+    try doc.commit();
+    try settle(stage.widget(main.field));
+    try equal(stage.widget(main.header), main.titlebar().?);
+}
+
+test "Choices: what was not heard before an element was moved is undone" {
     var stage: Stage = undefined;
     try stage.open(false);
     defer stage.close();
     const doc = &stage.doc;
-    const window = try stage.add(stage.root, .window);
-    const body = try stage.add(window, .column);
-    const header = try stage.add(body, .header);
-    const field = try stage.add(body, .field);
-    const overlay = try stage.add(body, .overlay);
-    const plain = try stage.add(overlay, .header);
-    for ([_]Node{ header, plain }) |node| try doc.setAttribute(node, .titlebar, true);
-    try doc.setAttribute(window, .open, true);
+    const row = try stage.add(stage.root, .row);
+    const select = try stage.add(row, .select);
+    const number = try stage.add(row, .number);
+    const switched = try stage.add(row, .@"switch");
+    try doc.setAttribute(select, .choices, "A\nB\nC");
+    try doc.setAttribute(select, .selected_index, 0);
+    try doc.setAttribute(number, .amount, 4);
+    var diary: Diary = .{};
+    try diary.listen(&stage, row, &.{ .change, .toggle });
     try doc.commit();
-    try settle(stage.widget(field));
-    try equal(stage.widget(header), gtk_window_get_titlebar(stage.widget(window)).?);
-    try equal(stage.widget(overlay), gtk_widget_get_parent(stage.widget(plain)).?);
-    try equal(@as(?*Widget, null), titlebar(&stage));
-    // Out of the window with what it is in.
-    try doc.remove(body);
+    _ = diary.take();
+    gtk_drop_down_set_selected(stage.widget(select), 1);
+    gtk_drop_down_set_selected(stage.widget(select), 2);
+    gtk_spin_button_set_value(stage.widget(number), 7);
+    gtk_spin_button_set_value(stage.widget(number), 8);
+    gtk_switch_set_active(stage.widget(switched), 1);
+    try doc.remove(row);
+    try doc.insert(stage.root, row, null);
     try doc.commit();
-    try equal(@as(?*Widget, null), gtk_window_get_titlebar(stage.widget(window)));
-    try doc.insert(window, body, null);
-    try doc.commit();
-    try equal(stage.widget(header), gtk_window_get_titlebar(stage.widget(window)).?);
-    try doc.destroyTree(window);
-    try doc.commit();
-}
-
-test "Title bar: an embedded document's goes to the window it is put in, and comes out cleanly" {
-    // The host first, the window first, or the document taken out before either.
-    for (0..3) |way| {
-        var stage: Stage = undefined;
-        try stage.begin(true);
-        const doc = &stage.doc;
-        const header = try stage.add(stage.root, .header);
-        const search = try stage.add(header, .search);
-        try doc.setAttribute(header, .titlebar, true);
-        var diary: Diary = .{};
-        try diary.listen(&stage, stage.root, &.{.keydown});
-        try doc.commit();
-        const window = gtk_window_new();
-        gtk_window_set_child(window, zv_gtk_root(stage.host));
-        gtk_window_present(window);
-        try settle(stage.widget(search));
-        try equal(stage.widget(header), gtk_window_get_titlebar(window).?);
-        if (g_find_program_in_path("wtype")) |found| {
-            g_free(found);
-            _ = gtk_widget_grab_focus(stage.widget(search));
-            _ = diary.take();
-            try press("wtype -s 100 a");
-            try strings("key a;", diary.take());
-        }
-        if (way == 2) {
-            gtk_window_set_child(window, null);
-            turn();
-            try equal(@as(?*Widget, null), gtk_window_get_titlebar(window));
-        }
-        if (way == 1) gtk_window_destroy(window);
-        stage.close();
-        if (way != 1) gtk_window_destroy(window);
-        turn();
-    }
-    // An embedder's own stays, and one it had put a header of the document's in is given up.
-    var stage: Stage = undefined;
-    try stage.begin(true);
-    const header = try stage.add(stage.root, .header);
-    try stage.doc.setAttribute(header, .titlebar, true);
-    try stage.doc.commit();
-    const window = gtk_window_new();
-    const own = gtk_header_bar_new();
-    gtk_window_set_titlebar(window, own);
-    gtk_window_set_child(window, zv_gtk_root(stage.host));
-    gtk_window_present(window);
-    try settle(stage.widget(header));
-    try equal(own, gtk_window_get_titlebar(window).?);
-    stage.close();
-    try equal(own, gtk_window_get_titlebar(window).?);
-    gtk_window_destroy(window);
-    turn();
+    try strings("", diary.take());
+    try equal(0, gtk_drop_down_get_selected(stage.widget(select)));
+    try equal(4, gtk_spin_button_get_value(stage.widget(number)));
+    try expect(!gtk.zv_gtk_checked(stage.widget(switched)));
+    // And they answer as before.
+    gtk_drop_down_set_selected(stage.widget(select), 2);
+    try strings("change 2;", diary.take());
 }
 
 test "Title bar: a document whose root is a header leaves a window that is on screen without a warning" {
