@@ -2569,3 +2569,93 @@ test "the title follows the file and its unsaved changes, and the import window 
     try expect(m.gv.import != null);
     try m.close();
 }
+
+test "a workbook still being opened never replaces the one a close is asking about" {
+    var desk: Desk = undefined;
+    try desk.init();
+    defer desk.deinit();
+    const book = &desk.sheet.book;
+    const gv = &desk.sheet.gv;
+    try book.put(cell(0, 0), "other");
+    try desk.save("other.zksheet");
+    try book.put(cell(0, 0), "mine");
+    try desk.save("mine.zksheet");
+    try book.put(cell(0, 0), "mine, changed");
+
+    gv.openPath(try desk.path("other.zksheet"));
+    try expect(!gv.requestClose());
+    try desk.says("other.zksheet was not opened.");
+    try book.finish();
+    try expectEqualStrings("mine, changed", try book.textAt(cell(0, 0)));
+    try expectEqualStrings(try desk.path("mine.zksheet"), gv.path.?);
+    // Save goes ahead at once, and to the right file.
+    const other = try desk.read("other.zksheet");
+    gv.resolve(.save);
+    try book.finish();
+    try expect(gv.may_close and !gv.isDirty());
+    try expectEqualStrings(other, try desk.read("other.zksheet"));
+    try desk.open("mine.zksheet");
+    try expectEqualStrings("mine, changed", try book.textAt(cell(0, 0)));
+}
+
+test "text still being typed when a save or export finishes is not lost to a waiting close" {
+    if (!gtkReady()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(folder);
+    const path = try std.fs.path.join(std.testing.allocator, &.{ folder, "book.zksheet" });
+    defer std.testing.allocator.free(path);
+    const csv_path = try std.fs.path.join(std.testing.allocator, &.{ folder, "out.csv" });
+    defer std.testing.allocator.free(csv_path);
+    var m: Mounted = undefined;
+    try m.init();
+    defer m.deinit();
+    const gv = &m.gv;
+    try m.book.put(cell(0, 0), "saved");
+
+    // Close, Save, and then a new edit left open while the file is written.
+    gv.next = .close;
+    gv.saveTo(path);
+    gv.viewport.goTo(cell(1, 0));
+    gv.editInPlace();
+    m.typeText("draft");
+    try m.book.finish();
+    try expect(!gv.may_close and gv.isDirty());
+    try expectEqualStrings("draft", try m.book.textAt(cell(1, 0)));
+    // It was asked about again rather than closed over.
+    try expectEqual(.close, gv.next);
+    gv.resolve(.cancel);
+
+    // The same for a close that waited on an export of a saved workbook.
+    gv.save();
+    try m.book.finish();
+    try expect(!gv.isDirty());
+    gv.exportTo(csv_path);
+    try expect(!gv.requestClose());
+    gv.viewport.goTo(cell(2, 0));
+    gv.editInPlace();
+    m.typeText("second draft");
+    try m.book.finish();
+    try expect(!gv.may_close and gv.isDirty());
+    try expectEqualStrings("second draft", try m.book.textAt(cell(2, 0)));
+    gv.resolve(.cancel);
+
+    // An edit the workbook refuses keeps the window open, with its text.
+    gv.save();
+    try m.book.finish();
+    gv.next = .close;
+    gv.saveTo(path);
+    gv.viewport.goTo(cell(3, 0));
+    gv.editInPlace();
+    m.typeText("refused");
+    const room = m.book.grid.limits.max_content_bytes;
+    m.book.grid.limits.max_content_bytes = 0;
+    try m.book.finish();
+    m.book.grid.limits.max_content_bytes = room;
+    try expect(!gv.may_close and gv.next == .none);
+    try expectEqual(ed.Mode.editing, gv.editor.mode());
+    try expectEqualStrings("refused", m.fieldText());
+    gv.cancelEdit();
+    try m.close();
+}

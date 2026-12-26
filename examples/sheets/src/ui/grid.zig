@@ -2312,7 +2312,10 @@ pub const GridView = struct {
             return false;
         }
         if (!self.isDirty()) return true;
+        // The question is about this workbook, so no other may take its place
+        // while it is open, and saving must not have to wait for one.
         self.dropImport();
+        self.dropOpen();
         self.askToSave(.close);
         return false;
     }
@@ -2322,6 +2325,8 @@ pub const GridView = struct {
         if (self.asking != null) return;
         self.next = next;
         const w = self.widgets orelse return;
+        // Over a window that is not on screen there is nothing to show it on.
+        if (c.gtk_widget_get_mapped(widget(w.window)) == 0) return;
         var buf: [200]u8 = undefined;
         const message = std.fmt.bufPrintSentinel(&buf, "Save changes to {s}?", .{self.fileName()}, 0) catch "Save changes?";
         const buttons = [_:null]?[*:0]const u8{ "Cancel", "Discard", "Save" };
@@ -2396,10 +2401,16 @@ pub const GridView = struct {
     }
 
     /// After a file is written: goes on with what waited for it, unless the
-    /// write failed. Edits made meanwhile are asked about afresh.
+    /// write failed. Edits made meanwhile are asked about afresh, and so is
+    /// one still being typed: it is finished first, and if it is refused the
+    /// window stays open with it.
     fn afterWrite(self: *GridView, ok: bool) void {
         if (!ok) self.next = .none;
         if (self.next == .none) return;
+        if (!self.commitEdit()) {
+            self.next = .none;
+            return;
+        }
         if (self.isDirty()) self.askToSave(self.next) else self.proceed();
     }
 
@@ -2721,6 +2732,14 @@ pub const GridView = struct {
         try self.jobs.start(files.Read, files.Bytes, input, self, files.Read.run, onRead);
         self.task = .opening;
         self.say(false, "Opening {s}…", .{files.shownName(path)});
+    }
+
+    /// Gives up a workbook still being read. The one here stays.
+    fn dropOpen(self: *GridView) void {
+        if (self.task != .opening) return;
+        self.jobs.cancel();
+        self.say(false, "{s} was not opened.", .{files.shownName(self.task_path.?)});
+        self.endTask();
     }
 
     fn openFailed(self: *GridView, path: []const u8, err: anyerror) void {
