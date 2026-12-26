@@ -545,10 +545,16 @@ static guint decimals(double value) {
 static void apply_number(Node *node) {
     GtkSpinButton *spin = GTK_SPIN_BUTTON(node->widget);
     const Number n = node->number;
-    gtk_spin_button_set_digits(spin, MAX(decimals(n.step), MAX(decimals(n.min), decimals(n.amount))));
+    const int digits = (int)MAX(decimals(n.step), MAX(decimals(n.min), decimals(n.amount)));
+    gtk_spin_button_set_digits(spin, (guint)digits);
     gtk_spin_button_set_increments(spin, n.step, n.step * 10);
     gtk_spin_button_set_range(spin, n.min, MAX(n.min, n.max));
     gtk_spin_button_set_value(spin, n.amount);
+    /* Room for whatever it can hold. An end left open is no guide to that. */
+    const double held[] = {n.amount, n.min > -G_MAXINT ? n.min : 0, n.max < G_MAXINT ? n.max : 0};
+    int chars = 4;
+    for (size_t i = 0; i < G_N_ELEMENTS(held); ++i) chars = MAX(chars, MIN(20, snprintf(NULL, 0, "%.*f", digits, held[i])));
+    gtk_editable_set_width_chars(GTK_EDITABLE(spin), chars);
 }
 
 /* GTK measures a label in characters, so this is near, and never wider for plain text. */
@@ -980,7 +986,10 @@ static void detach(ZvGtk *host, Node *node) {
         case ZV_GRID: untidy(host, parent); break;
         case ZV_LINK:
         case ZV_BUTTON:
-        case ZV_TOGGLE_BUTTON: apply_label(parent); break;
+        case ZV_TOGGLE_BUTTON:
+            if (node->kind == ZV_TEXT_NODE) gtk_label_set_xalign(GTK_LABEL(widget), 0);
+            apply_label(parent);
+            break;
     }
 }
 
@@ -1081,6 +1090,8 @@ static bool place_in(ZvGtk *host, Node *parent, Node *node, const Node *after) {
             if (current == child) return true;
             detach(host, node);
             gtk_button_set_child(GTK_BUTTON(into), child);
+            /* A caption stands in the middle however wide the button is. */
+            if (node->kind == ZV_TEXT_NODE) gtk_label_set_xalign(GTK_LABEL(child), 0.5f);
             apply_label(parent);
             return true;
         }

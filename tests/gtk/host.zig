@@ -56,6 +56,8 @@ extern fn gtk_switch_set_active(*Widget, c_int) void;
 extern fn gtk_drop_down_set_selected(*Widget, c_uint) void;
 extern fn gtk_drop_down_get_selected(*Widget) c_uint;
 extern fn gtk_spin_button_set_value(*Widget, f64) void;
+extern fn gtk_editable_get_width_chars(*Widget) c_int;
+extern fn gtk_label_get_xalign(*Widget) f32;
 extern fn gtk_spin_button_get_value(*Widget) f64;
 extern fn gtk_progress_bar_get_fraction(*Widget) f64;
 extern fn gtk_paned_set_position(*Widget, c_int) void;
@@ -351,6 +353,7 @@ test "Elements: label, separator, style names, sizes and a toggle" {
     try doc.setAttribute(icon, .name, "open-menu-symbolic");
     const button = try stage.add(row, .button);
     const caption = try stage.words(button, "Save");
+    const outside = try stage.words(row, "beside it");
     try doc.setAttribute(button, .class, " primary  text-button wide");
     try doc.setAttribute(button, .tooltip, "Keep it");
     try doc.setAttribute(button, .a11y_label, "Save the place");
@@ -375,6 +378,8 @@ test "Elements: label, separator, style names, sizes and a toggle" {
     try strings("2 left", std.mem.span(gtk.zv_gtk_text(shown)));
     try equal(1, gtk_orientable_get_orientation(stage.widget(line)));
     try equal(0, gtk_orientable_get_orientation(stage.widget(flat)));
+    try equal(0.5, gtk_label_get_xalign(stage.widget(caption)));
+    try equal(0, gtk_label_get_xalign(stage.widget(outside)));
     const face = stage.widget(button);
     var least: c_int = 0;
     gtk_widget_measure(face, 0, -1, &least, null, null, null);
@@ -846,6 +851,7 @@ test "Choices: switch, select, number and split tell of the user's change and no
     try strings("", diary.take());
     try equal(2, gtk_drop_down_get_selected(stage.widget(select)));
     try equal(-7.25, gtk_spin_button_get_value(stage.widget(number)));
+    try equal("-100.00".len, @as(usize, @intCast(gtk_editable_get_width_chars(stage.widget(number)))));
     try equal(0.375, gtk_progress_bar_get_fraction(stage.widget(progress)));
 
     gtk_switch_set_active(stage.widget(toggle), 0);
