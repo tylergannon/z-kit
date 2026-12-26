@@ -2096,6 +2096,32 @@ test "the toolbar, name box and context menu each say and do what they show" {
     try m.close();
 }
 
+test "the window fits a 500 pixel column with any number format and the longest totals on show" {
+    const c = @import("c");
+    if (!gtkReady()) return error.SkipZigTest;
+    var m: Mounted = undefined;
+    try m.init();
+    defer m.deinit();
+    const w = m.gv.widgets.?;
+    try m.gv.pasteForeign("123456789012\n234567890123.25", t.Range.init(.first, cell(0, 0), cell(0, 0)));
+    m.gv.viewport.select(.columns(0, 0));
+    try m.gv.selected.notify();
+    try m.settle();
+    try expect(c.gtk_widget_get_visible(w.sum) != 0 and c.gtk_widget_get_visible(w.size) != 0);
+    const root = c.gtk_widget_get_ancestor(w.number_format, c.gtk_window_get_type());
+    for (0..c.g_list_model_get_n_items(c.gtk_drop_down_get_model(@ptrCast(w.number_format)))) |i| {
+        c.gtk_drop_down_set_selected(@ptrCast(w.number_format), @intCast(i));
+        try m.settle();
+        var least: c_int = 0;
+        c.gtk_widget_measure(c.gtk_window_get_child(@ptrCast(root)), c.GTK_ORIENTATION_HORIZONTAL, -1, &least, null, null, null);
+        if (least > 500) {
+            std.debug.print("format {d} needs {d} pixels\n", .{ i, least });
+            return error.TooWide;
+        }
+    }
+    try m.close();
+}
+
 // Files
 
 /// A view without widgets over a folder of its own. Files are reached by absolute path, as the choosers give them.

@@ -723,6 +723,14 @@ pub const GridView = struct {
         c.gtk_widget_add_css_class(number_format, "sheet-number-format");
         c.gtk_widget_set_tooltip_text(number_format, "Number format");
         c.gtk_widget_set_focus_on_click(number_format, 0);
+        // The button may cut its label short in a narrow window. The list keeps
+        // GTK's own rows, which show each label whole and tick the chosen one.
+        c.gtk_drop_down_set_list_factory(@ptrCast(number_format), c.gtk_drop_down_get_factory(@ptrCast(number_format)));
+        const chosen = c.gtk_signal_list_item_factory_new().?;
+        defer c.g_object_unref(chosen);
+        _ = c.g_signal_connect_data(chosen, "setup", @ptrCast(&onFormatSetup), null, null, 0);
+        _ = c.g_signal_connect_data(chosen, "bind", @ptrCast(&onFormatBind), null, null, 0);
+        c.gtk_drop_down_set_factory(@ptrCast(number_format), chosen);
         const spacer = widget(c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0));
         c.gtk_widget_set_hexpand(spacer, 1);
         // The label and tooltip are written by `themeEffect`, which knows which look is on.
@@ -1021,7 +1029,19 @@ pub const GridView = struct {
     fn statLabel() *c.GtkWidget {
         const label = widget(c.gtk_label_new(""));
         c.gtk_widget_add_css_class(label, "sheet-stat");
+        c.gtk_label_set_ellipsize(@ptrCast(label), c.PANGO_ELLIPSIZE_END);
         return label;
+    }
+
+    fn onFormatSetup(_: ?*c.GtkSignalListItemFactory, item: ?*c.GtkListItem, _: ?*anyopaque) callconv(.c) void {
+        const label = c.gtk_label_new(null);
+        c.gtk_label_set_xalign(@ptrCast(label), 0);
+        c.gtk_label_set_ellipsize(@ptrCast(label), c.PANGO_ELLIPSIZE_END);
+        c.gtk_list_item_set_child(item, label);
+    }
+
+    fn onFormatBind(_: ?*c.GtkSignalListItemFactory, item: ?*c.GtkListItem, _: ?*anyopaque) callconv(.c) void {
+        c.gtk_label_set_text(@ptrCast(c.gtk_list_item_get_child(item)), c.gtk_string_object_get_string(@ptrCast(c.gtk_list_item_get_item(item))));
     }
 
     // Reactive effects
