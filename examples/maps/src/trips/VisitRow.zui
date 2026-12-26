@@ -18,7 +18,10 @@ pub const Visit = struct {
     leg: [96]u8 = @splat(0),
 };
 pub const Visits = [24]Visit;
-pub const Action = union(enum) { inspect: u32, earlier: u32, later: u32, remove: u32 };
+pub const Action = union(enum) {
+    inspect: u32, earlier: u32, later: u32, remove: u32,
+    move: struct { id: u32, before: ?u32 },
+};
 pub const Props = struct {
     id: u32,
     visits: g.Memo(Visits),
@@ -27,6 +30,7 @@ pub const Props = struct {
 };
 
 visit: g.Memo(Visit) = undefined,
+drag_buf: [drag_prefix.len + 10]u8 = undefined,
 number_buf: [8]u8 = undefined,
 detail_buf: [192]u8 = undefined,
 
@@ -39,6 +43,22 @@ fn find(p: Props) !Visit {
     defer guard.deinit();
     for (guard.value) |v| if (v.id == p.id) return v;
     return .{};
+}
+
+const drag_prefix = "trip-visit:";
+
+fn dragPayload(self: *Self) ![]const u8 {
+    return std.fmt.bufPrint(&self.drag_buf, drag_prefix ++ "{d}", .{self.props.id});
+}
+
+// Another application can offer text too. Accept only our decimal visit IDs.
+pub fn drop(action: Callback(Action), payload: []const u8, before: ?u32) !void {
+    if (!std.mem.startsWith(u8, payload, drag_prefix)) return;
+    const digits = payload[drag_prefix.len..];
+    if (digits.len == 0 or digits.len > 10 or digits[0] == '0') return;
+    for (digits) |digit| if (!std.ascii.isDigit(digit)) return;
+    const id = std.fmt.parseInt(u32, digits, 10) catch return;
+    try action.call(.{ .move = .{ .id = id, .before = before } });
 }
 
 fn number(self: *Self) ![]const u8 {
@@ -55,14 +75,15 @@ fn detail(self: *Self) ![]const u8 {
     return self.detail_buf[0..n];
 }
 </script>
-<column class="visit" class:inspected={try inspected.get() == id}>
+<column class="visit" class:inspected={try inspected.get() == id}
+        draggable={try dragPayload()} ondrop={try drop(action, event.data.drop.payload, id)}>
     {#if (try visit.get()).number > 1}
         <label class="leg" ellipsize="end" max_width="64">{std.mem.sliceTo(&(try visit.get()).leg, 0)}</label>
     {/if}
     <row class="visit-line" gap="8">
         <button class="visit-details" grow onclick={try action.call(.{ .inspect = id })}>
             <row gap="8">
-                <label class="visit-number" align="start" justify="center"
+                <label class="visit-number" align="start" justify="center" tooltip="Drag to change the order"
                        class:start={(try visit.get()).number == 1 and !(try visit.get()).last}
                        class:end={(try visit.get()).number > 1 and (try visit.get()).last}>{try number()}</label>
                 <column gap="1" grow>

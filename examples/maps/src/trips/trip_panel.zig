@@ -396,6 +396,14 @@ pub const TripPanel = struct {
             .earlier => |id| try self.trips.moveStop(id, -1),
             .later => |id| try self.trips.moveStop(id, 1),
             .remove => |id| try self.trips.removeStop(id),
+            .move => |move| {
+                // Resolve both ends at drop time. The line marks the gap before
+                // the target, or the end of the list for the reorder toolbar.
+                const seq = try self.trips.sequence.getUntracked();
+                const from = seq.indexOf(move.id) orelse return;
+                const gap = if (move.before) |id| seq.indexOf(id) orelse return else seq.len;
+                try self.trips.moveTo(move.id, if (from < gap) gap - 1 else gap);
+            },
             .inspect => |id| {
                 const seq = try self.trips.sequence.getUntracked();
                 const at = seq.indexOf(id) orelse return;
@@ -751,11 +759,20 @@ test "mounted trip keeps a visit through reorder, retires its editor on removal 
     const native = @import("z_kit").native;
     const Rows = struct {
         fn first(doc: *native.Document, id: []const u8) !native.Node {
+            return at(doc, id, 0);
+        }
+        fn at(doc: *native.Document, id: []const u8, index: usize) !native.Node {
+            var i: usize = 0;
             var child = try doc.getFirstChild(doc.getElementById(id) orelse return error.NoList);
             while (child) |node| : (child = try doc.getNextSibling(node)) {
-                if (try doc.getNodeType(node) == .element) return node;
+                if (try doc.getNodeType(node) != .element) continue;
+                if (i == index) return node;
+                i += 1;
             }
             return error.NoRow;
+        }
+        fn drop(doc: *native.Document, target: native.Node, payload: []const u8) !void {
+            try doc.dispatch(try doc.inputFor(target, .{ .drop = .{ .payload = payload } }));
         }
     };
     var map = try mapdata.Map.load(t.allocator, mapdata.Map.embedded);
@@ -787,7 +804,7 @@ test "mounted trip keeps a visit through reorder, retires its editor on removal 
     try doc.dispatch(try doc.inputFor(name, .reject));
     try t.expectEqualStrings("trip-name error", (try doc.getAttribute(name, .class)).?);
     const first = try app.trips.addSpot(.{ .lat = 45.5201, .lon = -122.6802 }, "Library", .end);
-    _ = try app.trips.addSpot(.{ .lat = 45.5183, .lon = -122.6765 }, "Square", .end);
+    const second = try app.trips.addSpot(.{ .lat = 45.5183, .lon = -122.6765 }, "Square", .end);
     try host.settle();
     try doc.commitPending();
     const turn = try Rows.first(&doc, "trip-steps");
@@ -808,10 +825,39 @@ test "mounted trip keeps a visit through reorder, retires its editor on removal 
     try model.visit_action.call(.{ .earlier = first });
     try host.settle();
     try t.expectEqual(row, try Rows.first(&doc, "trip-visits"));
+
+    const third = try app.trips.addSpot(.{ .lat = 45.5242, .lon = -122.6816 }, "Bookstore", .end);
+    try host.settle();
+    try doc.commitPending();
+    const tail = doc.getElementById("trip-reorder").?;
+    const payload = try t.allocator.dupe(u8, (try doc.getAttribute(row, .draggable)).?);
+    defer t.allocator.free(payload);
+    try t.expectEqualStrings("trip-visit:1", payload);
+    for ([_][]const u8{ "1", "guide:1", "trip-visit:", "trip-visit:0", "trip-visit:01", "trip-visit:+1", "trip-visit:1x", "trip-visit:4294967297" }) |bad| {
+        try Rows.drop(&doc, tail, bad);
+        try t.expectEqualSlices(u32, &.{ first, second, third }, (try model.ids.get()).slice());
+    }
+    // Dragging down inserts before the target, not at its old index.
+    try Rows.drop(&doc, try Rows.at(&doc, "trip-visits", 2), payload);
+    try host.settle();
+    try t.expectEqualSlices(u32, &.{ second, first, third }, (try model.ids.get()).slice());
+    try Rows.drop(&doc, tail, payload);
+    try host.settle();
+    try t.expectEqualSlices(u32, &.{ second, third, first }, (try model.ids.get()).slice());
+    try t.expectEqual(row, try Rows.at(&doc, "trip-visits", 2));
+    try t.expectEqual(3, (try model.inspection.get()).number);
+    try Rows.drop(&doc, try Rows.first(&doc, "trip-visits"), payload);
+    try host.settle();
+    try t.expectEqualSlices(u32, &.{ first, second, third }, (try model.ids.get()).slice());
+    try t.expectEqual(row, try Rows.first(&doc, "trip-visits"));
+    try t.expectEqual(note, doc.getElementById("trip-note").?);
+
     const saved = try (try app.trips.active()).store.getUntracked();
     const delayed = try doc.inputFor(note, .{ .edit = "late edit" });
     try model.visit_action.call(.{ .remove = first });
     try host.settle();
+    try Rows.drop(&doc, tail, payload);
+    try t.expectEqualSlices(u32, &.{ second, third }, (try model.ids.get()).slice());
     try t.expectError(error.StaleNode, doc.getNodeType(note));
     try t.expectEqual(0, (try model.inspection.get()).number);
     _ = try app.trips.merge(saved);

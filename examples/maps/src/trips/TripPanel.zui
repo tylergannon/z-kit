@@ -291,7 +291,7 @@ fn noticeText(self: *Self, n: Notice) ![]const u8 {
                         <VisitRow id={visit_id} visits={visits} inspected={inspected} action={visit_action} />
                     {/each}
                 </column>
-                <row class="trip-reorder">
+                <row class="trip-reorder" id="trip-reorder" ondrop={try VisitRow.drop(visit_action, event.data.drop.payload, null)}>
                     <button class="trip-reverse" hidden={(try ids.get()).len < 2} tooltip="Make the trip the other way round: the last visit first" onclick={try action.call(.reverse)}>⇅ Reverse</button>
                     <button class="trip-reverse" hidden={(try ids.get()).len < 3} tooltip="The first visit and the last change places. The visits between stay in order." onclick={try action.call(.swap)}>Swap Start and End</button>
                 </row>
