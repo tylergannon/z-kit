@@ -342,12 +342,29 @@ pub const IfBlock = struct {
             context: @TypeOf(context),
 
             fn run(self: @This()) anyerror!void {
+                // A failed selector or replacement cannot vouch for the old
+                // arm's guard. Its children may already be queued. Reacquire
+                // the cell because user code may have closed the whole block.
+                self.refresh() catch |err| {
+                    if (self.state.get()) |live| try live.retireActive();
+                    return err;
+                };
+            }
+
+            fn refresh(self: @This()) anyerror!void {
                 const tag: ?usize = try select(self.context);
                 const state = self.state.get() orelse return error.Disposed;
                 try state.update(tag, self.context, render);
             }
         };
         try blockEffect(owner, Effect{ .state = cell, .context = context }, Effect.run);
+    }
+
+    fn retireActive(self: *IfBlock) !void {
+        const old = self.active;
+        self.active = null;
+        self.tag = null;
+        if (old) |range| try range.retire();
     }
 
     fn update(self: *IfBlock, tag: ?usize, context: anytype, comptime render: anytype) !void {
@@ -373,14 +390,12 @@ pub const IfBlock = struct {
             break :range range;
         } else null;
         const parent = (try anchor.doc.getParent(anchor.node)) orelse return error.DetachedNode;
-        const old = self.active;
-        self.active = null;
-        self.tag = null;
-        if (old) |range| try range.retire();
+        const replacing = self.active != null;
+        try self.retireActive();
         if (!owner.isActive()) return error.Disposed;
         if (next) |range| range.place(parent, anchor.node) catch |err| {
             // An old arm has already been retired. Stop before a partial view is committed.
-            if (old != null) anchor.doc.stop(err);
+            if (replacing) anchor.doc.stop(err);
             return err;
         };
         self.active = next;

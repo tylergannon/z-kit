@@ -19,7 +19,6 @@ pub const Props = struct {
     refusal: g.Memo([]const u8),
     offline_only: g.ReadSignal(bool),
     action: rt.Callback(OfflineRow.Action),
-    doc: *rt.Document,
 };
 summary: [256]u8 = undefined,
 
@@ -45,19 +44,19 @@ fn totals(self: *Self) ![]const u8 {
 </script>
 <column class="areas" min_width="430">
     <label class="areas-title">Offline Areas</label>
-    <label class="dim areas-note" wrap="word" hidden={(try note()).len == 0}>{try note()}</label>
-    <scroll hidden={(try records.get()).items.count() == 0}>
+    <label class="dim areas-note" max_width="416" wrap="word" hidden={(try note()).len == 0}>{try note()}</label>
+    <scroll max_height="440" hidden={(try records.get()).items.count() == 0}>
         <column>
             {#each (try records.get()).items.keys() as area_id (area_id)}
-                <OfflineRow id={area_id} records={records} offline_only={offline_only} action={action} doc={doc} />
+                <OfflineRow id={area_id} records={records} offline_only={offline_only} action={action} />
             {/each}
         </column>
     </scroll>
     {#if (try refusal.get()).len != 0}
-        <label class="problem areas-note" wrap="word">{try refusal.get()}</label>
+        <label class="problem areas-note" max_width="416" wrap="word">{try refusal.get()}</label>
     {/if}
     <row class="areas-foot" gap="10">
-        <label class="dim" grow wrap="word">{try totals()}</label>
+        <label class="dim" grow max_width="288" wrap="word">{try totals()}</label>
         <button class="suggested-action" align="center" disabled={availability != .open}
                 tooltip="Frame a part of the map and see what it takes before anything is downloaded"
                 onclick={try action.call(.add)}>New Area…</button>

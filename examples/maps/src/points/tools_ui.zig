@@ -13,14 +13,13 @@ const guides_mod = @import("../guides/guides.zig");
 const ui = @import("../ui.zig");
 const tools = @import("tools.zig");
 const App = state.App;
+const Bridge = @import("../bridge.zig").Bridge;
 const Embedded = @import("../zui_embed.zig").Embedded;
 const native = @import("z_kit").native;
 const zui = @import("zui_rt");
 const PinView = @import("points/PinCard.zui");
 const MeasureView = @import("points/MeasureBar.zui");
 const ToastView = @import("points/Toast.zui");
-
-extern fn zv_gtk_widget(*anyopaque, native.sdk.Ref) ?*c.GtkWidget;
 
 fn wrapped(w: *c.GtkWidget) void {
     c.gtk_label_set_wrap(@ptrCast(w), 1);
@@ -214,11 +213,6 @@ fn overlayBox(horizontal: c.GtkAlign, vertical: c.GtkAlign) *c.GtkWidget {
     return root;
 }
 
-fn widgetById(embedded: *Embedded, id: []const u8) !*c.GtkWidget {
-    const node = embedded.doc.getElementById(id) orelse return error.MissingPointToolNode;
-    return zv_gtk_widget(embedded.host.?, node.nativeRef()) orelse error.MissingPointToolWidget;
-}
-
 const AppAction = struct { app: *App };
 
 /// The card for the dropped pin selected in either map.
@@ -242,30 +236,26 @@ pub const PinCard = struct {
     pub fn watch(self: *PinCard) !void {
         const owner = try self.app.owner.child();
         errdefer owner.deinit();
-        const root = try self.embedded.open(self.app, PinView, .{
+        const root = try self.embedded.openWithSurfaces(self.app.owner, Bridge.fromWorker(self.app.worker), PinView, .{
             .pin = try g.Memo(?PinView.View).new(owner, self.app, view),
             .edit = try g.Memo(PinView.Edit).newWithCompare(owner, self.app, edit, samePin),
             .address = try g.Memo(PinView.Address).new(owner, self.app.tools.pin_here, address),
             .action = try zui.Callback(PinView.Action).init(owner, PinAction{ .card = self }, act),
-        });
+        }, &.{.{
+            .kind = "guide-keeper",
+            .surface = .{ .context = self, .create = createKeeper },
+        }});
         errdefer self.embedded.close();
         try self.embedded.owner.onCleanup(owner, g.Owner.deinit);
-
-        // Bridge the existing guide widget and GTK entry/row features while
-        // these capabilities are unavailable in the Document vocabulary.
-        ui.limitBytes(try widgetById(&self.embedded, "pin-name"), 80);
-        ui.limitBytes(try widgetById(&self.embedded, "pin-note"), 200);
-        for ([_][]const u8{ "pin-kind", "pin-hint", "pin-address" }) |id| {
-            c.gtk_label_set_max_width_chars(@ptrCast(try widgetById(&self.embedded, id)), 10);
-        }
-        for ([_][]const u8{ "pin-actions", "pin-directions" }) |id| {
-            c.gtk_box_set_homogeneous(@ptrCast(try widgetById(&self.embedded, id)), 1);
-        }
-        const slot = try widgetById(&self.embedded, "pin-keeper");
-        self.keeper.build(self.app, self, subject);
-        ui.append(slot, self.keeper.root);
         try self.keeper.watch(self.embedded.owner);
         ui.append(self.root, root);
+    }
+
+    // Temporary native surface until the Guides component can be composed directly.
+    fn createKeeper(raw: ?*anyopaque, _: native.sdk.Ref, _: [*:0]const u8, _: *?*anyopaque) callconv(.c) ?*c.GtkWidget {
+        const self: *PinCard = @ptrCast(@alignCast(raw.?));
+        self.keeper.build(self.app, self, subject);
+        return self.keeper.root;
     }
 
     fn subject(ctx: *anyopaque) anyerror!guides_mod.Subject {
@@ -423,7 +413,6 @@ pub const Toast = struct {
         errdefer self.embedded.close();
         try self.embedded.owner.onCleanup(owner, g.Owner.deinit);
         try self.embedded.owner.onCleanup(self, cancelTimer);
-        c.gtk_label_set_max_width_chars(@ptrCast(try widgetById(&self.embedded, "notice-text")), 46);
         _ = try g.RenderEffect.new(self.embedded.owner, self, schedule);
         ui.append(self.root, root);
     }

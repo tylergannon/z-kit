@@ -47,7 +47,6 @@ pub const Panel = struct {
 
         const root = try self.mount(owner, app);
         errdefer self.embedded.close();
-        configure(root, .panel);
         c.gtk_popover_set_child(@ptrCast(self.popover), root);
         _ = try g.RenderEffect.new(self.embedded.owner, self, showButton);
         _ = try g.watch(self.embedded.owner, self, asked, open, false);
@@ -66,7 +65,6 @@ pub const Panel = struct {
             .refusal = try .new(owner, self, refusal),
             .offline_only = app.prefs.offline_only.split()[0],
             .action = try .init(owner, .{self}, act),
-            .doc = &self.embedded.doc,
         });
         errdefer self.embedded.close();
         try self.embedded.owner.onCleanup(self, dropRecords);
@@ -138,6 +136,10 @@ pub const Panel = struct {
             .update => |id| model.update(id),
             .cancel => |id| model.cancel(id),
             .delete => |id| model.remove(id),
+            .focus_name => |entry| {
+                try self.embedded.doc.perform(entry, .focus);
+                return self.embedded.doc.perform(entry, .select_all);
+            },
             .rename => |change| model.rename(change.id, change.name.slice()),
         });
     }
@@ -203,11 +205,6 @@ pub const FrameCard = struct {
             .width = areas_mod.card_width,
         });
         errdefer self.embedded.close();
-        configure(self.root, .frame);
-        // Escape also applies when a button, rather than the field, has focus.
-        const keys = c.gtk_event_controller_key_new();
-        ui.connect(keys, "key-pressed", onKey, self);
-        c.gtk_widget_add_controller(self.root, keys);
         _ = try g.RenderEffect.new(self.embedded.owner, self, place);
     }
 
@@ -261,33 +258,4 @@ pub const FrameCard = struct {
             .download => |name| self.app.areas.save(name.slice()),
         });
     }
-
-    fn onKey(_: ?*c.GtkEventControllerKey, keyval: c.guint, _: c.guint, _: c.GdkModifierType, data: ?*anyopaque) callconv(.c) c.gboolean {
-        if (keyval != c.GDK_KEY_Escape) return 0;
-        const self: *FrameCard = @ptrCast(@alignCast(data.?));
-        ui.report(self.app.areas.stopFraming());
-        return 1;
-    }
 };
-
-// Tier 1 leaves natural-size limits and pre-insertion byte rejection to the
-// embedding shell. Configure only the static controls, before GTK lays them out.
-fn configure(widget: *c.GtkWidget, view: enum { panel, frame }) void {
-    const name = std.mem.span(c.gtk_widget_get_css_name(widget));
-    if (std.mem.eql(u8, name, "scrolledwindow")) {
-        c.gtk_scrolled_window_set_propagate_natural_height(@ptrCast(widget), 1);
-        c.gtk_scrolled_window_set_max_content_height(@ptrCast(widget), 440);
-        return;
-    }
-    if (std.mem.eql(u8, name, "label")) {
-        if (c.gtk_label_get_wrap(@ptrCast(widget)) != 0) {
-            const chars: c_int = if (view == .frame) 40 else if (c.gtk_widget_has_css_class(widget, "areas-note") != 0) 52 else 36;
-            c.gtk_label_set_max_width_chars(@ptrCast(widget), chars);
-        }
-        return;
-    }
-    if (std.mem.eql(u8, name, "entry")) return ui.limitBytes(widget, areas_mod.max_name_bytes);
-    if (!std.mem.eql(u8, name, "box")) return;
-    var child = c.gtk_widget_get_first_child(widget);
-    while (child) |w| : (child = c.gtk_widget_get_next_sibling(w)) configure(w, view);
-}

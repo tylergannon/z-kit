@@ -47,8 +47,6 @@ pub const Overview = struct {
             .kind = "overview-canvas",
             .surface = .{ .context = self, .create = createCanvas, .destroy = dropCanvas },
         }});
-        // Clip the map to the card's rounded corners, inside the embedding box.
-        c.gtk_widget_set_overflow(c.gtk_widget_get_first_child(root), c.GTK_OVERFLOW_HIDDEN);
         ui.append(parent, root);
         _ = try g.RenderEffect.new(owner, self, repaint);
         _ = try g.ImmediateEffect.new(owner, self, repaintLook);
@@ -67,7 +65,6 @@ pub const Overview = struct {
         const self = of(raw);
         const area = ui.widget(c.gtk_drawing_area_new());
         self.area = area;
-        c.gtk_widget_set_cursor_from_name(area, "crosshair");
         c.gtk_drawing_area_set_draw_func(@ptrCast(area), onDraw, self, null);
         const drag = c.gtk_gesture_drag_new();
         self.signals.connect(drag, "drag-begin", onDragBegin, self);
@@ -134,6 +131,18 @@ pub const Overview = struct {
             self.base_size = size;
             self.base_look = look;
         }
+        // Clip the canvas to the inside of the card's one-pixel border.
+        const r = @min(11.0, size.w / 2, size.h / 2);
+        const pi: f64 = std.math.pi;
+        c.cairo_save(cr);
+        defer c.cairo_restore(cr);
+        c.cairo_new_sub_path(cr);
+        c.cairo_arc(cr, size.w - r, r, r, -pi / 2, 0);
+        c.cairo_arc(cr, size.w - r, size.h - r, r, 0, pi / 2);
+        c.cairo_arc(cr, r, size.h - r, r, pi / 2, pi);
+        c.cairo_arc(cr, r, r, r, pi, 3 * pi / 2);
+        c.cairo_close_path(cr);
+        c.cairo_clip(cr);
         c.cairo_set_source_surface(cr, self.base, 0, 0);
         c.cairo_paint(cr);
         const active = self.app.active_pane.getUntracked() catch 0;
