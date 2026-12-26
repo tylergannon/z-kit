@@ -1,0 +1,65 @@
+<script lang="zig">
+// The offline panel owns list availability, keyed area identity and disk usage.
+const std = @import("std");
+const g = @import("reactive_graph");
+const rt = @import("zui_rt");
+const OfflineRow = @import("OfflineRow.zui");
+pub const Availability = enum { open, none, in_use, broken };
+pub const Usage = struct {
+    areas: [32]u8 = @splat(0),
+    browsed: [32]u8 = @splat(0),
+    free: [32]u8 = @splat(0),
+};
+
+pub const Props = struct {
+    availability: Availability,
+    loaded: g.ReadSignal(bool),
+    records: g.Memo(OfflineRow.Snapshot),
+    usage: g.Memo(Usage),
+    refusal: g.Memo([]const u8),
+    offline_only: g.ReadSignal(bool),
+    action: rt.Callback(OfflineRow.Action),
+    doc: *rt.Document,
+};
+summary: [256]u8 = undefined,
+
+fn note(self: *Self) ![]const u8 {
+    const p = self.props;
+    return switch (p.availability) {
+        .open => if (!try p.loaded.get()) "Reading the list…" else if ((try p.records.get()).items.count() == 0) "No offline areas yet. Frame a part of the map to keep it on this computer: the map, and the names on it, then work there without a connection." else "",
+        .none => "No map folder is open, so nothing can be kept on this computer.",
+        .in_use => "Another Maps window is already using the map folder. Offline areas can't be shown or changed from this one. Close the other window, then start Maps again.",
+        .broken => "The map folder could not be opened, so offline areas can't be shown or changed.",
+    };
+}
+
+fn totals(self: *Self) ![]const u8 {
+    if (self.props.availability != .open) return "";
+    const u = try self.props.usage.get();
+    const shared: []const u8 = if ((try self.props.records.get()).items.count() > 1) " (tiles that areas share are counted once)" else "";
+    return std.fmt.bufPrint(&self.summary, "Offline areas: {s}{s}\nBrowsed map: {s} (cleared separately){s}{s}", .{
+        std.mem.sliceTo(&u.areas, 0), shared, std.mem.sliceTo(&u.browsed, 0),
+        if (u.free[0] != 0) "\nFree on this disk: " else "", std.mem.sliceTo(&u.free, 0),
+    });
+}
+</script>
+<column class="areas" min_width="430">
+    <label class="areas-title">Offline Areas</label>
+    <label class="dim areas-note" wrap="word" hidden={(try note()).len == 0}>{try note()}</label>
+    <scroll hidden={(try records.get()).items.count() == 0}>
+        <column>
+            {#each (try records.get()).items.keys() as area_id (area_id)}
+                <OfflineRow id={area_id} records={records} offline_only={offline_only} action={action} doc={doc} />
+            {/each}
+        </column>
+    </scroll>
+    {#if (try refusal.get()).len != 0}
+        <label class="problem areas-note" wrap="word">{try refusal.get()}</label>
+    {/if}
+    <row class="areas-foot" gap="10">
+        <label class="dim" grow wrap="word">{try totals()}</label>
+        <button class="suggested-action" align="center" disabled={availability != .open}
+                tooltip="Frame a part of the map and see what it takes before anything is downloaded"
+                onclick={try action.call(.add)}>New Area…</button>
+    </row>
+</column>
