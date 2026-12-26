@@ -469,27 +469,17 @@ pub const Panel = struct {
 /// so nothing under the pointer moves.
 pub const Card = struct {
     pub const width = 300;
+    const View = @import("places/WorldCard.zui");
+    const Embedded = @import("../zui_embed.zig").Embedded;
+    const Vec = @import("reactive_stores").Vec;
 
     app: *App,
     window: *c.GtkWidget,
     root: *c.GtkWidget,
-    title: *c.GtkWidget,
-    kind: *c.GtkWidget,
-    address: *c.GtkWidget,
-    save: *c.GtkWidget,
-    to: *c.GtkWidget,
-    from: *c.GtkWidget,
-    copy_coords: *c.GtkWidget,
-    copy_address: *c.GtkWidget,
-    website: *c.GtkWidget,
-    more: *c.GtkWidget,
-    more_text: *c.GtkWidget,
-    more_retry: *c.GtkWidget,
-    facts: [fact_count]Fact = undefined,
-    note: *c.GtkWidget,
-    lacking: *c.GtkWidget,
-    note_timer: c.guint = 0,
+    embedded: Embedded = .{},
+    owner: ?g.Owner = null,
     keeper: guides_ui.Keeper = undefined,
+    note_timer: c.guint = 0,
 
     fn subject(ctx: *anyopaque) anyerror!guides_mod.Subject {
         const self: *Card = @ptrCast(@alignCast(ctx));
@@ -497,349 +487,211 @@ pub const Card = struct {
         return .{ .place = card.place };
     }
 
-    const fact_names = [_][:0]const u8{ "HOURS", "PHONE", "FOOD", "ACCESS", "ADDRESS" };
-    const fact_count = fact_names.len;
-    const Fact = struct { head: *c.GtkWidget, body: *c.GtkWidget };
-
     pub fn build(self: *Card, app: *App, window: *c.GtkWidget) void {
         self.* = .{
             .app = app,
             .window = window,
-            .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 3),
-            .title = ui.label("", "title"),
-            .kind = ui.label("", "kind"),
-            .address = ui.label("", "body"),
-            .save = ui.widget(c.gtk_button_new_with_label("Save")),
-            .to = ui.widget(c.gtk_button_new_with_label("Directions To")),
-            .from = ui.widget(c.gtk_button_new_with_label("Directions From")),
-            .copy_coords = ui.widget(c.gtk_button_new_with_label("Copy Coordinates")),
-            .copy_address = ui.widget(c.gtk_button_new_with_label("Copy Address")),
-            .website = ui.widget(c.gtk_button_new_with_label("Website")),
-            .more = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6),
-            .more_text = ui.label("", "world-more"),
-            .more_retry = ui.widget(c.gtk_button_new_with_label("Retry")),
-            .note = ui.label("", "world-note"),
-            .lacking = ui.label("", "world-more"),
+            .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
         };
-        const root = self.root;
-        ui.addClass(root, "card");
-        ui.addClass(root, "details");
-        ui.addClass(root, "world-card");
-        c.gtk_widget_set_halign(root, c.GTK_ALIGN_START);
-        c.gtk_widget_set_valign(root, c.GTK_ALIGN_START);
-        // One width, whatever arrives: nothing inside asks for more than this.
-        c.gtk_widget_set_size_request(root, width + 24, -1);
-        c.gtk_widget_set_hexpand(root, 0);
-        c.gtk_widget_set_visible(root, 0);
-
-        const head = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
-        // The whole name, however long: it wraps here and is cut short only in lists.
-        wrapped(self.title);
-        ui.append(head, self.title);
-        const close = ui.widget(c.gtk_button_new_with_label("\u{2715}"));
-        ui.addClass(close, "close");
-        c.gtk_widget_set_valign(close, c.GTK_ALIGN_START);
-        c.gtk_widget_set_tooltip_text(close, "Close (Esc)");
-        ui.a11yName(close, "Close details");
-        ui.connect(close, "clicked", onClose, self);
-        ui.append(head, close);
-        ui.append(root, head);
-        // One line, always there, so the buttons below sit at one height on every card.
-        // What it cuts short is whole in the address under the buttons.
-        c.gtk_label_set_ellipsize(@ptrCast(self.kind), c.PANGO_ELLIPSIZE_END);
-        c.gtk_label_set_max_width_chars(@ptrCast(self.kind), 20);
-        c.gtk_widget_set_hexpand(self.kind, 1);
-        wrapped(self.address);
-        c.gtk_label_set_selectable(@ptrCast(self.address), 1);
-        ui.append(root, self.kind);
-
-        // Two rows of three, always these six, always here.
-        const first = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
-        const second = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
-        for ([_]*c.GtkWidget{ first, second }) |row| {
-            ui.addClass(row, "actions");
-            ui.addClass(row, "world-actions");
-            c.gtk_box_set_homogeneous(@ptrCast(row), 1);
-        }
-        ui.addClass(self.save, "save");
-        ui.connect(self.save, "clicked", onSave, self);
-        c.gtk_widget_set_tooltip_text(self.to, "Plan a route that ends here");
-        c.gtk_widget_set_tooltip_text(self.from, "Plan a route that starts here");
-        ui.connect(self.to, "clicked", onDirectionsTo, self);
-        ui.connect(self.from, "clicked", onDirectionsFrom, self);
-        c.gtk_widget_set_tooltip_text(self.copy_coords, "Copy latitude and longitude to the clipboard");
-        ui.connect(self.copy_coords, "clicked", onCopyCoords, self);
-        ui.connect(self.copy_address, "clicked", onCopyAddress, self);
-        ui.connect(self.website, "clicked", onWebsite, self);
-        const labels = [_][2][:0]const u8{
-            .{ "Directions", "To" },    .{ "Directions", "From" },
-            .{ "Copy", "Coordinates" }, .{ "Copy", "Address" },
-        };
-        for ([_]*c.GtkWidget{ self.to, self.from, self.copy_coords, self.copy_address }, labels) |btn, words| {
-            // Two short lines, so three buttons fit side by side at any font.
-            var buf: [48]u8 = undefined;
-            const text = std.fmt.bufPrintSentinel(&buf, "{s}\n{s}", .{ words[0], words[1] }, 0) catch continue;
-            c.gtk_button_set_label(@ptrCast(btn), text.ptr);
-            const inner = c.gtk_button_get_child(@ptrCast(btn));
-            c.gtk_label_set_justify(@ptrCast(inner), c.GTK_JUSTIFY_CENTER);
-        }
-        ui.append(first, self.save);
-        ui.append(first, self.to);
-        ui.append(first, self.from);
-        ui.append(second, self.copy_coords);
-        ui.append(second, self.copy_address);
-        ui.append(second, self.website);
-        ui.append(root, first);
-        ui.append(root, second);
-        self.keeper.build(app, self, subject);
-        ui.append(root, self.keeper.root);
-
-        // What a button last said. Below the buttons, so it moves none of them.
-        wrapped(self.note);
-        ui.append(root, self.note);
-        // Why a button is grey, in words anyone can read without a pointer.
-        wrapped(self.lacking);
-        ui.append(root, self.lacking);
-        ui.addClass(self.address, "world-where");
-        ui.append(root, self.address);
-
-        wrapped(self.more_text);
-        ui.addClass(self.more, "world-more-row");
-        ui.append(self.more, self.more_text);
-        ui.addClass(self.more_retry, "world-tool");
-        c.gtk_widget_set_valign(self.more_retry, c.GTK_ALIGN_CENTER);
-        ui.connect(self.more_retry, "clicked", onRetry, self);
-        ui.append(self.more, self.more_retry);
-        ui.append(root, self.more);
-        for (&self.facts, fact_names) |*fact, name| {
-            fact.* = .{ .head = ui.label(name, "section"), .body = ui.label("", "body") };
-            wrapped(fact.body);
-            c.gtk_label_set_selectable(@ptrCast(fact.body), 1);
-            ui.append(root, fact.head);
-            ui.append(root, fact.body);
-        }
-    }
-
-    /// Stops the pending note timer. Call before the app's signals are disposed.
-    pub fn deinit(self: *Card) void {
-        if (self.note_timer != 0) _ = c.g_source_remove(self.note_timer);
-        self.note_timer = 0;
+        // The shell moves this frame between maps, adding under-title on the
+        // comparison map. Constrain its width even for very long place names.
+        ui.addClass(self.root, "card");
+        ui.addClass(self.root, "details");
+        ui.addClass(self.root, "world-card");
+        c.gtk_widget_set_halign(self.root, c.GTK_ALIGN_START);
+        c.gtk_widget_set_valign(self.root, c.GTK_ALIGN_START);
+        c.gtk_widget_set_size_request(self.root, width + 24, -1);
+        c.gtk_widget_set_visible(self.root, 0);
     }
 
     pub fn watch(self: *Card) !void {
-        const owner = self.app.owner;
+        const owner = try self.app.owner.child();
+        errdefer owner.deinit();
+        const content = try self.embedded.open(self.app, View, try self.props(owner));
+        errdefer self.embedded.close();
+
+        ui.append(self.root, content);
+        // These top-level nodes are permanent. Keep the shared guide menu
+        // outside all dynamic ranges. Tier 1 lacks equal columns, character
+        // limits and natural scroll height, so set those once at the GTK edge.
+        c.gtk_box_set_spacing(@ptrCast(content), 3);
+        var child = c.gtk_widget_get_first_child(content);
+        while (child) |widget| : (child = c.gtk_widget_get_next_sibling(widget)) {
+            if (c.gtk_widget_has_css_class(widget, "guide-picker") != 0) {
+                self.keeper.build(self.app, self, subject);
+                ui.append(widget, self.keeper.root);
+                try self.keeper.watch(owner);
+            } else if (c.gtk_widget_has_css_class(widget, "world-actions") != 0) {
+                c.gtk_box_set_homogeneous(@ptrCast(widget), 1);
+            } else if (c.gtk_widget_has_css_class(widget, "world-heading") != 0) {
+                c.gtk_label_set_max_width_chars(@ptrCast(c.gtk_widget_get_first_child(widget)), 10);
+            } else if (c.gtk_widget_has_css_class(widget, "kind") != 0) {
+                c.gtk_label_set_max_width_chars(@ptrCast(widget), 20);
+            } else if (c.gtk_widget_has_css_class(widget, "world-facts") != 0) {
+                c.gtk_scrolled_window_set_propagate_natural_height(@ptrCast(widget), 1);
+            }
+        }
         _ = try g.RenderEffect.new(owner, self, show);
-        _ = try g.RenderEffect.new(owner, self, showSaved);
-        _ = try g.RenderEffect.new(owner, self, showFacts);
-        _ = try g.RenderEffect.new(owner, self, showNote);
-        try self.keeper.watch(owner);
+        self.owner = owner;
     }
 
-    fn of(data: ?*anyopaque) *Card {
-        return @ptrCast(@alignCast(data.?));
+    pub fn deinit(self: *Card) void {
+        if (self.note_timer != 0) _ = c.g_source_remove(self.note_timer);
+        self.note_timer = 0;
+        if (self.owner) |owner| {
+            self.releaseFocus();
+            owner.deinit();
+        }
+        self.owner = null;
+        self.embedded.close();
     }
 
-    // ---- effects ----
+    // Clear the paned window's focus chain before a focused branch disappears.
+    fn releaseFocus(self: *Card) void {
+        const focus = c.gtk_window_get_focus(@ptrCast(self.window)) orelse return;
+        if (c.gtk_widget_is_ancestor(focus, self.root) != 0)
+            c.gtk_window_set_focus(@ptrCast(self.window), null);
+    }
 
-    /// Everything known the moment the card opens. Nothing here waits for anybody.
     fn show(self: *Card) anyerror!void {
-        const card = try self.app.world.card.get();
-        c.gtk_widget_set_visible(self.root, @intFromBool(card != null));
-        const place = &(card orelse return).place;
-        ui.setText(self.title, place.name.text());
-        var buf: [320]u8 = undefined;
-        const sep: []const u8 = if (place.kind.len != 0 and place.where.len != 0) " \u{00B7} " else "";
-        const near = world.nearestParts(place.where.text(), 2);
-        const summary = std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ place.kind.text(), sep, near }) catch "";
-        ui.setText(self.kind, if (summary.len != 0) summary else "Place");
-        var tip: [321]u8 = undefined;
-        const tip_z: [:0]const u8 = std.fmt.bufPrintSentinel(&tip, "{s}", .{summary}, 0) catch "";
-        c.gtk_widget_set_tooltip_text(self.kind, tip_z.ptr);
-        // An address when there is one, where it is in full when the line above
-        // had to cut it, and always the coordinates. Typed coordinates are their
-        // own name, so they are not said twice. The numbers read latitude first
-        // whatever way the rest of the card's writing runs.
-        const whole: []const u8 = if (place.address.len != 0) place.address.text() else if (near.len != place.where.len) place.where.text() else "";
-        const gap: []const u8 = if (whole.len != 0) "\n" else "";
-        ui.setTextFmt(self.address, "{s}{s}\u{2066}{d:.5}, {d:.5}\u{2069}", .{ whole, gap, place.lat, place.lon });
-        const typed = std.mem.eql(u8, place.kind.text(), "Coordinates") and place.osm == null and place.address.len == 0;
-        c.gtk_widget_set_visible(self.address, @intFromBool(!typed));
+        c.gtk_widget_set_visible(self.root, @intFromBool(try self.app.world.card.get() != null));
     }
 
-    fn showSaved(self: *Card) anyerror!void {
-        const saved = try self.app.world.card_saved.get();
+    fn props(self: *Card, owner: g.Owner) !View.Props {
+        return .{
+            .place = try .new(owner, self, placeInfo),
+            .details = try .new(owner, self, detailsInfo),
+            .saved = self.app.world.card_saved,
+            .save_text = try .new(owner, self, saveText),
+            .note = try .new(owner, self, note),
+            .on_action = try .init(owner, Target{ .card = self }, act),
+        };
+    }
+
+    fn text(value: anytype) Vec(u8, value.bytes.len) {
+        return .{ .buffer = value.bytes, .len = value.len };
+    }
+
+    fn placeInfo(self: *Card) anyerror!View.Place {
+        const card = try self.app.world.card.get();
+        const place: world.Place = if (card) |opened| opened.place else .{};
+        const near = world.nearestParts(place.where.text(), 2);
+        var location = place.address;
+        if (location.len == 0 and near.len != place.where.len) location.set(place.where.text());
+        return .{
+            .name = text(place.name),
+            .kind = text(place.kind),
+            .near = .{ .buffer = place.where.bytes, .len = near.len },
+            .location = text(location),
+            .lat = place.lat,
+            .lon = place.lon,
+            .coordinates_only = place.osm == null and place.address.len == 0 and std.mem.eql(u8, place.kind.text(), "Coordinates"),
+            .has_address = place.address.len != 0,
+        };
+    }
+
+    fn detailsInfo(self: *Card) anyerror!View.Details {
+        const w = &self.app.world;
+        const facts = try w.facts.get();
+        const known: world.Facts = if (facts == .ready) facts.ready else .{};
+        return .{
+            .status = switch (facts) {
+                .loading => .loading,
+                .unavailable => .unavailable,
+                .ready => .ready,
+                .none => status: {
+                    const card = try w.card.get() orelse break :status .map_only;
+                    if (card.place.osm == null)
+                        break :status if (std.mem.eql(u8, card.place.kind.text(), "Coordinates")) .coordinates else .map_only;
+                    if (try self.app.prefs.offline_only.get()) break :status .offline;
+                    break :status if (w.backend == null) .no_service else .ready;
+                },
+            },
+            .website = text(known.website),
+            .hours = text(known.hours),
+            .phone = text(known.phone),
+            .cuisine = text(known.cuisine),
+            .wheelchair = text(known.wheelchair),
+            .address = text(known.address),
+        };
+    }
+
+    fn saveText(self: *Card) anyerror!View.Save {
         const saving = try self.app.saving.now.get();
         const in_file = held: {
             const card = try self.app.world.card.get() orelse break :held false;
             const id = try self.app.world.keptAs(card.place.id()) orelse break :held false;
             break :held id < (try self.app.saving.in_file.get()).places;
         };
-        c.gtk_button_set_label(@ptrCast(self.save), if (saved) saving.savedLabel(in_file) else "\u{2606} Save");
-        c.gtk_widget_set_tooltip_text(self.save, if (!saved) "Keep this place in Saved, on this computer" else saving.tip(in_file, "Remove from your saved places"));
-        if (saved) c.gtk_widget_add_css_class(self.save, "saved") else c.gtk_widget_remove_css_class(self.save, "saved");
+        return .{
+            .label = std.mem.span(saving.savedLabel(in_file)),
+            .tip = std.mem.span(saving.tip(in_file, "Remove from your saved places")),
+        };
     }
 
-    /// What the place's own record adds. Facts it does not state are left out.
-    fn showFacts(self: *Card) anyerror!void {
-        const w = &self.app.world;
-        const card = try w.card.get() orelse return;
-        const facts = try w.facts.get();
-        const known: world.Facts = switch (facts) {
-            .ready => |f| f,
-            else => .{},
+    fn note(self: *Card) anyerror!View.Note {
+        return switch (try self.app.world.note.get()) {
+            inline else => |value| @field(View.Note, @tagName(value)),
         };
-        switch (facts) {
-            .loading => ui.setText(self.more_text, "Loading more details\u{2026}"),
-            .unavailable => ui.setText(self.more_text, "More details unavailable"),
-            .none, .ready => {},
-        }
-        c.gtk_widget_set_visible(self.more, @intFromBool(facts == .loading or facts == .unavailable));
-        c.gtk_widget_set_visible(self.more_retry, @intFromBool(facts == .unavailable));
+    }
 
-        // The search gave an address already; the record's is shown only when it did not.
-        const address: []const u8 = if (card.place.address.len == 0) known.address.text() else "";
-        const texts = [fact_count][]const u8{ known.hours.text(), known.phone.text(), known.cuisine.text(), known.wheelchair.text(), address };
-        for (self.facts, texts) |fact, text| {
-            c.gtk_widget_set_visible(fact.head, @intFromBool(text.len != 0));
-            c.gtk_widget_set_visible(fact.body, @intFromBool(text.len != 0));
-            ui.setText(fact.body, text);
-        }
-        const has_address = card.place.address.len != 0 or known.address.len != 0;
-        c.gtk_widget_set_sensitive(self.copy_address, @intFromBool(has_address));
-        c.gtk_widget_set_sensitive(self.website, @intFromBool(known.website.len != 0));
-        const no_site = known.website.len == 0;
-        // Why a button is grey. That a place has no website or address is said
-        // only once its record has answered: a lookup that failed, or was never
-        // made, has not shown that anything is missing.
-        const offline = try self.app.prefs.offline_only.get();
-        const Why = struct { line: [:0]const u8, site: [:0]const u8, address: [:0]const u8 };
-        const answered: Why = .{
-            .line = if (!has_address and no_site) "No address or website is recorded for this place." else if (!has_address) "No address is recorded for this place." else "No website is recorded for this place.",
-            .site = "No website is recorded for this place",
-            .address = "No address is recorded for this place",
-        };
-        const why: Why = switch (facts) {
-            .ready => answered,
-            .loading => .{ .line = "", .site = "Looking for this place's website\u{2026}", .address = "Looking for this place's address\u{2026}" },
-            // The line with Retry on it says the rest.
-            .unavailable => .{ .line = "", .site = "This place's website could not be looked up. Press Retry.", .address = "This place's address could not be looked up. Press Retry." },
-            // No record to ask, nobody to ask, or a record that answered with nothing to add.
-            .none => if (card.place.osm == null and !std.mem.eql(u8, card.place.kind.text(), "Coordinates")) .{
-                // A name read off the map: a real place, of which the map says no more.
-                .line = "The map says no more about this place.",
-                .site = "The map gives no website for this place",
-                .address = "The map gives no address for this place",
-            } else if (card.place.osm == null) .{
-                .line = if (has_address) "No website is available for this point." else "No address or website is available for this point.",
-                .site = "No website is available for this point",
-                .address = "No address is available for this point",
-            } else if (offline) .{
-                .line = "Offline Only is on: this place's details were not looked up.",
-                .site = "Not looked up: Offline Only is on",
-                .address = "Not looked up: Offline Only is on",
-            } else if (self.app.world.backend != null) answered else .{
-                .line = "This place's details cannot be looked up here.",
-                .site = "This place's website cannot be looked up here",
-                .address = "This place's address cannot be looked up here",
+    const Target = struct { card: *Card };
+
+    fn act(target: Target, action: View.Action) anyerror!void {
+        const self = target.card;
+        const w = &self.app.world;
+        const card = try w.card.getUntracked() orelse return;
+        const place = &card.place;
+        switch (action) {
+            .close => ui.report(w.close()),
+            .save => {
+                const kept = w.toggleSaved() catch |err| return ui.report(err);
+                if (!kept) self.say(.book_full, 6000);
             },
-        };
-        ui.setText(self.lacking, why.line);
-        c.gtk_widget_set_visible(self.lacking, @intFromBool(why.line.len != 0 and (no_site or !has_address)));
-        c.gtk_widget_set_tooltip_text(self.copy_address, if (has_address) "Copy the address to the clipboard" else why.address.ptr);
-        var site_z: [201]u8 = undefined;
-        c.gtk_widget_set_tooltip_text(self.website, if (known.website.len != 0) known.website.z(&site_z) else why.site.ptr);
-    }
-
-    fn showNote(self: *Card) anyerror!void {
-        const note = try self.app.world.note.get();
-        ui.setText(self.note, switch (note) {
-            .none => "",
-            .copied_coordinates => "\u{2713} Coordinates copied",
-            .copied_address => "\u{2713} Address copied",
-            .book_full => "Saved holds 48 places around the world. Remove one to save another.",
-        });
-        c.gtk_widget_set_visible(self.note, @intFromBool(note != .none));
-    }
-
-    // ---- handlers ----
-
-    fn onClose(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        ui.report(of(data).app.world.close());
-    }
-
-    fn onSave(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        const kept = self.app.world.toggleSaved() catch |err| return ui.report(err);
-        if (!kept) self.say(.book_full, 6000);
-    }
-
-    fn onRetry(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        ui.report(of(data).app.world.retryDetails());
-    }
-
-    /// Makes this place where the trip ends, and opens the trip panel.
-    fn onDirectionsTo(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        of(data).directions(.end);
-    }
-
-    /// Makes this place where the trip starts.
-    fn onDirectionsFrom(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        of(data).directions(.start);
-    }
-
-    fn directions(self: *Card, end: @import("../trips/trip.zig").Trips.End) void {
-        const card = (self.app.world.card.getUntracked() catch null) orelse return;
-        ui.report(self.app.directions(end, card.place.lat, card.place.lon, card.place.name.text()));
-    }
-
-    fn onCopyCoords(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        const card = (self.app.world.card.getUntracked() catch null) orelse return;
-        var buf: [64]u8 = undefined;
-        const text = std.fmt.bufPrintSentinel(&buf, "{d:.5}, {d:.5}", .{ card.place.lat, card.place.lon }, 0) catch return;
-        c.gdk_clipboard_set_text(c.gtk_widget_get_clipboard(self.window), text.ptr);
-        self.say(.copied_coordinates, 1600);
-    }
-
-    fn onCopyAddress(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        const w = &self.app.world;
-        const card = (w.card.getUntracked() catch null) orelse return;
-        var from_record: world.Facts = .{};
-        switch (w.facts.getUntracked() catch .none) {
-            .ready => |facts| from_record = facts,
-            else => {},
+            .retry => {
+                self.releaseFocus();
+                ui.report(w.retryDetails());
+            },
+            .to, .from => ui.report(self.app.directions(if (action == .to) .end else .start, place.lat, place.lon, place.name.text())),
+            .copy_coords => {
+                var buf: [64]u8 = undefined;
+                const coords = try std.fmt.bufPrintSentinel(&buf, "{d:.5}, {d:.5}", .{ place.lat, place.lon }, 0);
+                self.copy(coords.ptr, .copied_coordinates);
+            },
+            .copy_address, .website => {
+                const facts = try w.facts.getUntracked();
+                const known: world.Facts = if (facts == .ready) facts.ready else .{};
+                if (action == .copy_address) {
+                    const address = if (place.address.len != 0) &place.address else &known.address;
+                    var buf: [161]u8 = undefined;
+                    if (address.len != 0) self.copy(address.z(&buf), .copied_address);
+                } else if (known.website.len != 0) {
+                    var buf: [201]u8 = undefined;
+                    self.openWebsite(known.website.z(&buf));
+                }
+            },
         }
-        const address = if (card.place.address.len != 0) card.place.address.text() else from_record.address.text();
-        if (address.len == 0) return;
-        var buf: [200]u8 = undefined;
-        const text = std.fmt.bufPrintSentinel(&buf, "{s}", .{address}, 0) catch return;
-        c.gdk_clipboard_set_text(c.gtk_widget_get_clipboard(self.window), text.ptr);
-        self.say(.copied_address, 1600);
     }
 
-    fn onWebsite(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        const facts = switch (self.app.world.facts.getUntracked() catch .none) {
-            .ready => |known| known,
-            else => return,
-        };
-        if (facts.website.len == 0) return;
-        var site_z: [201]u8 = undefined;
-        const launcher = c.gtk_uri_launcher_new(facts.website.z(&site_z));
+    fn copy(self: *Card, value: [*:0]const u8, message: world.Note) void {
+        c.gdk_clipboard_set_text(c.gtk_widget_get_clipboard(self.window), value);
+        self.say(message, 1600);
+    }
+
+    fn openWebsite(self: *Card, uri: [*:0]const u8) void {
+        const launcher = c.gtk_uri_launcher_new(uri);
         defer c.g_object_unref(launcher);
         c.gtk_uri_launcher_launch(launcher, @ptrCast(self.window), null, null, null);
     }
 
-    /// Writes the note input; the label follows it. `ms` of 0 leaves it until the card changes.
-    fn say(self: *Card, note: world.Note, ms: c.guint) void {
-        ui.report(self.app.world.note.set(note));
+    fn say(self: *Card, message: world.Note, ms: c.guint) void {
+        ui.report(self.app.world.note.set(message));
         if (self.note_timer != 0) _ = c.g_source_remove(self.note_timer);
-        self.note_timer = if (ms != 0) c.g_timeout_add(ms, onNoteDone, self) else 0;
+        self.note_timer = c.g_timeout_add(ms, onNoteDone, self);
     }
 
     fn onNoteDone(data: ?*anyopaque) callconv(.c) c.gboolean {
-        const self = of(data);
+        const self: *Card = @ptrCast(@alignCast(data.?));
         self.note_timer = 0;
         ui.report(self.app.world.note.set(.none));
         return 0;

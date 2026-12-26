@@ -1,0 +1,185 @@
+<script lang="zig">
+const std = @import("std");
+const g = @import("reactive_graph");
+const Vec = @import("reactive_stores").Vec;
+const Callback = @import("zui_rt").Callback;
+
+// Text arrives by value. An effect never retains a slice into a search result.
+pub const Place = struct {
+    name: Vec(u8, 160),
+    kind: Vec(u8, 48),
+    near: Vec(u8, 120),
+    location: Vec(u8, 160),
+    lat: f64,
+    lon: f64,
+    coordinates_only: bool,
+    has_address: bool,
+};
+
+pub const Details = struct {
+    status: enum { loading, unavailable, ready, map_only, coordinates, offline, no_service },
+    website: Vec(u8, 200),
+    hours: Vec(u8, 200),
+    phone: Vec(u8, 48),
+    cuisine: Vec(u8, 80),
+    wheelchair: Vec(u8, 40),
+    address: Vec(u8, 160),
+};
+
+pub const Save = struct { label: []const u8, tip: []const u8 };
+pub const Note = enum { none, copied_coordinates, copied_address, book_full };
+pub const Action = enum { close, save, to, from, copy_coords, copy_address, website, retry };
+pub const Props = struct {
+    place: g.Memo(Place),
+    details: g.Memo(Details),
+    saved: g.Memo(bool),
+    save_text: g.Memo(Save),
+    note: g.Memo(Note),
+    on_action: Callback(Action),
+};
+
+summary_buf: [192]u8 = undefined,
+location_buf: [240]u8 = undefined,
+
+fn summary(self: *Self) ![]const u8 {
+    const p = try self.props.place.get();
+    const sep: []const u8 = if (p.kind.len != 0 and p.near.len != 0) " · " else "";
+    return std.fmt.bufPrint(&self.summary_buf, "{s}{s}{s}", .{p.kind.slice(), sep, p.near.slice()});
+}
+
+fn location(self: *Self) ![]const u8 {
+    const p = try self.props.place.get();
+    const gap: []const u8 = if (p.location.len == 0) "" else "\n";
+    return std.fmt.bufPrint(&self.location_buf, "{s}{s}\u{2066}{d:.5}, {d:.5}\u{2069}", .{p.location.slice(), gap, p.lat, p.lon});
+}
+
+fn hasAddress(self: *Self) !bool {
+    return (try self.props.place.get()).has_address or (try self.props.details.get()).address.len != 0;
+}
+
+// An unanswered request does not mean a place has no address or website.
+const Reason = struct { line: []const u8, site: []const u8, address: []const u8 };
+fn why(self: *Self) !Reason {
+    const d = try self.props.details.get();
+    const has_address = try hasAddress(self);
+    return switch (d.status) {
+        .ready => .{
+            .line = if (!has_address and d.website.len == 0) "No address or website is recorded for this place." else if (!has_address) "No address is recorded for this place." else if (d.website.len == 0) "No website is recorded for this place." else "",
+            .site = "No website is recorded for this place",
+            .address = "No address is recorded for this place",
+        },
+        .loading => .{ .line = "", .site = "Looking for this place's website…", .address = "Looking for this place's address…" },
+        .unavailable => .{ .line = "", .site = "This place's website could not be looked up. Press Retry.", .address = "This place's address could not be looked up. Press Retry." },
+        .map_only => .{
+            .line = "The map says no more about this place.",
+            .site = "The map gives no website for this place",
+            .address = "The map gives no address for this place",
+        },
+        .coordinates => .{
+            .line = if (has_address) "No website is available for this point." else "No address or website is available for this point.",
+            .site = "No website is available for this point",
+            .address = "No address is available for this point",
+        },
+        .offline => .{
+            .line = "Offline Only is on: this place's details were not looked up.",
+            .site = "Not looked up: Offline Only is on",
+            .address = "Not looked up: Offline Only is on",
+        },
+        .no_service => .{
+            .line = "This place's details cannot be looked up here.",
+            .site = "This place's website cannot be looked up here",
+            .address = "This place's address cannot be looked up here",
+        },
+    };
+}
+
+fn noteText(status: Note) []const u8 {
+    return switch (status) {
+        .none => "",
+        .copied_coordinates => "✓ Coordinates copied",
+        .copied_address => "✓ Address copied",
+        .book_full => "Saved holds 48 places around the world. Remove one to save another.",
+    };
+}
+</script>
+
+<row class="world-heading" gap="8">
+    <label class="title" grow wrap="word_char">{(try place.get()).name.slice()}</label>
+    <button class="close" align="start" tooltip="Close (Esc)" a11y_label="Close details"
+            onclick={try on_action.call(.close)}><label justify="center">✕</label></button>
+</row>
+<label class="kind" ellipsize="end" tooltip={try summary()}>{if ((try place.get()).kind.len + (try place.get()).near.len == 0) "Place" else try summary()}</label>
+<row gap="6" class="actions world-actions">
+    <button class="save" class:saved={try saved.get()}
+            tooltip={if (try saved.get()) (try save_text.get()).tip else "Keep this place in Saved, on this computer"}
+            onclick={try on_action.call(.save)}>
+        <label justify="center">{if (try saved.get()) (try save_text.get()).label else "☆ Save"}</label>
+    </button>
+    <button tooltip="Plan a route that ends here" onclick={try on_action.call(.to)}>
+        <label justify="center">{"Directions\nTo"}</label>
+    </button>
+    <button tooltip="Plan a route that starts here" onclick={try on_action.call(.from)}>
+        <label justify="center">{"Directions\nFrom"}</label>
+    </button>
+</row>
+<row gap="6" class="actions world-actions">
+    <button tooltip="Copy latitude and longitude to the clipboard" onclick={try on_action.call(.copy_coords)}>
+        <label justify="center">{"Copy\nCoordinates"}</label>
+    </button>
+    <button disabled={!try hasAddress()}
+            tooltip={if (try hasAddress()) "Copy the address to the clipboard" else (try why()).address}
+            onclick={try on_action.call(.copy_address)}>
+        <label justify="center">{"Copy\nAddress"}</label>
+    </button>
+    <button disabled={(try details.get()).website.len == 0}
+            tooltip={if ((try details.get()).website.len == 0) (try why()).site else (try details.get()).website.slice()}
+            onclick={try on_action.call(.website)}>
+        <label justify="center">Website</label>
+    </button>
+</row>
+<column class="guide-picker" />
+<scroll class="world-facts" grow>
+    <column gap="3">
+        {#if try note.get() != .none}
+            <label class="world-note" wrap="word_char">{noteText(try note.get())}</label>
+        {/if}
+        {#if (try why()).line.len != 0}
+            <label class="world-more" wrap="word_char">{(try why()).line}</label>
+        {/if}
+        {#if !(try place.get()).coordinates_only}
+            <label class="body world-where" wrap="word_char" selectable>{try location()}</label>
+        {/if}
+        {#if (try details.get()).status == .loading}
+            <row class="world-more-row" gap="6">
+                <spinner align="center" />
+                <label class="world-more" grow wrap="word_char">Loading more details…</label>
+            </row>
+        {:else if (try details.get()).status == .unavailable}
+            <row class="world-more-row" gap="6">
+                <label class="world-more" grow wrap="word_char">More details unavailable</label>
+                <button class="world-tool" align="center" onclick={try on_action.call(.retry)}>Retry</button>
+            </row>
+        {:else if (try details.get()).status == .ready}
+            {#if (try details.get()).hours.len != 0}
+                <label class="section">HOURS</label>
+                <label class="body" selectable wrap="word_char">{(try details.get()).hours.slice()}</label>
+            {/if}
+            {#if (try details.get()).phone.len != 0}
+                <label class="section">PHONE</label>
+                <label class="body" selectable wrap="word_char">{(try details.get()).phone.slice()}</label>
+            {/if}
+            {#if (try details.get()).cuisine.len != 0}
+                <label class="section">FOOD</label>
+                <label class="body" selectable wrap="word_char">{(try details.get()).cuisine.slice()}</label>
+            {/if}
+            {#if (try details.get()).wheelchair.len != 0}
+                <label class="section">ACCESS</label>
+                <label class="body" selectable wrap="word_char">{(try details.get()).wheelchair.slice()}</label>
+            {/if}
+            {#if !(try place.get()).has_address and (try details.get()).address.len != 0}
+                <label class="section">ADDRESS</label>
+                <label class="body" selectable wrap="word_char">{(try details.get()).address.slice()}</label>
+            {/if}
+        {/if}
+    </column>
+</scroll>
