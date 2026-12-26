@@ -52,6 +52,32 @@ extern fn gtk_overlay_get_measure_overlay(*Widget, *Widget) c_int;
 extern fn gtk_paned_get_start_child(*Widget) ?*Widget;
 extern fn gtk_paned_get_end_child(*Widget) ?*Widget;
 extern fn gtk_header_bar_get_title_widget(*Widget) ?*Widget;
+extern fn gtk_switch_set_active(*Widget, c_int) void;
+extern fn gtk_drop_down_set_selected(*Widget, c_uint) void;
+extern fn gtk_drop_down_get_selected(*Widget) c_uint;
+extern fn gtk_spin_button_set_value(*Widget, f64) void;
+extern fn gtk_spin_button_get_value(*Widget) f64;
+extern fn gtk_progress_bar_get_fraction(*Widget) f64;
+extern fn gtk_paned_set_position(*Widget, c_int) void;
+extern fn gtk_paned_get_position(*Widget) c_int;
+extern fn gtk_editable_get_delegate(*Widget) *Widget;
+extern fn gtk_editable_insert_text(*Widget, [*:0]const u8, c_int, *c_int) void;
+extern fn gtk_list_box_select_row(*Widget, ?*Widget) void;
+extern fn gtk_list_box_get_selected_row(*Widget) ?*Widget;
+extern fn gtk_list_box_get_row_at_index(*Widget, c_int) ?*Widget;
+extern fn gtk_window_close(*Widget) void;
+extern fn gtk_window_get_transient_for(*Widget) ?*Widget;
+extern fn gtk_window_get_title(*Widget) ?[*:0]const u8;
+extern fn gtk_widget_get_root(*Widget) ?*Widget;
+extern fn gtk_widget_get_focusable(*Widget) c_int;
+extern fn gtk_widget_get_can_target(*Widget) c_int;
+extern fn gtk_widget_get_cursor(*Widget) ?*anyopaque;
+extern fn gtk_center_box_get_center_widget(*Widget) *Widget;
+extern fn gtk_popover_get_pointing_to(*Widget, *[4]c_int) c_int;
+extern fn g_signal_emit_by_name(*Widget, [*:0]const u8, ...) void;
+extern fn g_find_program_in_path([*:0]const u8) ?[*:0]u8;
+extern fn g_spawn_command_line_async([*:0]const u8, ?*?*anyopaque) c_int;
+extern fn g_free(?*anyopaque) void;
 
 const Act = enum { none, destroy_self, remove_self, destroy_other, disable_other };
 
@@ -70,11 +96,9 @@ const Stage = struct {
 
     fn input(context: ?*anyopaque, _: u32, event: *const ui.sdk.Input) callconv(.c) c_int {
         const self: *Stage = @ptrCast(@alignCast(context.?));
-        self.doc.dispatch(event.*) catch |err| {
-            std.log.err("{t}", .{err});
-            return 1;
-        };
-        return 0;
+        const answer = self.doc.answer(event);
+        if (answer == .stop) std.log.err("{?t}", .{self.doc.failure});
+        return @backingInt(answer);
     }
 
     fn open(self: *Stage, embedded: bool) !void {
@@ -755,4 +779,436 @@ test "Commands: focus keeps the caret, select_all selects, and a row scrolls int
         if (gtk_adjustment_get_value(gtk_scrollable_get_vadjustment(viewport)) > 100) return;
     }
     return error.DidNotScroll;
+}
+
+/// Writes down each event as a word and the slot-free facts that came with it.
+const Diary = struct {
+    text: [512]u8 = undefined,
+    len: usize = 0,
+    prevent: bool = false,
+
+    fn call(context: ?*anyopaque, _: *Document, event: ui.Event) !void {
+        const self: *Diary = @ptrCast(@alignCast(context.?));
+        const rest = self.text[self.len..];
+        const line = try switch (event.data) {
+            .change => |change| switch (change) {
+                .index => |n| std.fmt.bufPrint(rest, "change {d};", .{n}),
+                .amount => |n| std.fmt.bufPrint(rest, "change {d};", .{n}),
+                .selected => |on| std.fmt.bufPrint(rest, "selected {};", .{on}),
+            },
+            .keydown => |key| if (key.key == .character)
+                std.fmt.bufPrint(rest, "key {u}{s};", .{ key.character, if (key.modifiers.ctrl) " ctrl" else "" })
+            else
+                std.fmt.bufPrint(rest, "key {t};", .{key.key}),
+            .toggle => |on| std.fmt.bufPrint(rest, "toggle {};", .{on}),
+            else => std.fmt.bufPrint(rest, "{t};", .{event.data}),
+        };
+        self.len += line.len;
+        if (self.prevent) event.preventDefault();
+    }
+
+    fn listen(self: *Diary, stage: *Stage, node: Node, kinds: []const ui.events.Kind) !void {
+        for (kinds) |kind| _ = try stage.doc.addEventListener(node, kind, call, self, null);
+    }
+
+    fn take(self: *Diary) []const u8 {
+        turn();
+        defer self.len = 0;
+        return self.text[0..self.len];
+    }
+};
+
+test "Choices: switch, select, number and split tell of the user's change and not of the document's" {
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    const doc = &stage.doc;
+    const toggle = try stage.add(stage.root, .@"switch");
+    const select = try stage.add(stage.root, .select);
+    const number = try stage.add(stage.root, .number);
+    const split = try stage.add(stage.root, .split);
+    const progress = try stage.add(stage.root, .progress);
+    for (0..2) |_| _ = try stage.add(split, .column);
+    var diary: Diary = .{};
+    try diary.listen(&stage, stage.root, &.{ .change, .toggle });
+    try doc.setAttribute(toggle, .checked, true);
+    // The choice before the choices, and the amount before its range.
+    try doc.setAttribute(select, .selected_index, 2);
+    try doc.setAttribute(select, .choices, "One\nTwo\nThree");
+    try doc.setAttribute(number, .amount, -7.25);
+    try doc.setAttribute(number, .step, 0.25);
+    try doc.setAttribute(number, .max, -1);
+    try doc.setAttribute(number, .min, -100);
+    try doc.setAttribute(progress, .fraction, 0.375);
+    try doc.commit();
+    try settle(stage.widget(number));
+    // Finding a first place for a divider no one has set is not a change.
+    try strings("", diary.take());
+    try equal(2, gtk_drop_down_get_selected(stage.widget(select)));
+    try equal(-7.25, gtk_spin_button_get_value(stage.widget(number)));
+    try equal(0.375, gtk_progress_bar_get_fraction(stage.widget(progress)));
+
+    gtk_switch_set_active(stage.widget(toggle), 0);
+    try strings("toggle false;", diary.take());
+    gtk_drop_down_set_selected(stage.widget(select), 1);
+    try strings("change 1;", diary.take());
+    gtk_spin_button_set_value(stage.widget(number), -7.5);
+    try strings("change -7.5;", diary.take());
+    try equal(@as(?f64, -7.5), try doc.getAttribute(number, .amount));
+    // Only where a drag ends up is worth telling.
+    gtk_paned_set_position(stage.widget(split), 40);
+    gtk_paned_set_position(stage.widget(split), 60);
+    try strings("change 60;", diary.take());
+    try equal(@as(?u32, 60), try doc.getAttribute(split, .position));
+    // The document has the last word over a change not yet heard.
+    gtk_drop_down_set_selected(stage.widget(select), 0);
+    try doc.setAttribute(select, .selected_index, 2);
+    try doc.setAttribute(split, .position, 80);
+    try doc.commit();
+    try strings("", diary.take());
+    try equal(2, gtk_drop_down_get_selected(stage.widget(select)));
+    try equal(80, gtk_paned_get_position(stage.widget(split)));
+}
+
+test "Choices: a group named in the document holds one, and the mirror agrees" {
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    for ([_]ui.Element{ .toggle, .checkbox }) |element| {
+        var radios: [3]Node = undefined;
+        for (&radios) |*radio| {
+            radio.* = try stage.add(stage.root, element);
+            try stage.doc.setAttribute(radio.*, .checked, true);
+            try stage.doc.setAttribute(radio.*, .group, "g");
+        }
+        for (0..3) |on| {
+            try stage.doc.setAttribute(radios[on], .checked, true);
+            try stage.doc.commit();
+            for (radios, 0..) |radio, i| {
+                try equal(i == on, gtk.zv_gtk_checked(stage.widget(radio)));
+                try equal(@as(?bool, i == on), try stage.doc.getAttribute(radio, .checked));
+            }
+        }
+        // The one the rest had joined goes, and the group stands.
+        try stage.doc.destroyTree(radios[0]);
+        try stage.doc.setAttribute(radios[1], .checked, true);
+        try stage.doc.commit();
+        try expect(!gtk.zv_gtk_checked(stage.widget(radios[2])));
+        for (radios[1..]) |radio| try stage.doc.destroyTree(radio);
+        try stage.doc.commit();
+    }
+}
+
+test "List: rows keep order, choice and keyboard through a reorder, and may go while they are opened" {
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    const doc = &stage.doc;
+    const list = try stage.add(stage.root, .list);
+    var items: [4]Node = undefined;
+    for (&items) |*item| {
+        item.* = try stage.add(list, .list_item);
+        _ = try stage.words(try stage.add(item.*, .label), "row");
+    }
+    var diary: Diary = .{};
+    try diary.listen(&stage, list, &.{ .change, .activate });
+    try doc.commit();
+    const box = stage.widget(list);
+    try settle(stage.widget(items[3]));
+    gtk_list_box_select_row(box, stage.widget(items[1]));
+    try strings("selected true;", diary.take());
+    _ = gtk_widget_grab_focus(stage.widget(items[1]));
+    try doc.insert(list, items[3], items[0]);
+    try doc.insert(list, items[1], null);
+    try doc.commit();
+    for ([_]usize{ 3, 0, 2, 1 }, 0..) |item, at|
+        try equal(@as(?*Widget, stage.widget(items[item])), gtk_list_box_get_row_at_index(box, @intCast(at)));
+    try equal(@as(?*Widget, stage.widget(items[1])), gtk_list_box_get_selected_row(box));
+    try expect(gtk.zv_gtk_focused(stage.host, stage.widget(items[1])));
+    try doc.setAttribute(items[2], .selected, true);
+    try doc.commit();
+    try strings("", diary.take());
+    try equal(@as(?*Widget, stage.widget(items[2])), gtk_list_box_get_selected_row(box));
+    gtk_list_box_select_row(box, null);
+    try strings("selected false;", diary.take());
+
+    var closer: Closer = .{ .stage = &stage, .doomed = list };
+    const destroy = struct {
+        fn call(context: ?*anyopaque, d: *Document, _: ui.Event) !void {
+            const self: *Closer = @ptrCast(@alignCast(context.?));
+            try d.destroyTree(self.doomed);
+        }
+    };
+    _ = try doc.addEventListener(items[0], .activate, destroy.call, &closer, null);
+    g_signal_emit_by_name(box, "row-activated", stage.widget(items[0]));
+    try strings("", diary.text[0..diary.len]);
+    turn();
+    try equal(@as(?*Widget, null), gtk.zv_gtk_widget(stage.host, list.nativeRef()));
+}
+
+test "Grid, icon and sizes: cells fill in turn, a missing icon has its words, a scroll grows to its limit" {
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    const doc = &stage.doc;
+    const grid = try stage.add(stage.root, .grid);
+    try doc.setAttribute(grid, .columns, 2);
+    try doc.setAttribute(grid, .equal, true);
+    var cells: [3]Node = undefined;
+    for (&cells) |*cell| {
+        cell.* = try stage.add(grid, .column);
+        try doc.setAttribute(cell.*, .min_width, 30);
+        try doc.setAttribute(cell.*, .min_height, 10);
+    }
+    var least: c_int = 0;
+    try doc.commit();
+    gtk_widget_measure(stage.widget(grid), 1, -1, &least, null, null, null);
+    try equal(20, least);
+    try doc.destroyTree(cells[0]);
+    try doc.commit();
+    gtk_widget_measure(stage.widget(grid), 1, -1, &least, null, null, null);
+    try equal(10, least);
+
+    const icon = try stage.add(stage.root, .icon);
+    try doc.setAttribute(icon, .name, "no-such-icon-anywhere");
+    try doc.setAttribute(icon, .icon_fallback, "Menu");
+    try doc.commit();
+    try strings("Menu", std.mem.span(gtk.zv_gtk_text(gtk_center_box_get_center_widget(stage.widget(icon)))));
+
+    const label = try stage.add(stage.root, .label);
+    _ = try stage.words(label, "Many words that would run on for a good deal longer than there is any need for here");
+    try doc.setAttribute(label, .wrap, .word);
+    try doc.setAttribute(label, .max_width, 120);
+    try doc.commit();
+    try settle(stage.widget(label));
+    var natural: c_int = 0;
+    gtk_widget_measure(stage.widget(label), 0, -1, null, &natural, null, null);
+    try expect(natural > 60 and natural <= 120);
+
+    const scroll = try stage.add(stage.root, .scroll);
+    const tall = try stage.add(scroll, .column);
+    try doc.setAttribute(scroll, .max_height, 90);
+    for ([_]u32{ 50, 500 }, [_]c_int{ 50, 90 }) |height, want| {
+        try doc.setAttribute(tall, .min_height, height);
+        try doc.commit();
+        gtk_widget_measure(stage.widget(scroll), 1, -1, null, &natural, null, null);
+        try equal(want, natural);
+    }
+}
+
+test "Small things: focus as it was, the pointer let through, a popover pointed, and a link kept shut" {
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    const doc = &stage.doc;
+    const label = try stage.add(stage.root, .label);
+    const button = try stage.add(stage.root, .button);
+    const face = stage.root;
+    for ([_]Node{ label, button }, [_]c_int{ 0, 1 }) |node, default| {
+        for ([_]bool{ true, false }) |on| {
+            try doc.setAttribute(node, .focusable, on);
+            try doc.commit();
+            try doc.removeAttribute(node, .focusable);
+            try doc.commit();
+            try equal(default, gtk_widget_get_focusable(stage.widget(node)));
+        }
+    }
+    try doc.setAttribute(label, .selectable, true);
+    try doc.setAttribute(face, .passthrough, true);
+    try doc.setAttribute(face, .cursor, .col_resize);
+    const popover = try stage.add(button, .popover);
+    try doc.setAttribute(popover, .anchor_x, 5);
+    try doc.setAttribute(popover, .anchor_y, 6);
+    try doc.commit();
+    try equal(1, gtk_widget_get_focusable(stage.widget(label)));
+    try equal(0, gtk_widget_get_can_target(stage.widget(face)));
+    try expect(gtk_widget_get_cursor(stage.widget(face)) != null);
+    var rect: [4]c_int = undefined;
+    try expect(gtk_popover_get_pointing_to(stage.widget(popover), &rect) != 0);
+    try equal([4]c_int{ 5, 6, 1, 1 }, rect);
+    try doc.removeAttribute(popover, .anchor_x);
+    try doc.removeAttribute(popover, .anchor_y);
+    try doc.commit();
+    try expect(gtk_popover_get_pointing_to(stage.widget(popover), &rect) == 0);
+
+    const link = try stage.add(stage.root, .link);
+    _ = try stage.words(link, "Site");
+    try doc.setAttribute(link, .uri, "zkit-test://never-opened");
+    var diary: Diary = .{ .prevent = true };
+    try diary.listen(&stage, link, &.{.click});
+    try doc.commit();
+    var handled: c_int = 0;
+    g_signal_emit_by_name(stage.widget(link), "activate-link", &handled);
+    try equal(1, handled);
+    try strings("click;", diary.take());
+}
+
+test "Limit: text that would not fit is refused whole, and the author hears of it" {
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    const search = try stage.add(stage.root, .search);
+    try stage.doc.setAttribute(search, .max_bytes, 6);
+    try stage.doc.setAttribute(search, .value, "\u{6771}");
+    var diary: Diary = .{};
+    try diary.listen(&stage, search, &.{ .edit, .reject });
+    try stage.doc.commit();
+    const inner = gtk_editable_get_delegate(stage.widget(search));
+    var at: c_int = 1;
+    gtk_editable_insert_text(inner, "\u{4EAC}!", -1, &at);
+    try strings("reject;", diary.take());
+    gtk_editable_insert_text(inner, "\u{4EAC}", -1, &at);
+    try strings("edit;", diary.take());
+    try strings("\u{6771}\u{4EAC}", (try stage.doc.getAttribute(search, .value)).?);
+    try expect(gtk_widget_has_css_class(stage.widget(search), "error") == 0);
+}
+
+test "Window: opens over its owner, takes input of its own, and can be closed, reopened and destroyed" {
+    var stage: Stage = undefined;
+    try stage.begin(false);
+    defer stage.close();
+    const doc = &stage.doc;
+    const window = try stage.add(stage.root, .window);
+    try doc.setAttribute(window, .title, "Preferences");
+    try doc.setAttribute(window, .width, 300);
+    try doc.setAttribute(window, .height, 200);
+    try doc.setAttribute(window, .open, true);
+    const body = try stage.add(window, .column);
+    const field = try stage.add(body, .field);
+    const button = try stage.add(body, .button);
+    var diary: Diary = .{};
+    try diary.listen(&stage, window, &.{ .toggle, .click });
+    try diary.listen(&stage, field, &.{ .focus, .blur, .edit });
+    try doc.commit();
+    // Open from the start, as a popover may be.
+    desktop.zv_gtk_present(stage.host);
+    const shown = stage.widget(window);
+    try settle(shown);
+    try equal(gtk_widget_get_root(stage.widget(stage.root)), gtk_window_get_transient_for(shown));
+    try strings("Preferences", std.mem.span(gtk_window_get_title(shown).?));
+    _ = gtk_widget_grab_focus(stage.widget(button));
+    _ = diary.take();
+    _ = gtk_widget_grab_focus(stage.widget(field));
+    gtk_editable_set_text(stage.widget(field), "x");
+    try expect(std.mem.startsWith(u8, diary.take(), "focus;edit;"));
+    gtk_window_close(shown);
+    turn();
+    try expect(std.mem.indexOf(u8, diary.take(), "toggle false;") != null);
+    try expect(!gtk.zv_gtk_mapped(shown));
+    try equal(@as(?bool, false), try doc.getAttribute(window, .open));
+    try doc.setAttribute(window, .open, true);
+    try doc.commit();
+    try settle(shown);
+    try doc.destroyTree(window);
+    try doc.commit();
+    turn();
+    // One more is left open for the host to take down.
+    const last = try stage.add(stage.root, .window);
+    try doc.setAttribute(last, .open, true);
+    try doc.commit();
+    try settle(stage.widget(last));
+}
+
+fn press(args: [*:0]const u8) !void {
+    if (g_spawn_command_line_async(args, null) == 0) return error.NoKeys;
+    // The first key is lost unless the program waits for its keymap to be taken up.
+    for (0..600) |_| gtk.zv_gtk_tick();
+}
+
+test "Keys: real ones reach the document first, wherever the keyboard is, and stop there if asked to" {
+    const found = g_find_program_in_path("wtype") orelse return error.SkipZigTest;
+    g_free(found);
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    const doc = &stage.doc;
+    const search = try stage.add(stage.root, .search);
+    const button = try stage.add(stage.root, .button);
+    const popover = try stage.add(button, .popover);
+    const inside = try stage.add(popover, .field);
+    var diary: Diary = .{};
+    try diary.listen(&stage, stage.root, &.{ .keydown, .edit, .activate });
+    try doc.perform(search, .focus);
+    try doc.commit();
+    turn();
+    try press("wtype -s 100 a -k Down -M ctrl f -m ctrl -k F10");
+    const typed = diary.take();
+    try expect(std.mem.startsWith(u8, typed, "key a;edit;key down;"));
+    try expect(std.mem.indexOf(u8, typed, "key f ctrl;") != null);
+    try expect(std.mem.endsWith(u8, typed, "key f10;"));
+    // Down moved the keyboard on, as nothing asked it not to.
+    try expect(!gtk.zv_gtk_focused(stage.host, stage.widget(search)));
+
+    try doc.perform(search, .focus);
+    try doc.commit();
+    diary.prevent = true;
+    try press("wtype -s 100 b -k Down");
+    try strings("key b;key down;", diary.take());
+    try expect(gtk.zv_gtk_focused(stage.host, stage.widget(search)));
+    try strings("a", std.mem.span(gtk.zv_gtk_text(stage.widget(search))));
+    diary.prevent = false;
+    try press("wtype -s 100 -k Return");
+    try strings("key enter;activate;", diary.take());
+
+    // An input method's own keys are not the document's.
+    const inner = gtk_editable_get_delegate(stage.widget(search));
+    g_signal_emit_by_name(inner, "preedit-changed", @as([*:0]const u8, "ni"));
+    try press("wtype -s 100 -k Down");
+    try strings("", diary.take());
+    g_signal_emit_by_name(inner, "preedit-changed", @as([*:0]const u8, ""));
+
+    // From a popover too, and Escape still closes it.
+    try doc.setAttribute(popover, .open, true);
+    try doc.perform(inside, .focus);
+    try doc.commit();
+    try settle(stage.widget(popover));
+    _ = diary.take();
+    try press("wtype -s 100 z -k Escape");
+    try strings("key z;edit;key escape;", diary.take());
+    try equal(@as(?bool, false), try doc.getAttribute(popover, .open));
+}
+
+test "Raw operations: what no document would send is refused" {
+    const Op = ui.sdk.Op;
+    const field: ui.sdk.Ref = .{ .slot = 0, .generation = 1 };
+    const make: Op = .{ .code = .create, .detail = @backingInt(ui.sdk.Widget.field), .target = field, .attachment = 1 };
+    const attr = struct {
+        fn op(key: ui.Attribute, value: u32, present: u32, bytes: ?[]const u8) Op {
+            return .{
+                .code = .attr,
+                .detail = @backingInt(key),
+                .target = field,
+                .value = value,
+                .present = present,
+                .bytes = if (bytes) |b| b.ptr else null,
+                .len = if (bytes) |b| b.len else 0,
+            };
+        }
+    }.op;
+    const long: [ui.sdk.max_field_bytes + 1]u8 = @splat('x');
+    var unattached = make;
+    unattached.attachment = 0;
+    var lost = attr(.value, 0, 1, null);
+    lost.len = 3;
+    var past = attr(.disabled, 1, 1, null);
+    past.detail = @intCast(std.enums.values(ui.Attribute).len);
+    for ([_][2]Op{
+        .{ make, attr(.@"align", 99, 1, null) },
+        .{ make, attr(.disabled, 2, 1, null) },
+        .{ make, attr(.disabled, 1, 2, null) },
+        .{ make, attr(.value, 0, 1, "a\x00b") },
+        .{ make, attr(.value, 0, 1, "\xff") },
+        .{ make, attr(.value, 0, 1, &long) },
+        .{ make, attr(.min_width, 0x8000_0000, 1, null) },
+        .{ make, attr(.columns, 2, 1, null) },
+        .{ make, .{ .code = .attachment, .target = field } },
+        .{ make, lost },
+        .{ make, past },
+        .{ unattached, attr(.disabled, 1, 1, null) },
+    }) |ops| {
+        var stage: Stage = .{ .doc = undefined };
+        const host = zv_gtk_new_embedded(ui.sdk.version, Stage.input, &stage) orelse return error.NoGtkDisplay;
+        defer desktop.zv_gtk_free(host);
+        try equal(1, desktop.zv_gtk_apply(host, ui.sdk.version, &ops, 2));
+    }
 }
