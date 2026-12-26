@@ -66,7 +66,10 @@ pub fn snippet(s: *src.Source, site: plan.Site, scope: plan.Scope, item: syntax.
             if (std.mem.eql(u8, prev.name.text(s), name.text(s)))
                 return s.fail(name.start, "duplicate snippet parameter '{s}'", .{name.text(s)});
         }
-        try symbols.append(s.arena, .{ .kind = .parameter, .name = name });
+        // A snippet argument is a read handle, like a live each item. This
+        // lets effects track it and deferred handlers capture the handle
+        // itself, resolving it untracked only when the event is delivered.
+        try symbols.append(s.arena, .{ .kind = .item, .name = name });
         const next = tokens.next();
         if (next.tag == .eof) break;
         if (next.tag != .comma)
@@ -88,6 +91,18 @@ pub fn render(s: *src.Source, scope: plan.Scope, span: src.Span) src.Error!plan.
     const at = span.start + ast.tokenStart(ast.firstToken(callee));
     if (ast.nodeTag(callee) != .identifier and ast.nodeTag(callee) != .field_access)
         return s.fail(at, "expected a snippet name", .{});
+    // A slice of props may be returned by the argument thunk. Resolve the
+    // implicit props binding as the field on pinned State, so a slice into a
+    // fixed array never refers to a local copy. Preserve lexical shadowing.
+    if (scope.lookup(s, "props") == null) {
+        for (call.ast.lparen + 1..ast.lastToken(ast.rootDecls()[0])) |i| {
+            const token: std.zig.Ast.TokenIndex = @intCast(i);
+            if (ast.tokenTag(token) != .identifier or !std.mem.eql(u8, ast.tokenSlice(token), "props")) continue;
+            const start = span.start + ast.tokenStart(token);
+            const props: plan.Symbol = .{ .kind = .field, .name = .{ .start = start, .end = start + "props".len } };
+            return script.expression(s, .{ .parent = &scope, .symbols = &.{props}, .path = scope.path }, span);
+        }
+    }
     return script.expression(s, scope, span);
 }
 
@@ -103,7 +118,7 @@ const TestBody = struct {
             } else if (std.mem.endsWith(u8, scope.path, "_empty")) {
                 if (sym.kind != .module or scope.lookup(s, "idx") != null)
                     return s.fail(word.start, "row scope leaked into fallback", .{});
-            } else if (sym.kind != .parameter) return s.fail(word.start, "missing parameter", .{});
+            } else if (sym.kind != .item) return s.fail(word.start, "missing parameter", .{});
             op.* = .{
                 .site = .{ .span = word, .name = try std.fmt.allocPrint(s.arena, "{s}_expr_1", .{scope.path}) },
                 .data = .{ .effect_text = try script.expression(s, scope, word) },
@@ -166,7 +181,7 @@ test "control flow lowers lexical bodies and emits both passes from a constructe
     });
     const parsed = try std.zig.Ast.parse(s.arena, try s.arena.dupeSentinel(u8, output.zig, 0), .{ .mode = .zig });
     try std.testing.expectEqual(0, parsed.errors.len);
-    for ([_][]const u8{ "zui_rt.IfBlock.mount(", "if (false) return 1;", "return 2;", "zui_rt.EachBlock(", "zui_empty_root_each", "zui_row.index", "zui_snippet_show(@TypeOf(" }) |needle|
+    for ([_][]const u8{ "zui_rt.IfBlock.mount(", "if (false) return 1;", "return 2;", "zui_rt.EachBlock(", "zui_empty_root_each", "zui_row.index", "fn zui_args_root_render(", "zui_snippet_show(zui_Thunk_root_render(", "zui_locals.get(\"title\").get()" }) |needle|
         try std.testing.expect(std.mem.indexOf(u8, output.zig, needle) != null);
 }
 
