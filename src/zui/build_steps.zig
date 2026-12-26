@@ -64,6 +64,7 @@ pub const Compiler = struct {
     tool: *Step.Compile,
     imports: Imports,
     runtime: *Build.Module,
+    watch_fixed: bool = false,
 
     pub fn init(b: *Build, src: Path, imports: Imports) Compiler {
         const tool = b.addExecutable(.{
@@ -79,7 +80,13 @@ pub const Compiler = struct {
         });
         imports.attach(runtime);
         b.step("zui", "Install the native component compiler").dependOn(&b.addInstallArtifact(tool, .{}).step);
-        return .{ .b = b, .tool = tool, .imports = imports, .runtime = runtime };
+        return .{
+            .b = b,
+            .tool = tool,
+            .imports = imports,
+            .runtime = runtime,
+            .watch_fixed = b.option(bool, "zui-watch-fixed", "Watch existing app .zui files only. Restart --watch after adding, renaming or deleting components") orelse false,
+        };
     }
 
     pub fn addImports(c: Compiler, app: *Build.Module) void {
@@ -91,6 +98,9 @@ pub const Compiler = struct {
     pub fn addDirectory(c: Compiler, root: Path, authored_root: String, consumers: []const *Step.Compile) void {
         const b = c.b;
         std.debug.assert(root.src_path.owner == b);
+        // A fixed roster is valid only for this invocation. Rescan on restart
+        // even when Zig could otherwise reuse a cached build configuration.
+        if (c.watch_fixed) b.graph.poisonCache();
         var components: std.ArrayList(Named) = .empty;
         c.scan(root.src_path.sub_path, authored_root, "", &components) catch |err| {
             const failure = b.addFail(b.fmt("Scanning {s} for ZUI components failed ({s})", .{ authored_root, @errorName(err) }));
@@ -108,13 +118,16 @@ pub const Compiler = struct {
 
     fn scan(c: Compiler, dir: String, authored_root: String, prefix: String, components: *std.ArrayList(Named)) !void {
         const b = c.b;
-        for (try entries(b, dir, .file)) |name| {
+        // Directory changes restart the configurer and the incremental compiler.
+        // In either mode generate() watches each source via addFileArg.
+        if (!c.watch_fixed) b.dependOnDirectoryContents(b.path(dir));
+        for (try sortedEntries(b, dir, .file)) |name| {
             if (!std.mem.endsWith(u8, name, ".zui")) continue;
             const path = b.fmt("{s}{s}", .{ prefix, name });
             const generated = c.componentAt(b.fmt("{s}/{s}", .{ authored_root, path }), b.path(b.pathJoin(&.{ dir, name })));
             try components.append(b.allocator, .{ .path = path, .component = generated });
         }
-        for (try entries(b, dir, .directory)) |name| {
+        for (try sortedEntries(b, dir, .directory)) |name| {
             try c.scan(b.pathJoin(&.{ dir, name }), authored_root, b.fmt("{s}{s}/", .{ prefix, name }), components);
         }
     }
@@ -157,8 +170,13 @@ pub const Compiler = struct {
     }
 };
 
-fn entries(b: *Build, path: String, kind: std.Io.File.Kind) ![]const String {
+// Fixtures always participate in discovery, including filtered test runs.
+fn fixtureEntries(b: *Build, path: String, kind: std.Io.File.Kind) ![]const String {
     b.dependOnDirectoryContents(b.path(path));
+    return sortedEntries(b, path, kind);
+}
+
+fn sortedEntries(b: *Build, path: String, kind: std.Io.File.Kind) ![]const String {
     const io = b.graph.io;
     var dir = try b.root.openDir(io, path, .{ .iterate = true });
     defer dir.close(io);
@@ -200,13 +218,13 @@ fn discover(b: *Build, gate: *Step, compiler: Compiler) !void {
     gate.dependOn(&compiler.tool.step);
     gate.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = map })).step);
     var matched: usize = 0;
-    for (try entries(b, "tests/zui", .directory)) |lane| {
+    for (try fixtureEntries(b, "tests/zui", .directory)) |lane| {
         if (!contains(&.{ "syntax", "props", "bindings", "blocks" }, lane)) return error.UnknownFixtureLane;
         const folder = b.fmt("tests/zui/{s}", .{lane});
-        for (try entries(b, folder, .directory)) |name| {
+        for (try fixtureEntries(b, folder, .directory)) |name| {
             const id = b.fmt("{s}/{s}", .{ lane, name });
             const path = b.fmt("tests/zui/{s}", .{id});
-            const files = try entries(b, path, .file);
+            const files = try fixtureEntries(b, path, .file);
             if (std.mem.indexOf(u8, id, filter) == null) continue;
             matched += 1;
             addCase(b, gate, compiler, checker, path, files) catch |err| {
