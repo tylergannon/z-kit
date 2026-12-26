@@ -15,42 +15,61 @@ pub fn lower(s: *src.Source, scope: plan.Scope, kind: ui.Element, attrs: []const
     for (attrs) |attr| {
         const name = attr.name.text(s);
         const at = attr.name.start;
-        if (attr.directive == .bind) return s.unsupported(at, "element binding");
+        if (attr.directive == .bind) {
+            const target = std.meta.stringToEnum(enum { value, checked, this }, name) orelse
+                return s.fail(at, "unknown element binding 'bind:{s}'", .{name});
+            if (target != .this) {
+                const key: ui.Attribute = if (target == .value) .value else .checked;
+                if (!ui.supports(kind, key)) return s.fail(at, "invalid binding 'bind:{s}' on <{s}>", .{ name, @tagName(kind) });
+                if (seen.contains(key)) return s.fail(at, "duplicate attribute '{s}'", .{name});
+                seen.insert(key);
+            }
+            if (attr.value != .expr) return s.fail(at, "'bind:{s}' requires a braced target", .{name});
+            const binding: plan.Binding = .{ .name = attr.name, .target = try script.expression(s, scope, attr.value.expr) };
+            args[count] = switch (target) {
+                .value => .{ .bind_value = binding },
+                .checked => .{ .bind_checked = binding },
+                .this => .{ .bind_this = binding },
+            };
+            count += 1;
+            continue;
+        }
         if (attr.directive == .class) {
             if (attr.value != .expr) return s.fail(at, "class directive requires a braced condition", .{});
             try toggles.append(s.arena, .{ .name = attr.name, .target = try script.expression(s, scope, attr.value.expr) });
             continue;
         }
         if (std.mem.startsWith(u8, name, "on")) {
-            const event = std.meta.stringToEnum(enum { onclick, oninput, onchange, onkeydown, onfocus, onblur }, name) orelse
+            const event = std.meta.stringToEnum(enum { onclick, oninput, onchange, onkeydown, onfocus, onblur, ontoggle }, name) orelse
                 return s.fail(at, "unknown event '{s}'", .{name});
-            // Containers may delegate bubbling events, but focus and blur are target-only.
-            if (event == .onfocus or event == .onblur) {
-                if (kind != .button and kind != .field and kind != .checkbox)
-                    return s.fail(at, "'{s}' is only supported on <button>, <field> or <checkbox>, found <{s}>", .{ name, @tagName(kind) });
-            } else {
-                const possible = switch (kind) {
-                    .field => event == .oninput or event == .onkeydown,
-                    .checkbox => event == .onchange,
-                    .separator, .spinner, .icon, .surface, .label, .heading => false,
-                    else => true,
-                };
-                if (!possible) return s.fail(at, "'{s}' cannot fire on <{s}>", .{ name, @tagName(kind) });
-            }
-            if (attr.value != .expr) return s.fail(at, "expected a braced handler", .{});
-            const span = attr.value.expr;
-            const ident = std.mem.trim(u8, span.text(s), " \t\r\n");
-            if (!std.zig.isValidId(ident)) return s.unsupported(span.start, "deferred event statement");
-            const sym = scope.lookup(s, ident) orelse return s.fail(span.start, "unknown handler '{s}'", .{ident});
-            if (sym.kind != .handler) return s.fail(span.start, "expected a handler function", .{});
-            args[count] = .{ .event = .{ .name = attr.name, .kind = switch (event) {
+            const input: ui.events.Kind = switch (event) {
                 .onclick => .click,
                 .oninput => .edit,
-                .onchange => .toggle,
+                .onchange, .ontoggle => .toggle,
                 .onkeydown => .keydown,
                 .onfocus => .focus,
                 .onblur => .blur,
-            }, .handler = .{ .named = span } } };
+            };
+            // Only bubbling events can be delegated to an ancestor.
+            const possible = switch (input) {
+                .focus, .blur => switch (kind) {
+                    .button, .field, .checkbox, .toggle => true,
+                    else => false,
+                },
+                else => switch (kind) {
+                    .field => input == .edit or input == .keydown,
+                    .checkbox => input == .toggle,
+                    .separator, .spinner, .icon, .surface, .label, .heading => false,
+                    else => true,
+                },
+            };
+            if (!possible) return s.fail(at, "'{s}' cannot fire on <{s}>", .{ name, @tagName(kind) });
+            if (attr.value != .expr) return s.fail(at, "expected a braced handler", .{});
+            args[count] = .{ .event = .{
+                .name = attr.name,
+                .kind = input,
+                .handler = try handler(s, scope, attr.value.expr),
+            } };
             count += 1;
             continue;
         }
@@ -77,6 +96,32 @@ pub fn lower(s: *src.Source, scope: plan.Scope, kind: ui.Element, attrs: []const
         count += 1;
     }
     return args[0..count];
+}
+
+fn handler(s: *src.Source, scope: plan.Scope, span: src.Span) src.Error!plan.Handler {
+    // A single identifier names a handler even when surrounded by comments.
+    var tokens = std.zig.Tokenizer.init(s.text[span.start..]);
+    const token = tokens.next();
+    if (token.tag != .identifier or tokens.next().loc.start < span.end - span.start) {
+        var expr = try script.expression(s, scope, span);
+        // The callback's event shadows any prop, field or outer row of that name.
+        for (expr.refs, 0..) |ref, first| {
+            if (!std.mem.eql(u8, ref.token.text(s), "event")) continue;
+            var refs: std.ArrayList(plan.Reference) = .empty;
+            try refs.appendSlice(s.arena, expr.refs[0..first]);
+            for (expr.refs[first + 1 ..]) |other| {
+                if (!std.mem.eql(u8, other.token.text(s), "event")) try refs.append(s.arena, other);
+            }
+            expr.refs = refs.items;
+            break;
+        }
+        return .{ .deferred = expr };
+    }
+    const name: src.Span = .{ .start = span.start + token.loc.start, .end = span.start + token.loc.end };
+    const ident = name.text(s);
+    const sym = scope.lookup(s, ident) orelse return s.fail(name.start, "unknown handler '{s}'", .{ident});
+    if (sym.kind != .handler) return s.fail(name.start, "expected a handler function", .{});
+    return .{ .named = name };
 }
 
 fn property(prop: plan.Attribute) plan.ElementArg {

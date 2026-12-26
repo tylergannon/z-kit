@@ -1,0 +1,3 @@
+tests/zui/bindings/invalid-bind/input.zui:1:14: error: invalid binding 'bind:value' on <button>
+<button bind:value={props.title} />
+             ^
