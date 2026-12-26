@@ -17,18 +17,35 @@ pub const Place = struct {
 pub const Origin = struct { id: u16, at: Point };
 pub const Status = struct { text: [64:0]u8 = @splat(0), open: bool = false };
 pub const Saved = std.StaticBitSet(2048);
+pub const Hover = union(enum) { enter: u16, leave: u16 };
 
 pub const Props = struct {
     place: Place,
     origin: g.Memo(?Origin),
     statuses: g.Memo([]const Status),
     selected: g.ReadSignal(?u16),
-    hovered: g.Memo(?u16),
+    hovered: g.Selector(?u16),
+    hover: zui.Callback(Hover),
     saved: g.ReadSignal(Saved),
     activate: zui.Callback(u16),
 };
 
 distance_buffer: [16]u8 = undefined,
+
+const Leave = struct {
+    hover: zui.Callback(Hover),
+    id: u16,
+
+    fn clear(self: Leave) void {
+        self.hover.call(.{ .leave = self.id }) catch |err| {
+            if (err != error.Disposed) std.log.err("clearing place row hover: {s}", .{@errorName(err)});
+        };
+    }
+};
+
+fn init(self: *Self, owner: g.Owner) !void {
+    try owner.onCleanup(Leave{ .hover = self.props.hover, .id = self.props.place.id }, Leave.clear);
+}
 
 fn hasDistance(self: *Self) !bool {
     const start = try self.props.origin.get() orelse return false;
@@ -46,8 +63,10 @@ fn distance(self: *Self, from: ?Origin) []const u8 {
 }
 </script>
 
-<list_item id={place.node_id} class:hovered={try hovered.get() == place.id}
-           hidden={!(try place.visible.get())} selected={try place.visible.get() and try selected.get() == place.id} onactivate={try activate.call(place.id)}>
+<list_item id={place.node_id} class:hovered={try hovered.selected(place.id)}
+           hidden={!(try place.visible.get())} selected={try place.visible.get() and try selected.get() == place.id}
+           onpointerenter={try hover.call(.{ .enter = place.id })} onpointerleave={try hover.call(.{ .leave = place.id })}
+           onactivate={try activate.call(place.id)}>
     <row gap="9">
         <surface kind={place.dot} class="row-dot" grow="false" align="start" min_width="12" min_height="16" passthrough />
         <column grow gap="2">

@@ -66,7 +66,8 @@ pub const Props = struct {
     statuses: g.Memo([]const PlaceRow.Status),
     origin: g.Memo(?PlaceRow.Origin),
     selected: g.ReadSignal(?u16),
-    hovered: g.Memo(?u16),
+    hovered: g.Selector(?u16),
+    hover_place: zui.Callback(PlaceRow.Hover),
     saved: g.ReadSignal(PlaceRow.Saved),
     jumps: g.Memo([]const Line),
     streets: g.Memo([]const Line),
@@ -216,7 +217,7 @@ fn ordered(self: *Self) ![]const u16 {
                 <list class="place-list" a11y_label="Places">
                     {#each try ordered() as index (index)}
                         <PlaceRow place={places[index]} origin={origin} statuses={statuses} selected={selected}
-                                  hovered={hovered} saved={saved} activate={open_place} />
+                                  hovered={hovered} hover={hover_place} saved={saved} activate={open_place} />
                     {/each}
                 </list>
             </column>
