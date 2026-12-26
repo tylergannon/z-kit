@@ -22,6 +22,7 @@ const tools_ui = @import("../points/tools_ui.zig");
 const tools_mod = @import("../points/tools.zig");
 const Overview = @import("overview.zig").Overview;
 const SaveNotice = @import("save_notice.zig").SaveNotice;
+const Bridge = @import("../bridge.zig").Bridge;
 const Sidebar = @import("sidebar.zig").Sidebar;
 const Details = @import("../portland/place_card.zig").Details;
 const App = state.App;
@@ -69,7 +70,7 @@ pub const Shell = struct {
     pin_card: tools_ui.PinCard = undefined,
     measure_bar: tools_ui.MeasureBar = undefined,
     toast: tools_ui.Toast = undefined,
-    save_notice: SaveNotice = undefined,
+    save_notice: SaveNotice = .{},
     /// A pending handing of the keyboard to the search box.
     focus_later: c.guint = 0,
 
@@ -108,12 +109,14 @@ pub const Shell = struct {
         c.gtk_scrolled_window_set_propagate_natural_height(@ptrCast(frame), 1);
         // Above everything else, for as long as it is so: what you save is not being kept.
         const column = ui.box(c.GTK_ORIENTATION_VERTICAL, 0);
-        self.save_notice.build(app);
-        ui.append(column, self.save_notice.root);
         c.gtk_widget_set_vexpand(body, 1);
         ui.append(column, body);
         c.gtk_scrolled_window_set_child(@ptrCast(frame), column);
         c.gtk_window_set_child(window, frame);
+        const notice = try self.save_notice.open(app);
+        errdefer self.closeSaveNotice();
+        c.gtk_box_prepend(@ptrCast(column), notice);
+        Bridge.fromWorker(app.worker).document = &self.save_notice.doc;
         try self.sidebar.build(gpa, app, .{ .ctx = self, .call = closeCard });
         errdefer self.sidebar.deinit(gpa);
         ui.append(body, self.sidebar.root);
@@ -165,7 +168,6 @@ pub const Shell = struct {
         try self.pin_card.watch();
         try self.measure_bar.watch();
         try self.toast.watch();
-        try self.save_notice.watch();
         _ = try g.watch(owner, self, askedNearby, focusSearch, false);
         try self.areas.build(owner, app);
         c.gtk_header_bar_pack_end(@ptrCast(self.header.bar), self.areas.button);
@@ -211,11 +213,19 @@ pub const Shell = struct {
         self.compare = null;
         c.gtk_paned_set_start_child(@ptrCast(self.paned), null);
         self.main.destroy();
+        self.closeSaveNotice();
+    }
+
+    fn closeSaveNotice(self: *Shell) void {
+        if (self.save_notice.host == null) return;
+        Bridge.fromWorker(self.app.worker).document = null;
+        self.save_notice.close();
     }
 
     /// Destroys the window and frees the shell. The app owner, which holds the
     /// shell's own effects, must already be disposed.
     pub fn destroy(self: *Shell) void {
+        self.closeSaveNotice();
         c.gtk_window_destroy(@ptrCast(self.window));
         self.sidebar.deinit(self.gpa);
         self.fonts.deinit();

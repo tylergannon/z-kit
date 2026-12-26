@@ -79,6 +79,12 @@ fn appModule(b: *std.Build, options: Options, c: *std.Build.Module) *std.Build.M
         .link_libc = true,
     });
     app.addImport("c", c);
+    // Paths are relative to the Maps package in both build entry points.
+    app.addIncludePath(options.base.path(b, "../../include"));
+    app.addCSourceFile(.{
+        .file = options.base.path(b, "../../hosts/gtk/host.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
     // Identical options reuse the package instances shared with the portable suites.
     inline for (.{ "maps_routing", "world_tiles", "world_services" }) |name| {
         const dep = b.dependency(name, .{ .target = options.target, .optimize = options.optimize });

@@ -1,0 +1,25 @@
+<script lang="zig">
+pub const Content = struct {
+    title: []const u8 = "",
+    explanation: []const u8 = "",
+    file: []const u8 = "",
+};
+
+pub const Props = struct {
+    context: *anyopaque,
+    read: *const fn (*anyopaque) anyerror!Content,
+};
+
+fn content(props: Props) anyerror!Content {
+    return props.read(props.context);
+}
+</script>
+
+<column gap="2"
+        hidden={(try content(props)).title.len == 0}
+        class={if ((try content(props)).title.len != 0) "save-notice" else ""}>
+    <label class="save-notice-title" justify="start" wrap="word_char" selectable focusable="false">{(try content(props)).title}</label>
+    <label justify="start" wrap="word_char" selectable focusable="false">{(try content(props)).explanation}</label>
+    <label class="save-notice-file" justify="start" wrap="word_char" selectable focusable="false"
+           hidden={(try content(props)).file.len == 0}>{(try content(props)).file}</label>
+</column>

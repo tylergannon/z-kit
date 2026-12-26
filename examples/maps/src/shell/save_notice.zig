@@ -1,57 +1,82 @@
-//! Owns the band that says saved places and settings are not being written to disk.
+//! Mounts the save-status component in the Maps window.
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
-const state = @import("../state.zig");
-const ui = @import("../ui.zig");
-const App = state.App;
+const native = @import("z_kit").native;
+const zui = @import("zui_rt");
+const component = @import("shell/SaveNotice.zui");
+const App = @import("../state.zig").App;
 
-/// A band across the top of the window that says, for as long as it is so,
-/// that saved places and settings are not being written to disk: why, that
-/// the file was not touched, and where the file is. Trips have their own
-/// files and are kept all the same, so it does not say "nothing". A Save that seems to work while
-/// nothing is kept would be worse than no Save.
+const Host = opaque {};
+extern fn zv_gtk_new_embedded(u32, *const fn (?*anyopaque, u32, *const native.sdk.Input) callconv(.c) c_int, ?*anyopaque) ?*Host;
+extern fn zv_gtk_root(*Host) ?*c.GtkWidget;
+extern fn zv_gtk_free(*Host) void;
+extern fn zv_gtk_apply(?*anyopaque, u32, [*]const native.sdk.Op, usize) c_int;
+
 pub const SaveNotice = struct {
-    app: *App,
-    root: *c.GtkWidget,
-    title: *c.GtkWidget,
-    why: *c.GtkWidget,
-    file: *c.GtkWidget,
+    app: *App = undefined,
+    doc: native.Document = undefined,
+    owner: g.Owner = undefined,
+    host: ?*Host = null,
+    display_path: ?[*:0]u8 = null,
+    explanation: [1024]u8 = undefined,
+    file: [1024]u8 = undefined,
 
-    pub fn build(self: *SaveNotice, app: *App) void {
-        self.* = .{
-            .app = app,
-            .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 2),
-            .title = ui.label("", "save-notice-title"),
-            .why = ui.label("", null),
-            .file = ui.label("", "save-notice-file"),
+    /// The host and the generated component borrow this view at a stable address.
+    pub fn open(self: *SaveNotice, app: *App) !*c.GtkWidget {
+        self.app = app;
+        // GTK file names may contain bytes that cannot be used as Document text.
+        self.display_path = if (app.saving.path) |path| c.g_filename_display_name(path) else null;
+        errdefer if (self.display_path) |path| c.g_free(path);
+
+        self.doc = .init(app.rt.allocator);
+        errdefer self.doc.deinit();
+        self.doc.hooks = zui.hooks(app.rt);
+        const host = zv_gtk_new_embedded(native.sdk.version, input, &self.doc) orelse return error.NoGtkDisplay;
+        errdefer zv_gtk_free(host);
+        self.owner = try app.owner.child();
+        errdefer self.owner.deinit();
+
+        try self.doc.bind(.{ .context = host, .apply = zv_gtk_apply });
+        const root = try self.doc.createElement(.column);
+        try self.doc.mount(root);
+        try component.mount(try self.owner.child(), &self.doc, root, null, .{ .context = self, .read = read });
+        try self.doc.commit();
+        const widget = zv_gtk_root(host) orelse return error.MissingSaveNoticeRoot;
+        self.host = host;
+        return widget;
+    }
+
+    pub fn close(self: *SaveNotice) void {
+        const host = self.host orelse return;
+        self.owner.deinit();
+        zv_gtk_free(host);
+        self.doc.deinit();
+        if (self.display_path) |path| c.g_free(path);
+        self.* = .{};
+    }
+
+    fn input(raw: ?*anyopaque, version: u32, event: *const native.sdk.Input) callconv(.c) c_int {
+        const doc: *native.Document = @ptrCast(@alignCast(raw.?));
+        if (version != native.sdk.version) return 1;
+        doc.dispatch(event.*) catch |err| {
+            std.log.err("Save Notice input failed: {t}", .{err});
+            return 1;
         };
-        ui.addClass(self.root, "save-notice");
-        c.gtk_widget_set_visible(self.root, 0);
-        for ([_]*c.GtkWidget{ self.title, self.why, self.file }) |line| {
-            c.gtk_label_set_wrap(@ptrCast(line), 1);
-            c.gtk_label_set_wrap_mode(@ptrCast(line), c.PANGO_WRAP_WORD_CHAR);
-            c.gtk_label_set_selectable(@ptrCast(line), 1);
-            c.gtk_widget_set_can_focus(line, 0);
-            ui.append(self.root, line);
-        }
+        return 0;
     }
 
-    pub fn watch(self: *SaveNotice) !void {
-        _ = try g.RenderEffect.new(self.app.owner, self, show);
-    }
-
-    fn show(self: *SaveNotice) anyerror!void {
+    fn read(raw: *anyopaque) anyerror!component.Content {
+        const self: *SaveNotice = @ptrCast(@alignCast(raw));
         const saving = try self.app.saving.now.get();
-        c.gtk_widget_set_visible(self.root, @intFromBool(saving != .fine));
-        if (saving == .fine) return;
-        ui.setText(self.title, if (saving.locks())
+        if (saving == .fine) return .{};
+        const title = if (saving.locks())
             "Changes to saved places and settings won\u{2019}t be kept in this window. Trips are still saved."
         else
-            "Your last change has not been saved yet.");
+            "Your last change has not been saved yet.";
         const file_is = "The file that holds your saved places and settings ";
         const untouched = " It has been left exactly as it is.";
-        ui.setTextFmt(self.why, "{s}{s}", .{
+        const explanation = try std.fmt.bufPrint(&self.explanation, "{s}{s}", .{
             switch (saving) {
                 .fine => unreachable,
                 .not_written => file_is ++ "could not be written. Maps will try again the next time something changes.",
@@ -63,14 +88,14 @@ pub const SaveNotice = struct {
             },
             if (self.app.saving.offline_forced) " Offline Only is on because that setting could not be read; you can switch it off in Preferences." else "",
         });
-        const path: []const u8 = if (self.app.saving.path) |file| std.mem.span(file) else "";
-        c.gtk_widget_set_visible(self.file, @intFromBool(path.len != 0));
-        // What to do about it, where there is something to do.
+        const path = if (self.display_path) |display| std.mem.span(display) else "";
+        if (path.len == 0) return .{ .title = title, .explanation = explanation };
         const next = "To save again: close Maps, repair the file or move it aside, and open Maps again.";
-        switch (saving) {
-            .no_copy => ui.setTextFmt(self.file, "File: {s}\nThe copy would be: {s}.pre-w4.bak\nTo save again: close Maps, make room for that copy, and open Maps again.", .{ path, path }),
-            .unreadable, .damaged, .newer => ui.setTextFmt(self.file, "File: {s}\n" ++ next, .{path}),
-            else => ui.setTextFmt(self.file, "File: {s}", .{path}),
-        }
+        const file = switch (saving) {
+            .no_copy => std.fmt.bufPrint(&self.file, "File: {s}\nThe copy would be: {s}.pre-w4.bak\nTo save again: close Maps, make room for that copy, and open Maps again.", .{ path, path }),
+            .unreadable, .damaged, .newer => std.fmt.bufPrint(&self.file, "File: {s}\n" ++ next, .{path}),
+            else => std.fmt.bufPrint(&self.file, "File: {s}", .{path}),
+        } catch "";
+        return .{ .title = title, .explanation = explanation, .file = file };
     }
 };

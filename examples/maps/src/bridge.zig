@@ -15,6 +15,7 @@
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
+const Document = @import("z_kit").native.Document;
 
 /// Most effects and deliveries run in one turn of the main loop before it gets to draw.
 const max_tasks_per_turn = 2048;
@@ -23,6 +24,7 @@ pub const Bridge = struct {
     rt: *g.Runtime,
     worker: *g.Worker,
     source: *c.GSource,
+    document: ?*Document = null,
     dispatches: u64 = 0,
     /// Time spent running effects, for the stats line.
     micros: i64 = 0,
@@ -54,6 +56,12 @@ pub const Bridge = struct {
         c.g_source_set_can_recurse(source, 0);
         _ = c.g_source_attach(source, null);
         rt.executor.setWake(self, wake);
+    }
+
+    /// Maps installs this bridge as its worker's wake context.
+    pub fn fromWorker(worker: *g.Worker) *Bridge {
+        std.debug.assert(worker.wake == &wakeFromPool);
+        return @ptrCast(@alignCast(worker.host));
     }
 
     pub fn detach(self: *Bridge) void {
@@ -97,6 +105,10 @@ pub const Bridge = struct {
         self.worker.pump();
         // A fixed ceiling per turn; whatever is left keeps the source ready at the yielding priority.
         self.rt.executor.runFor(max_tasks_per_turn) catch |err| std.log.err("reactive effect failed: {t}", .{err});
+        if (self.document) |document| document.commitPending() catch |err| {
+            std.log.err("Maps document commit failed: {t}", .{err});
+            self.document = null;
+        };
         self.micros += c.g_get_monotonic_time() - began;
         // A job can finish while the turn runs, so the worker counts as a backlog too.
         const wanted: c.gint = if (self.hasWork()) yielding else eager;
