@@ -1,0 +1,36 @@
+<script lang="zig">
+const std = @import("std");
+const g = @import("reactive_graph");
+pub const Row = struct { id: []const u8, title: []const u8 };
+pub const Props = struct {
+    size: g.ReadSignal(u32),
+    prefix: [5]u8 = "Using".*,
+    rows: g.ReadSignal([]const Row),
+    selected: *?Selection,
+};
+pub const Selection = struct { title: []const u8, index: usize, size: u32 };
+buffer: [48]u8 = undefined,
+
+fn usage(self: *Self, prefix: []const u8) ![]const u8 {
+    if (std.mem.eql(u8, prefix, "Using") and prefix.ptr != self.props.prefix[0..].ptr)
+        return error.UnpinnedProps;
+    return std.fmt.bufPrint(&self.buffer, "{s} {d} KB", .{ prefix, try self.props.size.get() });
+}
+fn select(self: *Self, title: []const u8, index: usize, size: u32) !void {
+    self.props.selected.* = .{ .title = title, .index = index, .size = size };
+}
+</script>
+{#snippet caption(id, words, size, limit)}
+    <label id={id} class:full={size >= limit}>{words}</label>
+{/snippet}
+{@render caption("usage", try usage(props.prefix[0..]), try size.get(), 10)}
+{@render caption("cache", try usage("Cache"), try size.get(), 20)}
+{#snippet entry(id, title, index, bytes)}
+    <button id={id} onclick={try select(title, index, bytes)}>{title}</button>
+{/snippet}
+{#each try rows.get() as row, i (row.id)}
+    {#snippet item(title)}
+        {@render entry(row.id, title, i, try size.get())}
+    {/snippet}
+    {@render item(row.title)}
+{/each}

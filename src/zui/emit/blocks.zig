@@ -32,10 +32,17 @@ fn unpack(w: *Writer, locals: ?Str) src.Error!void {
     } else try w.write("    const zui_state = zui_ctx;\n");
 }
 
-fn pin(w: *Writer) src.Error!void {
+fn pinState(w: *Writer) src.Error!void {
     try w.write(
         \\    const zui_pin = (zui_state.get() orelse return error.Disposed).clone();
         \\    defer zui_pin.deinit();
+        \\
+    );
+}
+
+fn pin(w: *Writer) src.Error!void {
+    try pinState(w);
+    try w.write(
         \\    const props = zui_pin.get().props;
         \\    _ = &props;
         \\
@@ -99,23 +106,58 @@ pub fn conditional(w: *Writer, pass: out.Pass, site: plan.Site, arms: []const pl
 fn frame(w: *Writer, ty: Str, values: Str, params: ?[]const Str) src.Error!void {
     try w.print("const {s} = struct {{\n", .{ty});
     if (w.locals) |outer| try w.print("    outer: {s},\n", .{outer});
-    try w.print("    values: {s},\n", .{values});
-    // Keep snippet tuples intact. Zig encodes comptime-only arguments (e.g.
-    // integer literals) in their type, so they need no runtime storage.
     const fields = if (params != null) "@TypeOf(zui_names)" else "zui_Values";
-    const key = if (params != null) "@field(zui_names, zui_name)" else "zui_name";
-    try w.write("    const zui_Values = @FieldType(@This(), \"values\");\n");
+    const result = if (params != null) "zui_Arg(@field(zui_names, zui_name))" else "@FieldType(zui_Values, zui_name)";
     if (params) |names| {
+        try w.print("    values: zui_Call.zui_Context,\n    const zui_Call = {s};\n", .{values});
         try w.write("    const zui_names = .{ ");
-        for (names, 0..) |param, i| try w.print(".{f} = \"{d}\", ", .{ std.zig.fmtId(param), i });
+        for (names, 0..) |param, i| try w.print(".{f} = {d}, ", .{ std.zig.fmtId(param), i });
         try w.write("};\n");
+        // The getter holds only the caller's state slot and lexical handles.
+        // A comptime tuple field (including an untyped integer) needs no
+        // runtime context. Its value is already encoded in the tuple type.
+        try w.write(
+            \\    fn zui_Arg(comptime zui_i: usize) type {
+            \\        const zui_fields = @typeInfo(zui_Call.zui_Args).@"struct";
+            \\        const zui_static = zui_fields.field_attrs[zui_i].@"comptime";
+            \\        const zui_Value = zui_fields.field_types[zui_i];
+            \\        return struct {
+            \\            ctx: if (zui_static) void else zui_Call.zui_Context,
+            \\            fn init(zui_ctx: zui_Call.zui_Context) @This() {
+            \\                return .{ .ctx = if (comptime zui_static) {} else zui_ctx };
+            \\            }
+            \\            pub fn get(zui_arg: @This()) anyerror!zui_Value {
+            \\                if (comptime zui_static) return @as(zui_Call.zui_Args, undefined)[zui_i];
+            \\                return (try zui_Call.zui_eval(zui_arg.ctx))[zui_i];
+            \\            }
+            \\            pub fn getUntracked(zui_arg: @This()) anyerror!zui_Value {
+            \\                if (comptime zui_static) return zui_arg.get();
+            \\                const zui_runtime = zui_arg.ctx.state.rt;
+            \\                const zui_observer = zui_runtime.observer;
+            \\                zui_runtime.observer = null;
+            \\                defer zui_runtime.observer = zui_observer;
+            \\                return zui_arg.get();
+            \\            }
+            \\        };
+            \\    }
+            \\
+        );
+    } else {
+        try w.print("    values: {s},\n", .{values});
+        try w.write("    const zui_Values = @FieldType(@This(), \"values\");\n");
     }
     try w.write("    pub fn get(zui_self: @This(), comptime zui_name: []const u8) ");
     if (w.locals) |outer| {
-        try w.print("if (@hasField({s}, zui_name)) @FieldType(zui_Values, {s}) else @TypeOf(@as({s}, undefined).get(zui_name)) {{\n", .{ fields, key, outer });
+        try w.print("if (@hasField({s}, zui_name)) {s} else @TypeOf(@as({s}, undefined).get(zui_name)) {{\n", .{ fields, result, outer });
         try w.print("        if (comptime !@hasField({s}, zui_name)) return zui_self.outer.get(zui_name);\n", .{fields});
-    } else try w.print("@FieldType(zui_Values, {s}) {{\n", .{key});
-    try w.print("        return @field(zui_self.values, {s});\n    }}\n", .{key});
+    } else try w.print("{s} {{\n", .{result});
+    if (params != null) {
+        try w.write(
+            \\        return zui_Arg(@field(zui_names, zui_name)).init(zui_self.values);
+            \\    }
+            \\
+        );
+    } else try w.write("        return @field(zui_self.values, zui_name);\n    }\n");
     try w.write("    pub fn enclosing(zui_self: @This(), comptime zui_T: type) zui_T {\n");
     if (w.locals != null) try w.write("        if (comptime zui_T != @This()) return zui_self.outer.enclosing(zui_T);\n");
     try w.write("        return zui_self;\n    }\n};\n");
@@ -237,15 +279,15 @@ pub fn each(w: *Writer, pass: out.Pass, site: plan.Site, loop: plan.Each, parent
     try w.mark(first, site.span.start, .start);
 }
 
-// A snippet is specialized on its argument tuple, outside State. The nested
-// declarations can therefore carry typed values or explicit reactive handles.
+// One body specialized on the caller's typed thunk. Its lexical parent is
+// the declaration scope, while arguments resolve against the call site.
 pub fn snippet(w: *Writer, pass: out.Pass, site: plan.Site, item: plan.Snippet, emit: out.Body) src.Error!void {
     if (pass == .mount) return;
     const first = w.pos;
     const outer = w.locals;
     defer w.locals = outer;
     const scope_type = try name(w, "zui_Params_{s}", .{site.name});
-    const args = try name(w, "zui_Args_{s}", .{site.name});
+    const args = try name(w, "zui_Call_{s}", .{site.name});
     var params: std.ArrayList(Str) = .empty;
     var tokens = std.zig.Tokenizer.init(try w.source.arena.dupeSentinel(u8, item.params.text(w.source), 0));
     while (true) {
@@ -260,20 +302,19 @@ pub fn snippet(w: *Writer, pass: out.Pass, site: plan.Site, item: plan.Snippet, 
     try frame(w, scope_type, args, params.items);
     w.locals = scope_type;
     try nested(w, .declarations, item.body, emit);
-    try w.print("fn run(zui_state: zui_Slot, zui_at: zui_rt.Mount, zui_caller: anytype, zui_args: {s}) anyerror!void {{\n", .{args});
-    try w.print("    if (zui_args.len != {d}) @compileError(\"expected {d} snippet arguments\");\n", .{ params.items.len, params.items.len });
+    try w.print("fn run(zui_ctx: {s}.zui_Context, zui_at: zui_rt.Mount) anyerror!void {{\n", .{args});
+    try w.print("    if (@typeInfo({s}.zui_Args).@\"struct\".field_types.len != {d}) @compileError(\"expected {d} snippet arguments\");\n", .{ args, params.items.len, params.items.len });
+    try w.write("    const zui_state = zui_ctx.state;\n");
     try mountScope(w);
-    if (outer == null) try w.write("    _ = zui_caller;\n");
     try w.print("    const zui_locals = {s}{{ ", .{scope_type});
-    if (outer) |scope| try w.print(".outer = zui_caller.enclosing({s}), ", .{scope});
-    try w.write(".values = zui_args };\n    _ = &zui_locals;\n");
+    if (outer) |scope| try w.print(".outer = zui_ctx.locals.enclosing({s}), ", .{scope});
+    try w.write(".values = zui_ctx };\n    _ = &zui_locals;\n");
     try nested(w, .mount, item.body, emit);
     try w.write("}\n    };\n}\n");
     try w.mark(first, site.span.start, .start);
 }
 
 pub fn render(w: *Writer, pass: out.Pass, site: plan.Site, expr: plan.Expr, parent: Str, before: Str) src.Error!void {
-    if (pass == .declarations) return;
     const ast = try zig.tree(w.source, expr.span, .zon);
     const root = ast.rootDecls()[0];
     var buf: [1]std.zig.Ast.Node.Index = undefined;
@@ -284,12 +325,13 @@ pub fn render(w: *Writer, pass: out.Pass, site: plan.Site, expr: plan.Expr, pare
         .end = base + ast.tokenStart(ast.lastToken(call.ast.fn_expr)) + ast.tokenSlice(ast.lastToken(call.ast.fn_expr)).len,
     };
     const first = w.pos;
-    try w.write("    {\n");
-    try pin(w);
     const prop = ast.nodeTag(call.ast.fn_expr) == .field_access or
         std.mem.eql(u8, callee.text(w.source), "children") or
         (expr.refs.len != 0 and expr.refs[0].token.start == callee.start and expr.refs[0].symbol.kind == .props);
     if (prop) {
+        if (pass == .declarations) return;
+        try w.write("    {\n");
+        try pin(w);
         if (call.ast.params.len != 0) return w.source.fail(callee.start, "snippet props take no arguments", .{});
         try w.write("    const zui_child = ");
         if (ast.nodeTag(call.ast.fn_expr) == .identifier) try w.write("props.");
@@ -301,13 +343,34 @@ pub fn render(w: *Writer, pass: out.Pass, site: plan.Site, expr: plan.Expr, pare
         const args = src.Span{ .start = base + ast.tokenStart(call.ast.lparen) + 1, .end = base + ast.tokenStart(ast.lastToken(root)) };
         var refs = expr.refs;
         while (refs.len > 0 and refs[0].token.start < args.start) refs = refs[1..];
-        try w.write("    const zui_args_value = .{ ");
-        try state.expression(w, .{ .span = args, .refs = refs });
-        try w.write(" };\n    try zui_snippet_");
+        const tuple = plan.Expr{ .span = args, .refs = refs };
+        if (pass == .declarations) {
+            try w.print("fn zui_Thunk_{s}(comptime zui_Result: type) type {{\n    return struct {{\n", .{site.name});
+            try w.write("    const zui_Args = zui_Result;\n    const zui_Context = struct { state: zui_Slot");
+            if (w.locals) |outer| try w.print(", locals: {s}", .{outer});
+            try w.write(" };\n");
+            try w.print("    const zui_eval = zui_args_{s};\n    fn zui_args_{s}(zui_ctx: zui_Context) anyerror!zui_Args {{\n", .{ site.name, site.name });
+            try w.write("    const zui_state = zui_ctx.state;\n");
+            if (w.locals != null) try w.write("    const zui_locals = zui_ctx.locals;\n    _ = &zui_locals;\n");
+            try pinState(w);
+            try w.write("    return .{ ");
+            try state.expression(w, tuple);
+            try w.write(" };\n    }\n    };\n}\n");
+            return w.mark(first, site.span.start, .start);
+        }
+        // Infer against the real caller types. @TypeOf does not execute the
+        // expressions or retain any slices at mount.
+        try w.write("    {\n");
+        try pinState(w);
+        try w.write("    try zui_snippet_");
         try w.copy(callee);
-        try w.write("(@TypeOf(zui_args_value)).run(zui_state, ");
+        try w.print("(zui_Thunk_{s}(@TypeOf(.{{ ", .{site.name});
+        try state.expression(w, tuple);
+        try w.write(" }))).run(.{ .state = zui_state");
+        if (w.locals != null) try w.write(", .locals = zui_locals");
+        try w.write(" }, ");
         try point(w, parent, before);
-        try w.print(", {s}, zui_args_value);\n", .{if (w.locals != null) "zui_locals" else "{}"});
+        try w.write(");\n");
     }
     try w.write("    }\n");
     try w.mark(first, site.span.start, .start);
