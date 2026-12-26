@@ -17,11 +17,6 @@ const Net = @import("offline/netctl.zig").Net;
 const Shell = @import("shell/shell.zig").Shell;
 const trip_file = @import("trips/trip_file.zig");
 
-fn onCloseRequest(_: ?*c.GtkWindow, data: ?*anyopaque) callconv(.c) c.gboolean {
-    c.g_main_loop_quit(@ptrCast(data));
-    return 1; // main() tears the window down in order
-}
-
 fn envNumber(name: [*:0]const u8) u32 {
     const raw = c.g_getenv(name) orelse return 0;
     return std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0;
@@ -183,30 +178,22 @@ pub fn main() !void {
     const shell = try Shell.create(gpa, &app, startAt(&map) orelse camera);
     try session.watch();
 
-    const loop = c.g_main_loop_new(null, 0);
-    defer c.g_main_loop_unref(loop);
-    _ = c.g_signal_connect_data(shell.window, "close-request", @ptrCast(&onCloseRequest), loop, null, 0);
-    // Keys go to the map first, so + and the arrows work straight away. Named before the
-    // window shows, so no text box is focused, and its text selected, even for a moment.
-    c.gtk_window_set_focus(@ptrCast(shell.window), shell.main.area);
-    c.gtk_window_present(@ptrCast(shell.window));
-    _ = c.gtk_widget_grab_focus(shell.main.area);
-    c.g_main_loop_run(loop);
+    const ran = shell.run();
 
-    // Teardown order: save, stop every effect, then widgets, then the state they pointed at.
+    // Teardown order: save, take the window down, then the state it pointed at.
     session.deinit();
     draft.deinit();
     clock.deinit();
-    shell.closeViews();
+    shell.destroy();
     app.deinit();
     app_open = false;
-    shell.destroy();
     try rt.executor.runUntilIdle();
     if (c.g_getenv("ZKIT_MAPS_STATS") != null) {
         std.debug.print("reactive stats at exit: owners={d} effects={d} guards={d} nodes={d} tasks={d}; executor dispatches={d}, {d} ms in effects\n", .{
             rt.stats.owners, rt.stats.effects, rt.stats.guards, rt.stats.nodes, rt.stats.tasks, bridge.dispatches, @divTrunc(bridge.micros, 1000),
         });
     }
+    try ran;
 }
 
 // The test roster: the files at this level, then one line per directory.
@@ -218,7 +205,6 @@ test {
     _ = @import("testing.zig");
     _ = @import("ui.zig");
     _ = @import("bridge.zig");
-    _ = @import("zui_embed.zig");
     _ = @import("ground/tests.zig");
     _ = @import("pane/tests.zig");
     _ = @import("shell/tests.zig");

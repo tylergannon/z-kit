@@ -1,11 +1,12 @@
-//! Adapts the Maps area model to typed ZUI views at the shell's two GTK mount points.
+//! Adapts the Maps area model to the typed views of the areas list and the frame card.
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
 const areas_mod = @import("areas.zig");
 const state = @import("../state.zig");
 const ui = @import("../ui.zig");
-const Embedded = @import("../zui_embed.zig").Embedded;
+const Window = @import("../shell/window.zig").Window;
+const ButtonView = @import("offline/AreasButton.zui");
 const PanelView = @import("offline/OfflinePanel.zui");
 const Row = @import("offline/OfflineRow.zui");
 const Frame = @import("offline/FrameCard.zui");
@@ -14,61 +15,38 @@ comptime {
     std.debug.assert(areas_mod.max_name_bytes == @sizeOf(@FieldType(Frame.Name, "buffer")));
 }
 
-/// The shell keeps its native menu button so Preferences can open it directly.
+/// The Offline Areas button in the header and the list that opens from it.
 pub const Panel = struct {
     app: *state.App,
     model: *areas_mod.Areas,
-    button: *c.GtkWidget,
-    popover: *c.GtkWidget,
-    spinner: *c.GtkWidget,
-    caption: *c.GtkWidget,
-    embedded: Embedded = .{},
+    window: *Window,
     records: Row.Records = .empty,
 
-    pub fn build(self: *Panel, owner: g.Owner, app: *state.App) !void {
-        self.* = .{
-            .app = app,
-            .model = &app.areas,
-            .button = ui.widget(c.gtk_menu_button_new()),
-            .popover = ui.widget(c.gtk_popover_new()),
-            .spinner = ui.widget(c.gtk_spinner_new()),
-            .caption = ui.label("Offline Areas", null),
-        };
-        errdefer c.g_object_unref(c.g_object_ref_sink(self.button));
-        const face = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
-        ui.append(face, self.spinner);
-        ui.append(face, self.caption);
-        ui.append(face, ui.widget(c.gtk_image_new_from_icon_name("pan-down-symbolic")));
-        c.gtk_menu_button_set_child(@ptrCast(self.button), face);
-        c.gtk_widget_set_tooltip_text(self.button, "Keep parts of the map on this computer");
-        c.gtk_menu_button_set_popover(@ptrCast(self.button), self.popover);
-        ui.connect(self.popover, "show", onShown, self);
-        ui.connect(self.popover, "closed", onClosed, self);
-
-        const root = try self.mount(owner, app);
-        errdefer self.embedded.close();
-        c.gtk_popover_set_child(@ptrCast(self.popover), root);
-        _ = try g.RenderEffect.new(self.embedded.owner, self, showButton);
-        _ = try g.watch(self.embedded.owner, self, asked, open, false);
+    pub fn init(app: *state.App, window: *Window) Panel {
+        return .{ .app = app, .model = &app.areas, .window = window };
     }
 
-    fn mount(self: *Panel, owner: g.Owner, app: *state.App) !*c.GtkWidget {
-        // The first render can allocate records before open returns an owner.
-        errdefer self.dropRecords();
-        const root = try self.embedded.open(app, PanelView, .{
-            .availability = switch (app.areas.closed) {
-                inline else => |v| @field(PanelView.Availability, @tagName(v)),
+    pub fn props(self: *Panel, owner: g.Owner) !ButtonView.Props {
+        const app = self.app;
+        try owner.onCleanup(self, dropRecords);
+        _ = try g.watch(owner, self, asked, open, false);
+        _ = try g.watch(owner, self, isOpen, onOpen, false);
+        return .{
+            .shown = try .new(owner, self, buttonShown),
+            .open = self.model.panel_open,
+            .busy = try .new(owner, self.model, areas_mod.Areas.busy),
+            .panel = .{
+                .availability = switch (app.areas.closed) {
+                    inline else => |v| @field(PanelView.Availability, @tagName(v)),
+                },
+                .loaded = app.areas.loaded.split()[0],
+                .records = try .new(owner, self, snapshot),
+                .usage = try .new(owner, self, usage),
+                .refusal = try .new(owner, self, refusal),
+                .offline_only = app.prefs.offline_only.split()[0],
+                .action = try .init(owner, .{self}, act),
             },
-            .loaded = app.areas.loaded.split()[0],
-            .records = try .new(owner, self, snapshot),
-            .usage = try .new(owner, self, usage),
-            .refusal = try .new(owner, self, refusal),
-            .offline_only = app.prefs.offline_only.split()[0],
-            .action = try .init(owner, .{self}, act),
-        });
-        errdefer self.embedded.close();
-        try self.embedded.owner.onCleanup(self, dropRecords);
-        return root;
+        };
     }
 
     fn dropRecords(self: *Panel) void {
@@ -127,7 +105,7 @@ pub const Panel = struct {
         const model = self.model;
         ui.report(switch (action) {
             .add => blk: {
-                c.gtk_popover_popdown(@ptrCast(self.popover));
+                try model.panel_open.set(false);
                 break :blk model.startFraming();
             },
             .go => |id| model.goTo(id),
@@ -137,8 +115,8 @@ pub const Panel = struct {
             .cancel => |id| model.cancel(id),
             .delete => |id| model.remove(id),
             .focus_name => |entry| {
-                try self.embedded.doc.perform(entry, .focus);
-                return self.embedded.doc.perform(entry, .select_all);
+                try self.window.doc.perform(entry, .focus);
+                return self.window.doc.perform(entry, .select_all);
             },
             .rename => |change| model.rename(change.id, change.name.slice()),
         });
@@ -148,19 +126,26 @@ pub const Panel = struct {
         return self.model.asked.get();
     }
 
-    /// Preferences asked for the list: show the button and open it.
+    /// Preferences asked for the list, or a map's notice did.
     fn open(self: *Panel, _: u32, _: ?u32) anyerror!void {
-        c.gtk_widget_set_visible(self.button, 1);
-        c.gtk_menu_button_popup(@ptrCast(self.button));
+        try self.model.panel_open.set(true);
     }
 
-    fn showButton(self: *Panel) anyerror!void {
-        const busy = try self.model.busy();
-        c.gtk_widget_set_visible(self.spinner, @intFromBool(busy != 0));
-        c.gtk_spinner_set_spinning(@ptrCast(self.spinner), @intFromBool(busy != 0));
-        if (busy != 0) {
-            ui.setTextFmt(self.caption, "Downloading {d} {s}", .{ busy, if (busy == 1) "area" else "areas" });
-        } else ui.setText(self.caption, "Offline Areas");
+    /// The button is there when asked for in the menu, and whenever there is an area to look after.
+    fn buttonShown(self: *Panel) anyerror!bool {
+        const wanted = try self.app.layout.regions.get();
+        const any = (try self.model.list()).len != 0;
+        return wanted or any or try self.model.panel_open.get();
+    }
+
+    fn isOpen(self: *Panel) anyerror!bool {
+        return self.model.panel_open.get();
+    }
+
+    fn onOpen(self: *Panel, now: bool, _: ?bool) anyerror!void {
+        if (!now) return;
+        ui.report(self.model.refresh());
+        if (self.app.cache.net) |net| ui.report(net.measure());
     }
 
     /// The day an area was last downloaded whole, in this computer's own time.
@@ -172,60 +157,45 @@ pub const Panel = struct {
         defer c.g_free(text);
         return std.fmt.bufPrint(buf, "Updated {s}", .{std.mem.span(text)}) catch "Updated";
     }
-
-    fn onShown(_: ?*c.GtkWidget, data: ?*anyopaque) callconv(.c) void {
-        const self: *Panel = @ptrCast(@alignCast(data.?));
-        ui.report(self.model.panel_open.set(true));
-        ui.report(self.model.refresh());
-        if (self.app.cache.net) |net| ui.report(net.measure());
-    }
-
-    fn onClosed(_: ?*c.GtkWidget, data: ?*anyopaque) callconv(.c) void {
-        const self: *Panel = @ptrCast(@alignCast(data.?));
-        ui.report(self.model.panel_open.set(false));
-    }
 };
 
-/// The overlay itself is placed by GTK relative to the native map pane.
+/// The card for framing a new area over the main map. It is there while there is a preview.
 pub const FrameCard = struct {
     app: *state.App,
-    root: *c.GtkWidget = undefined,
-    embedded: Embedded = .{},
-    draft: g.RwSignal(Frame.Name),
-    was_on: bool = false,
+    window: *Window,
+    draft: g.RwSignal(Frame.Name) = undefined,
 
-    pub fn build(self: *FrameCard, owner: g.Owner, app: *state.App) !void {
-        self.* = .{ .app = app, .draft = try .new(owner, .{}) };
-        self.root = try self.embedded.open(app, Frame, .{
+    pub fn props(self: *FrameCard, owner: g.Owner) !Frame.Props {
+        self.draft = try .new(owner, .{});
+        return .{
             .preview = try .new(owner, self, preview),
-            .saving = app.areas.saving.split()[0],
-            .offline_only = app.prefs.offline_only.split()[0],
+            .saving = self.app.areas.saving.split()[0],
+            .offline_only = self.app.prefs.offline_only.split()[0],
             .draft = self.draft,
             .action = try .init(owner, .{self}, act),
             .width = areas_mod.card_width,
-        });
-        errdefer self.embedded.close();
-        _ = try g.RenderEffect.new(self.embedded.owner, self, place);
+        };
+    }
+
+    pub fn shown(app: *state.App) !bool {
+        return (try app.areas.preview.get()) != null;
+    }
+
+    /// A deferred effect, so that the card is in the document by then.
+    pub fn watch(self: *FrameCard, owner: g.Owner, on: g.Memo(bool)) !void {
+        _ = try g.Effect.new(owner, .{ self, on }, start);
+    }
+
+    fn start(context: struct { *FrameCard, g.Memo(bool) }) !void {
+        const self, const on = context;
+        if (!try on.get()) return;
+        try self.draft.set(.{});
+        try self.window.perform("area-name", .focus);
     }
 
     fn wide(self: *FrameCard) !bool {
         const pane = try self.app.panes[0].get() orelse return true;
         return (try pane.size.get()).w >= areas_mod.narrow_below;
-    }
-
-    fn place(self: *FrameCard) !void {
-        const on = (try self.app.areas.preview.get()) != null;
-        c.gtk_widget_set_visible(self.root, @intFromBool(on));
-        defer self.was_on = on;
-        if (!on) return;
-        const side = try self.wide();
-        c.gtk_widget_set_halign(self.root, if (side) c.GTK_ALIGN_END else c.GTK_ALIGN_FILL);
-        c.gtk_widget_set_valign(self.root, if (side) c.GTK_ALIGN_CENTER else c.GTK_ALIGN_END);
-        if (!self.was_on) {
-            try self.draft.set(.{});
-            const doc = &self.embedded.doc;
-            try doc.perform(doc.getElementById("name") orelse return error.MissingField, .focus);
-        }
     }
 
     fn preview(self: *FrameCard) !Frame.Preview {

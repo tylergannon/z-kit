@@ -59,7 +59,7 @@ fn tripTip(state: Trip) []const u8 {
 }
 </script>
 
-<column gap="3" grow>
+<column class="card details" gap="3" justify="start" align="start" min_width="300" hidden={(try place.get()).index == null}>
     <scroll class="place-info" max_height="440" grow>
         <column gap="3">
             <row gap="8">

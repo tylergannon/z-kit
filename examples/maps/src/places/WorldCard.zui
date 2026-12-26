@@ -31,6 +31,8 @@ pub const Save = struct { label: []const u8, tip: []const u8 };
 pub const Note = enum { none, copied_coordinates, copied_address, book_full };
 pub const Action = enum { close, save, to, from, copy_coords, copy_address, website, retry };
 pub const Props = struct {
+    /// Over the comparison map, whose own title stands above the card.
+    under_title: bool = false,
     keeper: Keeper.Model,
     place: g.Memo(Place),
     details: g.Memo(Details),
@@ -105,7 +107,7 @@ fn noteText(status: Note) []const u8 {
 }
 </script>
 
-<column gap="3" grow>
+<column class="card details world-card" class:under-title={props.under_title} gap="3" justify="start" align="start" min_width="324">
     <row class="world-heading" gap="8">
         <label class="title" max_width="80" grow wrap="word_char">{(try place.get()).name.slice()}</label>
         <button class="close" align="start" tooltip="Close (Esc)" a11y_label="Close details"

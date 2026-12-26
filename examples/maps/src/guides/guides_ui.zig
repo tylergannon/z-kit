@@ -1,5 +1,5 @@
 //! Typed projections of the guide store for the cards and sidebar.
-//! The sidebar also hosts the guide icons and file dialogs.
+//! Also draws the guide icons and asks for guide files.
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
@@ -10,7 +10,7 @@ const guide_file = @import("guide_file.zig");
 const App = state.App;
 
 const native = @import("z_kit").native;
-const embed = @import("../zui_embed.zig");
+const Window = @import("../shell/window.zig").Window;
 const SpotsView = @import("guides/Spots.zui");
 const Picker = @import("guides/Keeper.zui");
 const Row = @import("guides/GuideRow.zui");
@@ -80,6 +80,12 @@ pub const Spots = struct {
         }.paint;
     }
 };
+
+/// Home's and Work's icons, for the sidebar.
+pub fn register(window: *Window) void {
+    window.register("home", .{ .create = Spots.icon });
+    window.register("work", .{ .create = Spots.icon });
+}
 
 /// The guides' colours, as the map paints them: the same six the sidebar shows.
 pub const tints = blk: {
@@ -194,8 +200,7 @@ const View = @import("guides/GuidesPanel.zui");
 
 pub const Panel = struct {
     app: *App,
-    root: *c.GtkWidget,
-    doc: *native.Document,
+    window: *Window,
     confirm: g.RwSignal(?View.Fate) = undefined,
     focus: g.RwSignal(?Focus) = undefined,
     choosing: ?*c.GCancellable = null,
@@ -224,15 +229,6 @@ pub const Panel = struct {
         };
     }
 
-    pub fn surfaces(_: *Panel) [3]embed.SurfaceBinding {
-        return .{
-            .{ .kind = "home", .surface = .{ .create = Spots.icon } },
-            .{ .kind = "work", .surface = .{ .create = Spots.icon } },
-            // The embedded sidebar still reserves three slots until the shell owns these icons.
-            .{ .kind = "guide-zone", .surface = .{ .create = unusedSlot } },
-        };
-    }
-
     pub fn watch(self: *Panel, owner: g.Owner) !void {
         _ = try g.RenderEffect.new(owner, self, disarmOnChange);
         _ = try g.Effect.new(owner, self, focusEditor);
@@ -257,7 +253,7 @@ pub const Panel = struct {
     fn focusEditor(self: *Panel) !void {
         // Structural effects mount or move the keyed row before these commands.
         const all = &self.app.guides;
-        const doc = self.doc;
+        const doc = &self.window.doc;
         if (try all.naming.get()) |id| {
             if (try all.open.getUntracked() == id) {
                 if (doc.getElementById("guide-name")) |node| {
@@ -402,10 +398,6 @@ pub const Panel = struct {
         return @ptrCast(@alignCast(data.?));
     }
 
-    fn unusedSlot(_: ?*anyopaque, _: native.sdk.Ref, _: [*:0]const u8, _: *?*anyopaque) callconv(.c) ?*c.GtkWidget {
-        return null;
-    }
-
     fn reorder(self: *Panel, drop: View.Drop) !void {
         if (try self.app.browse.list_mode.getUntracked() != .guides) return;
         const all = &self.app.guides;
@@ -473,7 +465,7 @@ pub const Panel = struct {
         file[n + guide_file.extension.len] = 0;
         c.gtk_file_dialog_set_initial_name(dialog, @ptrCast(&file));
         self.exporting = id;
-        c.gtk_file_dialog_save(dialog, @ptrCast(@alignCast(c.gtk_widget_get_root(self.root))), self.choosing, onExportChosen, self.choosing);
+        c.gtk_file_dialog_save(dialog, self.window.gtk(), self.choosing, onExportChosen, self.choosing);
     }
 
     fn chosen(data: ?*anyopaque) ?*Panel {
@@ -503,7 +495,7 @@ pub const Panel = struct {
     fn importGuide(self: *Panel) void {
         const dialog = self.chooser("Import a Guide") orelse return;
         defer c.g_object_unref(dialog);
-        c.gtk_file_dialog_open(dialog, @ptrCast(@alignCast(c.gtk_widget_get_root(self.root))), self.choosing, onImportChosen, self.choosing);
+        c.gtk_file_dialog_open(dialog, self.window.gtk(), self.choosing, onImportChosen, self.choosing);
     }
 
     fn onImportChosen(source: [*c]c.GObject, result: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
@@ -525,9 +517,9 @@ test "the mounted guide editor follows its entry and drops late input after remo
     const places = all.store.field(.list).atKey(id).field(.entries);
     const second = (try places.getUntracked()).slice()[1].id;
 
-    var document = native.Document.init(t.allocator);
-    const doc = &document;
-    var panel: Panel = .{ .app = &rig.app, .root = undefined, .doc = doc };
+    var window: Window = .{ .doc = .init(t.allocator) };
+    const doc = &window.doc;
+    var panel: Panel = .{ .app = &rig.app, .window = &window };
     defer doc.deinit();
     doc.hooks = @import("zui_rt").hooks(rig.app.rt);
     const owner = try rig.app.owner.child();

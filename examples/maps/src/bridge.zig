@@ -24,7 +24,8 @@ pub const Bridge = struct {
     rt: *g.Runtime,
     worker: *g.Worker,
     source: *c.GSource,
-    documents: [32]?Registration = @splat(null),
+    /// What shows the graph. Its changes go out at the end of each turn, before the frame that paints them.
+    document: ?*Document = null,
     dispatches: u64 = 0,
     /// Time spent running effects, for the stats line.
     micros: i64 = 0,
@@ -35,7 +36,6 @@ pub const Bridge = struct {
     const yielding = c.G_PRIORITY_HIGH_IDLE + 21;
 
     const Source = extern struct { base: c.GSource, bridge: *Bridge };
-    const Registration = struct { doc: *Document, owner: g.Owner };
 
     var funcs: c.GSourceFuncs = .{
         .prepare = prepare,
@@ -65,49 +65,10 @@ pub const Bridge = struct {
         return @ptrCast(@alignCast(worker.host));
     }
 
-    /// Stable slots allow a host callback to retire a sibling during a flush.
-    /// The embedded view's Owner cleanup removes the registration.
-    pub fn addDocument(self: *Bridge, doc: *Document, owner: g.Owner) !void {
-        var free: ?usize = null;
-        for (self.documents, 0..) |slot, i| {
-            if (slot) |entry| {
-                if (entry.doc == doc) return error.AlreadyRegistered;
-            } else if (free == null) free = i;
-        }
-        self.documents[free orelse return error.TooManyDocuments] = .{ .doc = doc, .owner = owner };
-    }
-
-    pub fn removeDocument(self: *Bridge, doc: *Document) void {
-        for (&self.documents) |*slot| {
-            const entry = slot.* orelse continue;
-            if (entry.doc == doc) {
-                slot.* = null;
-                return;
-            }
-        }
-    }
-
-    /// Both GLib turns and input handlers can drain the shared executor.
-    /// Keep flushing healthy siblings even if a host rejects a batch.
-    pub fn commitDocuments(self: *Bridge) !void {
-        var failure: ?anyerror = null;
-        for (&self.documents) |*slot| {
-            const entry = slot.* orelse continue;
-            if (!entry.owner.isActive() or entry.doc.failure != null) continue;
-            entry.doc.commitPending() catch |err| {
-                if (failure == null) failure = err;
-            };
-        }
-        if (failure) |err| return err;
-    }
-
-    /// Run while shell storage and parent widgets are still alive, including
-    /// when a later step of window construction fails.
-    pub fn closeDocuments(self: *Bridge) void {
-        for (&self.documents) |*slot| {
-            const entry = slot.* orelse continue;
-            entry.owner.deinit();
-        }
+    /// A document that has failed once is not sent again: its host has stopped.
+    pub fn commit(self: *Bridge) !void {
+        const doc = self.document orelse return;
+        if (doc.failure == null) try doc.commitPending();
     }
 
     pub fn detach(self: *Bridge) void {
@@ -151,7 +112,7 @@ pub const Bridge = struct {
         self.worker.pump();
         // A fixed ceiling per turn; whatever is left keeps the source ready at the yielding priority.
         self.rt.executor.runFor(max_tasks_per_turn) catch |err| std.log.err("reactive effect failed: {t}", .{err});
-        self.commitDocuments() catch |err| std.log.err("Maps document commit failed: {t}", .{err});
+        self.commit() catch |err| std.log.err("Maps document commit failed: {t}", .{err});
         self.micros += c.g_get_monotonic_time() - began;
         // A job can finish while the turn runs, so the worker counts as a backlog too.
         const wanted: c.gint = if (self.hasWork()) yielding else eager;
@@ -160,35 +121,36 @@ pub const Bridge = struct {
     }
 };
 
-test "one rejected batch does not block another document or a replacement" {
+test "a turn sends what its effects changed, and a refused batch is reported once" {
     const t = std.testing;
+    const sdk = @import("z_kit").native.sdk;
+    const Consumer = struct {
+        batches: usize = 0,
+        answer: c_int = 0,
+
+        fn apply(raw: ?*anyopaque, _: u32, _: [*]const sdk.Op, _: usize) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.batches += 1;
+            return self.answer;
+        }
+    };
     var rt = g.Runtime.init(t.allocator);
     defer rt.deinit();
     var bridge: Bridge = .{ .rt = &rt, .worker = undefined, .source = undefined };
-    const owner = try g.Owner.new(&rt);
-    defer owner.deinit();
-    var rejected = Document.init(t.allocator);
-    defer rejected.deinit();
-    var healthy = Document.init(t.allocator);
-    defer healthy.deinit();
-    try rejected.bind(.{ .context = null, .apply = struct {
-        fn reject(_: ?*anyopaque, _: u32, _: [*]const @import("z_kit").native.sdk.Op, _: usize) callconv(.c) c_int {
-            return 1;
-        }
-    }.reject });
-    try bridge.addDocument(&rejected, owner);
-    try bridge.addDocument(&healthy, owner);
-    try t.expectError(error.AlreadyRegistered, bridge.addDocument(&healthy, owner));
-    try rejected.mount(try rejected.createElement(.column));
-    const root = try healthy.createElement(.column);
-    try healthy.mount(root);
-    try t.expectError(error.HostRejectedBatch, bridge.commitDocuments());
-    try t.expect(healthy.has_committed);
-    bridge.removeDocument(&healthy);
-    try healthy.setAttribute(root, .hidden, true);
-    try bridge.commitDocuments();
-    try t.expect(healthy.batch.ops.items.len != 0);
-    try bridge.addDocument(&healthy, owner);
-    try bridge.commitDocuments();
-    try t.expectEqual(0, healthy.batch.ops.items.len);
+    try bridge.commit();
+    var consumer: Consumer = .{};
+    var doc = Document.init(t.allocator);
+    defer doc.deinit();
+    try doc.bind(.{ .context = &consumer, .apply = Consumer.apply });
+    const root = try doc.createElement(.column);
+    try doc.mount(root);
+    bridge.document = &doc;
+    try bridge.commit();
+    try bridge.commit();
+    try t.expectEqual(1, consumer.batches);
+    try doc.setAttribute(root, .hidden, true);
+    consumer.answer = 1;
+    try t.expectError(error.HostRejectedBatch, bridge.commit());
+    try bridge.commit();
+    try t.expectEqual(2, consumer.batches);
 }

@@ -204,7 +204,7 @@ fn noticeText(self: *Self, n: Notice) ![]const u8 {
 }
 </script>
 
-<column class="trip-panel" min_width={width} grow>
+<column class="trip-panel" min_width={width} grow="false">
     <field id="trip-name" class="trip-name" placeholder="Name this trip" a11y_label="Trip name" max_bytes="40"
            value={(try name.get()).slice()} oninput={try editName(event.data.edit)}
            onreject={try name_error.set(true)} class:error={try name_error.get()} tooltip={if (try name_error.get()) rejected else ""} />

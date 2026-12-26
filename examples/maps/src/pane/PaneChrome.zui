@@ -13,7 +13,11 @@ pub const Scale = struct { amount: f64, unit: []const u8, width: u32 };
 /// How much of the bottom edge the scale can have beside the credit.
 pub const Room = enum { wide, narrow, slim };
 
+/// The kinds of surface that draw this map and its scale.
+pub const Surfaces = struct { map: []const u8, scale: []const u8 };
+
 pub const Props = struct {
+    surfaces: Surfaces,
     name: []const u8,
     second: bool,
     cursor: g.Memo(ui.sdk.Cursor),
@@ -70,7 +74,7 @@ fn scaleText(self: *Self, scale: Scale) ![]const u8 {
 
 <!-- The first child gives the view its least size. It is small enough that a narrow tiled window still fits the map beside the directions. -->
 <overlay grow>
-    <surface kind="map-canvas" min_width="180" min_height="220" focusable a11y_label={props.name}
+    <surface kind={props.surfaces.map} min_width="180" min_height="220" focusable a11y_label={props.name}
              cursor={try props.cursor.get()} />
     <row class="map-frame" class:second={props.second} passthrough hidden={!try props.active.get()} />
 
@@ -95,13 +99,13 @@ fn scaleText(self: *Self, scale: Scale) ![]const u8 {
 
     <column class="map-corner" class:narrow={try props.room.get() != .wide} class:slim={try props.room.get() == .slim}
             gap="6" justify="start" align="end" passthrough>
-        <TransitKey lines={props.transit_key.lines} visible={props.transit_key.visible} />
+        <TransitKey swatch={props.transit_key.swatch} lines={props.transit_key.lines} visible={props.transit_key.visible} />
         <label class="card readout" justify="start" hidden={try props.readout.get() == null}>
             {try readoutText(try props.readout.get())}
         </label>
         <row gap="6">
             <label class="scale-label" justify="start">{try scaleText(try props.scale.get())}</label>
-            <surface kind="scale-bar" align="end" min_height="12" min_width={(try props.scale.get()).width} />
+            <surface kind={props.surfaces.scale} align="end" min_height="12" min_width={(try props.scale.get()).width} />
         </row>
     </column>
 

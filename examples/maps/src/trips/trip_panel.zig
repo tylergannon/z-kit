@@ -16,8 +16,7 @@ const guides_mod = @import("../guides/guides.zig");
 const App = state.App;
 const Trips = trip.Trips;
 const PlaceIndex = mapdata.PlaceIndex;
-const Bridge = @import("../bridge.zig").Bridge;
-const Embedded = @import("../zui_embed.zig").Embedded;
+const Window = @import("../shell/window.zig").Window;
 const Panel = @import("trips/TripPanel.zui");
 const VisitRow = @import("trips/VisitRow.zui");
 const StepRow = @import("trips/StepRow.zui");
@@ -26,10 +25,7 @@ pub const TripPanel = struct {
     gpa: std.mem.Allocator,
     app: *App,
     trips: *Trips,
-    owner: g.Owner,
-    window: *c.GtkWidget,
-    root: *c.GtkWidget = undefined,
-    embedded: Embedded = .{},
+    window: *Window,
     file: ?[*:0]u8,
     notice_timer: c.guint = 0,
     choosing: ?*c.GCancellable = null,
@@ -51,19 +47,12 @@ pub const TripPanel = struct {
     const Editor = @TypeOf(@as(*trip.Doc, undefined).stops().atKey(0));
     const max_steps = 400;
 
-    pub fn create(gpa: std.mem.Allocator, app: *App, window: *c.GtkWidget) !*TripPanel {
-        const self = try gpa.create(TripPanel);
-        errdefer gpa.destroy(self);
-        const owner = try app.owner.child();
-        errdefer owner.deinit();
-        self.* = .{ .gpa = gpa, .app = app, .trips = &app.trips, .owner = owner, .window = window, .file = trip_file.defaultPath() };
-        errdefer if (self.file) |path| c.g_free(path);
-        self.root = try self.embedded.openWithSurfaces(owner, Bridge.fromWorker(app.worker), Panel, try self.props(), &.{});
-        return self;
+    /// `self` must stay at this address until `deinit`.
+    pub fn init(self: *TripPanel, gpa: std.mem.Allocator, app: *App, window: *Window) void {
+        self.* = .{ .gpa = gpa, .app = app, .trips = &app.trips, .window = window, .file = trip_file.defaultPath() };
     }
 
-    fn props(self: *TripPanel) !Panel.Props {
-        const owner = self.owner;
+    pub fn props(self: *TripPanel, owner: g.Owner) !Panel.Props {
         return .{
             .name = try .new(owner, self, currentName),
             .travel = try .new(owner, self, travel),
@@ -86,8 +75,7 @@ pub const TripPanel = struct {
         };
     }
 
-    pub fn destroy(self: *TripPanel) void {
-        self.owner.deinit();
+    pub fn deinit(self: *TripPanel) void {
         if (self.notice_timer != 0) _ = c.g_source_remove(self.notice_timer);
         if (self.choosing) |cancel| {
             c.g_object_set_data(@ptrCast(cancel), "panel", null);
@@ -96,7 +84,6 @@ pub const TripPanel = struct {
         }
         self.dropExport();
         if (self.file) |path| c.g_free(path);
-        self.gpa.destroy(self);
     }
 
     // Every store projection first tracks the open document. No pointer to
@@ -518,7 +505,7 @@ pub const TripPanel = struct {
             c.gtk_file_dialog_set_initial_folder(dialog, folder);
         }
         const cancel = self.beginDialog();
-        c.gtk_file_dialog_save(dialog, @ptrCast(self.window), cancel, onTrailChosen, cancel);
+        c.gtk_file_dialog_save(dialog, self.window.gtk(), cancel, onTrailChosen, cancel);
     }
 
     fn onTrailChosen(source: [*c]c.GObject, result: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
@@ -653,7 +640,7 @@ pub const TripPanel = struct {
             c.gtk_file_dialog_set_initial_folder(dialog, folder);
         }
         const cancel = self.beginDialog();
-        c.gtk_file_dialog_open(dialog, @ptrCast(self.window), cancel, onMergeChosen, cancel);
+        c.gtk_file_dialog_open(dialog, self.window.gtk(), cancel, onMergeChosen, cancel);
     }
 
     fn onMergeChosen(source: [*c]c.GObject, result: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
@@ -793,10 +780,10 @@ test "mounted trip keeps a visit through reorder, retires its editor on removal 
     doc.hooks = @import("zui_rt").hooks(&host.rt);
     const owner = try app.owner.child();
     defer owner.deinit();
-    var panel: TripPanel = .{ .gpa = t.allocator, .app = &app, .trips = &app.trips, .window = undefined, .owner = owner, .file = null };
+    var panel: TripPanel = .{ .gpa = t.allocator, .app = &app, .trips = &app.trips, .window = undefined, .file = null };
     const root = try doc.createElement(.column);
     try doc.mount(root);
-    const model = try panel.props();
+    const model = try panel.props(owner);
     try Panel.mount(try owner.child(), &doc, root, null, model);
     try doc.commit();
     const name = doc.getElementById("trip-name").?;

@@ -1,48 +1,29 @@
-//! Per-open lifetime and Maps actions for the Preferences window.
+//! What the Preferences window shows and does. It is in the document while `showing`.
 const c = @import("c");
 const g = @import("reactive_graph");
 const prefs = @import("../prefs.zig");
 const App = @import("../state.zig").App;
 const ui = @import("../ui.zig");
 const areas = @import("../offline/areas.zig");
-const Embedded = @import("../zui_embed.zig").Embedded;
+const Window = @import("window.zig").Window;
 const View = @import("shell/PrefsDialog.zui");
 
 pub const PrefsDialog = struct {
     app: *App,
-    parent: *c.GtkWidget,
-    owner: ?g.Owner = null,
-    embedded: Embedded = .{},
-    dark: g.RwSignal(bool) = undefined,
+    window: *Window,
+    showing: g.RwSignal(bool) = undefined,
     timer: c.guint = 0,
-    closing: c.guint = 0,
-    manage_after_close: bool = false,
+    manage_later: c.guint = 0,
 
-    pub fn init(app: *App, parent: *c.GtkWidget) PrefsDialog {
-        return .{ .app = app, .parent = parent };
-    }
-
-    /// The shell keeps this at a stable address until close.
-    pub fn open(self: *PrefsDialog) !void {
-        if (self.closing != 0) self.close();
-        if (self.owner != null) {
-            const doc = &self.embedded.doc;
-            const window = doc.getElementById("preferences") orelse return error.MissingPreferences;
-            try doc.perform(window, .focus);
-            return doc.commit();
-        }
-
+    pub fn props(self: *PrefsDialog, owner: g.Owner) !View.Props {
         const app = self.app;
         const p = &app.prefs;
-        const owner = try app.owner.child();
-        errdefer owner.deinit();
-        self.dark = try .new(owner, (try app.looks.shown.getUntracked()).dark);
+        self.showing = try .new(owner, false);
         _ = try g.watch(owner, self, touched, onTouched, false);
-
-        const anchor = try self.embedded.open(app, View, .{
-            .dark = self.dark.split()[0],
+        return .{
+            .dark = try .new(owner, app, darkShown),
             .theme = try choice(owner, prefs.Theme, p.theme),
-            .style = try choice(owner, prefs.MapStyle, p.style),
+            .map_style = try choice(owner, prefs.MapStyle, p.style),
             .units = try choice(owner, prefs.Units, p.units),
             .wheel = try choice(owner, prefs.Wheel, p.wheel),
             .reduced_motion = p.reduced_motion.split()[0],
@@ -57,29 +38,25 @@ pub const PrefsDialog = struct {
             },
             .storage = try .new(owner, app, storage),
             .action = try .init(owner, self, act),
-        });
-        // The embedded root has no visible content. Its mapped parent gives
-        // <window> the transient relationship and frame clock of Maps.
-        ui.append(self.parent, anchor);
-        self.owner = owner;
-        if (app.cache.net) |net| ui.report(net.measure());
+        };
     }
 
-    pub fn close(self: *PrefsDialog) void {
-        const owner = self.owner orelse return;
-        self.owner = null;
-        if (self.closing != 0) _ = c.g_source_remove(self.closing);
-        self.closing = 0;
-        self.manage_after_close = false;
-        if (self.timer != 0) _ = c.g_source_remove(self.timer);
-        self.timer = 0;
-        self.embedded.close();
-        owner.deinit();
+    pub fn open(self: *PrefsDialog) !void {
+        if (try self.showing.getUntracked()) return self.window.perform("preferences", .focus);
+        try self.showing.set(true);
+        if (self.app.cache.net) |net| ui.report(net.measure());
     }
 
-    /// Follow the look the shell has actually painted, not a pending choice.
-    pub fn dress(self: *PrefsDialog, dark: bool) void {
-        if (self.owner != null) ui.report(prefs.Prefs.choose(self.dark, dark));
+    pub fn deinit(self: *PrefsDialog) void {
+        for ([_]*c.guint{ &self.timer, &self.manage_later }) |source| {
+            if (source.* != 0) _ = c.g_source_remove(source.*);
+            source.* = 0;
+        }
+    }
+
+    /// The look on show, not a choice the maps are still getting ready for.
+    pub fn darkShown(app: *App) !bool {
+        return (try app.looks.shown.get()).dark;
     }
 
     fn choice(owner: g.Owner, comptime E: type, signal: g.RwSignal(E)) !View.Choice {
@@ -129,7 +106,6 @@ pub const PrefsDialog = struct {
     }
 
     fn act(self: *PrefsDialog, action: View.Action) !void {
-        if (self.owner == null or self.closing != 0) return;
         const app = self.app;
         const p = &app.prefs;
         switch (action) {
@@ -145,32 +121,30 @@ pub const PrefsDialog = struct {
             },
             .cap => |mb| try p.setCacheCap(mb),
             .clear => if (app.cache.net) |net| try net.clear(),
-            .manage, .close => {
-                // The Document and GTK host must survive their input dispatch.
-                self.manage_after_close = action == .manage;
-                self.closing = c.g_idle_add(onClosed, self);
+            .close => try self.showing.set(false),
+            .manage => {
+                try self.showing.set(false);
+                // The list hangs from the main window. Opened while this one still
+                // has the keyboard, it would be dismissed as this one goes.
+                if (self.manage_later == 0) self.manage_later = c.g_idle_add(onManage, self);
             },
         }
     }
 
-    fn onClosed(data: ?*anyopaque) callconv(.c) c.gboolean {
+    fn onManage(data: ?*anyopaque) callconv(.c) c.gboolean {
         const self: *PrefsDialog = @ptrCast(@alignCast(data.?));
-        self.closing = 0;
-        const manage = self.manage_after_close;
-        self.close();
-        // The popover belongs to Maps. Opening it while Preferences still
-        // owns the keyboard would dismiss it again when this window closes.
-        if (manage) ui.report(self.app.areas.openPanel());
+        self.manage_later = 0;
+        ui.report(self.app.areas.openPanel());
         return 0;
     }
 
-    fn touched(self: *PrefsDialog) !u32 {
-        return self.app.cache.touched.get();
+    fn touched(self: *PrefsDialog) !?u32 {
+        return if (try self.showing.get()) try self.app.cache.touched.get() else null;
     }
 
     /// Measure once per burst of tile arrivals, only while the dialog is open.
-    fn onTouched(self: *PrefsDialog, _: u32, _: ?u32) !void {
-        if (self.timer == 0) self.timer = c.g_timeout_add(1000, onMeasure, self);
+    fn onTouched(self: *PrefsDialog, now: ?u32, _: ?(?u32)) !void {
+        if (now != null and self.timer == 0) self.timer = c.g_timeout_add(1000, onMeasure, self);
     }
 
     fn onMeasure(data: ?*anyopaque) callconv(.c) c.gboolean {
@@ -217,9 +191,13 @@ test "Preferences confirms the current cache usage and distinguishes switch and 
     const root = try doc.createElement(.column);
     try doc.mount(root);
     try View.mount(owner, &doc, root, null, .{
-        .dark = p.system_dark.split()[0],
+        .dark = try .new(owner, p.system_dark, struct {
+            fn read(dark: g.RwSignal(bool)) !bool {
+                return dark.get();
+            }
+        }.read),
         .theme = try PrefsDialog.choice(owner, prefs.Theme, p.theme),
-        .style = try PrefsDialog.choice(owner, prefs.MapStyle, p.style),
+        .map_style = try PrefsDialog.choice(owner, prefs.MapStyle, p.style),
         .units = try PrefsDialog.choice(owner, prefs.Units, p.units),
         .wheel = try PrefsDialog.choice(owner, prefs.Wheel, p.wheel),
         .reduced_motion = p.reduced_motion.split()[0],

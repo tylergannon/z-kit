@@ -64,10 +64,11 @@ fn key(self: *Self, event: ui.Event) !void {
     </row>
 {/snippet}
 <column class="card frame-card" class:low={(try preview.get()).low} min_width={width}
+        justify={if ((try preview.get()).low) .fill else .end} align={if ((try preview.get()).low) .end else .center}
         gap="6" a11y_label="New offline area" onkeydown={key}>
     <label class="frame-title">New Offline Area</label>
     <label class="dim" max_width="320" wrap="word">Move and zoom the map until the frame holds what you want to keep.</label>
-    <field id="name" placeholder="Name (optional)" a11y_label="Area name" bind:value={draft}
+    <field id="area-name" placeholder="Name (optional)" a11y_label="Area name" bind:value={draft}
            max_bytes={@sizeOf(@FieldType(Name, "buffer"))} onreject={try too_long.set(true)} oninput={try too_long.set(false)}
            class:error={try too_long.get()} tooltip={if (try too_long.get()) "No room for that: it would not fit whole, so nothing was added." else ""}
            onblur={try too_long.set(false)} onactivate={try download()} />

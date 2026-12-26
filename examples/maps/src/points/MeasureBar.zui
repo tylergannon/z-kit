@@ -34,7 +34,7 @@ fn detailText(self: *Self, value: Measurement) []const u8 {
 }
 </script>
 
-<row gap="10" class="card measure-bar" hidden={!(try measure.get()).on}>
+<row gap="10" class="card measure-bar" justify="center" align="end" hidden={!(try measure.get()).on}>
     <column>
         <label class="measure-total" justify="start">{totalText(try measure.get())}</label>
         <label class="measure-detail" justify="start">{detailText(try measure.get())}</label>

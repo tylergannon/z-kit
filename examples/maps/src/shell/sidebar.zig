@@ -20,8 +20,8 @@ const world = @import("../places/world.zig");
 const prefs = @import("../prefs.zig");
 const place_search = @import("../portland/search.zig");
 const point_tools = @import("../points/tools.zig");
-const Bridge = @import("../bridge.zig").Bridge;
-const embed = @import("../zui_embed.zig");
+const Surface = @import("window.zig").Surface;
+const Window = @import("window.zig").Window;
 const App = state.App;
 const Category = mapdata.Category;
 const PlaceIndex = mapdata.PlaceIndex;
@@ -47,17 +47,10 @@ const chips = blk: {
 
 pub const Sidebar = struct {
     pub const width = 312;
-    pub const CloseCard = struct {
-        ctx: *anyopaque,
-        call: *const fn (*anyopaque) bool,
-    };
 
     app: *App,
-    close_card: CloseCard,
-    root: *c.GtkWidget,
+    window: *Window,
     arena: std.heap.ArenaAllocator,
-    embedded: embed.Embedded = .{},
-    owner: ?g.Owner = null,
     search_text: g.RwSignal(sidebar.Text) = undefined,
     rows: []PlaceRow.Place = &.{},
     alphabetical: []PlaceIndex = &.{},
@@ -72,28 +65,24 @@ pub const Sidebar = struct {
     guides: guides_ui.Panel = undefined,
     street_timer: c.guint = 0,
 
-    pub fn build(self: *Sidebar, gpa: std.mem.Allocator, app: *App, close_card: CloseCard) !void {
-        self.* = .{
-            .app = app,
-            .close_card = close_card,
-            .arena = .init(gpa),
-            .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
-        };
-        self.guides = .{ .app = app, .root = self.root, .doc = &self.embedded.doc };
-        ui.addClass(self.root, "sidebar");
-        c.gtk_widget_set_size_request(self.root, width, -1);
+    /// `self` must stay at this address until `deinit`.
+    pub fn init(self: *Sidebar, gpa: std.mem.Allocator, app: *App, window: *Window) void {
+        self.* = .{ .app = app, .window = window, .arena = .init(gpa) };
+        self.guides = .{ .app = app, .window = window };
+        window.register("sidebar-world-dot", badge(2 * Category.count));
+        for (badges, dots, 0..) |badge_kind, dot_kind, i| {
+            window.register(badge_kind, badge(i));
+            window.register(dot_kind, badge(Category.count + i));
+        }
+        guides_ui.register(window);
     }
 
-    pub fn watch(self: *Sidebar) !void {
-        const owner = try self.app.owner.child();
-        self.owner = owner;
-        errdefer self.stop();
+    pub fn props(self: *Sidebar, owner: g.Owner) !sidebar.Props {
         try self.preparePlaces(owner);
         self.search_text = try .new(owner, @splat(0));
         const model = &self.app.browse;
         const w = &self.app.world;
-        const surfaces = self.surfaceBindings();
-        const root = try self.embedded.openWithSurfaces(owner, Bridge.fromWorker(self.app.worker), sidebar, .{
+        return .{
             .spots = try guides_ui.Spots.props(owner, self.app),
             .guides = try self.guides.props(owner),
             .search = self.search_text.split()[0],
@@ -118,32 +107,27 @@ pub const Sidebar = struct {
             .action = try zui.Callback(sidebar.Action).init(owner, .{self}, act),
             .open_place = try zui.Callback(u16).init(owner, .{self}, openPlace),
             .open_world = try zui.Callback(WorldRow.Target).init(owner, .{self}, openWorld),
-        }, &surfaces);
-        ui.append(self.root, root);
+        };
+    }
+
+    /// Follows the model in what the document has no attribute for: scrolling and the keyboard.
+    pub fn watch(self: *Sidebar, owner: g.Owner) !void {
         _ = try g.RenderEffect.new(owner, self, showMembership);
         _ = try g.watch(owner, self, filterOf, scrollToTop, false);
         _ = try g.watch(owner, self, selectedRow, revealSelection, true);
-        try self.guides.watch(self.embedded.owner);
+        try self.guides.watch(owner);
     }
 
-    pub fn stop(self: *Sidebar) void {
+    /// After the document has let go of the rows kept here.
+    pub fn deinit(self: *Sidebar) void {
         if (self.street_timer != 0) _ = c.g_source_remove(self.street_timer);
-        self.street_timer = 0;
         self.guides.deinit();
-        self.embedded.close();
-        if (self.owner) |owner| owner.deinit();
-        self.owner = null;
-    }
-
-    pub fn deinit(self: *Sidebar, _: std.mem.Allocator) void {
-        self.stop();
         self.arena.deinit();
     }
 
     pub fn focusSearch(self: *Sidebar) void {
-        if (self.embedded.host == null) return;
-        ui.report(self.reveal("sidebar-search", .focus));
-        ui.report(self.embedded.doc.commitPending());
+        ui.report(self.window.perform("sidebar-search", .focus));
+        ui.report(self.window.doc.commitPending());
     }
 
     pub fn clearSearch(self: *Sidebar) void {
@@ -160,11 +144,6 @@ pub const Sidebar = struct {
         try self.app.world.typed(raw);
     }
 
-    fn reveal(self: *Sidebar, id: []const u8, command: native.sdk.Command) !void {
-        const doc = &self.embedded.doc;
-        if (doc.getElementById(id)) |node| try doc.perform(node, command);
-    }
-
     const Filter = struct { query: browse.Query, categories: mapdata.CategorySet, mode: browse.ListMode };
 
     fn filterOf(self: *Sidebar) !Filter {
@@ -173,7 +152,7 @@ pub const Sidebar = struct {
     }
 
     fn scrollToTop(self: *Sidebar, _: Filter, _: ?Filter) !void {
-        try self.reveal("sidebar-list-top", .scroll_into_view);
+        try self.window.perform("sidebar-list-top", .scroll_into_view);
     }
 
     fn selectedRow(self: *Sidebar) !?PlaceIndex {
@@ -183,7 +162,7 @@ pub const Sidebar = struct {
     }
 
     fn revealSelection(self: *Sidebar, current: ?PlaceIndex, _: ?(?PlaceIndex)) !void {
-        if (current) |index| try self.reveal(self.rows[index].node_id, .scroll_into_view);
+        if (current) |index| try self.window.perform(self.rows[index].node_id, .scroll_into_view);
     }
 
     fn preparePlaces(self: *Sidebar, owner: g.Owner) !void {
@@ -363,17 +342,6 @@ pub const Sidebar = struct {
                 if (try w.listing.getUntracked() == .none) return;
                 event.preventDefault();
                 try w.step(if (key == .down) 1 else -1);
-            },
-            .escape => {
-                if (self.close_card.call(self.close_card.ctx)) {
-                    event.preventDefault();
-                    return;
-                }
-                const field = self.embedded.doc.getElementById("sidebar-search") orelse return;
-                const value = (try self.embedded.doc.getAttribute(field, .value)) orelse "";
-                if (value.len == 0) return;
-                event.preventDefault();
-                try self.setSearch("");
             },
             .enter => {
                 event.preventDefault();
@@ -649,14 +617,8 @@ pub const Sidebar = struct {
         return self.saved_rows[0..len];
     }
 
-    fn surfaceBindings(self: *Sidebar) [4 + 2 * Category.count]embed.SurfaceBinding {
-        var result: [1 + 2 * Category.count]embed.SurfaceBinding = undefined;
-        result[0] = .{ .kind = "sidebar-world-dot", .surface = .{ .create = createBadge, .context = @ptrFromInt(2 * Category.count + 1) } };
-        for (badges, dots, 0..) |badge, dot, i| {
-            result[1 + i * 2] = .{ .kind = badge, .surface = .{ .create = createBadge, .context = @ptrFromInt(i + 1) } };
-            result[2 + i * 2] = .{ .kind = dot, .surface = .{ .create = createBadge, .context = @ptrFromInt(Category.count + i + 1) } };
-        }
-        return self.guides.surfaces() ++ result;
+    fn badge(index: usize) Surface {
+        return .{ .create = createBadge, .context = @ptrFromInt(index + 1) };
     }
 
     fn createBadge(raw: ?*anyopaque, _: native.sdk.Ref, _: [*:0]const u8, _: *?*anyopaque) callconv(.c) ?*c.GtkWidget {
@@ -723,7 +685,7 @@ test "disposing a place row clears its hover without a pointer leave" {
     try app.init(&host.rt, &map, &host.worker, &route, .{});
     defer app.deinit();
 
-    var view: Sidebar = .{ .app = &app, .arena = .init(gpa), .root = undefined, .close_card = undefined };
+    var view: Sidebar = .{ .app = &app, .arena = .init(gpa), .window = undefined };
     defer view.arena.deinit();
     var doc = native.Document.init(gpa);
     defer doc.deinit();

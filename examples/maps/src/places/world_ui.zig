@@ -15,14 +15,11 @@ const App = state.App;
 pub const Card = struct {
     pub const width = 300;
     const View = @import("places/WorldCard.zui");
-    const Embedded = @import("../zui_embed.zig").Embedded;
+    const Window = @import("../shell/window.zig").Window;
     const Vec = @import("reactive_stores").Vec;
 
     app: *App,
-    window: *c.GtkWidget,
-    root: *c.GtkWidget,
-    embedded: Embedded = .{},
-    owner: ?g.Owner = null,
+    window: *Window,
     note_timer: c.guint = 0,
 
     fn subject(self: *Card) anyerror!guides_mod.Subject {
@@ -30,57 +27,12 @@ pub const Card = struct {
         return .{ .place = card.place };
     }
 
-    pub fn build(self: *Card, app: *App, window: *c.GtkWidget) void {
-        self.* = .{
-            .app = app,
-            .window = window,
-            .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0),
-        };
-        // The shell moves this frame between maps, adding under-title on the
-        // comparison map. Constrain its width even for very long place names.
-        ui.addClass(self.root, "card");
-        ui.addClass(self.root, "details");
-        ui.addClass(self.root, "world-card");
-        c.gtk_widget_set_halign(self.root, c.GTK_ALIGN_START);
-        c.gtk_widget_set_valign(self.root, c.GTK_ALIGN_START);
-        c.gtk_widget_set_size_request(self.root, width + 24, -1);
-        c.gtk_widget_set_visible(self.root, 0);
-    }
-
-    pub fn watch(self: *Card) !void {
-        const owner = try self.app.owner.child();
-        errdefer owner.deinit();
-        const content = try self.embedded.open(self.app, View, try self.props(owner));
-        errdefer self.embedded.close();
-
-        ui.append(self.root, content);
-        _ = try g.RenderEffect.new(owner, self, show);
-        self.owner = owner;
-    }
-
     pub fn deinit(self: *Card) void {
         if (self.note_timer != 0) _ = c.g_source_remove(self.note_timer);
         self.note_timer = 0;
-        if (self.owner) |owner| {
-            self.releaseFocus();
-            owner.deinit();
-        }
-        self.owner = null;
-        self.embedded.close();
     }
 
-    // Clear the paned window's focus chain before a focused branch disappears.
-    fn releaseFocus(self: *Card) void {
-        const focus = c.gtk_window_get_focus(@ptrCast(self.window)) orelse return;
-        if (c.gtk_widget_is_ancestor(focus, self.root) != 0)
-            c.gtk_window_set_focus(@ptrCast(self.window), null);
-    }
-
-    fn show(self: *Card) anyerror!void {
-        c.gtk_widget_set_visible(self.root, @intFromBool(try self.app.world.card.get() != null));
-    }
-
-    fn props(self: *Card, owner: g.Owner) !View.Props {
+    pub fn props(self: *Card, owner: g.Owner) !View.Props {
         return .{
             .keeper = try guides_ui.keeperModel(owner, self.app, self, subject),
             .place = try .new(owner, self, placeInfo),
@@ -173,7 +125,8 @@ pub const Card = struct {
                 if (!kept) self.say(.book_full, 6000);
             },
             .retry => {
-                self.releaseFocus();
+                // The button that was pressed goes with the line it is on.
+                if (self.window.focusIn("world-card")) self.window.dropFocus();
                 ui.report(w.retryDetails());
             },
             .to, .from => ui.report(self.app.directions(if (action == .to) .end else .start, place.lat, place.lon, place.name.text())),
@@ -198,14 +151,14 @@ pub const Card = struct {
     }
 
     fn copy(self: *Card, value: [*:0]const u8, message: world.Note) void {
-        c.gdk_clipboard_set_text(c.gtk_widget_get_clipboard(self.window), value);
+        self.window.copy(value);
         self.say(message, 1600);
     }
 
     fn openWebsite(self: *Card, uri: [*:0]const u8) void {
         const launcher = c.gtk_uri_launcher_new(uri);
         defer c.g_object_unref(launcher);
-        c.gtk_uri_launcher_launch(launcher, @ptrCast(self.window), null, null, null);
+        c.gtk_uri_launcher_launch(launcher, self.window.gtk(), null, null, null);
     }
 
     fn say(self: *Card, message: world.Note, ms: c.guint) void {

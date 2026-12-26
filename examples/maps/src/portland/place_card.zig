@@ -1,4 +1,4 @@
-//! Projects Portland's place data into the embedded details card.
+//! Projects Portland's place data into the details card.
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
@@ -11,17 +11,14 @@ const trip = @import("../trips/trip.zig");
 const ui = @import("../ui.zig");
 const World = @import("../places/world.zig").World;
 const App = @import("../state.zig").App;
-const Embedded = @import("../zui_embed.zig").Embedded;
+const Window = @import("../shell/window.zig").Window;
 const Card = @import("portland/PlaceCard.zui");
 
 pub const Details = struct {
     pub const width = 300;
 
     app: *App,
-    display: *c.GtkWidget,
-    root: *c.GtkWidget,
-    embedded: Embedded = .{},
-    owner: ?g.Owner = null,
+    window: *Window,
     notice_timer: c.guint = 0,
 
     // The map owns the raw strings. These formatted slices live as long as
@@ -31,21 +28,8 @@ pub const Details = struct {
     osm: [64]u8 = undefined,
     chips: [5][]const u8 = undefined,
 
-    pub fn build(self: *Details, app: *App, window: *c.GtkWidget) void {
-        self.* = .{ .app = app, .display = window, .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0) };
-        ui.addClass(self.root, "card");
-        ui.addClass(self.root, "details");
-        c.gtk_widget_set_halign(self.root, c.GTK_ALIGN_START);
-        c.gtk_widget_set_valign(self.root, c.GTK_ALIGN_START);
-        c.gtk_widget_set_size_request(self.root, width, -1);
-        c.gtk_widget_set_visible(self.root, 0);
-    }
-
-    pub fn watch(self: *Details) !void {
-        const owner = try self.app.owner.child();
-        self.owner = owner;
-        errdefer self.deinit();
-        const content = try self.embedded.open(self.app, Card, .{
+    pub fn props(self: *Details, owner: g.Owner) !Card.Props {
+        return .{
             .keeper = try guides_ui.keeperModel(owner, self.app, self, subject),
             .place = try .new(owner, self, placeOf),
             .status = try .new(owner, self.app, statusOf),
@@ -53,31 +37,17 @@ pub const Details = struct {
             .trip = try .new(owner, self.app, tripOf),
             .notice = try .new(owner, self.app, noticeOf),
             .action = try .init(owner, Actions{ .view = self }, act),
-        });
-        ui.append(self.root, content);
-        _ = try g.RenderEffect.new(owner, self, show);
+        };
     }
 
     pub fn deinit(self: *Details) void {
         if (self.notice_timer != 0) _ = c.g_source_remove(self.notice_timer);
         self.notice_timer = 0;
-        // Retire focus while GtkPaned can still follow it through the card.
-        if (c.gtk_window_get_focus(@ptrCast(self.display))) |focus| {
-            if (c.gtk_widget_is_ancestor(focus, self.root) != 0)
-                c.gtk_window_set_focus(@ptrCast(self.display), null);
-        }
-        if (self.owner) |owner| owner.deinit();
-        self.owner = null;
-        self.embedded.close();
     }
 
-    fn show(self: *Details) !void {
-        const selected = try self.app.browse.selected.get();
-        c.gtk_widget_set_visible(self.root, @intFromBool(selected != null));
-        if (selected != null) {
-            const doc = &self.embedded.doc;
-            try doc.perform(doc.getElementById("place-title") orelse return error.MissingPlaceTitle, .scroll_into_view);
-        }
+    /// Another place starts at the top of the card, however far down the last one was read.
+    pub fn show(self: *Details) !void {
+        if (try self.app.browse.selected.get() != null) try self.window.perform("place-title", .scroll_into_view);
     }
 
     fn subject(self: *Details) anyerror!guides.Subject {
@@ -186,7 +156,7 @@ pub const Details = struct {
     }
 
     fn copy(self: *Details, text: [:0]const u8, notice: browse.Notice) !void {
-        c.gdk_clipboard_set_text(c.gtk_widget_get_clipboard(self.display), text.ptr);
+        self.window.copy(text.ptr);
         try self.app.browse.notice.set(notice);
         if (self.notice_timer != 0) _ = c.g_source_remove(self.notice_timer);
         self.notice_timer = c.g_timeout_add(1600, onNoticeDone, self);
