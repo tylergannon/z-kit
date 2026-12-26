@@ -57,26 +57,31 @@ cat zig-out/zui/tests/zui/props/reactive/input.map
   attribute. Mixed captions in buttons, headings, links and toggles update a
   single text node. Labels accept several text nodes.
 - A `grid` lays out its children in a positive number of `columns`.
-  A `list` takes `list_item` rows, each with one child at most.
-  A `link` or `window` also accepts one child at most. A `window` or
-  `popover` floats outside the normal layout and can belong to a column,
-  row, grid, button, toggle or overlay. Use `open` to show it.
+  A `list` takes `list_item` rows. Each `list_item` or `link` accepts at
+  most one child.
+- A `window` accepts at most one content child and one direct `header`,
+  in either order. That header becomes the title bar. Elsewhere a header
+  stays in the layout. The [main window](#mounting-from-zig) opens by
+  default. A nested `window` or `popover` floats outside the layout of its
+  column, row, grid, button, toggle or overlay. Use `open` to show it.
 - The controls `switch`, `select`, `number`, `search` and `progress` take
   no children. Use `choices={"Miles\nKilometres"}` for newline-separated
   options and `selected_index="0"` for the first choice. A number accepts
   signed, finite `min`, `max` and `amount` values and a positive `step`.
   Use `fraction` for progress and `max_bytes` to limit field or search input.
-- A `scroll` is at least as wide as its content. Give it a `min_width` to let
-  it, and the window around it, become that narrow whatever is inside.
+- A `scroll` normally requires the width of its content. With
+  `<scroll min_width="360">`, the viewport can shrink to 360 pixels
+  and clip wider content horizontally. On a `label`, `max_width` gives
+  an approximate line width in pixels. GTK converts it to a character
+  count using the current font.
 - A leaf `<surface kind="canvas" />` selects a registered drawing surface.
   The compiler maps `kind` to `surface_kind` and accepts that spelling too.
   Put controls and status labels in siblings inside an overlay.
-- File-scope Zig declarations including an optional `pub const Props`.
-  With no declaration, the compiler supplies an empty struct. Generated
-  names use the reserved `zui_` prefix. The compiler owns `State` and
-  `mount`. The current instance state contains `props`.
-- Named event handlers such as `<button onclick={add}>Add</button>`.
-  Declare `fn add(self: *State, event: ui.Event) !void` with
+
+### Events
+
+- For `<button onclick={add}>Add</button>`, declare
+  `fn add(self: *State, event: ui.Event) !void` with
   `const ui = @import("z_kit").native;`. The handler runs on delivery.
   `onclick`, `oninput` and `onkeydown` select click, edit and keydown.
   They bubble through the logical Document tree. Use `event.preventDefault()`
@@ -90,6 +95,14 @@ cat zig-out/zui/tests/zui/props/reactive/input.map
 - `onactivate` handles activation of a field, search, number or list item.
   `onreject` handles an input refused by a field or search. Both bubble.
   A list can handle activation and selection on behalf of its rows.
+- `onpointerenter` and `onpointerleave` run only on the target. If a
+  [hovered row](../examples/maps/src/shell/PlaceRow.zui) can be destroyed,
+  clear shared hover state in its Owner cleanup too.
+- For [drag and drop](../tests/zui/bindings/pointer-drop/input.zui), set
+  `draggable` to a UTF-8 string, as in `draggable="item:7"`. An empty
+  string disables dragging. The GTK host uses a private in-process format
+  so dropping an item on a field or search box does not paste its text.
+  `ondrop` bubbles. Validate `event.data.drop.payload` before using it.
 
 | Listener | Event payload |
 | --- | --- |
@@ -99,11 +112,15 @@ cat zig-out/zui/tests/zui/props/reactive/input.map
 | `onchange` on `checkbox`, `switch` or `toggle` | `event.data.toggle` gives the checked state. |
 | `ontoggle` on `popover` or `window` | `event.data.toggle` gives the open state. |
 
-The compiler reports unsupported features at their authored sites. The
-remaining language contract below guides the implementation lanes.
+When handling a window or popover closing, check
+`event.target == event.currentTarget` so a child control's bubbling
+toggle cannot close its parent.
 
 ## Composition and lifetime contract
 
+- Declare `pub const Props` in the script or omit it for an empty struct.
+  The compiler reserves the `zui_` prefix, `State`, `mount` and, for a
+  single window, `mountRoot`. The instance state contains `props`.
 - A capitalized call such as `<SaveNotice saving={saving} />` resolves an
   import. Component props receive explicit values or typed handles such
   as `ReadSignal`, `Memo` or `Field`. No implicit memo is created.
@@ -114,6 +131,12 @@ remaining language contract below guides the implementation lanes.
   `owner.useContext(T)` by exact Zig type. Instance fields, `props` and
   lexical row or snippet parameters are visible in markup. Free-name
   resolution must preserve member selectors, captures and shadowing.
+- [`{@const name = expr}`](../tests/zui/blocks/const-tag/input.zui) binds
+  a name for the rest of the current markup scope. For example,
+  `{@const status = try sig.get()}` lets a button use `{status.text}`
+  and `disabled={!status.active}`. Each consuming effect or handler
+  evaluates the bindings it needs once per run, in dependency order.
+  The tag adds no node, effect or memo.
 - Deferred expressions such as
   `onclick={try remove(todo.id)}` execute at event time and capture the
   row's live handles. Never capture positions or pointers into movable
@@ -124,8 +147,13 @@ remaining language contract below guides the implementation lanes.
   row Owners and move attached nodes with same-parent `insert`. A stable
   block Owner owns each branch or row alongside its controller effect.
   Close the outgoing scope before destroying its range. Mount the new
-  body untracked. `{#snippet name(args)}…{/snippet}` declares a reusable
-  body and `{@render name(args)}` invokes one.
+  body untracked.
+- `{#snippet name(args)}…{/snippet}` declares a reusable body.
+  [`{@render name(args)}`](../tests/zui/blocks/live-arguments/input.zui)
+  passes a thunk that reevaluates the argument list in the caller's scope
+  when a dynamic parameter is read. Effects track those reads and
+  deferred handlers get current values at dispatch. Keep arguments pure
+  and use borrowed slices only during the current call.
 - Merge `class="a b"`, `class={expr}` and `class:name={condition}` into a
   single class string. Keep GTK stylesheets in the host. Inline `style`,
   `style:` directives and `<style>` are diagnosed.
@@ -134,22 +162,33 @@ remaining language contract below guides the implementation lanes.
 
 Generated modules import one concrete renderer via `@import("z_kit").native`
 and share the application's [graph](../packages/reactive_graph/README.md)
-and [stores](../packages/reactive_stores/README.md). The entry point takes
-a fresh component Owner, Document, parent, optional insertion anchor and
-typed props.
+and [stores](../packages/reactive_stores/README.md). If the only top-level
+output is a [`<window>`](../tests/zui/syntax/window-root/input.zui),
+`Component.mountRoot` makes it the root of an empty Document.
+Top-level snippet declarations and `{@const}` bindings are allowed.
+Commit before presenting the window.
+
+```zig
+try Component.mountRoot(try owner.child(), doc, props);
+try doc.commit();
+```
+
+To insert a component into an existing tree, including a secondary
+window, pass a parent and an optional insertion anchor.
 
 ```zig
 const instance = try owner.child();
 errdefer instance.deinit();
-try component.mount(instance, doc, parent, before, props);
+try Component.mount(instance, doc, parent, before, props);
 ```
 
-Only the outer shell mounts the document root. The caller owns the tree.
+The caller owns the tree. Supply a fresh Owner to either entry point.
 Close the component Owner before destroying the corresponding nodes.
-Mount stages nodes in a fragment. On error it closes the supplied fresh
-Owner before discarding the staged tree. A terminal cleanup failure is
-recorded in `doc.failure`. Keep the Document alive through listener cleanup,
-then release the host and Document before the Runtime. An in-flight named
+The compiler stages a single window as a detached tree and other components
+in a fragment. On error the mount closes the Owner before discarding the
+staged tree. A terminal cleanup failure is recorded in `doc.failure`.
+Keep the Document alive through listener cleanup, then release the host
+and Document before the Runtime. An in-flight named
 handler pins its state until return. The registration owns its context
 through the end of dispatch. Owner cleanup retires the exact listener.
 Install `doc.hooks = @import("zui_rt").hooks(&runtime);` once per Document.
@@ -182,6 +221,13 @@ to the executable, tests and other components. Components in `shell/`
 can also use `@import("SaveNotice.zui")`. Bare names select siblings first,
 then files at the source root. The standalone build depends on the portable
 `src` package so each graph owns its Maps build script exactly once.
+
+By default, watch mode rediscovers components when you add, rename or
+delete files. For faster edits to an existing set of components, run
+`zig build --watch -fincremental -Dzui-watch-fixed` from either build
+directory. It watches each known `.zui` input and keeps the incremental
+compiler running. Restart the command after adding, renaming or deleting
+a component. Test fixture discovery stays automatic.
 
 Front-end errors use `path.zui:line:column: error: message` followed by
 the source line and caret. Lines and UTF-8 byte columns start at one.
