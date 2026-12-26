@@ -40,12 +40,18 @@ pub fn lower(s: *src.Source, scope: plan.Scope, kind: ui.Element, attrs: []const
             continue;
         }
         if (std.mem.startsWith(u8, name, "on")) {
-            const event = std.meta.stringToEnum(enum { onclick, oninput, onchange, onkeydown, onfocus, onblur, ontoggle }, name) orelse
+            const event = std.meta.stringToEnum(enum { onclick, oninput, onchange, onkeydown, onfocus, onblur, ontoggle, onactivate, onreject }, name) orelse
                 return s.fail(at, "unknown event '{s}'", .{name});
             const input: ui.events.Kind = switch (event) {
                 .onclick => .click,
                 .oninput => .edit,
-                .onchange, .ontoggle => .toggle,
+                .onchange => switch (kind) {
+                    .select, .number, .split, .list, .list_item => .change,
+                    else => .toggle,
+                },
+                .ontoggle => .toggle,
+                .onactivate => .activate,
+                .onreject => .reject,
                 .onkeydown => .keydown,
                 .onfocus => .focus,
                 .onblur => .blur,
@@ -53,13 +59,16 @@ pub fn lower(s: *src.Source, scope: plan.Scope, kind: ui.Element, attrs: []const
             // Only bubbling events can be delegated to an ancestor.
             const possible = switch (input) {
                 .focus, .blur => switch (kind) {
-                    .button, .field, .checkbox, .toggle => true,
+                    .button, .field, .checkbox, .toggle, .@"switch", .select, .number, .search, .link, .list_item => true,
                     else => false,
                 },
+                .keydown => true,
                 else => switch (kind) {
-                    .field => input == .edit or input == .keydown,
-                    .checkbox => input == .toggle,
-                    .separator, .spinner, .icon, .surface, .label, .heading => false,
+                    .field, .search => input == .edit or input == .activate or input == .reject,
+                    .checkbox, .@"switch" => input == .toggle,
+                    .select => input == .change,
+                    .number => input == .change or input == .activate,
+                    .separator, .spinner, .icon, .surface, .label, .heading, .progress => false,
                     else => true,
                 },
             };
@@ -147,9 +156,9 @@ fn literal(s: *src.Source, key: ui.Attribute, attr: syntax.Attribute) src.Error!
                 u32 => number: {
                     for (bytes) |c| if (!std.ascii.isDigit(c)) break :number false;
                     const n = std.fmt.parseInt(u32, bytes, 10) catch break :number false;
-                    break :number n <= std.math.maxInt(c_int);
+                    break :number n <= std.math.maxInt(c_int) and (k != .columns or n != 0);
                 },
-                f64 => if (std.fmt.parseFloat(f64, bytes)) |n| std.math.isFinite(n) else |_| false,
+                f64 => if (std.fmt.parseFloat(f64, bytes)) |n| std.math.isFinite(n) and (k != .step or n > 0) else |_| false,
                 else => std.meta.stringToEnum(T, bytes) != null,
             };
             if (!valid) return s.fail(span.start, "invalid value for '{s}'", .{@tagName(k)});

@@ -55,28 +55,40 @@ fn lowerBody(s: *Source, scope: plan.Scope, nodes: syntax.Body) src.Error!plan.B
 fn element(s: *Source, scope: plan.Scope, tag: syntax.Tag) src.Error!plan.Element {
     const kind = tag.element(s) orelse return s.fail(tag.name.start, "unknown element <{s}>", .{tag.name.text(s)});
     const limit: ?usize = switch (kind) {
-        .field, .checkbox, .separator, .spinner, .icon, .surface => 0,
-        .heading, .button, .toggle, .scroll, .popover => 1,
+        .field, .checkbox, .separator, .spinner, .icon, .surface, .@"switch", .select, .number, .search, .progress => 0,
+        .heading, .button, .toggle, .link, .scroll, .popover, .window, .list_item => 1,
         .split => 2,
-        else => null,
+        .column, .row, .grid, .list, .overlay, .header, .label => null,
     };
     var count: usize = 0;
+    var excess: ?usize = null;
     var words_only = true;
     for (tag.children) |child| {
+        if (kind == .list and (child.data == .text or child.data == .expr))
+            return s.fail(child.span.start, "<list> takes only <list_item> children", .{});
         if (child.data == .tag) {
             if (kind == .label or kind == .heading) return s.fail(child.span.start, "<{s}> takes only text", .{@tagName(kind)});
-            if (child.data.tag.element(s) == .popover) switch (kind) {
-                .column, .row, .button, .toggle, .overlay => continue,
-                else => return s.fail(child.span.start, "invalid popover parent <{s}>", .{@tagName(kind)}),
-            };
+            // Component and block output is checked when Document inserts it.
+            if (child.data.tag.element(s)) |item| {
+                if (kind == .list and item != .list_item)
+                    return s.fail(child.span.start, "<list> takes only <list_item> children", .{});
+                if (item == .list_item and kind != .list)
+                    return s.fail(child.span.start, "<list_item> requires a <list> parent", .{});
+                if (item == .popover or item == .window) switch (kind) {
+                    .column, .row, .grid, .button, .toggle, .overlay => continue,
+                    else => return s.fail(child.span.start, "invalid {s} parent <{s}>", .{ @tagName(item), @tagName(kind) }),
+                };
+            }
         }
         if (child.data != .text and child.data != .expr) words_only = false;
+        if (limit == count) excess = child.span.start;
         count += 1;
     }
-    const merge = words_only and count > 1 and (kind == .button or kind == .heading or kind == .toggle);
-    if (limit == 0 and count != 0) return s.fail(tag.children[0].span.start, "<{s}> takes no children", .{@tagName(kind)});
-    if (limit) |n| if (count > n and !merge)
-        return s.fail(tag.children[n].span.start, "<{s}> takes at most {d} children", .{ @tagName(kind), n });
+    const merge = words_only and count > 1 and (kind == .button or kind == .heading or kind == .toggle or kind == .link);
+    if (excess) |at| {
+        if (limit == 0) return s.fail(at, "<{s}> takes no children", .{@tagName(kind)});
+        if (!merge) return s.fail(at, "<{s}> takes at most {d} children", .{ @tagName(kind), limit.? });
+    }
     const args = try bindings.lower(s, scope, kind, tag.attrs);
     if (kind == .surface) {
         for (args) |arg| {

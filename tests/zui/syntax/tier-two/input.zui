@@ -1,0 +1,47 @@
+<script lang="zig">
+const ui = @import("z_kit").native;
+pub const Trace = struct {
+    calls: usize = 0,
+    kind: ui.events.Kind = undefined,
+    target: ui.Node = undefined,
+    listener: ui.Node = undefined,
+    change: ui.events.Change = undefined,
+    checked: bool = false,
+};
+pub const Props = struct { trace: *Trace };
+fn record(self: *State, event: ui.Event) !void {
+    const seen = self.props.trace;
+    event.stopPropagation();
+    seen.calls += 1;
+    seen.kind = event.data;
+    seen.target = event.target;
+    seen.listener = event.currentTarget;
+    switch (event.data) {
+        .change => |value| seen.change = value,
+        .toggle => |value| seen.checked = value,
+        else => {},
+    }
+}
+</script>
+<grid id="layout" columns="2" gap="6" equal>
+    <switch id="enabled" checked onchange={record} onfocus={record} />
+    <select id="units" choices={"Miles\nKilometres"} selected_index="0" onchange={record} />
+    <number id="level" min="-2.5" max="2.5" step="0.25" amount="-0.5" onchange={record} onactivate={record} />
+    <search id="query" max_bytes="8" placeholder="Find" onreject={record} onactivate={record}
+            onkeydown={if (event.data.keydown.key == .escape) event.preventDefault()} />
+    <progress id="done" fraction="0.625" passthrough />
+    <link id="help" uri="https://example.org/" cursor="pointer" onclick={event.preventDefault()}>Read {"more"}</link>
+    <split id="panes" position="100" onchange={record}>
+        <scroll max_height="300">
+            <list id="results" onchange={record} onactivate={record}>
+                <list_item id="one" selected><label max_width="120">First</label></list_item>
+                <list_item id="two"><label>Second</label></list_item>
+            </list>
+        </scroll>
+        <row><checkbox group="mode" /><checkbox group="mode" checked /></row>
+    </split>
+    <button>Options<window id="dialog" title="Options" width="320" height="200" open="false" ontoggle={record}>
+        <icon name="help-about-symbolic" icon_fallback="?" />
+    </window></button>
+    <popover anchor_x="4" anchor_y="5" anchor_w="6" anchor_h="7"><label>Hint</label></popover>
+</grid>

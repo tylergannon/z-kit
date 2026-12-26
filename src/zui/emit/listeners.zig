@@ -22,7 +22,7 @@ pub fn event(w: *Writer, pass: output.Pass, site: plan.Site, ev: plan.Event) src
             }
             try w.write(" };\n    ");
         }
-        try w.print("    try zui_rt.listen(zui_owner, zui_doc, zui_{s}, .{s}, ", .{ site.name, @tagName(ev.kind) });
+        try w.print("    try zui_rt.listen(zui_owner, zui_doc, zui_{s}, .{f}, ", .{ site.name, std.zig.fmtId(@tagName(ev.kind)) });
         if (captures.len == 0) {
             try w.print("zui_state, zui_{s}_{s});\n", .{ name, site.name });
         } else {
