@@ -1,0 +1,281 @@
+<script lang="zig">
+const std = @import("std");
+const g = @import("reactive_graph");
+const ui = @import("z_kit").native;
+const rt = @import("zui_rt");
+const GuideRow = @import("GuideRow.zui");
+const Palette = GuideRow.Palette;
+
+pub const Entry = struct {
+    id: u32 = 0,
+    guide: u32 = 0,
+    name: [161]u8 = @splat(0),
+    about: [201]u8 = @splat(0),
+    note: [201]u8 = @splat(0),
+
+    fn key(self: Entry) u64 {
+        return (@as(u64, self.guide) << 32) | self.id;
+    }
+};
+pub const Entries = @import("reactive_stores").Vec(Entry, 32);
+pub const Undo = enum { none, guide, entry };
+pub const Question = union(enum) {
+    none,
+    file: struct { name: [81]u8 = @splat(0), known: u8, places: usize },
+    trip: struct { replaces: u8, places: u8, fits: u8 },
+};
+pub const Fate = struct { id: u32, leave: u8, stay: u8 };
+pub const Move = struct { id: u32, down: bool };
+pub const Action = union(enum) {
+    fresh, import, export_file, undo, yes, no, show, trip, delete, back,
+    symbol: u8, colour: u8, name: []const u8, go: u32, out: u32,
+    note: struct { id: u32, text: []const u8 },
+    move: Move,
+    focus: struct { id: u32, edit: bool },
+};
+pub const Props = struct {
+    index: g.Memo(GuideRow.Index),
+    head: g.Memo(GuideRow.Guide),
+    entries: g.Memo(Entries),
+    open: g.RwSignal(?u32),
+    palette: Palette,
+    notice: g.Memo([]const u8),
+    said: g.Memo([210]u8),
+    question: g.Memo(Question),
+    undo: g.Memo(Undo),
+    offline: g.ReadSignal(bool),
+    confirmation: g.ReadSignal(?Fate),
+    drop: g.ReadSignal(?u32),
+    action: rt.Callback(Action),
+};
+
+const Draft = struct { id: u32, name: [81]u8 = @splat(0) };
+const rejected_text = "No room for that: it would not fit whole, so nothing was added.";
+editing: g.RwSignal(?u64) = undefined,
+rejected: g.RwSignal(?u64) = undefined,
+draft: g.RwSignal(?Draft) = undefined,
+choosing: g.RwSignal(bool) = undefined,
+count_buffer: [32]u8 = undefined,
+ask_buffer: [512]u8 = undefined,
+answer_buffer: [64]u8 = undefined,
+delete_buffer: [200]u8 = undefined,
+id_buffer: [32]u8 = undefined,
+note_buffer: [260]u8 = undefined,
+title_buffer: [81]u8 = undefined,
+
+fn init(self: *Self, owner: g.Owner) !void {
+    self.editing = try .new(owner, null);
+    self.rejected = try .new(owner, null);
+    self.draft = try .new(owner, null);
+    self.choosing = try .new(owner, false);
+}
+
+fn questionText(self: *Self, question: Question) ![]const u8 {
+    var out = std.Io.Writer.fixed(&self.ask_buffer);
+    switch (question) {
+        .none => {},
+        .file => |file| {
+            if (file.name[0] != 0) try out.print("You already have a guide named “{s}”. Importing adds a second guide beside it and changes neither. ", .{std.mem.sliceTo(&file.name, 0)});
+            if (file.known != 0) try out.print("{d} of the {d} {s} in the file {s} already kept here: the new guide will point at the {s} you have, with its own notes, and make no copies.", .{
+                file.known, file.places, if (file.places == 1) "place" else "places", if (file.known == 1) "is" else "are", if (file.known == 1) "one" else "ones",
+            });
+        },
+        .trip => |ask| {
+            if (ask.replaces != 0) try out.print("The open trip has {d} {s}. Starting a trip from this guide puts that trip away; save it first if you want it kept. ", .{ ask.replaces, if (ask.replaces == 1) "visit" else "visits" });
+            if (ask.places > ask.fits) try out.print("A trip holds {d} visits and this guide has {d} places: the first {d} would go in, and the last {d} stay in the guide only.", .{ ask.fits, ask.places, ask.fits, ask.places - ask.fits });
+        },
+    }
+    return out.buffered();
+}
+
+fn yesLabel(self: *Self, question: Question) ![]const u8 {
+    return switch (question) {
+        .none => "",
+        .file => "Import as a New Guide",
+        .trip => |ask| if (ask.places > ask.fits) try std.fmt.bufPrint(&self.answer_buffer, "Start with the First {d}", .{ask.fits}) else if (ask.replaces != 0) "Replace the Trip" else "Start Trip",
+    };
+}
+
+fn deleteLabel(self: *Self) ![]const u8 {
+    const fate = try self.props.confirmation.get() orelse return "Delete Guide…";
+    var out = std.Io.Writer.fixed(&self.delete_buffer);
+    try out.writeAll("Delete: press again to delete this guide and its notes.");
+    if (fate.leave != 0) try out.print(" {d} {s} with it.", .{ fate.leave, if (fate.leave == 1) "place goes" else "places go" });
+    if (fate.stay != 0) try out.print(" {d} {s} because you saved or use {s}.", .{ fate.stay, if (fate.stay == 1) "stays" else "stay", if (fate.stay == 1) "it" else "them" });
+    return out.buffered();
+}
+
+fn count(self: *Self, n: usize) ![]const u8 {
+    return std.fmt.bufPrint(&self.count_buffer, "{d} {s}", .{ n, if (n == 1) "place" else "places" });
+}
+
+fn title(self: *Self) ![]const u8 {
+    const guide = try self.props.head.get();
+    const value = try self.draft.get();
+    self.title_buffer = if (value != null and value.?.id == guide.id) value.?.name else guide.name;
+    return std.mem.sliceTo(&self.title_buffer, 0);
+}
+
+fn rename(self: *Self, event: ui.Event) !void {
+    const text = event.data.edit;
+    var value: Draft = .{ .id = (try self.props.head.getUntracked()).id };
+    if (text.len >= value.name.len) return;
+    @memcpy(value.name[0..text.len], text);
+    try self.rejected.set(null);
+    try self.draft.set(value);
+    try self.props.action.call(.{ .name = text });
+}
+
+pub fn nodeId(buffer: []u8, role: []const u8, id: u32) []const u8 {
+    return std.fmt.bufPrint(buffer, "guide-{s}-{d}", .{ role, id }) catch unreachable;
+}
+
+fn noteLabel(self: *Self, entry: Entry) ![]const u8 {
+    const text = std.mem.sliceTo(&entry.note, 0);
+    return std.fmt.bufPrint(&self.note_buffer, "Note in this guide: {s}", .{if (text.len == 0) "none yet" else text});
+}
+
+fn edit(self: *Self, entry: Entry, active: bool) !void {
+    try self.editing.set(if (active) entry.key() else null);
+    try self.rejected.set(null);
+    try self.props.action.call(.{ .focus = .{ .id = entry.id, .edit = active } });
+}
+
+fn changeNote(self: *Self, id: u32, text: []const u8) !void {
+    try self.rejected.set(null);
+    try self.props.action.call(.{ .note = .{ .id = id, .text = text } });
+}
+
+fn key(self: *Self, id: u32, event: ui.Event) !void {
+    const press = event.data.keydown;
+    if (!press.modifiers.alt or (press.key != .up and press.key != .down)) return;
+    event.preventDefault();
+    try self.props.action.call(.{ .move = .{ .id = id, .down = press.key == .down } });
+}
+</script>
+
+<column class="guides" grow>
+    {#if try question.get() != .none}
+        <column class="guides-ask" gap="6">
+            <label wrap="word_char" max_width="80">{try questionText(try question.get())}</label>
+            <row gap="6">
+                <button class="world-tool" onclick={try action.call(.yes)}>{try yesLabel(try question.get())}</button>
+                <button class="world-tool" tooltip="Change nothing" onclick={try action.call(.no)}>Cancel</button>
+            </row>
+        </column>
+    {/if}
+    {#if (try said.get())[0] != 0}
+        <label class="guides-notice" wrap="word_char" max_width="80">{std.mem.sliceTo(&(try said.get()), 0)}</label>
+    {/if}
+    {#if (try head.get()).id == 0}
+        <column grow>
+            <column a11y_label="Guides">
+                {#each try index.get() as item (item.id)}
+                    <GuideRow id={item.id} index={index} palette={palette} open={open} />
+                {:else}
+                    <label class="guides-empty" wrap="word_char" max_width="80">No guides yet. A guide is a list of places you choose, in your order, each with your own note. Make one here, or from any place or pin with “Add to Guide, Home or Work”.</label>
+                {/each}
+            </column>
+            <row class="guides-tools" gap="6">
+                <button class="world-tool" onclick={try action.call(.fresh)}>New Guide</button>
+                <button class="world-tool" tooltip="Bring in a guide from a file. Works with no connection." onclick={try action.call(.import)}>Import…</button>
+            </row>
+            {#if (try notice.get()).len != 0}
+                <label class="guides-notice" wrap="word_char" max_width="80">{try notice.get()}</label>
+            {/if}
+        </column>
+    {:else}
+        <row class="guide-head" gap="6">
+            <button class="guide-back" tooltip="Back to the list of guides" onclick={try action.call(.back)}>‹ Guides</button>
+        </row>
+        <row class="guide-title" gap="7">
+            <toggle class="guide-look" align="center" tooltip="Choose this guide’s symbol and colour"
+                    a11y_label="Symbol and colour" checked={try choosing.get()} onchange={try choosing.set(event.data.toggle)}>
+                <label class={Palette.tint((try head.get()).colour)} class:guide-mark={true}>{palette.symbols[(try head.get()).symbol]}</label>
+                <popover open={try choosing.get()} ontoggle={try choosing.set(event.data.toggle)}>
+                    <grid class="guide-sets" columns="6" gap="2" equal>
+                        {#each &Palette.shapes as shape, i (shape)}
+                            <button class="guide-pick" class:chosen={(try head.get()).symbol == i}
+                                    tooltip={shape} a11y_label={shape} onclick={try action.call(.{ .symbol = @intCast(i) })}>{palette.symbols[i]}</button>
+                        {/each}
+                        {#each &Palette.hues as hue, i (hue)}
+                            <button class="guide-pick" class:chosen={(try head.get()).colour == i}
+                                    tooltip={hue} a11y_label={hue} onclick={try action.call(.{ .colour = @intCast(i) })}>
+                                <label class={Palette.tint(i)} justify="center">●</label>
+                            </button>
+                        {/each}
+                    </grid>
+                </popover>
+            </toggle>
+            <field grow id="guide-name" a11y_label="Guide name" max_bytes="80" value={try title()}
+                   oninput={rename} onblur={try draft.set(null)} onreject={try rejected.set(0)}
+                   class:error={try rejected.get() == 0} tooltip={if (try rejected.get() == 0) rejected_text else (try head.get()).title()} />
+        </row>
+        <label class="count" ellipsize="end" max_width="48">{try count((try head.get()).count)}</label>
+        <row class="guides-tools" gap="6">
+            <button class="world-tool" disabled={(try head.get()).count == 0} tooltip="Bring every place of this guide into view" onclick={try action.call(.show)}>Show All</button>
+            <button class="world-tool" disabled={(try head.get()).count == 0} tooltip="Make a trip of these places, in this order. The guide stays as it is." onclick={try action.call(.trip)}>Start Trip</button>
+            <button class="world-tool" tooltip="Write this guide, and only this guide, to a file. Works with no connection." onclick={try action.call(.export_file)}>Export…</button>
+        </row>
+        {#if try offline.get()}
+            <label class="guides-notice" wrap="word_char" max_width="80">Offline Only is on. The map behind a place may be blank where it was never shown before; every place and note of the guide is here all the same.</label>
+        {/if}
+        {#if (try head.get()).count == 0}
+            <label grow align="start" class="guides-empty" wrap="word_char" max_width="80">Nothing in this guide yet. Open a place or a pin and choose “Add to Guide, Home or Work”.</label>
+        {:else}
+            <scroll grow>
+                <column a11y_label="Places in this guide">
+                    {#each try entries.get() as entry, i (entry.key())}
+                        <overlay class="guide-entry" class:dropping={try drop.get() == entry.id}>
+                            <column gap="3">
+                                <row gap="2">
+                                    <overlay grow>
+                                        <button class="guide-go" id={nodeId(&id_buffer, "go", entry.id)}
+                                                tooltip="Show it on the map. Alt+Up and Alt+Down move it in the guide."
+                                                onclick={try action.call(.{ .go = entry.id })} onkeydown={try key(entry.id, event)}>
+                                            <column gap="1">
+                                                <label class="row-name" ellipsize="end" max_width="48">{std.mem.sliceTo(&entry.name, 0)}</label>
+                                                <label class="dim" ellipsize="end" max_width="48" hidden={entry.about[0] == 0}>{std.mem.sliceTo(&entry.about, 0)}</label>
+                                            </column>
+                                        </button>
+                                        <surface kind="guide-zone" passthrough id={nodeId(&id_buffer, "drag", entry.id)} />
+                                    </overlay>
+                                    <button class="guide-out" align="center" tooltip="Move up" a11y_label="Move up" disabled={i == 0}
+                                            onclick={try action.call(.{ .move = .{ .id = entry.id, .down = false } })}>↑</button>
+                                    <button class="guide-out" align="center" tooltip="Move down" a11y_label="Move down" disabled={i + 1 == (try head.get()).count}
+                                            onclick={try action.call(.{ .move = .{ .id = entry.id, .down = true } })}>↓</button>
+                                    <button class="guide-out" align="center" tooltip="Take it out of this guide" a11y_label="Take out of this guide"
+                                            onclick={try action.call(.{ .out = entry.id })}>×</button>
+                                </row>
+                                {#if try editing.get() == entry.key()}
+                                    <field class="guide-note" id={nodeId(&id_buffer, "note", entry.id)} placeholder="Add a note for this guide"
+                                           max_bytes="200" a11y_label="Note in this guide" value={std.mem.sliceTo(&entry.note, 0)}
+                                           oninput={try changeNote(entry.id, event.data.edit)} onreject={try rejected.set(entry.key())}
+                                           class:error={try rejected.get() == entry.key()} tooltip={if (try rejected.get() == entry.key()) rejected_text else ""}
+                                           onactivate={try edit(entry, false)} onblur={try editing.set(null)} />
+                                {:else}
+                                    <button class="guide-note-read" class:unset={entry.note[0] == 0} id={nodeId(&id_buffer, "read", entry.id)}
+                                            a11y_label={try noteLabel(entry)} tooltip="Change this note" onclick={try edit(entry, true)}>
+                                        <label wrap="word_char" max_width="80">{if (entry.note[0] == 0) "Add a note for this guide" else std.mem.sliceTo(&entry.note, 0)}</label>
+                                    </button>
+                                {/if}
+                            </column>
+                            <surface kind="guide-zone" passthrough id={nodeId(&id_buffer, "drop", entry.id)} />
+                        </overlay>
+                    {/each}
+                    <surface class="guide-tail" class:dropping={try drop.get() == 0} min_height="18" kind="guide-zone" id="guide-drop-0" passthrough />
+                </column>
+            </scroll>
+        {/if}
+        <button class="world-tool" class:danger={try confirmation.get() != null} justify="start"
+                tooltip="The places stay under Saved, in other guides, and as Home or Work" onclick={try action.call(.delete)}>
+            <label wrap="word_char" max_width="80">{try deleteLabel()}</label>
+        </button>
+    {/if}
+    {#if try undo.get() != .none}
+        <row class="guides-undo" gap="8">
+            <label grow wrap="word_char" max_width="80">{if (try undo.get() == .entry) "Taken out of the guide." else "Guide deleted."}</label>
+            <button class="world-tool" align="center" tooltip="Put it back where it was, with its notes (Ctrl+Z)" onclick={try action.call(.undo)}>Undo</button>
+        </row>
+    {/if}
+</column>
