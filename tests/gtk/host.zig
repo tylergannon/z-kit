@@ -75,6 +75,7 @@ extern fn gtk_widget_get_focusable(*Widget) c_int;
 extern fn gtk_widget_get_can_target(*Widget) c_int;
 extern fn gtk_widget_get_cursor(*Widget) ?*anyopaque;
 extern fn gtk_center_box_get_center_widget(*Widget) *Widget;
+extern fn gtk_popover_get_has_arrow(*Widget) c_int;
 extern fn gtk_popover_get_pointing_to(*Widget, *[4]c_int) c_int;
 extern fn g_signal_emit_by_name(*Widget, [*:0]const u8, ...) void;
 extern fn g_find_program_in_path([*:0]const u8) ?[*:0]u8;
@@ -364,7 +365,20 @@ test "Elements: label, separator, style names, sizes and a toggle" {
     try doc.setAttribute(label, .justify, .end);
     try doc.setAttribute(label, .@"align", .center);
     try doc.setAttribute(button, .min_width, 90);
+    // A caption that is an element stands in the middle as well, until told where to.
+    const named = try stage.add(row, .button);
+    const name = try stage.add(named, .label);
     try doc.commit();
+    try equal(0.5, gtk_label_get_xalign(stage.widget(name)));
+    try doc.setAttribute(name, .justify, .fill);
+    try doc.commit();
+    try equal(0, gtk_label_get_xalign(stage.widget(name)));
+    try doc.removeAttribute(name, .justify);
+    try doc.commit();
+    try equal(0.5, gtk_label_get_xalign(stage.widget(name)));
+    try doc.insert(row, name, null);
+    try doc.commit();
+    try equal(0, gtk_label_get_xalign(stage.widget(name)));
     const shown = stage.widget(label);
     try settle(shown);
     try strings("3 left", std.mem.span(gtk.zv_gtk_text(shown)));
@@ -876,6 +890,39 @@ test "Choices: switch, select, number and split tell of the user's change and no
     try equal(80, gtk_paned_get_position(stage.widget(split)));
 }
 
+test "Choices: a pick still to be heard outlives new choices, unless its place is gone" {
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    const doc = &stage.doc;
+    const select = try stage.add(stage.root, .select);
+    var diary: Diary = .{};
+    try diary.listen(&stage, select, &.{.change});
+    try doc.setAttribute(select, .choices, "One\nTwo\nThree");
+    try doc.setAttribute(select, .selected_index, 0);
+    try doc.commit();
+    const shown = stage.widget(select);
+    try settle(shown);
+
+    gtk_drop_down_set_selected(shown, 1);
+    gtk_drop_down_set_selected(shown, 2);
+    try doc.setAttribute(select, .choices, "Uno\nDos\nTres");
+    try doc.commit();
+    try strings("change 2;", diary.take());
+    try equal(2, gtk_drop_down_get_selected(shown));
+    try equal(@as(?u32, 2), try doc.getAttribute(select, .selected_index));
+    // Both go back to what the document last knew of.
+    gtk_drop_down_set_selected(shown, 1);
+    try strings("change 1;", diary.take());
+    gtk_drop_down_set_selected(shown, 0);
+    gtk_drop_down_set_selected(shown, 2);
+    try doc.setAttribute(select, .choices, "A\nB");
+    try doc.commit();
+    try strings("", diary.take());
+    try equal(1, gtk_drop_down_get_selected(shown));
+    try equal(@as(?u32, 1), try doc.getAttribute(select, .selected_index));
+}
+
 test "Choices: a group named in the document holds one, and the mirror agrees" {
     var stage: Stage = undefined;
     try stage.open(false);
@@ -937,6 +984,22 @@ test "List: rows keep order, choice and keyboard through a reorder, and may go w
     try equal(@as(?*Widget, stage.widget(items[2])), gtk_list_box_get_selected_row(box));
     gtk_list_box_select_row(box, null);
     try strings("selected false;", diary.take());
+
+    // Letting go of one row is no answer to the user's having just picked another.
+    try doc.setAttribute(items[2], .selected, true);
+    try doc.commit();
+    gtk_list_box_select_row(box, stage.widget(items[1]));
+    try doc.setAttribute(items[2], .selected, false);
+    try doc.commit();
+    try strings("selected true;", diary.take());
+    try equal(@as(?*Widget, stage.widget(items[1])), gtk_list_box_get_selected_row(box));
+    try equal(@as(?bool, true), try doc.getAttribute(items[1], .selected));
+    // Choosing one is.
+    gtk_list_box_select_row(box, stage.widget(items[0]));
+    try doc.setAttribute(items[2], .selected, true);
+    try doc.commit();
+    try strings("", diary.take());
+    try equal(@as(?*Widget, stage.widget(items[2])), gtk_list_box_get_selected_row(box));
 
     var closer: Closer = .{ .stage = &stage, .doomed = list };
     const destroy = struct {
@@ -1172,6 +1235,63 @@ test "Keys: real ones reach the document first, wherever the keyboard is, and st
     try press("wtype -s 100 z -k Escape");
     try strings("key z;edit;key escape;", diary.take());
     try equal(@as(?bool, false), try doc.getAttribute(popover, .open));
+}
+
+test "Keys: Enter in a number field is heard the first time, after the change it brings" {
+    const found = g_find_program_in_path("wtype") orelse return error.SkipZigTest;
+    g_free(found);
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    const number = try stage.add(stage.root, .number);
+    var diary: Diary = .{};
+    try diary.listen(&stage, number, &.{ .change, .activate });
+    try stage.doc.perform(number, .focus);
+    try stage.doc.perform(number, .select_all);
+    try stage.doc.commit();
+    turn();
+    try press("wtype -s 100 7 -k Return");
+    try strings("change 7;activate;", diary.take());
+    try press("wtype -s 100 -k Return");
+    try strings("activate;", diary.take());
+}
+
+test "Popover: it opens on all that its batch put in it, with an arrow only for a thing" {
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    const doc = &stage.doc;
+    const anchor = try stage.add(stage.root, .overlay);
+    const popover = try stage.add(anchor, .popover);
+    try doc.perform(stage.second, .focus);
+    const body = try stage.add(popover, .column);
+    try doc.setAttribute(popover, .anchor_x, 5);
+    try doc.commit();
+    const shown = stage.widget(popover);
+    try equal(0, gtk_popover_get_has_arrow(shown));
+    turn();
+    // Asked to open first, and filled after.
+    try doc.setAttribute(popover, .open, true);
+    const item = try stage.add(body, .button);
+    try doc.setAttribute(item, .min_height, 90);
+    try doc.commit();
+    try settle(stage.widget(item));
+    try expect(gtk.zv_gtk_focused(stage.host, stage.widget(item)));
+    // Closed by the user or by the document, it gives the keyboard back.
+    gtk_popover_popdown(shown);
+    turn();
+    try expect(gtk.zv_gtk_focused(stage.host, stage.widget(stage.second)));
+    try doc.setAttribute(popover, .open, true);
+    try doc.commit();
+    try settle(stage.widget(item));
+    try expect(gtk.zv_gtk_focused(stage.host, stage.widget(item)));
+    try doc.setAttribute(popover, .open, false);
+    try doc.commit();
+    turn();
+    try expect(gtk.zv_gtk_focused(stage.host, stage.widget(stage.second)));
+    try doc.setAttribute(popover, .anchor_w, 20);
+    try doc.commit();
+    try equal(1, gtk_popover_get_has_arrow(shown));
 }
 
 test "Raw operations: what no document would send is refused" {

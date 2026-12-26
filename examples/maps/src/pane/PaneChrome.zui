@@ -1,0 +1,112 @@
+<script lang="zig">
+const std = @import("std");
+const g = @import("reactive_graph");
+const ui = @import("z_kit").native;
+const zui = @import("zui_rt");
+const PointMenu = @import("PointMenu.zui");
+
+pub const Notice = enum { areas, areas_in_part, not_saved, bundled, no_server };
+pub const Action = enum { zoom_in, zoom_out, notice };
+pub const Readout = struct { lat: f64, lon: f64, zoom: f64 };
+pub const Scale = struct { amount: f64, unit: []const u8, width: u32 };
+/// How much of the bottom edge the scale can have beside the credit.
+pub const Room = enum { wide, narrow, slim };
+
+pub const Props = struct {
+    name: []const u8,
+    second: bool,
+    cursor: g.Memo(ui.sdk.Cursor),
+    /// With two maps open, the one the sidebar follows.
+    active: g.Memo(bool),
+    notice: g.Memo(?Notice),
+    busy: g.Memo(bool),
+    room: g.Memo(Room),
+    transit: g.Memo(bool),
+    readout: g.Memo(?Readout),
+    scale: g.Memo(Scale),
+    on_action: zui.Callback(Action),
+    menu: g.Memo(?PointMenu.View),
+    address: g.Memo(PointMenu.Address),
+    on_choose: zui.Callback(u8),
+    on_dismiss: zui.Callback(void),
+};
+
+readout_buffer: [96]u8 = undefined,
+scale_buffer: [32]u8 = undefined,
+
+/// What the map cannot show right now, in plain words.
+fn noticeText(notice: ?Notice) []const u8 {
+    return switch (notice orelse return "") {
+        .areas => "Offline \u{2014} the map is only saved inside the outlined areas",
+        .areas_in_part => "Offline \u{2014} the map is saved inside the outlined areas, in part where one isn\u{2019}t whole yet",
+        .not_saved => "This area isn\u{2019}t saved for offline use",
+        .bundled => "Offline \u{2014} showing the Portland map that came with the app",
+        .no_server => "Can\u{2019}t reach the map server \u{2014} showing what is saved",
+    };
+}
+
+/// The way out of it. Empty when there is none to offer.
+fn noticeButton(notice: ?Notice) []const u8 {
+    return switch (notice orelse return "") {
+        .areas, .areas_in_part => "Offline Areas",
+        .not_saved => "Go to Portland",
+        .bundled => "",
+        .no_server => "Try Again",
+    };
+}
+
+fn readoutText(self: *Self, readout: ?Readout) ![]const u8 {
+    const at = readout orelse return "";
+    return std.fmt.bufPrint(&self.readout_buffer, "{d:.5}\u{B0} {s}   {d:.5}\u{B0} {s}   \u{B7}   zoom {d:.1}", .{
+        @abs(at.lat), if (at.lat >= 0) "N" else "S", @abs(at.lon), if (at.lon >= 0) "E" else "W", at.zoom,
+    });
+}
+
+fn scaleText(self: *Self, scale: Scale) ![]const u8 {
+    return std.fmt.bufPrint(&self.scale_buffer, "{d} {s}", .{ scale.amount, scale.unit });
+}
+</script>
+
+<!-- The first child gives the view its least size. It is small enough that a narrow tiled window still fits the map beside the directions. -->
+<overlay grow>
+    <surface kind="map-canvas" min_width="180" min_height="220" focusable a11y_label={props.name}
+             cursor={try props.cursor.get()} />
+    <row class="map-frame" class:second={props.second} passthrough hidden={!try props.active.get()} />
+
+    <row class="card map-notice" gap="8" justify="center" align="end" hidden={try props.notice.get() == null}>
+        <label justify="start" wrap="word" max_width="640">{noticeText(try props.notice.get())}</label>
+        <button class="flat" hidden={noticeButton(try props.notice.get()).len == 0}
+                onclick={try props.on_action.call(.notice)}>{noticeButton(try props.notice.get())}</button>
+    </row>
+
+    {#if try props.busy.get()}
+        <row class="card busy-pill" gap="7" justify="center" align="start" passthrough>
+            <spinner />
+            <label justify="start">Finding route…</label>
+        </row>
+    {/if}
+
+    <column class="card zoom-box" justify="end" align="start">
+        <button tooltip="Zoom in (+)" a11y_label="Zoom in" onclick={try props.on_action.call(.zoom_in)}>+</button>
+        <separator />
+        <button tooltip="Zoom out (−)" a11y_label="Zoom out" onclick={try props.on_action.call(.zoom_out)}>−</button>
+    </column>
+
+    <column class="map-corner" class:narrow={try props.room.get() != .wide} class:slim={try props.room.get() == .slim}
+            gap="6" justify="start" align="end" passthrough>
+        <surface kind="transit-key" hidden={!try props.transit.get()} />
+        <label class="card readout" justify="start" hidden={try props.readout.get() == null}>
+            {try readoutText(try props.readout.get())}
+        </label>
+        <row gap="6">
+            <label class="scale-label" justify="start">{try scaleText(try props.scale.get())}</label>
+            <surface kind="scale-bar" align="end" min_height="12" min_width={(try props.scale.get()).width} />
+        </row>
+    </column>
+
+    <label class="attribution" justify="end" align="end" wrap="word" passthrough>
+        © OpenStreetMap contributors · OpenFreeMap · OpenMapTiles
+    </label>
+
+    <PointMenu menu={props.menu} address={props.address} on_choose={props.on_choose} on_dismiss={props.on_dismiss} />
+</overlay>

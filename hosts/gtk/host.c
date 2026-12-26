@@ -55,12 +55,14 @@ typedef struct {
     int max_width, width, height; /* -1 when not given. */
     char *group, *icon, *icon_fallback;
     uint32_t justify;
+    bool justify_given;
     bool grow, grow_given;
     GPtrArray *children; /* Header, list: in the document's order. */
     guint order;     /* List item: its place in that. */
     bool selected;   /* List item. */
     Stamp chosen;    /* List: the selected one. */
     uint32_t selected_index, columns;
+    uint32_t heard_index; /* Select: what the document knows of, while a pick waits to be heard. */
     int position;
     Number number;
     GdkRectangle anchor_rect;
@@ -72,6 +74,7 @@ typedef struct {
     GdkFrameClock *clock; /* Popover, window: set while waiting for that. */
     gulong clock_handler;
     guint ready_source;
+    GtkWidget *before; /* Popover: what had the keyboard when it opened, while that lasts. */
     Header *header;
     GtkWidget *guest_widget;
     void *guest;
@@ -97,7 +100,7 @@ struct ZvGtk {
     guint notice_source;
     Watch watch;
     GPtrArray *windows; /* The window elements. */
-    GPtrArray *untidy;  /* Lists and grids whose children have moved in this batch. */
+    GPtrArray *untidy;  /* What waits for the end of this batch: lists and grids to lay out, popovers to open. */
     size_t batches, edits, toggles, suppressed, clicks, keys, focuses, blurs;
 };
 
@@ -229,6 +232,14 @@ static void forget(ZvGtk *host, uint32_t kind, Stamp target) {
     }
 }
 
+static bool waiting(const ZvGtk *host, uint32_t kind, Stamp target) {
+    for (guint i = 0; i < host->notices->len; ++i) {
+        const Notice *notice = &g_array_index(host->notices, Notice, i);
+        if (notice->kind == kind && same(notice->target.ref, target.ref)) return true;
+    }
+    return false;
+}
+
 static void queue_notice(ZvGtk *host, Notice event) {
     if (event.kind == ZV_CHANGE) forget(host, ZV_CHANGE, event.target);
     g_array_append_val(host->notices, event);
@@ -340,6 +351,15 @@ static void activated(GtkWidget *widget, Node *node) {
     emit(node, (ZvInput){.kind = ZV_ACTIVATE}, NULL);
 }
 
+/*
+ * GTK keeps the first Enter after typing for itself, to read the number with.
+ * This hears the key whatever GTK does, and after the change it may bring.
+ */
+static void number_entered(GtkText *inner, Node *node) {
+    (void)inner;
+    announce(node, ZV_ACTIVATE, 0, 0);
+}
+
 static void changed(GtkEditable *editable, Node *node) {
     node->host->edits++;
     emit(node, (ZvInput){.kind = ZV_EDIT}, gtk_editable_get_text(editable));
@@ -381,6 +401,7 @@ static void picked(GtkDropDown *widget, GParamSpec *property, Node *node) {
     (void)property;
     const guint index = gtk_drop_down_get_selected(widget);
     if (node->host->writing || index == GTK_INVALID_LIST_POSITION) return;
+    if (!waiting(node->host, ZV_CHANGE, node->stamp)) node->heard_index = node->selected_index;
     node->selected_index = index;
     announce(node, ZV_CHANGE, index, 0);
 }
@@ -433,8 +454,22 @@ static void closed(Node *node) {
     announce(node, ZV_TOGGLE, 0, 0);
 }
 
+static void remember(Node *node, GtkWidget *before) {
+    g_set_weak_pointer(&node->before, before);
+}
+
+static bool within(GtkWidget *widget, GtkWidget *outer) {
+    return widget && (widget == outer || gtk_widget_is_ancestor(widget, outer));
+}
+
+/* The keyboard goes back to where it was. GTK would try the anchor only, which often cannot take it. */
 static void popover_closed(GtkPopover *popover, Node *node) {
-    (void)popover;
+    GtkWidget *widget = GTK_WIDGET(popover);
+    GtkRoot *root = gtk_widget_get_root(widget);
+    GtkWidget *focus = root ? gtk_root_get_focus(root) : NULL;
+    if (node->before && root && gtk_widget_get_root(node->before) == root && (!focus || within(focus, widget)))
+        gtk_widget_grab_focus(node->before);
+    remember(node, NULL);
     closed(node);
 }
 
@@ -593,6 +628,11 @@ static void apply_choices(Node *node, const char *text) {
     gtk_drop_down_set_model(GTK_DROP_DOWN(node->widget), G_LIST_MODEL(model));
     g_object_unref(model);
     g_strfreev(choices);
+    /* A pick still to be heard stands, by its place, unless there is no such place any more. */
+    if (node->selected_index < g_list_model_get_n_items(gtk_drop_down_get_model(GTK_DROP_DOWN(node->widget)))
+        || !waiting(node->host, ZV_CHANGE, node->stamp)) return;
+    forget(node->host, ZV_CHANGE, node->stamp);
+    node->selected_index = node->heard_index;
 }
 
 static void apply_choice(Node *node) {
@@ -772,8 +812,10 @@ static bool create(ZvGtk *host, const ZvOp *op) {
             break;
     }
     if (GTK_IS_EDITABLE(widget)) {
-        g_signal_connect(widget, "activate", G_CALLBACK(activated), node);
-        g_signal_connect(gtk_editable_get_delegate(GTK_EDITABLE(widget)), "preedit-changed", G_CALLBACK(composing), node);
+        GtkEditable *inner = gtk_editable_get_delegate(GTK_EDITABLE(widget));
+        if (op->detail == ZV_NUMBER) g_signal_connect_after(inner, "activate", G_CALLBACK(number_entered), node);
+        else g_signal_connect(widget, "activate", G_CALLBACK(activated), node);
+        g_signal_connect(inner, "preedit-changed", G_CALLBACK(composing), node);
     }
     return true;
 }
@@ -859,7 +901,12 @@ static void measure_overlay(GtkWidget *overlay) {
 static void show_floating(Node *node) {
     if (node->kind == ZV_POPOVER) {
         if (!node->open) gtk_popover_popdown(GTK_POPOVER(node->widget));
-        else if (node->ready) gtk_popover_popup(GTK_POPOVER(node->widget));
+        else if (node->ready && !gtk_widget_get_mapped(node->widget)) {
+            GtkRoot *root = gtk_widget_get_root(node->widget);
+            GtkWidget *focus = root ? gtk_root_get_focus(root) : NULL;
+            remember(node, within(focus, node->widget) ? NULL : focus);
+            gtk_popover_popup(GTK_POPOVER(node->widget));
+        }
     } else if (node->open && node->ready) {
         GtkRoot *owner = gtk_widget_get_root(node->anchor);
         gtk_window_set_transient_for(GTK_WINDOW(node->widget), GTK_IS_WINDOW(owner) ? GTK_WINDOW(owner) : NULL);
@@ -935,12 +982,27 @@ static void unparent(GtkWidget *widget) {
     else gtk_widget_unparent(widget);
 }
 
+/* How the lines of a label stand. A caption is in the middle, however wide its button, unless it says otherwise. */
+static void apply_lines(const Node *node, bool caption) {
+    if (!GTK_IS_LABEL(node->widget)) return;
+    const uint32_t side = node->justify_given ? node->justify : caption ? ZV_ALIGN_CENTER : ZV_ALIGN_FILL;
+    GtkLabel *label = GTK_LABEL(node->widget);
+    gtk_label_set_xalign(label, side == ZV_ALIGN_END ? 1 : side == ZV_ALIGN_CENTER ? 0.5f : 0);
+    gtk_label_set_justify(label, side == ZV_ALIGN_END      ? GTK_JUSTIFY_RIGHT
+                                 : side == ZV_ALIGN_CENTER ? GTK_JUSTIFY_CENTER
+                                                           : GTK_JUSTIFY_LEFT);
+}
+
 static void untidy(ZvGtk *host, Node *node) {
     if (!g_ptr_array_find(host->untidy, node, NULL)) g_ptr_array_add(host->untidy, node);
 }
 
 /* Once for a batch, however many of the children moved. */
 static void tidy(Node *node) {
+    if (node->kind == ZV_POPOVER) {
+        show_floating(node);
+        return;
+    }
     if (node->kind == ZV_LIST) {
         for (guint i = 0; i < node->children->len; ++i) ((Node *)g_ptr_array_index(node->children, i))->order = i;
         gtk_list_box_invalidate_sort(GTK_LIST_BOX(node->widget));
@@ -987,7 +1049,7 @@ static void detach(ZvGtk *host, Node *node) {
         case ZV_LINK:
         case ZV_BUTTON:
         case ZV_TOGGLE_BUTTON:
-            if (node->kind == ZV_TEXT_NODE) gtk_label_set_xalign(GTK_LABEL(widget), 0);
+            apply_lines(node, false);
             apply_label(parent);
             break;
     }
@@ -1090,8 +1152,7 @@ static bool place_in(ZvGtk *host, Node *parent, Node *node, const Node *after) {
             if (current == child) return true;
             detach(host, node);
             gtk_button_set_child(GTK_BUTTON(into), child);
-            /* A caption stands in the middle however wide the button is. */
-            if (node->kind == ZV_TEXT_NODE) gtk_label_set_xalign(GTK_LABEL(child), 0.5f);
+            apply_lines(node, true);
             apply_label(parent);
             return true;
         }
@@ -1219,6 +1280,7 @@ static void release(ZvGtk *host, Node *node) {
         g_object_set_data(G_OBJECT(node->widget), "zv-node", NULL);
     }
     detach(host, node);
+    remember(node, NULL);
     drop_guest(node);
     if (node->header) {
         for (int i = 0; i < REGIONS; ++i) g_object_unref(node->header->box[i]);
@@ -1275,21 +1337,17 @@ static GtkAlign alignment(uint32_t value) {
     }
 }
 
-static void apply_justify(ZvGtk *host, Node *node, uint32_t value) {
+static void apply_justify(ZvGtk *host, Node *node, bool given, uint32_t value) {
     node->justify = value;
+    node->justify_given = given;
     Node *parent = lookup(host, node->parent);
     if (parent && parent->kind == ZV_HEADER) {
         lay_out_header(parent);
         title_header(parent);
     }
     gtk_widget_set_halign(node->widget, alignment(value));
-    if (node->kind != ZV_LABEL) return;
-    /* The lines of a wrapped label stand the same way as the label. */
-    GtkLabel *label = GTK_LABEL(node->widget);
-    gtk_label_set_xalign(label, value == ZV_ALIGN_END ? 1 : value == ZV_ALIGN_CENTER ? 0.5f : 0);
-    gtk_label_set_justify(label, value == ZV_ALIGN_END      ? GTK_JUSTIFY_RIGHT
-                                 : value == ZV_ALIGN_CENTER ? GTK_JUSTIFY_CENTER
-                                                            : GTK_JUSTIFY_LEFT);
+    const uint32_t kind = parent ? parent->kind : 0;
+    apply_lines(node, kind == ZV_BUTTON || kind == ZV_TOGGLE_BUTTON || kind == ZV_LINK);
 }
 
 /* The document never sends anything else, but it is not the only thing that could. */
@@ -1355,6 +1413,8 @@ static bool apply_anchor(Node *node, const ZvOp *op, int number) {
     else node->anchor_given &= ~(1u << part);
     const GdkRectangle at = {rect->x, rect->y, MAX(1, rect->width), MAX(1, rect->height)};
     gtk_popover_set_pointing_to(GTK_POPOVER(node->widget), node->anchor_given ? &at : NULL);
+    /* One at a bare point is a menu for that point and starts right there. An arrow is for pointing at a thing. */
+    gtk_popover_set_has_arrow(GTK_POPOVER(node->widget), !node->anchor_given || rect->width || rect->height);
     return true;
 }
 
@@ -1363,10 +1423,15 @@ static bool apply_selected(ZvGtk *host, Node *node, bool selected) {
     node->selected = selected;
     const Node *list = lookup(host, node->parent);
     if (!list) return true;
-    for (guint i = 0; i < list->children->len; ++i)
-        forget(host, ZV_CHANGE, ((const Node *)g_ptr_array_index(list->children, i))->stamp);
     GtkListBox *box = GTK_LIST_BOX(list->widget);
     GtkListBoxRow *row = GTK_LIST_BOX_ROW(node->widget);
+    /* That this one is not chosen says nothing of another the user has just picked. */
+    if (!selected && !gtk_list_box_row_is_selected(row)) {
+        forget(host, ZV_CHANGE, node->stamp);
+        return true;
+    }
+    for (guint i = 0; i < list->children->len; ++i)
+        forget(host, ZV_CHANGE, ((const Node *)g_ptr_array_index(list->children, i))->stamp);
     if (selected) gtk_list_box_select_row(box, row);
     else if (gtk_list_box_row_is_selected(row)) gtk_list_box_unselect_row(box, row);
     return true;
@@ -1417,7 +1482,7 @@ static bool apply_attribute(ZvGtk *host, Node *node, const ZvOp *op, char *text)
             /* A switch pulled tall is not one. */
             gtk_widget_set_valign(widget, !op->present && node->kind == ZV_SWITCH ? GTK_ALIGN_CENTER : alignment(number));
             break;
-        case ZV_ATTR_JUSTIFY: apply_justify(host, node, number); break;
+        case ZV_ATTR_JUSTIFY: apply_justify(host, node, op->present != 0, number); break;
         case ZV_ATTR_GROW:
             node->grow = number != 0;
             node->grow_given = op->present != 0;
@@ -1438,7 +1503,12 @@ static bool apply_attribute(ZvGtk *host, Node *node, const ZvOp *op, char *text)
             node->open = number != 0;
             /* The document has since said, so an earlier closing is no longer news. */
             forget(host, ZV_TOGGLE, node->stamp);
-            show_floating(node);
+            /*
+             * It opens at the size of what is in it, and the keyboard goes to the first thing there that takes
+             * it. So the rest of the batch comes first. Some window systems take down a popup that grows.
+             */
+            if (node->open && node->kind == ZV_POPOVER) untidy(host, node);
+            else show_floating(node);
             break;
         case ZV_ATTR_FOCUSABLE:
             node->focusable = op->present ? number != 0 : -1;
@@ -1482,9 +1552,11 @@ static bool apply_attribute(ZvGtk *host, Node *node, const ZvOp *op, char *text)
         case ZV_ATTR_CHOICES:
         case ZV_ATTR_SELECTED_INDEX:
             if (node->kind != ZV_SELECT) return false;
-            forget(host, ZV_CHANGE, node->stamp);
             if (op->detail == ZV_ATTR_CHOICES) apply_choices(node, text);
-            else node->selected_index = number;
+            else {
+                forget(host, ZV_CHANGE, node->stamp);
+                node->selected_index = number;
+            }
             apply_choice(node);
             break;
         case ZV_ATTR_AMOUNT:
