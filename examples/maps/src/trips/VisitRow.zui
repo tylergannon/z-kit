@@ -1,0 +1,83 @@
+<script lang="zig">
+// A visit keeps its identity through moves, including when a place occurs twice.
+const std = @import("std");
+const g = @import("reactive_graph");
+const Vec = @import("reactive_stores").Vec;
+const Callback = @import("zui_rt").Callback;
+
+pub const Ids = Vec(u32, 24);
+pub const Visit = struct {
+    id: u32 = 0,
+    number: usize = 0,
+    last: bool = false,
+    place: ?[]const u8 = null,
+    label: Vec(u8, 64) = .{ .buffer = @splat(0) },
+    kind: []const u8 = "",
+    arrival: [16]u8 = @splat(0),
+    note: Vec(u8, 72) = .{ .buffer = @splat(0) },
+    leg: [96]u8 = @splat(0),
+};
+pub const Visits = [24]Visit;
+pub const Action = union(enum) { inspect: u32, earlier: u32, later: u32, remove: u32 };
+pub const Props = struct {
+    id: u32,
+    visits: g.Memo(Visits),
+    inspected: g.ReadSignal(?u32),
+    action: Callback(Action),
+};
+
+visit: g.Memo(Visit) = undefined,
+number_buf: [8]u8 = undefined,
+detail_buf: [192]u8 = undefined,
+
+fn init(self: *Self, owner: g.Owner) !void {
+    self.visit = try .new(owner, self.props, find);
+}
+
+fn find(p: Props) !Visit {
+    var guard = try p.visits.read();
+    defer guard.deinit();
+    for (guard.value) |v| if (v.id == p.id) return v;
+    return .{};
+}
+
+fn number(self: *Self) ![]const u8 {
+    return std.fmt.bufPrint(&self.number_buf, "{d}", .{(try self.visit.get()).number});
+}
+
+fn detail(self: *Self) ![]const u8 {
+    const v = try self.visit.get();
+    var n: usize = 0;
+    for ([_][]const u8{ v.kind, std.mem.sliceTo(&v.arrival, 0), v.note.slice() }) |part| {
+        if (part.len == 0) continue;
+        n += (std.fmt.bufPrint(self.detail_buf[n..], "{s}{s}", .{ if (n == 0) "" else " · ", part }) catch break).len;
+    }
+    return self.detail_buf[0..n];
+}
+</script>
+<column class="visit" class:inspected={try inspected.get() == id}>
+    {#if (try visit.get()).number > 1}
+        <label class="leg" ellipsize="end" max_width="64">{std.mem.sliceTo(&(try visit.get()).leg, 0)}</label>
+    {/if}
+    <row class="visit-line" gap="8">
+        <button class="visit-details" grow onclick={try action.call(.{ .inspect = id })}>
+            <row gap="8">
+                <label class="visit-number" align="start" justify="center"
+                       class:start={(try visit.get()).number == 1 and !(try visit.get()).last}
+                       class:end={(try visit.get()).number > 1 and (try visit.get()).last}>{try number()}</label>
+                <column gap="1" grow>
+                    <label class="row-name" ellipsize="end" max_width="64">{(try visit.get()).place orelse if ((try visit.get()).label.len != 0) (try visit.get()).label.slice() else "A place not on this map"}</label>
+                    {#if (try detail()).len != 0}
+                        <label class="dim" ellipsize="end" max_width="64">{try detail()}</label>
+                    {/if}
+                </column>
+            </row>
+        </button>
+        <button class="visit-tool" align="center" tooltip="Visit earlier" a11y_label="Visit earlier"
+                disabled={(try visit.get()).number <= 1} onclick={try action.call(.{ .earlier = id })}>↑</button>
+        <button class="visit-tool" align="center" tooltip="Visit later" a11y_label="Visit later"
+                disabled={(try visit.get()).last} onclick={try action.call(.{ .later = id })}>↓</button>
+        <button class="visit-tool" align="center" tooltip="Remove this visit" a11y_label="Remove this visit"
+                onclick={try action.call(.{ .remove = id })}>✕</button>
+    </row>
+</column>

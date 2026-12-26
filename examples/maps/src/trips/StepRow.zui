@@ -1,0 +1,42 @@
+<script lang="zig">
+// One keyed turn follows the current directions separately from its map highlight.
+const std = @import("std");
+const g = @import("reactive_graph");
+const Callback = @import("zui_rt").Callback;
+
+pub const Step = struct {
+    index: u16,
+    glyph: []const u8,
+    arrive: bool,
+    words: [161]u8 = @splat(0),
+    length: [32]u8 = @splat(0),
+};
+pub const Directions = struct {
+    steps: []const Step = &.{},
+    revision: usize = 0,
+    left_out: usize = 0,
+};
+pub const Props = struct {
+    index: u16,
+    directions: g.Memo(Directions),
+    lit: g.Memo(?u16),
+    show: Callback(u16),
+};
+
+fn step(self: *Self) !*const Step {
+    const rows = (try self.props.directions.get()).steps;
+    // A worker answer can shorten the list before a queued row retires.
+    if (self.props.index >= rows.len) return &.{ .index = 0, .glyph = "", .arrive = false };
+    return &rows[self.props.index];
+}
+</script>
+<button class="step-row" class:arrive={(try step()).arrive} class:lit={try lit.get() == index}
+        tooltip="Show this turn on the map" onclick={try show.call(index)}>
+    <row gap="8">
+        <label class="step-glyph" align="start">{(try step()).glyph}</label>
+        <label class="step-text" grow wrap="word_char" max_width="64">{std.mem.sliceTo(&(try step()).words, 0)}</label>
+        {#if (try step()).length[0] != 0}
+            <label class="step-length" align="start">{std.mem.sliceTo(&(try step()).length, 0)}</label>
+        {/if}
+    </row>
+</button>

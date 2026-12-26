@@ -1,0 +1,367 @@
+<script lang="zig">
+// The trip editor presents one active itinerary, its directions and file actions.
+const std = @import("std");
+const g = @import("reactive_graph");
+const Vec = @import("reactive_stores").Vec;
+const Callback = @import("zui_rt").Callback;
+const VisitRow = @import("VisitRow.zui");
+const StepRow = @import("StepRow.zui");
+
+pub const width = 316;
+pub const Name = Vec(u8, 40);
+pub const Mode = enum { walking, cycling, driving };
+pub const Travel = struct { mode: Mode, option: bool, far: bool };
+pub const Ends = struct { home: bool, work: bool };
+pub const Summary = struct {
+    count: u8,
+    how: []const u8,
+    status: enum { ready, failed, finding, unavailable, stale },
+    service: bool,
+    choice_gone: bool,
+    retry: bool,
+    trouble: [400]u8 = @splat(0),
+    missing: u8,
+    routed: u8,
+    distance: [32]u8 = @splat(0),
+    duration: [32]u8 = @splat(0),
+};
+pub const Choices = struct {
+    shown: bool = false,
+    stale: bool = false,
+    alternate: bool = false,
+    has_alternate: bool = false,
+    duration: [2][32]u8 = @splat(@splat(0)),
+    distance: [2][32]u8 = @splat(@splat(0)),
+    comparison: [96]u8 = @splat(0),
+};
+pub const Inspection = struct {
+    id: ?u32 = null,
+    number: usize = 0,
+    place: ?[]const u8 = null,
+    label: Vec(u8, 64) = .{ .buffer = @splat(0) },
+    again: ?[]const u8 = null,
+    note: Vec(u8, 72) = .{ .buffer = @splat(0) },
+    time: [16]u8 = @splat(0),
+};
+pub const Trail = struct {
+    status: enum { idle, recording, finished },
+    count: u32,
+    pace: u32,
+    routed: bool,
+    stale: bool,
+};
+pub const Notice = union(enum) {
+    none, saved, exported, reopened, full, no_file, unreadable, not_a_trip, failed,
+    merged: struct { kept: u8, added: u8, removed: u8 },
+    confirm_new: u8,
+};
+pub const Action = union(enum) {
+    name: []const u8, mode: Mode, option: bool, alternate: bool,
+    home_from, home_to, work_from, work_to, show_all, retry, from_saved, reverse, swap,
+    note: []const u8, arrive: bool, earlier, later,
+    record, export_trail, new, save, reopen, merge,
+};
+pub const Props = struct {
+    name: g.Memo(Name),
+    travel: g.Memo(Travel),
+    ends: g.Memo(Ends),
+    saved: g.Memo(usize),
+    summary: g.Memo(Summary),
+    busy: g.Memo(bool),
+    choices: g.Memo(Choices),
+    ids: g.Memo(VisitRow.Ids),
+    visits: g.Memo(VisitRow.Visits),
+    inspected: g.ReadSignal(?u32),
+    inspection: g.Memo(Inspection),
+    directions: g.Memo(StepRow.Directions),
+    lit: g.Memo(?u16),
+    notice: g.Memo(Notice),
+    trail: g.Memo(Trail),
+    action: Callback(Action),
+    visit_action: Callback(VisitRow.Action),
+    show_turn: Callback(u16),
+};
+
+name_error: g.RwSignal(bool) = undefined,
+note_error: g.RwSignal(?u32) = undefined,
+summary_buf: [256]u8 = undefined,
+notice_buf: [160]u8 = undefined,
+status_buf: [64]u8 = undefined,
+removed_buf: [512]u8 = undefined,
+heading_buf: [32]u8 = undefined,
+saved_buf: [48]u8 = undefined,
+more_buf: [96]u8 = undefined,
+
+const rejected = "No room for that: it would not fit whole, so nothing was added.";
+fn init(self: *Self, owner: g.Owner) !void {
+    self.name_error = try .new(owner, false);
+    self.note_error = try .new(owner, null);
+    _ = try g.RenderEffect.new(owner, self, clearNameError);
+    _ = try g.RenderEffect.new(owner, self, clearNoteError);
+}
+
+fn clearNameError(self: *Self) !void {
+    try self.props.name.track();
+    if (try self.name_error.getUntracked()) try self.name_error.set(false);
+}
+
+fn clearNoteError(self: *Self) !void {
+    try self.props.inspected.track();
+    try self.props.inspection.track();
+    if (try self.note_error.getUntracked() != null) try self.note_error.set(null);
+}
+
+fn editName(self: *Self, value: []const u8) !void {
+    try self.name_error.set(false);
+    try self.props.action.call(.{ .name = value });
+}
+
+fn editNote(self: *Self, value: []const u8) !void {
+    try self.note_error.set(null);
+    try self.props.action.call(.{ .note = value });
+}
+
+fn optionText(mode: Mode) []const u8 {
+    return switch (mode) {
+        .walking => "Prefer quieter streets",
+        .cycling => "Prefer greenways and bike lanes",
+        .driving => "Avoid highways and main roads",
+    };
+}
+
+fn summaryText(self: *Self, s: Summary) ![]const u8 {
+    if (s.count == 0) return "";
+    if (s.count == 1) return "1 visit · now choose the other end: open a place and choose Directions To or From, or right-click the map.";
+    const buf = &self.summary_buf;
+    const distance = std.mem.sliceTo(&s.distance, 0);
+    const duration = std.mem.sliceTo(&s.duration, 0);
+    return switch (s.status) {
+        .failed => std.fmt.bufPrint(buf, "{d} visits · no directions", .{s.count}),
+        .finding => std.fmt.bufPrint(buf, "{d} visits · finding directions…", .{s.count}),
+        .unavailable => std.fmt.bufPrint(buf, "{d} visits · directions could not be worked out", .{s.count}),
+        .stale => std.fmt.bufPrint(buf, "{d} visits · Previous route · recalculating", .{s.count}),
+        .ready => if (s.missing == 0)
+            std.fmt.bufPrint(buf, "{d} visits · {s} · {s} {s}", .{ s.count, distance, duration, s.how })
+        else if (s.routed == 0)
+            std.fmt.bufPrint(buf, "{d} visits · no directions found {s}", .{ s.count, s.how })
+        else
+            std.fmt.bufPrint(buf, "{d} visits · {s} · {s} {s}, not counting {d} {s} without directions", .{
+                s.count, distance, duration, s.how, s.missing, if (s.missing == 1) "leg" else "legs",
+            }),
+    };
+}
+
+fn routeTip(taken: bool) []const u8 {
+    return if (taken) "The route taken: the solid line on the map" else "The other way: the dashed line on the map. Click to take it.";
+}
+
+fn savedText(self: *Self) ![]const u8 {
+    return std.fmt.bufPrint(&self.saved_buf, "Start from Saved ({d})", .{try self.props.saved.get()});
+}
+
+fn moreText(self: *Self) ![]const u8 {
+    return std.fmt.bufPrint(&self.more_buf, "And {d} more turns. The whole line is on the map.", .{(try self.props.directions.get()).left_out});
+}
+
+fn heading(self: *Self) ![]const u8 {
+    return std.fmt.bufPrint(&self.heading_buf, "VISIT {d} OF {d}", .{(try self.props.inspection.get()).number, (try self.props.ids.get()).len});
+}
+
+fn removed(self: *Self) ![]const u8 {
+    const place = (try self.props.inspection.get()).again orelse return "This visit is no longer in the trip. It will show again here if a merge brings it back.";
+    return std.fmt.bufPrint(&self.removed_buf, "This visit was removed. The trip still has another visit to {s}; choose it in the list to edit that one.", .{place});
+}
+
+fn statusText(self: *Self, t: Trail) ![]const u8 {
+    return switch (t.status) {
+        .idle => if (t.routed) std.fmt.bufPrint(&self.status_buf, "Plays at {d}× speed", .{t.pace}) else "Needs a route",
+        .recording => std.fmt.bufPrint(&self.status_buf, "Recording · {d} points", .{t.count}),
+        .finished => std.fmt.bufPrint(&self.status_buf, "{d} points recorded", .{t.count}),
+    };
+}
+
+fn problem(n: Notice) bool {
+    return switch (n) {
+        .none, .saved, .exported, .reopened, .merged => false,
+        else => true,
+    };
+}
+
+fn noticeText(self: *Self, n: Notice) ![]const u8 {
+    return switch (n) {
+        .none => "",
+        .saved => "Saved",
+        .exported => "Trail exported",
+        .reopened => "Reopened the saved trip",
+        .merged => |m| std.fmt.bufPrint(&self.notice_buf, "Merged: {d} kept, {d} added, {d} removed", .{m.kept, m.added, m.removed}),
+        .confirm_new => |count| if (count == 1) "Press Discard to throw away this visit. Save first to keep it." else "Press Discard to throw away these visits. Save first to keep them.",
+        .full => std.fmt.bufPrint(&self.notice_buf, "This trip has {d} visits, as many as a trip holds. Nothing was added. Remove a visit to add another.", .{(try self.props.ids.get()).buffer.len}),
+        .no_file => "There is no saved trip yet",
+        .unreadable => "That file could not be read",
+        .not_a_trip => "That file is not a trip, so nothing was changed",
+        .failed => "The trip could not be saved",
+    };
+}
+</script>
+
+<column class="trip-panel" min_width={width} grow>
+    <field id="trip-name" class="trip-name" placeholder="Name this trip" a11y_label="Trip name" max_bytes="40"
+           value={(try name.get()).slice()} oninput={try editName(event.data.edit)}
+           onreject={try name_error.set(true)} class:error={try name_error.get()} tooltip={if (try name_error.get()) rejected else ""} />
+    {#if (try ends.get()).home or (try ends.get()).work}
+        <row class="trip-ends" gap="10">
+            {#if (try ends.get()).home}
+                <row gap="4">
+                    <label class="trip-end-word">Home</label>
+                    <row class="linked">
+                        <button class="trip-end" tooltip="Start the trip at Home" a11y_label="Start the trip at Home" onclick={try action.call(.home_from)}>From</button>
+                        <button class="trip-end" tooltip="End the trip at Home" a11y_label="End the trip at Home" onclick={try action.call(.home_to)}>To</button>
+                    </row>
+                </row>
+            {/if}
+            {#if (try ends.get()).work}
+                <row gap="4">
+                    <label class="trip-end-word">Work</label>
+                    <row class="linked">
+                        <button class="trip-end" tooltip="Start the trip at Work" a11y_label="Start the trip at Work" onclick={try action.call(.work_from)}>From</button>
+                        <button class="trip-end" tooltip="End the trip at Work" a11y_label="End the trip at Work" onclick={try action.call(.work_to)}>To</button>
+                    </row>
+                </row>
+            {/if}
+        </row>
+    {/if}
+    <row class="linked mode-switch" equal>
+        <toggle group="travel" checked={(try travel.get()).mode == .walking} onchange={if (event.data.toggle) try action.call(.{ .mode = .walking })}>Walk</toggle>
+        <toggle group="travel" checked={(try travel.get()).mode == .cycling} onchange={if (event.data.toggle) try action.call(.{ .mode = .cycling })}>Cycle</toggle>
+        <toggle group="travel" checked={(try travel.get()).mode == .driving} onchange={if (event.data.toggle) try action.call(.{ .mode = .driving })}>Drive</toggle>
+    </row>
+    {#if !(try travel.get()).far}
+        <row class="trip-option">
+            <checkbox a11y_label={optionText((try travel.get()).mode)} checked={(try travel.get()).option}
+                      onchange={try action.call(.{ .option = event.data.toggle })} />
+            <button class="check-caption" focusable="false" onclick={try action.call(.{ .option = !(try travel.get()).option })}>{optionText((try travel.get()).mode)}</button>
+        </row>
+    {/if}
+    <row gap="6">
+        <label class="trip-summary" grow justify="start" wrap="word" max_width="120" hidden={(try ids.get()).len == 0}>{try summaryText(try summary.get())}</label>
+        {#if try busy.get()}
+            <spinner class="trip-spinner" align="center" tooltip="Working out directions" />
+        {/if}
+        <button class="show-all" align="center" tooltip="Fit the whole trip on the map" hidden={(try ids.get()).len == 0}
+                onclick={try action.call(.show_all)}>Show All</button>
+    </row>
+    {#if (try summary.get()).count >= 2 and (try summary.get()).status == .ready}
+        <label class="trip-source" wrap="word" max_width="144">{if ((try summary.get()).service) "From the routing service · times are without traffic" else "Worked out on this computer · no connection used"}{if ((try summary.get()).choice_gone) "\nThe route you chose before is not offered now. This is the one suggested." else ""}</label>
+    {:else if (try summary.get()).status == .failed}
+        <column class="trip-trouble" gap="6">
+            <label wrap="word" max_width="144">{std.mem.sliceTo(&(try summary.get()).trouble, 0)}</label>
+            {#if (try summary.get()).retry}
+                <button justify="start" tooltip="Ask the routing service for these directions again" onclick={try action.call(.retry)}>Try Again</button>
+            {/if}
+        </column>
+    {/if}
+    {#if (try choices.get()).shown}
+        <row class="linked route-choice" equal class:stale={(try choices.get()).stale} disabled={(try choices.get()).stale}>
+            <toggle group="route" checked={!(try choices.get()).alternate} tooltip={routeTip(!(try choices.get()).alternate)}
+                    onchange={if (event.data.toggle) try action.call(.{ .alternate = false })}>
+                <column align="center">
+                    <label justify="center" ellipsize="end" max_width="192">Route A · {std.mem.sliceTo(&(try choices.get()).duration[0], 0)}</label>
+                    <label justify="center" ellipsize="end" max_width="192">{std.mem.sliceTo(&(try choices.get()).distance[0], 0)}</label>
+                </column>
+            </toggle>
+            <toggle group="route" checked={(try choices.get()).alternate} disabled={!(try choices.get()).has_alternate}
+                    tooltip={routeTip((try choices.get()).alternate)} onchange={if (event.data.toggle) try action.call(.{ .alternate = true })}>
+                <column align="center">
+                    {#if (try choices.get()).has_alternate}
+                        <label justify="center" ellipsize="end" max_width="192">Route B · {std.mem.sliceTo(&(try choices.get()).duration[1], 0)}</label>
+                        <label justify="center" ellipsize="end" max_width="192">{std.mem.sliceTo(&(try choices.get()).distance[1], 0)}</label>
+                        <label class="comparison-text" justify="center" ellipsize="end" max_width="208">{std.mem.sliceTo(&(try choices.get()).comparison, 0)}</label>
+                    {:else}
+                        <label justify="center">No other route</label>
+                    {/if}
+                </column>
+            </toggle>
+        </row>
+    {/if}
+    {#if (try ids.get()).len != 0}
+        <scroll grow>
+            <column>
+                <column class="trip-list" id="trip-visits">
+                    {#each try ids.get() as visit_id (visit_id)}
+                        <VisitRow id={visit_id} visits={visits} inspected={inspected} action={visit_action} />
+                    {/each}
+                </column>
+                <row class="trip-reorder">
+                    <button class="trip-reverse" hidden={(try ids.get()).len < 2} tooltip="Make the trip the other way round: the last visit first" onclick={try action.call(.reverse)}>⇅ Reverse</button>
+                    <button class="trip-reverse" hidden={(try ids.get()).len < 3} tooltip="The first visit and the last change places. The visits between stay in order." onclick={try action.call(.swap)}>Swap Start and End</button>
+                </row>
+                {#if (try directions.get()).steps.len != 0}
+                    <label class="section steps-head" disabled={(try choices.get()).stale}>DIRECTIONS</label>
+                    <column id="trip-steps" class="steps" disabled={(try choices.get()).stale}>
+                        {#each (try directions.get()).steps as turn (turn.index)}
+                            <StepRow index={turn.index} directions={directions} lit={lit} show={show_turn} />
+                        {/each}
+                        {#if (try directions.get()).left_out != 0}
+                            <label class="dim more-steps" wrap="word" max_width="144">{try moreText()}</label>
+                        {/if}
+                    </column>
+                {/if}
+            </column>
+        </scroll>
+    {:else}
+        <column class="empty" gap="6" grow>
+            <label class="empty-title">No visits yet</label>
+            <label wrap="word" max_width="224">Right-click anywhere on the map and choose Directions From Here or Directions To Here, or open a place and choose Directions. In downtown Portland a place also has Add to Trip.</label>
+            {#if try saved.get() != 0}
+                <button class="from-saved" justify="start" tooltip="Add every place you saved as a visit" onclick={try action.call(.from_saved)}>{try savedText()}</button>
+            {/if}
+        </column>
+    {/if}
+    {#if try inspected.get() != null}
+        <column class="inspector" gap="4">
+            {#if (try inspection.get()).number == 0}
+                <label class="section">VISIT REMOVED</label>
+                <label class="dim" wrap="word" max_width="240">{try removed()}</label>
+            {:else}
+                <label class="section">{try heading()}</label>
+                <label class="insp-title" ellipsize="end" max_width="64">{(try inspection.get()).place orelse if ((try inspection.get()).label.len > 0) (try inspection.get()).label.slice() else "A place not on this map"}</label>
+                <column gap="6">
+                    <field id="trip-note" placeholder="Add a note for this visit" a11y_label="Note for this visit" max_bytes="72"
+                           value={(try inspection.get()).note.slice()} oninput={try editNote(event.data.edit)}
+                           onreject={try note_error.set(try inspected.get())} class:error={try note_error.get() == try inspected.get()}
+                           tooltip={if (try note_error.get() == try inspected.get()) rejected else ""} />
+                    <row gap="6">
+                        <row>
+                            <checkbox a11y_label="Arrive by" checked={(try inspection.get()).time[0] != 0} onchange={try action.call(.{ .arrive = event.data.toggle })} />
+                            <button class="check-caption" focusable="false" onclick={try action.call(.{ .arrive = (try inspection.get()).time[0] == 0 })}>Arrive by</button>
+                        </row>
+                        <label class="arrival-time" grow>{if ((try inspection.get()).time[0] == 0) "any time" else std.mem.sliceTo(&(try inspection.get()).time, 0)}</label>
+                        <button class="step" a11y_label="Arrive 15 minutes earlier" tooltip="15 minutes earlier" disabled={(try inspection.get()).time[0] == 0} onclick={try action.call(.earlier)}>−</button>
+                        <button class="step" a11y_label="Arrive 15 minutes later" tooltip="15 minutes later" disabled={(try inspection.get()).time[0] == 0} onclick={try action.call(.later)}>+</button>
+                    </row>
+                </column>
+            {/if}
+        </column>
+    {/if}
+    {#if try notice.get() != .none}
+        <label class="trip-notice" class:problem={problem(try notice.get())} wrap="word" max_width="264">{try noticeText(try notice.get())}</label>
+    {/if}
+    <separator class="trail-divider" />
+    <row class="trail" gap="6">
+        <column gap="1" grow align="center">
+            <label class="trail-title">Simulated GPS trail</label>
+            <label class="dim" ellipsize="end" max_width="64">{try statusText(try trail.get())}</label>
+        </column>
+        <button align="center" disabled={(try trail.get()).status != .recording and !(try trail.get()).routed}
+                tooltip={if ((try trail.get()).status == .recording) "Stop recording" else "Walk the route on show and record where the simulated GPS goes"}
+                onclick={try action.call(.record)}>{if ((try trail.get()).status == .recording) "Stop" else "Record"}</button>
+        <button align="center" disabled={(try trail.get()).status != .finished or (try trail.get()).count <= 1 or (try trail.get()).stale}
+                tooltip="Save the recorded trail as a GPX file" onclick={try action.call(.export_trail)}>Export…</button>
+    </row>
+    <row class="trip-files" gap="6" equal>
+        <button tooltip="Start an empty trip" onclick={try action.call(.new)}>{if (try notice.get() == .confirm_new) "Discard" else "New"}</button>
+        <button tooltip="Write this trip to its file" onclick={try action.call(.save)}>Save</button>
+        <button tooltip="Drop unsaved changes and load the saved trip again" onclick={try action.call(.reopen)}>Reopen</button>
+        <button tooltip="Fold another copy of this trip into the open one, keeping what you have open" onclick={try action.call(.merge)}>Merge…</button>
+    </row>
+</column>
