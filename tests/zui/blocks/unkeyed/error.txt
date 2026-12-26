@@ -1,0 +1,3 @@
+tests/zui/blocks/unkeyed/input.zui:2:25: error: keyed each requires '(key)' after the item or index
+    {#each items as item}
+                        ^
