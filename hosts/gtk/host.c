@@ -1,5 +1,6 @@
 #include "host.h"
 #include <gtk/gtk.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -10,16 +11,29 @@ typedef struct {
 
 typedef struct {
     Stamp target;
-    uint32_t kind;
+    uint32_t kind, value;
+    double real;
 } Notice;
+
+/* Where the keyboard is in one window. */
+typedef struct {
+    ZvGtk *host;
+    GtkRoot *root;
+    gulong handler;
+    Stamp focused;
+} Watch;
 
 enum { REGION_START, REGION_CENTER, REGION_END, REGIONS };
 
-/* A header bar's children in the document's order, and the box each region lives in. */
+/* The box each region of a header bar lives in. */
 typedef struct {
     GtkWidget *box[REGIONS];
-    GPtrArray *children;
 } Header;
+
+/* What a number field has been given. GTK would clamp to a range not yet complete. */
+typedef struct {
+    double amount, min, max, step;
+} Number;
 
 /* One native counterpart of a document node. Its address is stable. */
 typedef struct {
@@ -29,17 +43,33 @@ typedef struct {
     Stamp stamp;
     uint32_t kind;
     ZvRef parent;
-    GtkEventController *keys;
+    GtkEventController *keys; /* A window's, a popover's, or an embedded root's. */
     char *text;
     char *label;     /* The accessible name the document gave. */
     char **classes;  /* The style names the document added, and only those. */
     int min_width, min_height;
     int focusable;   /* -1 when not given. */
+    bool focusable_default;
+    bool composing;  /* An input method is still putting its text together. */
+    gint64 max_bytes; /* -1 when not given. */
+    int max_width, width, height; /* -1 when not given. */
+    char *group, *icon, *icon_fallback;
     uint32_t justify;
     bool grow, grow_given;
-    bool open;       /* Popover: what the document wants, or the user last did. */
-    bool ready;      /* Popover: the window it hangs from has been drawn. */
-    GdkFrameClock *clock; /* Popover: set while waiting for that. */
+    GPtrArray *children; /* Header, list: in the document's order. */
+    guint order;     /* List item: its place in that. */
+    bool selected;   /* List item. */
+    Stamp chosen;    /* List: the selected one. */
+    uint32_t selected_index, columns;
+    int position;
+    Number number;
+    GdkRectangle anchor_rect;
+    unsigned anchor_given;
+    Watch *watch;    /* Window. */
+    GtkWidget *anchor; /* Popover, window: what it hangs from. */
+    bool open;       /* Popover, window: what the document wants, or the user last did. */
+    bool ready;      /* Popover, window: the window it hangs from has been drawn. */
+    GdkFrameClock *clock; /* Popover, window: set while waiting for that. */
     gulong clock_handler;
     guint ready_source;
     Header *header;
@@ -65,9 +95,9 @@ struct ZvGtk {
      */
     GArray *notices;
     guint notice_source;
-    Stamp focused;
-    GtkRoot *focus_root;
-    gulong focus_handler;
+    Watch watch;
+    GPtrArray *windows; /* The window elements. */
+    GPtrArray *untidy;  /* Lists and grids whose children have moved in this batch. */
     size_t batches, edits, toggles, suppressed, clicks, keys, focuses, blurs;
 };
 
@@ -79,6 +109,14 @@ static Node *lookup(ZvGtk *host, ZvRef ref) {
 
 static bool same(ZvRef a, ZvRef b) {
     return a.slot == b.slot && a.generation == b.generation;
+}
+
+static bool floats(const Node *node) {
+    return node->kind == ZV_POPOVER || node->kind == ZV_WINDOW;
+}
+
+static bool is_text(const Node *node) {
+    return node->kind == ZV_FIELD || node->kind == ZV_SEARCH;
 }
 
 static void stop(ZvGtk *host) {
@@ -100,9 +138,14 @@ static ZvGtk *new_host(uint32_t version, ZvDispatchInput dispatch, void *user) {
     host->dispatch = dispatch;
     host->user = user;
     host->notices = g_array_new(FALSE, FALSE, sizeof(Notice));
+    host->watch.host = host;
+    host->windows = g_ptr_array_new();
+    host->untidy = g_ptr_array_new();
     host->surfaces = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     return host;
 }
+
+static GtkEventController *add_keys(ZvGtk *host, GtkWidget *widget);
 
 ZvGtk *zv_gtk_new(uint32_t version, ZvDispatchInput dispatch, void *user, const char *title, int width, int height) {
     ZvGtk *host = new_host(version, dispatch, user);
@@ -112,6 +155,7 @@ ZvGtk *zv_gtk_new(uint32_t version, ZvDispatchInput dispatch, void *user, const 
     gtk_window_set_title(host->window, title);
     gtk_window_set_default_size(host->window, width, height);
     g_signal_connect(host->window, "close-request", G_CALLBACK(close_window), host);
+    add_keys(host, GTK_WIDGET(host->window));
     return host;
 }
 
@@ -146,28 +190,24 @@ void zv_gtk_register_surface(ZvGtk *host, const char *kind, ZvGtkSurface surface
 
 /* Input. */
 
-static void send(ZvGtk *host, Stamp target, uint32_t kind, uint32_t checked, const char *text,
-                 uint32_t key, uint32_t modifiers) {
-    const ZvInput input = {
-        .kind = kind,
-        .checked = checked,
-        .target = target.ref,
-        .attachment = target.attachment,
-        .bytes = (const uint8_t *)text,
-        .len = text ? strlen(text) : 0,
-        .key = key,
-        .modifiers = modifiers,
-        .source = ZV_SOURCE_NATIVE,
-    };
-    if (host->dispatch(host->user, ZV_ABI_VERSION, &input)) stop(host);
+/* Whether the document asked for what comes next not to be done. */
+static bool send(ZvGtk *host, Stamp target, ZvInput input) {
+    input.target = target.ref;
+    input.attachment = target.attachment;
+    input.source = ZV_SOURCE_NATIVE;
+    const int answer = host->dispatch(host->user, ZV_ABI_VERSION, &input);
+    if (answer != ZV_CONTINUE && answer != ZV_PREVENT) stop(host);
+    return answer == ZV_PREVENT;
 }
 
-/* Delivers what was waiting on entry. A handler that moves the focus adds more for the next turn. */
+/* Delivers what was waiting on entry. What a handler adds is left for the next turn. */
 static void drain_notices(ZvGtk *host) {
     for (guint left = host->notices->len; left && host->notices->len && !host->stopped; --left) {
         const Notice event = g_array_index(host->notices, Notice, 0);
         g_array_remove_index(host->notices, 0);
-        send(host, event.target, event.kind, 0, NULL, ZV_KEY_NONE, 0);
+        const bool toggle = event.kind == ZV_TOGGLE;
+        send(host, event.target, (ZvInput){.kind = event.kind, .checked = toggle ? event.value : 0,
+                                           .value = toggle ? 0 : event.value, .real = event.real});
     }
     if (!host->notices->len) g_clear_handle_id(&host->notice_source, g_source_remove);
 }
@@ -181,40 +221,63 @@ static gboolean notice_turn(gpointer user) {
     return G_SOURCE_REMOVE;
 }
 
-static void queue_notice(ZvGtk *host, uint32_t kind, Stamp target) {
-    const Notice event = {.target = target, .kind = kind};
+/* A change not yet heard gives way to a later one. */
+static void forget(ZvGtk *host, uint32_t kind, Stamp target) {
+    for (guint i = host->notices->len; i-- > 0;) {
+        const Notice *notice = &g_array_index(host->notices, Notice, i);
+        if (notice->kind == kind && same(notice->target.ref, target.ref)) g_array_remove_index(host->notices, i);
+    }
+}
+
+static void queue_notice(ZvGtk *host, Notice event) {
+    if (event.kind == ZV_CHANGE) forget(host, ZV_CHANGE, event.target);
     g_array_append_val(host->notices, event);
     if (!host->notice_source) host->notice_source = g_idle_add_full(G_PRIORITY_HIGH, notice_turn, host, NULL);
 }
 
+/* For what GTK tells of while it is still at work on the widget. */
+static void announce(const Node *node, uint32_t kind, uint32_t value, double real) {
+    ZvGtk *host = node->host;
+    if (host->writing) host->suppressed++;
+    else if (!host->stopped && gtk_widget_get_root(node->widget))
+        queue_notice(host, (Notice){.target = node->stamp, .kind = kind, .value = value, .real = real});
+}
+
 static bool reports_focus(const Node *node) {
-    return node->kind == ZV_FIELD || node->kind == ZV_BUTTON || node->kind == ZV_CHECKBOX ||
-           node->kind == ZV_TOGGLE_BUTTON;
+    switch (node->kind) {
+        case ZV_FIELD: case ZV_BUTTON: case ZV_CHECKBOX: case ZV_TOGGLE_BUTTON: case ZV_SWITCH:
+        case ZV_SELECT: case ZV_NUMBER: case ZV_SEARCH: case ZV_LINK: case ZV_LIST_ITEM: return true;
+        default: return false;
+    }
+}
+
+/* The document's node a widget is part of. Another document may be nested in a surface. */
+static Node *node_of(const ZvGtk *host, GtkWidget *widget) {
+    for (; widget; widget = gtk_widget_get_parent(widget)) {
+        Node *node = g_object_get_data(G_OBJECT(widget), "zv-node");
+        if (node && node->host == host) return node;
+    }
+    return NULL;
 }
 
 /*
  * The window's own word on where the keyboard is. A controller on each widget
  * is told nothing when its widget is disabled, and is then out of step for good.
  */
-static void follow_focus(ZvGtk *host) {
-    Stamp now = {0};
-    GtkWidget *widget = host->focus_root ? gtk_root_get_focus(host->focus_root) : NULL;
-    for (; widget; widget = gtk_widget_get_parent(widget)) {
-        const Node *node = g_object_get_data(G_OBJECT(widget), "zv-node");
-        if (!node) continue;
-        if (node->host == host && reports_focus(node)) now = node->stamp;
-        break;
-    }
-    if (same(now.ref, host->focused.ref) && now.attachment == host->focused.attachment) return;
-    const Stamp before = host->focused;
-    host->focused = now;
+static void follow_focus(Watch *watch) {
+    ZvGtk *host = watch->host;
+    const Node *node = watch->root ? node_of(host, gtk_root_get_focus(watch->root)) : NULL;
+    const Stamp now = node && reports_focus(node) ? node->stamp : (Stamp){0};
+    if (same(now.ref, watch->focused.ref) && now.attachment == watch->focused.attachment) return;
+    const Stamp before = watch->focused;
+    watch->focused = now;
     if (before.ref.generation) {
         host->blurs++;
-        queue_notice(host, ZV_BLUR, before);
+        queue_notice(host, (Notice){.target = before, .kind = ZV_BLUR});
     }
     if (now.ref.generation) {
         host->focuses++;
-        queue_notice(host, ZV_FOCUS, now);
+        queue_notice(host, (Notice){.target = now, .kind = ZV_FOCUS});
     }
 }
 
@@ -223,78 +286,162 @@ static void focus_moved(GObject *root, GParamSpec *property, gpointer user) {
     follow_focus(user);
 }
 
-static void follow_root(ZvGtk *host, GtkRoot *root) {
-    if (root == host->focus_root) return;
-    if (host->focus_root) g_signal_handler_disconnect(host->focus_root, host->focus_handler);
-    g_set_weak_pointer(&host->focus_root, root);
-    if (root) host->focus_handler = g_signal_connect(root, "notify::focus-widget", G_CALLBACK(focus_moved), host);
-    follow_focus(host);
+static void follow_root(Watch *watch, GtkRoot *root) {
+    if (root == watch->root) return;
+    if (watch->root) g_signal_handler_disconnect(watch->root, watch->handler);
+    g_set_weak_pointer(&watch->root, root);
+    if (root) watch->handler = g_signal_connect(root, "notify::focus-widget", G_CALLBACK(focus_moved), watch);
+    follow_focus(watch);
 }
 
 static void root_changed(GObject *widget, GParamSpec *property, gpointer user) {
     (void)property;
-    follow_root(user, gtk_widget_get_root(GTK_WIDGET(widget)));
+    follow_root(&((ZvGtk *)user)->watch, gtk_widget_get_root(GTK_WIDGET(widget)));
 }
 
-static void emit(Node *node, uint32_t kind, uint32_t checked, const char *text, uint32_t key, uint32_t modifiers) {
+static bool emit(Node *node, ZvInput input, const char *text) {
     ZvGtk *host = node->host;
     /*
      * Writing one widget can change another: setting one radio button clears
      * the rest of its group. None of it is the user's doing.
      */
-    if (host->writing && (kind == ZV_EDIT || kind == ZV_TOGGLE)) {
+    if (host->writing && input.kind != ZV_CLICK && input.kind != ZV_KEYDOWN) {
         host->suppressed++;
-        return;
+        return false;
     }
-    if (host->stopped || !gtk_widget_get_root(node->widget)) return;
+    if (host->stopped || !gtk_widget_get_root(node->widget)) return false;
     /* A handler may destroy the widget or alter its text. */
     const Stamp target = node->stamp;
     char *owned = g_strdup(text);
+    input.bytes = (const uint8_t *)owned;
+    input.len = owned ? strlen(owned) : 0;
     drain_notices(host);
-    if (!host->stopped && lookup(host, target.ref)) send(host, target, kind, checked, owned, key, modifiers);
+    const bool prevented = !host->stopped && lookup(host, target.ref) && send(host, target, input);
     g_free(owned);
+    return prevented;
 }
 
 static void clicked(GtkWidget *widget, Node *node) {
     (void)widget;
     node->host->clicks++;
-    emit(node, ZV_CLICK, 0, NULL, ZV_KEY_NONE, 0);
+    emit(node, (ZvInput){.kind = ZV_CLICK}, NULL);
+}
+
+/* GTK opens the address unless this says it has been seen to. */
+static gboolean link_clicked(GtkLinkButton *widget, Node *node) {
+    const char *uri = gtk_link_button_get_uri(widget);
+    const bool leads = uri && *uri;
+    node->host->clicks++;
+    return emit(node, (ZvInput){.kind = ZV_CLICK}, NULL) || !leads;
+}
+
+static void activated(GtkWidget *widget, Node *node) {
+    (void)widget;
+    emit(node, (ZvInput){.kind = ZV_ACTIVATE}, NULL);
 }
 
 static void changed(GtkEditable *editable, Node *node) {
     node->host->edits++;
-    emit(node, ZV_EDIT, 0, gtk_editable_get_text(editable), ZV_KEY_NONE, 0);
+    emit(node, (ZvInput){.kind = ZV_EDIT}, gtk_editable_get_text(editable));
+}
+
+/* All of it or none, so that no character is cut in two. */
+static void inserting(GtkEditable *inner, const char *text, int len, int *position, Node *node) {
+    (void)position;
+    if (node->host->writing || node->max_bytes < 0) return;
+    const size_t more = len < 0 ? strlen(text) : (size_t)len;
+    if (strlen(gtk_editable_get_text(inner)) + more <= (size_t)node->max_bytes) return;
+    g_signal_stop_emission_by_name(inner, "insert-text");
+    announce(node, ZV_REJECT, 0, 0);
+}
+
+static void composing(GtkText *inner, const char *preedit, Node *node) {
+    (void)inner;
+    node->composing = *preedit;
 }
 
 static bool active(GtkWidget *widget) {
+    if (GTK_IS_SWITCH(widget)) return gtk_switch_get_active(GTK_SWITCH(widget));
     return GTK_IS_CHECK_BUTTON(widget) ? gtk_check_button_get_active(GTK_CHECK_BUTTON(widget))
                                        : gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget));
 }
 
 static void toggled(GtkWidget *widget, Node *node) {
     node->host->toggles++;
-    emit(node, ZV_TOGGLE, active(widget), NULL, ZV_KEY_NONE, 0);
+    emit(node, (ZvInput){.kind = ZV_TOGGLE, .checked = active(widget)}, NULL);
+}
+
+static void switched(GtkWidget *widget, GParamSpec *property, Node *node) {
+    (void)property;
+    node->host->toggles++;
+    announce(node, ZV_TOGGLE, active(widget), 0);
+}
+
+static void picked(GtkDropDown *widget, GParamSpec *property, Node *node) {
+    (void)property;
+    const guint index = gtk_drop_down_get_selected(widget);
+    if (node->host->writing || index == GTK_INVALID_LIST_POSITION) return;
+    node->selected_index = index;
+    announce(node, ZV_CHANGE, index, 0);
+}
+
+static void counted(GtkSpinButton *widget, Node *node) {
+    if (!node->host->writing) node->number.amount = gtk_spin_button_get_value(widget);
+    announce(node, ZV_CHANGE, 0, gtk_spin_button_get_value(widget));
+}
+
+/* GTK also finds a place for the divider when it has been given none. That is not news. */
+static void divided(GtkPaned *widget, GParamSpec *property, Node *node) {
+    (void)property;
+    gboolean given;
+    g_object_get(widget, "position-set", &given, NULL);
+    const int position = gtk_paned_get_position(widget);
+    if (!given || position < 0 || position == node->position) return;
+    node->position = position;
+    announce(node, ZV_CHANGE, (uint32_t)position, 0);
+}
+
+static void row_selected(GtkListBox *widget, GtkListBoxRow *row, Node *list) {
+    (void)widget;
+    const Node *item = row ? g_object_get_data(G_OBJECT(row), "zv-node") : NULL;
+    const Node *before = lookup(list->host, list->chosen.ref);
+    for (guint i = 0; i < list->children->len; ++i) {
+        Node *child = g_ptr_array_index(list->children, i);
+        child->selected = child == item;
+    }
+    list->chosen = item ? item->stamp : (Stamp){0};
+    if (item) announce(item, ZV_CHANGE, 1, 0);
+    else if (before) announce(before, ZV_CHANGE, 0, 0);
+}
+
+static void row_activated(GtkListBox *widget, GtkListBoxRow *row, Node *list) {
+    (void)widget, (void)list;
+    const Node *item = g_object_get_data(G_OBJECT(row), "zv-node");
+    if (item) announce(item, ZV_ACTIVATE, 0, 0);
+}
+
+static int row_order(GtkListBoxRow *a, GtkListBoxRow *b, gpointer user) {
+    (void)user;
+    const Node *first = g_object_get_data(G_OBJECT(a), "zv-node"), *second = g_object_get_data(G_OBJECT(b), "zv-node");
+    return !first || !second ? 0 : (first->order > second->order) - (first->order < second->order);
+}
+
+static void closed(Node *node) {
+    if (!node->open) return;
+    node->host->toggles++;
+    if (!node->host->writing) node->open = false;
+    announce(node, ZV_TOGGLE, 0, 0);
 }
 
 static void popover_closed(GtkPopover *popover, Node *node) {
-    ZvGtk *host = node->host;
     (void)popover;
-    if (!node->open) return;
-    host->toggles++;
-    if (host->writing) {
-        host->suppressed++;
-        return;
-    }
-    node->open = false;
-    if (!host->stopped) queue_notice(host, ZV_TOGGLE, node->stamp);
+    closed(node);
 }
 
-/* The document has since said whether it is open, so an earlier closing is no longer news. */
-static void forget_closing(ZvGtk *host, const Node *node) {
-    for (guint i = host->notices->len; i-- > 0;) {
-        const Notice *notice = &g_array_index(host->notices, Notice, i);
-        if (notice->kind == ZV_TOGGLE && same(notice->target.ref, node->stamp.ref)) g_array_remove_index(host->notices, i);
-    }
+static gboolean window_closed(GtkWindow *window, Node *node) {
+    closed(node);
+    gtk_widget_set_visible(GTK_WIDGET(window), FALSE);
+    return TRUE;
 }
 
 static uint32_t map_key(guint keyval) {
@@ -304,14 +451,35 @@ static uint32_t map_key(guint keyval) {
         case GDK_KEY_ISO_Enter: return ZV_KEY_ENTER;
         case GDK_KEY_Escape: return ZV_KEY_ESCAPE;
         case GDK_KEY_Tab:
+        case GDK_KEY_KP_Tab:
         case GDK_KEY_ISO_Left_Tab: return ZV_KEY_TAB;
         case GDK_KEY_BackSpace: return ZV_KEY_BACKSPACE;
+        case GDK_KEY_KP_Up:
         case GDK_KEY_Up: return ZV_KEY_UP;
+        case GDK_KEY_KP_Down:
         case GDK_KEY_Down: return ZV_KEY_DOWN;
+        case GDK_KEY_KP_Left:
         case GDK_KEY_Left: return ZV_KEY_LEFT;
+        case GDK_KEY_KP_Right:
         case GDK_KEY_Right: return ZV_KEY_RIGHT;
-        default: return ZV_KEY_OTHER;
+        case GDK_KEY_KP_Delete:
+        case GDK_KEY_Delete: return ZV_KEY_DELETE;
+        case GDK_KEY_KP_Insert:
+        case GDK_KEY_Insert: return ZV_KEY_INSERT;
+        case GDK_KEY_KP_Home:
+        case GDK_KEY_Home: return ZV_KEY_HOME;
+        case GDK_KEY_KP_End:
+        case GDK_KEY_End: return ZV_KEY_END;
+        case GDK_KEY_KP_Page_Up:
+        case GDK_KEY_Page_Up: return ZV_KEY_PAGE_UP;
+        case GDK_KEY_KP_Page_Down:
+        case GDK_KEY_Page_Down: return ZV_KEY_PAGE_DOWN;
+        case GDK_KEY_Menu: return ZV_KEY_MENU;
+        default: break;
     }
+    if (keyval >= GDK_KEY_F1 && keyval <= GDK_KEY_F12) return ZV_KEY_F1 + (keyval - GDK_KEY_F1);
+    const gunichar character = gdk_keyval_to_unicode(keyval);
+    return character && !g_unichar_iscntrl(character) ? ZV_KEY_CHARACTER : ZV_KEY_OTHER;
 }
 
 static uint32_t map_modifiers(GdkModifierType state) {
@@ -323,22 +491,146 @@ static uint32_t map_modifiers(GdkModifierType state) {
     return mods;
 }
 
+/*
+ * One controller to a window and to a popover, ahead of everything in it. An
+ * open popover holds the keyboard, and its keys go no further up than itself. The document hears of
+ * a key where the keyboard is and passes it up its own tree, and only then does
+ * GTK act on it.
+ */
 static gboolean key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode,
-                            GdkModifierType state, Node *node) {
-    (void)controller, (void)keycode;
-    node->host->keys++;
-    emit(node, ZV_KEYDOWN, 0, NULL, map_key(keyval), map_modifiers(state));
-    return FALSE;
+                            GdkModifierType state, ZvGtk *host) {
+    (void)keycode;
+    GtkWidget *widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller));
+    GtkRoot *root = gtk_widget_get_root(widget);
+    GtkWidget *focus = root ? gtk_root_get_focus(root) : NULL;
+    /* The popover's own answers for what is in it. */
+    GtkWidget *native = focus ? GTK_WIDGET(gtk_widget_get_native(focus)) : NULL;
+    if (native != widget && GTK_IS_POPOVER(native) && g_object_get_data(G_OBJECT(native), "zv-node")) return FALSE;
+    Node *node = node_of(host, focus);
+    if (!node) node = node_of(host, widget);
+    if (!node) node = lookup(host, host->root);
+    if (!node || !node->widget || node->composing) return FALSE;
+    host->keys++;
+    const uint32_t key = map_key(keyval);
+    return emit(node, (ZvInput){.kind = ZV_KEYDOWN, .key = key, .modifiers = map_modifiers(state),
+                                .value = key == ZV_KEY_CHARACTER ? gdk_keyval_to_unicode(keyval) : 0}, NULL);
+}
+
+static GtkEventController *add_keys(ZvGtk *host, GtkWidget *widget) {
+    GtkEventController *keys = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(key_pressed), host);
+    gtk_widget_add_controller(widget, keys);
+    return keys;
+}
+
+static void remove_keys(Node *node) {
+    if (node->keys) gtk_widget_remove_controller(node->widget, node->keys);
+    node->keys = NULL;
 }
 
 /* Widgets. */
 
 static char *copy_payload(const ZvOp *op) {
-    return op->len ? g_strndup((const char *)op->bytes, op->len) : g_strdup("");
+    return op->bytes && op->len ? g_strndup((const char *)op->bytes, op->len) : g_strdup("");
+}
+
+/* The fewest decimals that show it as it is. */
+static guint decimals(double value) {
+    guint digits = 0;
+    for (; digits < 6 && fabs(value - round(value)) > 1e-7; ++digits) value *= 10;
+    return digits;
+}
+
+static void apply_number(Node *node) {
+    GtkSpinButton *spin = GTK_SPIN_BUTTON(node->widget);
+    const Number n = node->number;
+    gtk_spin_button_set_digits(spin, MAX(decimals(n.step), MAX(decimals(n.min), decimals(n.amount))));
+    gtk_spin_button_set_increments(spin, n.step, n.step * 10);
+    gtk_spin_button_set_range(spin, n.min, MAX(n.min, n.max));
+    gtk_spin_button_set_value(spin, n.amount);
+}
+
+/* GTK measures a label in characters, so this is near, and never wider for plain text. */
+static void apply_max_width(Node *node) {
+    int chars = -1;
+    if (node->max_width >= 0) {
+        PangoFontMetrics *metrics = pango_context_get_metrics(gtk_widget_get_pango_context(node->widget), NULL, NULL);
+        const int one = MAX(pango_font_metrics_get_approximate_char_width(metrics),
+                            pango_font_metrics_get_approximate_digit_width(metrics));
+        chars = (int)MAX(1, (gint64)node->max_width * PANGO_SCALE / MAX(1, one));
+        pango_font_metrics_unref(metrics);
+    }
+    gtk_label_set_max_width_chars(GTK_LABEL(node->widget), chars);
+}
+
+/* Its style, and so the size of its letters, is known by now. */
+static void label_mapped(GtkWidget *label, Node *node) {
+    (void)label;
+    if (node->max_width >= 0) apply_max_width(node);
+}
+
+static void apply_icon(Node *node) {
+    GtkIconTheme *theme = gtk_icon_theme_get_for_display(gtk_widget_get_display(node->widget));
+    const bool words = node->icon_fallback && !(node->icon && gtk_icon_theme_has_icon(theme, node->icon));
+    GtkCenterBox *box = GTK_CENTER_BOX(node->widget);
+    GtkWidget *shown = gtk_center_box_get_center_widget(box);
+    if (GTK_IS_LABEL(shown) != words)
+        gtk_center_box_set_center_widget(box, shown = words ? gtk_label_new(NULL) : gtk_image_new());
+    if (words) gtk_label_set_text(GTK_LABEL(shown), node->icon_fallback);
+    else gtk_image_set_from_icon_name(GTK_IMAGE(shown), node->icon);
+}
+
+static void apply_choices(Node *node, const char *text) {
+    char **choices = g_strsplit(text ? text : "", "\n", -1);
+    GtkStringList *model = gtk_string_list_new((const char *const *)choices);
+    gtk_drop_down_set_model(GTK_DROP_DOWN(node->widget), G_LIST_MODEL(model));
+    g_object_unref(model);
+    g_strfreev(choices);
+}
+
+static void apply_choice(Node *node) {
+    GtkDropDown *widget = GTK_DROP_DOWN(node->widget);
+    GListModel *model = gtk_drop_down_get_model(widget);
+    const guint count = model ? g_list_model_get_n_items(model) : 0;
+    gtk_drop_down_set_selected(widget, node->selected_index < count ? node->selected_index : GTK_INVALID_LIST_POSITION);
+}
+
+static void join_group(GtkWidget *widget, GtkWidget *other) {
+    if (GTK_IS_CHECK_BUTTON(widget))
+        gtk_check_button_set_group(GTK_CHECK_BUTTON(widget), other ? GTK_CHECK_BUTTON(other) : NULL);
+    else gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(widget), other ? GTK_TOGGLE_BUTTON(other) : NULL);
+}
+
+static void set_checked(GtkWidget *widget, bool checked) {
+    if (GTK_IS_CHECK_BUTTON(widget)) gtk_check_button_set_active(GTK_CHECK_BUTTON(widget), checked);
+    else if (GTK_IS_SWITCH(widget)) gtk_switch_set_active(GTK_SWITCH(widget), checked);
+    else gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), checked);
+}
+
+/* One that is on when it joins turns the others off, as the document has it too. */
+static void apply_group(ZvGtk *host, Node *node, const char *name) {
+    g_free(node->group);
+    node->group = g_strdup(name);
+    join_group(node->widget, NULL);
+    if (!name) return;
+    GtkWidget *member = NULL;
+    for (size_t i = 0; i < host->len; ++i) {
+        const Node *other = host->nodes[i];
+        if (!other || other == node || other->kind != node->kind || g_strcmp0(other->group, name)) continue;
+        member = other->widget;
+        if (active(node->widget)) set_checked(member, false);
+    }
+    if (member) join_group(node->widget, member);
+}
+
+static bool valid_text(const ZvOp *op) {
+    return op->bytes ? g_utf8_validate_len((const char *)op->bytes, op->len, NULL) : !op->len;
 }
 
 static bool create(ZvGtk *host, const ZvOp *op) {
     const size_t slot = op->target.slot;
+    if (!op->attachment || !valid_text(op)) return false;
     if (!op->target.generation || (slot < host->len && host->nodes[slot])) return false;
     if (slot >= host->capacity) {
         size_t capacity = MAX(slot + 1, MAX(16, host->capacity * 2));
@@ -373,7 +665,11 @@ static bool create(ZvGtk *host, const ZvOp *op) {
             widget = gtk_spinner_new();
             gtk_spinner_start(GTK_SPINNER(widget));
             break;
-        case ZV_ICON: widget = gtk_image_new(); break;
+        /* An image, or words in its place. */
+        case ZV_ICON:
+            widget = g_object_new(GTK_TYPE_CENTER_BOX, "css-name", "icon", NULL);
+            gtk_center_box_set_center_widget(GTK_CENTER_BOX(widget), gtk_image_new());
+            break;
         case ZV_OVERLAY: widget = gtk_overlay_new(); break;
         case ZV_SPLIT:
             widget = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
@@ -382,12 +678,34 @@ static bool create(ZvGtk *host, const ZvOp *op) {
             break;
         case ZV_POPOVER: widget = gtk_popover_new(); break;
         case ZV_HEADER: widget = gtk_header_bar_new(); break;
+        case ZV_SWITCH:
+            widget = gtk_switch_new();
+            gtk_widget_set_valign(widget, GTK_ALIGN_CENTER);
+            break;
+        case ZV_SELECT: widget = gtk_drop_down_new_from_strings((const char *const[]){NULL}); break;
+        case ZV_NUMBER: widget = gtk_spin_button_new(NULL, 1, 0); break;
+        case ZV_SEARCH:
+            widget = gtk_search_entry_new();
+            gtk_search_entry_set_search_delay(GTK_SEARCH_ENTRY(widget), 0);
+            break;
+        case ZV_PROGRESS: widget = gtk_progress_bar_new(); break;
+        case ZV_LINK: widget = g_object_new(GTK_TYPE_LINK_BUTTON, NULL); break;
+        case ZV_GRID: widget = gtk_grid_new(); break;
+        case ZV_LIST:
+            widget = gtk_list_box_new();
+            gtk_list_box_set_sort_func(GTK_LIST_BOX(widget), row_order, NULL, NULL);
+            break;
+        case ZV_LIST_ITEM: widget = gtk_list_box_row_new(); break;
+        case ZV_WINDOW: widget = gtk_window_new(); break;
         default: return false;
     }
     host->len = MAX(host->len, slot + 1);
     Node *node = g_new0(Node, 1);
     *node = (Node){.host = host, .widget = widget, .kind = op->detail, .focusable = -1,
-                   .stamp = {op->target, op->attachment}, .min_width = -1, .min_height = -1};
+                   .stamp = {op->target, op->attachment}, .min_width = -1, .min_height = -1,
+                   .max_bytes = -1, .max_width = -1, .width = -1, .height = -1, .position = -1, .columns = 1,
+                   .number = {.min = -G_MAXINT, .max = G_MAXINT, .step = 1},
+                   .focusable_default = widget && gtk_widget_get_focusable(widget)};
     host->nodes[slot] = node;
     if (!widget) {
         node->text = copy_payload(op);
@@ -397,16 +715,42 @@ static bool create(ZvGtk *host, const ZvOp *op) {
     g_object_set_data(G_OBJECT(widget), "zv-node", node);
     switch (op->detail) {
         case ZV_BUTTON: g_signal_connect(widget, "clicked", G_CALLBACK(clicked), node); break;
+        case ZV_LINK:
+            gtk_button_set_child(GTK_BUTTON(widget), NULL);
+            g_signal_connect(widget, "activate-link", G_CALLBACK(link_clicked), node);
+            break;
         case ZV_FIELD:
+        case ZV_SEARCH:
             g_signal_connect(widget, "changed", G_CALLBACK(changed), node);
-            node->keys = gtk_event_controller_key_new();
-            gtk_event_controller_set_propagation_phase(node->keys, GTK_PHASE_CAPTURE);
-            g_signal_connect(node->keys, "key-pressed", G_CALLBACK(key_pressed), node);
-            gtk_widget_add_controller(widget, node->keys);
+            g_signal_connect(gtk_editable_get_delegate(GTK_EDITABLE(widget)), "insert-text", G_CALLBACK(inserting), node);
+            break;
+        case ZV_NUMBER:
+            apply_number(node);
+            g_signal_connect(widget, "value-changed", G_CALLBACK(counted), node);
+            break;
+        case ZV_SWITCH: g_signal_connect(widget, "notify::active", G_CALLBACK(switched), node); break;
+        case ZV_SELECT: g_signal_connect(widget, "notify::selected", G_CALLBACK(picked), node); break;
+        case ZV_SPLIT: g_signal_connect(widget, "notify::position", G_CALLBACK(divided), node); break;
+        case ZV_LABEL: g_signal_connect(widget, "map", G_CALLBACK(label_mapped), node); break;
+        case ZV_LIST:
+            node->children = g_ptr_array_new();
+            g_signal_connect(widget, "row-selected", G_CALLBACK(row_selected), node);
+            g_signal_connect(widget, "row-activated", G_CALLBACK(row_activated), node);
+            break;
+        case ZV_WINDOW:
+            g_signal_connect(widget, "close-request", G_CALLBACK(window_closed), node);
+            node->keys = add_keys(host, widget);
+            node->watch = g_new0(Watch, 1);
+            node->watch->host = host;
+            follow_root(node->watch, GTK_ROOT(widget));
+            g_ptr_array_add(host->windows, node);
             break;
         case ZV_CHECKBOX:
         case ZV_TOGGLE_BUTTON: g_signal_connect(widget, "toggled", G_CALLBACK(toggled), node); break;
-        case ZV_POPOVER: g_signal_connect(widget, "closed", G_CALLBACK(popover_closed), node); break;
+        case ZV_POPOVER:
+            g_signal_connect(widget, "closed", G_CALLBACK(popover_closed), node);
+            node->keys = add_keys(host, widget);
+            break;
         /* The room it takes is its own affair, whatever the guest inside asks for. */
         case ZV_SURFACE:
             gtk_widget_set_hexpand(widget, FALSE);
@@ -414,12 +758,16 @@ static bool create(ZvGtk *host, const ZvOp *op) {
             break;
         case ZV_HEADER:
             node->header = g_new0(Header, 1);
-            node->header->children = g_ptr_array_new();
+            node->children = g_ptr_array_new();
             for (int i = 0; i < REGIONS; ++i)
                 node->header->box[i] = g_object_ref_sink(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6));
             gtk_header_bar_pack_start(GTK_HEADER_BAR(widget), node->header->box[REGION_START]);
             gtk_header_bar_pack_end(GTK_HEADER_BAR(widget), node->header->box[REGION_END]);
             break;
+    }
+    if (GTK_IS_EDITABLE(widget)) {
+        g_signal_connect(widget, "activate", G_CALLBACK(activated), node);
+        g_signal_connect(gtk_editable_get_delegate(GTK_EDITABLE(widget)), "preedit-changed", G_CALLBACK(composing), node);
     }
     return true;
 }
@@ -441,6 +789,10 @@ static void apply_focusable(Node *node) {
     gtk_widget_set_can_focus(widget, node->focusable != 0);
     if (node->focusable == 1) gtk_widget_set_focusable(widget, TRUE);
     else if (node->guest_widget && node->focusable == 0) gtk_widget_set_focusable(widget, FALSE);
+    /* A label takes the keyboard while its words can be selected. */
+    else if (node->focusable == -1)
+        gtk_widget_set_focusable(widget, node->kind == ZV_LABEL ? gtk_label_get_selectable(GTK_LABEL(widget))
+                                                                : node->focusable_default);
 }
 
 /* `grow` is along the parent: across in a row, down in a column, both where children fill the parent. */
@@ -457,10 +809,11 @@ static void apply_grow(ZvGtk *host, Node *node) {
     }
 }
 
-static void lay_out_header(Header *header) {
+static void lay_out_header(const Node *node) {
+    const Header *header = node->header;
     GtkWidget *last[REGIONS] = {0};
-    for (guint i = 0; i < header->children->len; ++i) {
-        const Node *child = g_ptr_array_index(header->children, i);
+    for (guint i = 0; i < node->children->len; ++i) {
+        const Node *child = g_ptr_array_index(node->children, i);
         const int region = child->justify == ZV_ALIGN_CENTER ? REGION_CENTER
                          : child->justify == ZV_ALIGN_END    ? REGION_END
                                                              : REGION_START;
@@ -496,10 +849,16 @@ static void measure_overlay(GtkWidget *overlay) {
     }
 }
 
-/* Opens once its window is ready for it, and follows the document after that. */
-static void show_popover(Node *node) {
-    if (!node->open) gtk_popover_popdown(GTK_POPOVER(node->widget));
-    else if (node->ready) gtk_popover_popup(GTK_POPOVER(node->widget));
+/* Opens once the window it belongs to is ready for it, and follows the document after that. */
+static void show_floating(Node *node) {
+    if (node->kind == ZV_POPOVER) {
+        if (!node->open) gtk_popover_popdown(GTK_POPOVER(node->widget));
+        else if (node->ready) gtk_popover_popup(GTK_POPOVER(node->widget));
+    } else if (node->open && node->ready) {
+        GtkRoot *owner = gtk_widget_get_root(node->anchor);
+        gtk_window_set_transient_for(GTK_WINDOW(node->widget), GTK_IS_WINDOW(owner) ? GTK_WINDOW(owner) : NULL);
+        gtk_window_present(GTK_WINDOW(node->widget));
+    } else gtk_widget_set_visible(node->widget, FALSE);
 }
 
 static void stop_waiting(Node *node) {
@@ -512,7 +871,7 @@ static gboolean anchor_ready(gpointer user) {
     Node *node = user;
     node->ready_source = 0;
     node->ready = true;
-    if (node->open) show_popover(node);
+    if (node->open) show_floating(node);
     return G_SOURCE_REMOVE;
 }
 
@@ -540,6 +899,7 @@ static void anchor_unmapped(GtkWidget *anchor, Node *node) {
     (void)anchor;
     stop_waiting(node);
     node->ready = false;
+    if (node->kind == ZV_WINDOW) gtk_widget_set_visible(node->widget, FALSE);
 }
 
 /* Takes a widget out of any container it can be in, the document's or an embedder's. */
@@ -549,6 +909,9 @@ static void unparent(GtkWidget *widget) {
     GtkWidget *outer = gtk_widget_get_parent(parent);
     if (GTK_IS_BOX(parent)) gtk_box_remove(GTK_BOX(parent), widget);
     else if (GTK_IS_BUTTON(parent)) gtk_button_set_child(GTK_BUTTON(parent), NULL);
+    else if (GTK_IS_LIST_BOX(parent)) gtk_list_box_remove(GTK_LIST_BOX(parent), widget);
+    else if (GTK_IS_LIST_BOX_ROW(parent)) gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(parent), NULL);
+    else if (GTK_IS_GRID(parent)) gtk_grid_remove(GTK_GRID(parent), widget);
     else if (GTK_IS_WINDOW(parent)) {
         if (gtk_window_get_titlebar(GTK_WINDOW(parent)) == widget) gtk_window_set_titlebar(GTK_WINDOW(parent), NULL);
         else gtk_window_set_child(GTK_WINDOW(parent), NULL);
@@ -566,18 +929,42 @@ static void unparent(GtkWidget *widget) {
     else gtk_widget_unparent(widget);
 }
 
+static void untidy(ZvGtk *host, Node *node) {
+    if (!g_ptr_array_find(host->untidy, node, NULL)) g_ptr_array_add(host->untidy, node);
+}
+
+/* Once for a batch, however many of the children moved. */
+static void tidy(Node *node) {
+    if (node->kind == ZV_LIST) {
+        for (guint i = 0; i < node->children->len; ++i) ((Node *)g_ptr_array_index(node->children, i))->order = i;
+        gtk_list_box_invalidate_sort(GTK_LIST_BOX(node->widget));
+        return;
+    }
+    GtkLayoutManager *layout = gtk_widget_get_layout_manager(node->widget);
+    guint at = 0;
+    for (GtkWidget *child = gtk_widget_get_first_child(node->widget); child; child = gtk_widget_get_next_sibling(child)) {
+        if (GTK_IS_NATIVE(child)) continue;
+        GtkGridLayoutChild *cell = GTK_GRID_LAYOUT_CHILD(gtk_layout_manager_get_layout_child(layout, child));
+        gtk_grid_layout_child_set_column(cell, (int)(at % node->columns));
+        gtk_grid_layout_child_set_row(cell, (int)(at / node->columns));
+        at++;
+    }
+}
+
 static void detach(ZvGtk *host, Node *node) {
     Node *parent = lookup(host, node->parent);
     node->parent = (ZvRef){0};
     GtkWidget *widget = node->widget;
     if (!widget) return;
-    if (node->kind == ZV_POPOVER) {
-        GtkWidget *anchor = gtk_widget_get_parent(widget);
+    if (floats(node)) {
+        GtkWidget *anchor = node->anchor;
         if (!anchor) return;
         g_signal_handlers_disconnect_by_func(anchor, anchor_mapped, node);
         g_signal_handlers_disconnect_by_func(anchor, anchor_unmapped, node);
         anchor_unmapped(anchor, node);
-        gtk_widget_unparent(widget);
+        if (node->kind == ZV_POPOVER) gtk_widget_unparent(widget);
+        else gtk_window_set_transient_for(GTK_WINDOW(widget), NULL);
+        g_clear_object(&node->anchor);
         return;
     }
     unparent(widget);
@@ -586,9 +973,12 @@ static void detach(ZvGtk *host, Node *node) {
         case ZV_HEADING: gtk_widget_remove_css_class(widget, "title-3"); break;
         case ZV_OVERLAY: measure_overlay(parent->widget); break;
         case ZV_HEADER:
-            g_ptr_array_remove(parent->header->children, node);
+            g_ptr_array_remove(parent->children, node);
             title_header(parent);
             break;
+        case ZV_LIST: g_ptr_array_remove(parent->children, node); break;
+        case ZV_GRID: untidy(host, parent); break;
+        case ZV_LINK:
         case ZV_BUTTON:
         case ZV_TOGGLE_BUTTON: apply_label(parent); break;
     }
@@ -648,6 +1038,42 @@ static bool place_in(ZvGtk *host, Node *parent, Node *node, const Node *after) {
             }
             if (parent->kind == ZV_HEADING) gtk_widget_add_css_class(child, "title-3");
             return true;
+        case ZV_GRID:
+            if (gtk_widget_get_parent(child) != into) detach(host, node);
+            gtk_widget_insert_after(child, into, sibling);
+            untidy(host, parent);
+            return true;
+        case ZV_LIST: {
+            GPtrArray *children = parent->children;
+            if (node->kind != ZV_LIST_ITEM) return false;
+            if (same(node->parent, parent->stamp.ref)) g_ptr_array_remove(children, node);
+            else detach(host, node);
+            guint at = 0;
+            if (after && !g_ptr_array_find(children, after, &at)) return false;
+            g_ptr_array_insert(children, after ? (gint)at + 1 : 0, node);
+            untidy(host, parent);
+            if (gtk_widget_get_parent(child) == into) return true;
+            gtk_list_box_append(GTK_LIST_BOX(into), child);
+            if (node->selected) gtk_list_box_select_row(GTK_LIST_BOX(into), GTK_LIST_BOX_ROW(child));
+            return true;
+        }
+        case ZV_LIST_ITEM: {
+            GtkWidget *current = gtk_list_box_row_get_child(GTK_LIST_BOX_ROW(into));
+            if (sibling || (current && current != child)) return false;
+            if (current == child) return true;
+            detach(host, node);
+            gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(into), child);
+            return true;
+        }
+        case ZV_WINDOW: {
+            GtkWidget *current = gtk_window_get_child(GTK_WINDOW(into));
+            if (sibling || (current && current != child)) return false;
+            if (current == child) return true;
+            detach(host, node);
+            gtk_window_set_child(GTK_WINDOW(into), child);
+            return true;
+        }
+        case ZV_LINK:
         case ZV_BUTTON:
         case ZV_TOGGLE_BUTTON: {
             GtkWidget *current = gtk_button_get_child(GTK_BUTTON(into));
@@ -687,13 +1113,13 @@ static bool place_in(ZvGtk *host, Node *parent, Node *node, const Node *after) {
             return true;
         }
         case ZV_HEADER: {
-            GPtrArray *children = parent->header->children;
+            GPtrArray *children = parent->children;
             if (same(node->parent, parent->stamp.ref)) g_ptr_array_remove(children, node);
             else detach(host, node);
             guint at = 0;
             if (after && !g_ptr_array_find(children, after, &at)) return false;
             g_ptr_array_insert(children, after ? (gint)at + 1 : 0, node);
-            lay_out_header(parent->header);
+            lay_out_header(parent);
             title_header(parent);
             return true;
         }
@@ -713,11 +1139,12 @@ static bool place(ZvGtk *host, Node *node, const ZvOp *op) {
         node->parent = op->parent;
         return true;
     }
-    if (node->kind == ZV_POPOVER) {
-        if (after) return false;
-        if (gtk_widget_get_parent(node->widget) == parent->widget) return true;
+    if (floats(node)) {
+        if (after || floats(parent)) return false;
+        if (node->anchor == parent->widget) return true;
         detach(host, node);
-        gtk_widget_set_parent(node->widget, parent->widget);
+        node->anchor = g_object_ref(parent->widget);
+        if (node->kind == ZV_POPOVER) gtk_widget_set_parent(node->widget, parent->widget);
         g_signal_connect(parent->widget, "map", G_CALLBACK(anchor_mapped), node);
         g_signal_connect(parent->widget, "unmap", G_CALLBACK(anchor_unmapped), node);
         node->parent = op->parent;
@@ -754,6 +1181,7 @@ static bool show_surface(ZvGtk *host, Node *node, const char *kind) {
     }
     node->surface = *surface;
     node->guest_widget = g_object_ref_sink(widget);
+    node->focusable_default = gtk_widget_get_focusable(widget);
     gtk_widget_set_hexpand(widget, TRUE);
     gtk_widget_set_vexpand(widget, TRUE);
     gtk_box_append(GTK_BOX(node->widget), widget);
@@ -766,31 +1194,41 @@ static void unmount(ZvGtk *host, Node *node) {
     if (!same(host->root, node->stamp.ref)) return;
     g_signal_handlers_disconnect_by_func(node->widget, root_changed, host);
     host->root = (ZvRef){0};
-    follow_root(host, NULL);
+    remove_keys(node);
+    follow_root(&host->watch, NULL);
 }
 
 static void release(ZvGtk *host, Node *node) {
     if (node->widget) {
         unmount(host, node);
         g_signal_handlers_disconnect_by_data(node->widget, node);
-        if (node->keys) {
-            g_signal_handlers_disconnect_by_data(node->keys, node);
-            gtk_widget_remove_controller(node->widget, node->keys);
-        }
+        if (GTK_IS_EDITABLE(node->widget))
+            g_signal_handlers_disconnect_by_data(gtk_editable_get_delegate(GTK_EDITABLE(node->widget)), node);
+        remove_keys(node);
         g_object_set_data(G_OBJECT(node->widget), "zv-node", NULL);
     }
     detach(host, node);
     drop_guest(node);
     if (node->header) {
         for (int i = 0; i < REGIONS; ++i) g_object_unref(node->header->box[i]);
-        g_ptr_array_unref(node->header->children);
         g_free(node->header);
     }
+    if (node->children) g_ptr_array_unref(node->children);
+    if (node->watch) {
+        follow_root(node->watch, NULL);
+        g_free(node->watch);
+        g_ptr_array_remove(host->windows, node);
+        gtk_window_destroy(GTK_WINDOW(node->widget));
+    }
+    g_ptr_array_remove(host->untidy, node);
     host->nodes[node->stamp.ref.slot] = NULL;
     g_clear_object(&node->widget);
     g_strfreev(node->classes);
     g_free(node->text);
     g_free(node->label);
+    g_free(node->group);
+    g_free(node->icon);
+    g_free(node->icon_fallback);
     g_free(node);
 }
 
@@ -830,7 +1268,7 @@ static void apply_justify(ZvGtk *host, Node *node, uint32_t value) {
     node->justify = value;
     Node *parent = lookup(host, node->parent);
     if (parent && parent->kind == ZV_HEADER) {
-        lay_out_header(parent->header);
+        lay_out_header(parent);
         title_header(parent);
     }
     gtk_widget_set_halign(node->widget, alignment(value));
@@ -843,24 +1281,110 @@ static void apply_justify(ZvGtk *host, Node *node, uint32_t value) {
                                                             : GTK_JUSTIFY_LEFT);
 }
 
+/* The document never sends anything else, but it is not the only thing that could. */
+static bool valid_attribute(const ZvOp *op) {
+    const uint32_t value = op->value;
+    if (op->present > 1) return false;
+    if (!op->present) return op->detail >= ZV_ATTR_VALUE && op->detail <= ZV_ATTR_HEIGHT;
+    switch (op->detail) {
+        case ZV_ATTR_VALUE: return valid_text(op) && op->len <= ZV_FIELD_MAX_BYTES;
+        case ZV_ATTR_CLASS: case ZV_ATTR_TOOLTIP: case ZV_ATTR_A11Y_LABEL: case ZV_ATTR_PLACEHOLDER:
+        case ZV_ATTR_SURFACE_KIND: case ZV_ATTR_NAME: case ZV_ATTR_GROUP: case ZV_ATTR_CHOICES:
+        case ZV_ATTR_URI: case ZV_ATTR_ICON_FALLBACK: case ZV_ATTR_TITLE: return valid_text(op);
+        case ZV_ATTR_CHECKED: case ZV_ATTR_DISABLED: case ZV_ATTR_HIDDEN: case ZV_ATTR_GROW:
+        case ZV_ATTR_OPEN: case ZV_ATTR_FOCUSABLE: case ZV_ATTR_SELECTABLE: case ZV_ATTR_SELECTED:
+        case ZV_ATTR_EQUAL: case ZV_ATTR_PASSTHROUGH: return value <= 1;
+        case ZV_ATTR_ALIGN: case ZV_ATTR_JUSTIFY: return value <= ZV_ALIGN_END;
+        case ZV_ATTR_WRAP: return value <= ZV_WRAP_WORD_CHAR;
+        case ZV_ATTR_ELLIPSIZE: return value <= ZV_ELLIPSIZE_END;
+        case ZV_ATTR_CURSOR: return value <= ZV_CURSOR_ROW_RESIZE;
+        case ZV_ATTR_AMOUNT: case ZV_ATTR_MIN: case ZV_ATTR_MAX: case ZV_ATTR_FRACTION: return isfinite(op->real);
+        case ZV_ATTR_STEP: return isfinite(op->real) && op->real > 0;
+        case ZV_ATTR_COLUMNS: return value && value <= G_MAXINT;
+        case ZV_ATTR_GAP: case ZV_ATTR_MIN_WIDTH: case ZV_ATTR_MIN_HEIGHT: case ZV_ATTR_SELECTED_INDEX:
+        case ZV_ATTR_MAX_BYTES: case ZV_ATTR_MAX_WIDTH: case ZV_ATTR_MAX_HEIGHT: case ZV_ATTR_POSITION:
+        case ZV_ATTR_ANCHOR_X: case ZV_ATTR_ANCHOR_Y: case ZV_ATTR_ANCHOR_W: case ZV_ATTR_ANCHOR_H:
+        case ZV_ATTR_WIDTH: case ZV_ATTR_HEIGHT: return value <= G_MAXINT;
+        default: return false;
+    }
+}
+
+static const char *const cursors[] = {
+    [ZV_CURSOR_DEFAULT] = NULL,         [ZV_CURSOR_NONE] = "none",
+    [ZV_CURSOR_POINTER] = "pointer",    [ZV_CURSOR_TEXT] = "text",
+    [ZV_CURSOR_CROSSHAIR] = "crosshair", [ZV_CURSOR_GRAB] = "grab",
+    [ZV_CURSOR_GRABBING] = "grabbing",  [ZV_CURSOR_WAIT] = "wait",
+    [ZV_CURSOR_NOT_ALLOWED] = "not-allowed", [ZV_CURSOR_COL_RESIZE] = "col-resize",
+    [ZV_CURSOR_ROW_RESIZE] = "row-resize",
+};
+
+static bool apply_number_attribute(Node *node, const ZvOp *op) {
+    if (node->kind != ZV_NUMBER) return false;
+    Number *n = &node->number;
+    switch (op->detail) {
+        case ZV_ATTR_AMOUNT:
+            n->amount = op->present ? op->real : 0;
+            forget(node->host, ZV_CHANGE, node->stamp);
+            break;
+        case ZV_ATTR_MIN: n->min = op->present ? op->real : -G_MAXINT; break;
+        case ZV_ATTR_MAX: n->max = op->present ? op->real : G_MAXINT; break;
+        default: n->step = op->present ? op->real : 1; break;
+    }
+    apply_number(node);
+    return true;
+}
+
+static bool apply_anchor(Node *node, const ZvOp *op, int number) {
+    if (node->kind != ZV_POPOVER) return false;
+    GdkRectangle *rect = &node->anchor_rect;
+    int *const parts[] = {&rect->x, &rect->y, &rect->width, &rect->height};
+    const uint32_t part = op->detail - ZV_ATTR_ANCHOR_X;
+    *parts[part] = number;
+    if (op->present) node->anchor_given |= 1u << part;
+    else node->anchor_given &= ~(1u << part);
+    const GdkRectangle at = {rect->x, rect->y, MAX(1, rect->width), MAX(1, rect->height)};
+    gtk_popover_set_pointing_to(GTK_POPOVER(node->widget), node->anchor_given ? &at : NULL);
+    return true;
+}
+
+static bool apply_selected(ZvGtk *host, Node *node, bool selected) {
+    if (node->kind != ZV_LIST_ITEM) return false;
+    node->selected = selected;
+    const Node *list = lookup(host, node->parent);
+    if (!list) return true;
+    for (guint i = 0; i < list->children->len; ++i)
+        forget(host, ZV_CHANGE, ((const Node *)g_ptr_array_index(list->children, i))->stamp);
+    GtkListBox *box = GTK_LIST_BOX(list->widget);
+    GtkListBoxRow *row = GTK_LIST_BOX_ROW(node->widget);
+    if (selected) gtk_list_box_select_row(box, row);
+    else if (gtk_list_box_row_is_selected(row)) gtk_list_box_unselect_row(box, row);
+    return true;
+}
+
 /* `text` is null, and the operation's value zero, for an attribute taken away. */
 static bool apply_attribute(ZvGtk *host, Node *node, const ZvOp *op, char *text) {
     GtkWidget *widget = node->widget;
     const uint32_t number = op->present ? op->value : 0;
-    if (!widget) return false;
+    if (!widget || !valid_attribute(op)) return false;
     switch (op->detail) {
         case ZV_ATTR_VALUE:
-            if (!GTK_IS_EDITABLE(widget)) return false;
+            if (!is_text(node)) return false;
             value(GTK_EDITABLE(widget), text ? text : "");
             break;
         case ZV_ATTR_CHECKED:
-            if (node->kind == ZV_CHECKBOX) gtk_check_button_set_active(GTK_CHECK_BUTTON(widget), number != 0);
-            else if (node->kind == ZV_TOGGLE_BUTTON) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), number != 0);
-            else return false;
+            if (node->kind != ZV_CHECKBOX && node->kind != ZV_TOGGLE_BUTTON && node->kind != ZV_SWITCH) return false;
+            forget(host, ZV_TOGGLE, node->stamp);
+            set_checked(widget, number != 0);
             break;
         case ZV_ATTR_DISABLED: gtk_widget_set_sensitive(widget, !number); break;
-        case ZV_ATTR_CLASS: apply_classes(node, text); break;
-        case ZV_ATTR_HIDDEN: gtk_widget_set_visible(widget, !number); break;
+        case ZV_ATTR_CLASS:
+            apply_classes(node, text);
+            if (node->max_width >= 0) apply_max_width(node);
+            break;
+        case ZV_ATTR_HIDDEN:
+            if (floats(node)) return false;
+            gtk_widget_set_visible(widget, !number);
+            break;
         case ZV_ATTR_TOOLTIP: gtk_widget_set_tooltip_text(widget, text && *text ? text : NULL); break;
         case ZV_ATTR_A11Y_LABEL:
             g_free(node->label);
@@ -871,11 +1395,17 @@ static bool apply_attribute(ZvGtk *host, Node *node, const ZvOp *op, char *text)
             if (node->header) {
                 for (int i = 0; i < REGIONS; ++i)
                     gtk_box_set_spacing(GTK_BOX(node->header->box[i]), op->present ? (int)number : 6);
+            } else if (node->kind == ZV_GRID) {
+                gtk_grid_set_row_spacing(GTK_GRID(widget), number);
+                gtk_grid_set_column_spacing(GTK_GRID(widget), number);
             } else if (GTK_IS_BOX(widget)) {
                 gtk_box_set_spacing(GTK_BOX(widget), (int)number);
             } else return false;
             break;
-        case ZV_ATTR_ALIGN: gtk_widget_set_valign(widget, alignment(number)); break;
+        case ZV_ATTR_ALIGN:
+            /* A switch pulled tall is not one. */
+            gtk_widget_set_valign(widget, !op->present && node->kind == ZV_SWITCH ? GTK_ALIGN_CENTER : alignment(number));
+            break;
         case ZV_ATTR_JUSTIFY: apply_justify(host, node, number); break;
         case ZV_ATTR_GROW:
             node->grow = number != 0;
@@ -888,14 +1418,16 @@ static bool apply_attribute(ZvGtk *host, Node *node, const ZvOp *op, char *text)
             gtk_widget_set_size_request(widget, node->min_width, node->min_height);
             break;
         case ZV_ATTR_PLACEHOLDER:
-            if (!GTK_IS_ENTRY(widget)) return false;
-            gtk_entry_set_placeholder_text(GTK_ENTRY(widget), text);
+            if (node->kind == ZV_SEARCH) gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(widget), text);
+            else if (node->kind == ZV_FIELD) gtk_entry_set_placeholder_text(GTK_ENTRY(widget), text);
+            else return false;
             break;
         case ZV_ATTR_OPEN:
-            if (node->kind != ZV_POPOVER) return false;
+            if (!floats(node)) return false;
             node->open = number != 0;
-            forget_closing(host, node);
-            show_popover(node);
+            /* The document has since said, so an earlier closing is no longer news. */
+            forget(host, ZV_TOGGLE, node->stamp);
+            show_floating(node);
             break;
         case ZV_ATTR_FOCUSABLE:
             node->focusable = op->present ? number != 0 : -1;
@@ -904,6 +1436,7 @@ static bool apply_attribute(ZvGtk *host, Node *node, const ZvOp *op, char *text)
         case ZV_ATTR_SELECTABLE:
             if (!GTK_IS_LABEL(widget)) return false;
             gtk_label_set_selectable(GTK_LABEL(widget), number != 0);
+            if (node->focusable != -1) apply_focusable(node);
             break;
         case ZV_ATTR_WRAP:
             if (!GTK_IS_LABEL(widget)) return false;
@@ -920,7 +1453,88 @@ static bool apply_attribute(ZvGtk *host, Node *node, const ZvOp *op, char *text)
         case ZV_ATTR_SURFACE_KIND: return node->kind == ZV_SURFACE && show_surface(host, node, text);
         case ZV_ATTR_NAME:
             if (node->kind != ZV_ICON) return false;
-            gtk_image_set_from_icon_name(GTK_IMAGE(widget), text);
+            g_free(node->icon);
+            node->icon = g_strdup(text);
+            apply_icon(node);
+            break;
+        case ZV_ATTR_ICON_FALLBACK:
+            if (node->kind != ZV_ICON) return false;
+            g_free(node->icon_fallback);
+            node->icon_fallback = g_strdup(text);
+            apply_icon(node);
+            break;
+        case ZV_ATTR_GROUP:
+            if (node->kind != ZV_CHECKBOX && node->kind != ZV_TOGGLE_BUTTON) return false;
+            apply_group(host, node, text);
+            break;
+        case ZV_ATTR_SELECTED: return apply_selected(host, node, number != 0);
+        case ZV_ATTR_CHOICES:
+        case ZV_ATTR_SELECTED_INDEX:
+            if (node->kind != ZV_SELECT) return false;
+            forget(host, ZV_CHANGE, node->stamp);
+            if (op->detail == ZV_ATTR_CHOICES) apply_choices(node, text);
+            else node->selected_index = number;
+            apply_choice(node);
+            break;
+        case ZV_ATTR_AMOUNT:
+        case ZV_ATTR_MIN:
+        case ZV_ATTR_MAX:
+        case ZV_ATTR_STEP: return apply_number_attribute(node, op);
+        case ZV_ATTR_FRACTION:
+            if (node->kind != ZV_PROGRESS) return false;
+            gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(widget), op->present ? CLAMP(op->real, 0, 1) : 0);
+            break;
+        case ZV_ATTR_MAX_BYTES:
+            if (!is_text(node)) return false;
+            node->max_bytes = op->present ? (gint64)number : -1;
+            break;
+        case ZV_ATTR_MAX_WIDTH:
+            if (node->kind != ZV_LABEL) return false;
+            node->max_width = op->present ? (int)number : -1;
+            apply_max_width(node);
+            break;
+        case ZV_ATTR_MAX_HEIGHT:
+            if (node->kind != ZV_SCROLL) return false;
+            gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(widget), op->present != 0);
+            gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(widget), op->present ? (int)number : -1);
+            break;
+        case ZV_ATTR_POSITION:
+            if (node->kind != ZV_SPLIT) return false;
+            forget(host, ZV_CHANGE, node->stamp);
+            node->position = op->present ? (int)number : -1;
+            gtk_paned_set_position(GTK_PANED(widget), node->position);
+            break;
+        case ZV_ATTR_COLUMNS:
+            if (node->kind != ZV_GRID) return false;
+            node->columns = op->present ? number : 1;
+            untidy(host, node);
+            break;
+        case ZV_ATTR_EQUAL:
+            if (node->kind == ZV_GRID) gtk_grid_set_column_homogeneous(GTK_GRID(widget), number != 0);
+            else if (node->kind == ZV_COLUMN || node->kind == ZV_ROW) gtk_box_set_homogeneous(GTK_BOX(widget), number != 0);
+            else return false;
+            break;
+        case ZV_ATTR_URI:
+            if (node->kind != ZV_LINK) return false;
+            gtk_link_button_set_uri(GTK_LINK_BUTTON(widget), text ? text : "");
+            break;
+        case ZV_ATTR_CURSOR:
+            gtk_widget_set_cursor_from_name(widget, cursors[number]);
+            break;
+        case ZV_ATTR_PASSTHROUGH: gtk_widget_set_can_target(widget, !number); break;
+        case ZV_ATTR_ANCHOR_X:
+        case ZV_ATTR_ANCHOR_Y:
+        case ZV_ATTR_ANCHOR_W:
+        case ZV_ATTR_ANCHOR_H: return apply_anchor(node, op, (int)number);
+        case ZV_ATTR_TITLE:
+            if (node->kind != ZV_WINDOW) return false;
+            gtk_window_set_title(GTK_WINDOW(widget), text);
+            break;
+        case ZV_ATTR_WIDTH:
+        case ZV_ATTR_HEIGHT:
+            if (node->kind != ZV_WINDOW) return false;
+            *(op->detail == ZV_ATTR_WIDTH ? &node->width : &node->height) = op->present ? (int)number : -1;
+            gtk_window_set_default_size(GTK_WINDOW(widget), node->width, node->height);
             break;
         default: return false;
     }
@@ -946,7 +1560,9 @@ static bool perform(Node *node, uint32_t command) {
     switch (command) {
         case ZV_DO_FOCUS:
             /* Taking the keyboard must not select what is written there. */
-            if (GTK_IS_ENTRY(widget)) gtk_entry_grab_focus_without_selecting(GTK_ENTRY(widget));
+            if (GTK_IS_EDITABLE(widget))
+                gtk_text_grab_focus_without_selecting(GTK_TEXT(gtk_editable_get_delegate(GTK_EDITABLE(widget))));
+            else if (node->kind == ZV_WINDOW) show_floating(node);
             else gtk_widget_grab_focus(widget);
             return true;
         case ZV_DO_SELECT_ALL:
@@ -965,7 +1581,7 @@ static bool perform(Node *node, uint32_t command) {
 }
 
 static bool mount(ZvGtk *host, Node *node) {
-    if (lookup(host, host->root) || !node->widget || gtk_widget_get_parent(node->widget)) return false;
+    if (lookup(host, host->root) || !node->widget || floats(node) || gtk_widget_get_parent(node->widget)) return false;
     if (host->window) {
         if (gtk_window_get_child(host->window)) return false;
         gtk_window_set_child(host->window, node->widget);
@@ -973,7 +1589,8 @@ static bool mount(ZvGtk *host, Node *node) {
     host->root = node->stamp.ref;
     apply_grow(host, node);
     g_signal_connect(node->widget, "notify::root", G_CALLBACK(root_changed), host);
-    follow_root(host, gtk_widget_get_root(node->widget));
+    if (!host->window) node->keys = add_keys(host, node->widget);
+    follow_root(&host->watch, gtk_widget_get_root(node->widget));
     return true;
 }
 
@@ -985,7 +1602,7 @@ static bool apply(ZvGtk *host, const ZvOp *op) {
         case ZV_PLACE: return place(host, node, op);
         case ZV_MOUNT: return mount(host, node);
         case ZV_TEXT: {
-            if (node->kind != ZV_TEXT_NODE && node->kind != ZV_LABEL) return false;
+            if ((node->kind != ZV_TEXT_NODE && node->kind != ZV_LABEL) || !valid_text(op)) return false;
             char *text = copy_payload(op);
             if (node->widget) gtk_label_set_text(GTK_LABEL(node->widget), text);
             if (node->kind == ZV_TEXT_NODE) {
@@ -998,7 +1615,7 @@ static bool apply(ZvGtk *host, const ZvOp *op) {
             return true;
         }
         case ZV_ATTR: {
-            char *text = op->present && op->bytes ? copy_payload(op) : NULL;
+            char *text = op->present ? copy_payload(op) : NULL;
             const bool done = apply_attribute(host, node, op, text);
             g_free(text);
             return done;
@@ -1009,7 +1626,10 @@ static bool apply(ZvGtk *host, const ZvOp *op) {
             detach(host, node);
             return true;
         case ZV_DESTROY: release(host, node); return true;
-        case ZV_ATTACHMENT: node->stamp.attachment = op->attachment; return true;
+        case ZV_ATTACHMENT:
+            if (!op->attachment) return false;
+            node->stamp.attachment = op->attachment;
+            return true;
         default: return false;
     }
 }
@@ -1028,23 +1648,26 @@ int zv_gtk_apply(void *context, uint32_t version, const ZvOp *ops, size_t count)
             return 1;
         }
     }
+    for (guint i = 0; i < host->untidy->len; ++i) tidy(g_ptr_array_index(host->untidy, i));
+    g_ptr_array_set_size(host->untidy, 0);
     host->writing = false;
-    follow_focus(host);
+    follow_focus(&host->watch);
+    for (guint i = 0; i < host->windows->len; ++i) follow_focus(((const Node *)g_ptr_array_index(host->windows, i))->watch);
     return 0;
 }
 
 void zv_gtk_free(ZvGtk *host) {
     host->stopped = true;
     /* Letting go of the window can queue one last blur. */
-    follow_root(host, NULL);
+    follow_root(&host->watch, NULL);
     g_clear_handle_id(&host->notice_source, g_source_remove);
     host->writing = true;
     /*
-     * A popover is not among its anchor's own children, so GTK does not let go
+     * What floats comes off first. A popover is not among its anchor's own children, so GTK does not let go
      * of it when the anchor ends. It must be gone by then.
      */
     for (size_t i = 0; i < host->len; ++i) {
-        if (host->nodes[i] && host->nodes[i]->kind == ZV_POPOVER) detach(host, host->nodes[i]);
+        if (host->nodes[i] && floats(host->nodes[i])) detach(host, host->nodes[i]);
     }
     /* The root first, so the rest comes apart off screen. */
     Node *root = lookup(host, host->root);
@@ -1060,7 +1683,11 @@ void zv_gtk_free(ZvGtk *host) {
         g_object_unref(host->window);
         g_main_loop_unref(host->loop);
     }
+    /* Taking the windows apart can queue one more. */
+    g_clear_handle_id(&host->notice_source, g_source_remove);
     g_array_unref(host->notices);
+    g_ptr_array_unref(host->windows);
+    g_ptr_array_unref(host->untidy);
     g_hash_table_unref(host->surfaces);
     g_free(host->nodes);
     g_free(host);
@@ -1079,7 +1706,9 @@ bool zv_gtk_mapped(GtkWidget *widget) {
     return gtk_widget_get_mapped(widget);
 }
 bool zv_gtk_focused(ZvGtk *host, GtkWidget *widget) {
-    GtkWidget *focused = host->focus_root ? gtk_root_get_focus(host->focus_root) : NULL;
+    (void)host;
+    GtkRoot *root = gtk_widget_get_root(widget);
+    GtkWidget *focused = root ? gtk_root_get_focus(root) : NULL;
     return focused && (focused == widget || gtk_widget_is_ancestor(focused, widget));
 }
 void zv_gtk_select(GtkWidget *widget, int start, int end) {

@@ -23,12 +23,12 @@ pub const Session = struct {
             std.log.err("unsupported GTK input ABI {d}", .{version});
             return 1;
         }
-        self.doc.dispatch(event.*) catch |err| {
+        const answer = self.doc.answer(event);
+        if (answer == .stop) {
             self.failed = true;
-            std.log.err("todo input failed: {s}", .{@errorName(err)});
-            return 1;
-        };
-        return 0;
+            std.log.err("todo input failed: {?t}", .{self.doc.failure});
+        }
+        return @backingInt(answer);
     }
 
     /// One failed action is no reason to lose the list.

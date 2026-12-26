@@ -479,10 +479,10 @@ test "Todo: recording consumer checks adding, moves, Undo fallback, Clear and sh
     try strings("2 remaining", try doc.getText(app.remaining));
     try equal(true, (try doc.getAttribute(app.undo_button, .disabled)).?);
     try send(&doc, app.field, .{ .edit = " \t\u{2003}" });
-    try send(&doc, app.field, .{ .keydown = .{ .key = .enter } });
+    try send(&doc, app.field, .activate);
     try order(&doc, app.active, &.{ first, second, app.active_end });
     try send(&doc, app.field, .{ .edit = "Buy milk" });
-    try send(&doc, app.field, .{ .keydown = .{ .key = .enter } });
+    try send(&doc, app.field, .activate);
     const added = (try doc.getNextSibling(second)).?;
     const parts = try todo.Row.get(&doc, added);
     try strings("", (try doc.getAttribute(app.field, .value)).?);
@@ -510,7 +510,7 @@ test "Todo: recording consumer checks adding, moves, Undo fallback, Clear and sh
     try send(&doc, app.undo_button, .click);
     try order(&doc, app.active, &.{ first, app.active_end });
     try send(&doc, app.field, .{ .edit = "After Clear" });
-    try send(&doc, app.field, .{ .keydown = .{ .key = .enter } });
+    try send(&doc, app.field, .activate);
     const latest = (try doc.getNextSibling(first)).?;
     const latest_parts = try todo.Row.get(&doc, latest);
     try send(&doc, latest_parts.field, .{ .edit = "Still editing" });
@@ -1072,4 +1072,193 @@ test "Listeners: rows clean up their own as they go, and the storage is used aga
     }
     for (0..rows.len * 4) |_| _ = try doc.addEventListener(root, .click, Count.call, &count, null);
     try equal(capacity, doc.storage().listener_capacity);
+}
+
+/// Remembers the last event and does as it is told.
+const Heard = struct {
+    count: usize = 0,
+    data: ui.events.Data = .click,
+    from: Node = undefined,
+    prevent: bool = false,
+
+    fn call(context: ?*anyopaque, _: *Document, event: ui.Event) !void {
+        const self: *Heard = @ptrCast(@alignCast(context.?));
+        self.count += 1;
+        self.data = event.data;
+        self.from = event.target;
+        if (self.prevent) event.preventDefault();
+    }
+};
+
+fn addTo(doc: *Document, parent: Node, element: ui.Element) !Node {
+    const node = try doc.createElement(element);
+    try doc.insert(parent, node, null);
+    return node;
+}
+
+test "Choices: one of a group, a list and a select, whoever makes the choice" {
+    var doc: Document = .init(allocator);
+    defer doc.deinit();
+    const root = try doc.createElement(.column);
+    var radios: [3]Node = undefined;
+    for (&radios, [_][]const u8{ "view", "view", "other" }) |*radio, group| {
+        radio.* = try addTo(&doc, root, .toggle);
+        try doc.setAttribute(radio.*, .group, group);
+        try doc.setAttribute(radio.*, .checked, true);
+    }
+    // The same name on another kind of control is another group.
+    const box = try addTo(&doc, root, .checkbox);
+    try doc.setAttribute(box, .checked, true);
+    try doc.setAttribute(box, .group, "view");
+    try equal(@as(?bool, false), try doc.getAttribute(radios[0], .checked));
+    for ([_]Node{ radios[1], radios[2], box }) |on| try equal(@as(?bool, true), try doc.getAttribute(on, .checked));
+
+    const list = try addTo(&doc, root, .list);
+    var items: [3]Node = undefined;
+    for (&items) |*item| item.* = try addTo(&doc, list, .list_item);
+    const select = try addTo(&doc, root, .select);
+    try doc.setAttribute(select, .choices, "Miles\nKilometres");
+    const split = try addTo(&doc, root, .split);
+    var heard: Heard = .{};
+    _ = try doc.addEventListener(root, .change, Heard.call, &heard, null);
+    try doc.mount(root);
+    try doc.commit();
+
+    try send(&doc, radios[0], .{ .toggle = true });
+    try equal(@as(?bool, false), try doc.getAttribute(radios[1], .checked));
+    try doc.setAttribute(items[0], .selected, true);
+    try doc.setAttribute(items[1], .selected, true);
+    try equal(@as(?bool, false), try doc.getAttribute(items[0], .selected));
+    try send(&doc, items[2], .{ .change = .{ .selected = true } });
+    try expect(heard.from == items[2] and heard.data.change.selected);
+    try equal(@as(?bool, false), try doc.getAttribute(items[1], .selected));
+    // One already chosen elsewhere takes over when it comes in.
+    const late = try doc.createElement(.list_item);
+    try doc.setAttribute(late, .selected, true);
+    try doc.insert(list, late, items[0]);
+    try equal(@as(?bool, false), try doc.getAttribute(items[2], .selected));
+
+    try send(&doc, select, .{ .change = .{ .index = 1 } });
+    try equal(@as(?u32, 1), try doc.getAttribute(select, .selected_index));
+    try send(&doc, split, .{ .change = .{ .index = 240 } });
+    try equal(@as(?u32, 240), try doc.getAttribute(split, .position));
+    try equal(3, heard.count);
+
+    // Out of place.
+    try fails(error.InvalidChild, doc.insert(list, try doc.createElement(.row), null));
+    try fails(error.InvalidChild, doc.insert(list, try doc.createText("words"), null));
+    try fails(error.InvalidChild, doc.insert(root, try doc.createElement(.list_item), null));
+    try fails(error.ChildLimit, blk: {
+        _ = try addTo(&doc, items[0], .label);
+        break :blk doc.insert(items[0], try doc.createElement(.label), null);
+    });
+}
+
+test "Numbers: signed and fractional amounts cross as they are, and what is no number is refused" {
+    var record = Record.init(allocator);
+    defer record.deinit();
+    var doc: Document = .init(allocator);
+    defer doc.deinit();
+    try doc.bind(record.consumer());
+    const root = try doc.createElement(.column);
+    const number = try addTo(&doc, root, .number);
+    try doc.setAttribute(number, .min, -10.5);
+    try doc.setAttribute(number, .max, 10);
+    try doc.setAttribute(number, .step, 0.25);
+    try doc.setAttribute(number, .amount, -2.75);
+    const progress = try addTo(&doc, root, .progress);
+    try doc.setAttribute(progress, .fraction, 0.375);
+    var heard: Heard = .{};
+    _ = try doc.addEventListener(number, .change, Heard.call, &heard, null);
+    try doc.mount(root);
+    try doc.commit();
+    for ([_][]const u8{ "min -10.5", "max 10", "step 0.25", "amount -2.75", "fraction 0.375" }) |line|
+        try expect(std.mem.indexOf(u8, record.trace.written(), line) != null);
+    try send(&doc, number, .{ .change = .{ .amount = -0.5 } });
+    try equal(-0.5, heard.data.change.amount);
+    try equal(@as(?f64, -0.5), try doc.getAttribute(number, .amount));
+    try fails(error.InvalidNumber, doc.setAttribute(number, .amount, std.math.nan(f64)));
+    try fails(error.InvalidNumber, doc.setAttribute(number, .max, std.math.inf(f64)));
+    try fails(error.InvalidNumber, doc.setAttribute(number, .step, 0));
+    var forged = try doc.inputFor(number, .{ .change = .{ .amount = 1 } });
+    forged.real = std.math.nan(f64);
+    try doc.dispatch(forged);
+    try equal(1, heard.count);
+}
+
+test "Keys: characters are told apart, reach the root from anywhere, and can be kept from the host" {
+    var doc: Document = .init(allocator);
+    defer doc.deinit();
+    const root = try doc.createElement(.column);
+    const button = try addTo(&doc, root, .button);
+    var heard: Heard = .{ .prevent = true };
+    _ = try doc.addEventListener(root, .keydown, Heard.call, &heard, null);
+    try doc.mount(root);
+    const find: ui.events.Data = .{ .keydown = .{ .key = .character, .character = 'f', .modifiers = .{ .ctrl = true } } };
+    var input = try doc.inputFor(button, find);
+    try equal(ui.sdk.Answer.prevent, doc.answer(&input));
+    try equal(find, heard.data);
+    heard.prevent = false;
+    try equal(ui.sdk.Answer.proceed, doc.answer(&input));
+    // A character that is none, or that a key of another name would not have.
+    for ([_]u32{ 0, 0xD800, 0x110000 }) |bad| {
+        input.value = bad;
+        try doc.dispatch(input);
+    }
+    input.key = @backingInt(ui.sdk.Key.escape);
+    input.value = 'f';
+    try doc.dispatch(input);
+    try equal(2, heard.count);
+    doc.stop(error.Broken);
+    try equal(ui.sdk.Answer.stop, doc.answer(&input));
+}
+
+test "Simulated input: it reaches the host unheard, the latest wins, and a disabled field takes none" {
+    var record = Record.init(allocator);
+    defer record.deinit();
+    var doc: Document = .init(allocator);
+    defer doc.deinit();
+    try doc.bind(record.consumer());
+    const root = try doc.createElement(.column);
+    const field = try addTo(&doc, root, .search);
+    try doc.mount(root);
+    try doc.commit();
+    try send(&doc, field, .{ .edit = "a" });
+    try send(&doc, field, .{ .edit = "b" });
+    try strings("b", (try doc.getAttribute(field, .value)).?);
+    try equal(3, record.calls);
+    try doc.setAttribute(root, .disabled, true);
+    try doc.commit();
+    try send(&doc, field, .{ .edit = "c" });
+    try strings("b", (try doc.getAttribute(field, .value)).?);
+    const long = try allocator.alloc(u8, ui.sdk.max_field_bytes + 1);
+    defer allocator.free(long);
+    @memset(long, 'x');
+    try fails(error.TextTooLong, doc.setAttribute(field, .value, long));
+    try doc.setAttribute(field, .value, long[1..]);
+}
+
+test "Windows: one hangs from its parent, takes no place there and tells of being closed" {
+    var record = Record.init(allocator);
+    defer record.deinit();
+    var doc: Document = .init(allocator);
+    defer doc.deinit();
+    try doc.bind(record.consumer());
+    try fails(error.InvalidRoot, doc.mount(try doc.createElement(.window)));
+    const root = try doc.createElement(.column);
+    const window = try addTo(&doc, root, .window);
+    const after = try addTo(&doc, root, .button);
+    try doc.setAttribute(window, .open, true);
+    try fails(error.InvalidAttribute, doc.setAttribute(window, .hidden, true));
+    try fails(error.InvalidAttribute, doc.setAttribute(root, .anchor_x, 1));
+    var heard: Heard = .{};
+    _ = try doc.addEventListener(window, .toggle, Heard.call, &heard, null);
+    try doc.mount(root);
+    try doc.commit();
+    var line: [64]u8 = undefined;
+    const alone = try std.fmt.bufPrint(&line, "place {d} in {d} after -", .{ after.nativeRef().slot, root.nativeRef().slot });
+    try expect(std.mem.indexOf(u8, record.trace.written(), alone) != null);
+    try send(&doc, window, .{ .toggle = false });
+    try equal(@as(?bool, false), try doc.getAttribute(window, .open));
+    try equal(1, heard.count);
 }

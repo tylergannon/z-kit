@@ -8,35 +8,60 @@ pub const Attribute = sdk.Attribute;
 pub const Align = sdk.Align;
 pub const Wrap = sdk.Wrap;
 pub const Ellipsize = sdk.Ellipsize;
+pub const Cursor = sdk.Cursor;
 pub const Command = sdk.Command;
 
 pub fn AttributeValue(comptime key: Attribute) type {
     return switch (key) {
-        .disabled, .checked, .hidden, .grow, .open, .focusable, .selectable => bool,
-        .value, .id, .class, .tooltip, .a11y_label, .placeholder, .surface_kind, .name => []const u8,
-        .gap, .min_width, .min_height => u32,
+        .disabled, .checked, .hidden, .grow, .open, .focusable, .selectable, .selected, .equal, .passthrough => bool,
+        .value, .id, .class, .tooltip, .a11y_label, .placeholder, .surface_kind, .name, .group, .choices, .uri, .icon_fallback, .title => []const u8,
+        .gap, .min_width, .min_height, .max_width, .max_height, .max_bytes, .selected_index, .position, .columns => u32,
+        .anchor_x, .anchor_y, .anchor_w, .anchor_h, .width, .height => u32,
+        .amount, .min, .max, .step, .fraction => f64,
         .@"align", .justify => Align,
         .wrap => Wrap,
         .ellipsize => Ellipsize,
+        .cursor => Cursor,
+    };
+}
+
+/// Has a surface of its own, hung from its parent or belonging to it. It takes
+/// no place among its siblings and is shown by `open` alone.
+fn floats(element: Element) bool {
+    return element == .popover or element == .window;
+}
+
+/// Whether the keyboard can be in it.
+fn takesFocus(element: Element) bool {
+    return switch (element) {
+        .button, .field, .checkbox, .toggle, .@"switch", .select, .number, .search, .link, .list_item => true,
+        else => false,
     };
 }
 
 /// Whether an element of this kind has the attribute at all.
 pub fn supports(element: Element, key: Attribute) bool {
     return switch (key) {
-        .value, .placeholder => element == .field,
-        .checked => element == .checkbox or element == .toggle,
-        .gap => element == .column or element == .row or element == .header,
-        .open => element == .popover,
-        // A popover is shown by `open` alone.
-        .hidden => element != .popover,
-        .focusable => switch (element) {
-            .button, .field, .checkbox, .toggle, .label, .surface => true,
-            else => false,
-        },
-        .selectable, .wrap, .ellipsize => element == .label,
+        .value, .placeholder, .max_bytes => element == .field or element == .search,
+        .checked => element == .checkbox or element == .toggle or element == .@"switch",
+        .group => element == .checkbox or element == .toggle,
+        .gap, .equal => element == .column or element == .row or element == .grid or (key == .gap and element == .header),
+        .columns => element == .grid,
+        .open => floats(element),
+        .hidden, .cursor, .passthrough => !floats(element),
+        .focusable => takesFocus(element) or element == .label or element == .surface,
+        .selectable, .wrap, .ellipsize, .max_width => element == .label,
+        .max_height => element == .scroll,
         .surface_kind => element == .surface,
-        .name => element == .icon,
+        .name, .icon_fallback => element == .icon,
+        .selected => element == .list_item,
+        .selected_index, .choices => element == .select,
+        .amount, .min, .max, .step => element == .number,
+        .fraction => element == .progress,
+        .position => element == .split,
+        .uri => element == .link,
+        .anchor_x, .anchor_y, .anchor_w, .anchor_h => element == .popover,
+        .title, .width, .height => element == .window,
         .id, .disabled, .class, .tooltip, .a11y_label, .@"align", .justify, .grow, .min_width, .min_height => true,
     };
 }
@@ -70,9 +95,16 @@ pub const Event = struct {
     data: events.Data,
     source: sdk.InputSource,
     propagation_stopped: *bool,
+    default_prevented: *bool,
 
     pub fn stopPropagation(self: Event) void {
         self.propagation_stopped.* = true;
+    }
+
+    /// Asks the host not to do what it does next itself: act on the key, or
+    /// open the link. Other events tell of what has been done already.
+    pub fn preventDefault(self: Event) void {
+        self.default_prevented.* = true;
     }
 };
 /// Names one registration exactly. A spent token stays harmless after its place is reused.
@@ -132,6 +164,32 @@ const Slot = struct {
     ellipsize: ?Ellipsize = null,
     surface_kind: ?[]const u8 = null,
     name: ?[]const u8 = null,
+    group: ?[]const u8 = null,
+    selected: ?bool = null,
+    selected_index: ?u32 = null,
+    choices: ?[]const u8 = null,
+    amount: ?f64 = null,
+    min: ?f64 = null,
+    max: ?f64 = null,
+    step: ?f64 = null,
+    fraction: ?f64 = null,
+    max_bytes: ?u32 = null,
+    max_width: ?u32 = null,
+    max_height: ?u32 = null,
+    position: ?u32 = null,
+    columns: ?u32 = null,
+    equal: ?bool = null,
+    uri: ?[]const u8 = null,
+    icon_fallback: ?[]const u8 = null,
+    cursor: ?Cursor = null,
+    passthrough: ?bool = null,
+    anchor_x: ?u32 = null,
+    anchor_y: ?u32 = null,
+    anchor_w: ?u32 = null,
+    anchor_h: ?u32 = null,
+    title: ?[]const u8 = null,
+    width: ?u32 = null,
+    height: ?u32 = null,
 
     fn visible(slot: Slot) bool {
         return slot.kind == .element or slot.kind == .text;
@@ -141,10 +199,9 @@ const Slot = struct {
         return slot.kind == .element and slot.element == element;
     }
 
-    /// Whether the parent lays it out in order beside its siblings. A popover
-    /// hangs off its parent instead and takes no place among them.
+    /// Whether the parent lays it out in order beside its siblings.
     fn flows(slot: Slot) bool {
-        return slot.visible() and !slot.is(.popover);
+        return slot.visible() and !(slot.kind == .element and floats(slot.element));
     }
 };
 const Registration = struct {
@@ -190,6 +247,8 @@ pub const Document = struct {
     stopped: bool = false,
     flushing: bool = false,
     has_committed: bool = false,
+    /// Whether a listener called `preventDefault` on the last event dispatched.
+    default_prevented: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) Document {
         var seen = owners.load(.monotonic);
@@ -441,7 +500,7 @@ pub const Document = struct {
         try self.writable();
         const id = try self.index(node);
         const slot = self.slots.items[id];
-        if (self.root != null or slot.parent != null or slot.kind != .element or slot.element == .popover)
+        if (self.root != null or slot.parent != null or slot.kind != .element or floats(slot.element) or slot.element == .list_item)
             return error.InvalidRoot;
         try self.validateIds(id, false);
         try self.batch.reserve(1);
@@ -476,6 +535,7 @@ pub const Document = struct {
         const had_native_parent = if (slots[child].parent) |old| slots[old].kind != .fragment else false;
         self.unlink(child);
         self.link(parent, child, before);
+        if (slots[child].selected == true) self.deselectOthers(child);
         if (slots[child].visible()) {
             if (slots[parent].kind == .fragment) {
                 if (had_native_parent) self.batch.append(.{ .code = .remove, .target = self.handle(child).nativeRef() });
@@ -501,7 +561,7 @@ pub const Document = struct {
     fn childLimit(slot: Slot) ?usize {
         if (slot.kind != .element) return null;
         return switch (slot.element) {
-            .button, .toggle, .heading, .scroll, .popover => 1,
+            .button, .toggle, .link, .heading, .scroll, .popover, .window, .list_item => 1,
             .split => 2,
             else => null,
         };
@@ -514,11 +574,13 @@ pub const Document = struct {
         while (cursor) |id| : (cursor = slots[id].parent) {
             if (id == child) return error.Cycle;
         }
+        if (slots[parent].is(.list) and slots[child].visible() and !slots[child].is(.list_item)) return error.InvalidChild;
         if (slots[child].kind != .element) return;
+        if (slots[child].element == .list_item and slots[parent].kind == .element and slots[parent].element != .list) return error.InvalidChild;
         // Headings and labels hold words only.
         if (slots[parent].is(.heading) or slots[parent].is(.label)) return error.InvalidChild;
-        if (slots[child].element == .popover and slots[parent].kind == .element) switch (slots[parent].element) {
-            .column, .row, .button, .toggle, .overlay => {},
+        if (floats(slots[child].element) and slots[parent].kind == .element) switch (slots[parent].element) {
+            .column, .row, .grid, .button, .toggle, .overlay => {},
             else => return error.InvalidChild,
         };
     }
@@ -532,7 +594,7 @@ pub const Document = struct {
         if (before) |anchor| if (slots[anchor].parent != parent) return error.InvalidAnchor;
         const destination = slots[parent];
         if (destination.kind != .fragment and (destination.kind != .element or switch (destination.element) {
-            .field, .checkbox, .separator, .spinner, .icon, .surface => true,
+            .field, .checkbox, .separator, .spinner, .icon, .surface, .@"switch", .select, .number, .search, .progress => true,
             else => false,
         })) return error.InvalidParent;
         if (child == parent) return error.Cycle;
@@ -707,6 +769,7 @@ pub const Document = struct {
         const previous = &@field(slot, @tagName(key));
         if (AttributeValue(key) == []const u8) {
             try validText(value);
+            if (key == .value and value.len > sdk.max_field_bytes) return error.TextTooLong;
             if (key == .id and value.len == 0) return error.InvalidId;
             if (previous.*) |old| if (std.mem.eql(u8, old, value)) return;
             if (key == .id and self.connected(id) and self.getElementById(value) != null)
@@ -718,9 +781,40 @@ pub const Document = struct {
             previous.* = owned;
         } else {
             if (AttributeValue(key) == u32 and value > std.math.maxInt(c_int)) return error.InvalidNumber;
+            if (AttributeValue(key) == f64 and !std.math.isFinite(value)) return error.InvalidNumber;
+            if ((key == .columns or key == .step) and value <= 0) return error.InvalidNumber;
             if (previous.* == value) return;
             try self.queueAttribute(node, key, value);
             previous.* = value;
+        }
+        switch (key) {
+            .checked, .group => if (slot.checked == true) self.uncheckOthers(id),
+            .selected => if (value) self.deselectOthers(id),
+            else => {},
+        }
+    }
+
+    /// The host lets one of a group be on, so turning this one on has turned
+    /// the others off there.
+    fn uncheckOthers(self: *Document, id: Index) void {
+        const chosen = self.slots.items[id];
+        const group = chosen.group orelse return;
+        for (self.slots.items, 0..) |*slot, other| {
+            if (other == id or !slot.live or !slot.is(chosen.element) or slot.checked != true) continue;
+            if (slot.group) |name| if (std.mem.eql(u8, name, group)) {
+                slot.checked = false;
+            };
+        }
+    }
+
+    /// The same for the items of a list.
+    fn deselectOthers(self: *Document, id: Index) void {
+        const slots = self.slots.items;
+        const parent = slots[id].parent orelse return;
+        if (!slots[parent].is(.list)) return;
+        var child = slots[parent].first;
+        while (child) |other| : (child = slots[other].next) {
+            if (other != id and slots[other].selected == true) slots[other].selected = false;
         }
     }
 
@@ -738,6 +832,7 @@ pub const Document = struct {
                 },
                 bool => op.value = @intFromBool(given),
                 u32 => op.value = given,
+                f64 => op.real = given,
                 else => op.value = @backingInt(given),
             }
         }
@@ -761,12 +856,10 @@ pub const Document = struct {
         const id = try self.index(node);
         const slot = self.slots.items[id];
         if (slot.kind != .element or !switch (command) {
-            .focus => switch (slot.element) {
-                .button, .field, .checkbox, .toggle, .surface => true,
-                else => false,
-            },
-            .select_all => slot.element == .field,
-            .scroll_into_view => slot.element != .popover,
+            // A window comes to the front.
+            .focus => takesFocus(slot.element) or slot.element == .surface or slot.element == .window,
+            .select_all => slot.element == .field or slot.element == .search or slot.element == .number,
+            .scroll_into_view => !floats(slot.element),
             .invalidate => slot.element == .surface,
         }) return error.InvalidCommand;
         if (!self.connected(id)) return error.DetachedNode;
@@ -849,11 +942,18 @@ pub const Document = struct {
     fn canOriginate(slot: Slot, kind: events.Kind) bool {
         if (slot.kind != .element) return false;
         return switch (kind) {
-            .click => slot.element == .button,
-            .edit, .keydown => slot.element == .field,
-            .toggle => slot.element == .checkbox or slot.element == .toggle or slot.element == .popover,
-            .focus, .blur => switch (slot.element) {
-                .field, .button, .checkbox, .toggle => true,
+            .click => slot.element == .button or slot.element == .link,
+            .edit, .reject => slot.element == .field or slot.element == .search,
+            // Comes from what holds the keyboard, or from the root when nothing does.
+            .keydown => true,
+            .toggle => supports(slot.element, .checked) or supports(slot.element, .open),
+            .focus, .blur => takesFocus(slot.element),
+            .change => switch (slot.element) {
+                .select, .number, .split, .list_item => true,
+                else => false,
+            },
+            .activate => switch (slot.element) {
+                .field, .search, .number, .list_item => true,
                 else => false,
             },
         };
@@ -861,7 +961,7 @@ pub const Document = struct {
 
     fn bubbles(kind: events.Kind) bool {
         return switch (kind) {
-            .click, .edit, .toggle, .keydown => true,
+            .click, .edit, .toggle, .keydown, .change, .activate, .reject => true,
             .focus, .blur => false,
         };
     }
@@ -878,6 +978,16 @@ pub const Document = struct {
             .len = if (data == .edit) data.edit.len else 0,
             .key = if (data == .keydown) @backingInt(data.keydown.key) else @backingInt(sdk.Key.none),
             .modifiers = if (data == .keydown) data.keydown.modifiers.toBits() else 0,
+            .value = switch (data) {
+                .keydown => |event| event.character,
+                .change => |change| switch (change) {
+                    .index => |number| number,
+                    .selected => |on| @intFromBool(on),
+                    .amount => 0,
+                },
+                else => 0,
+            },
+            .real = if (data == .change and data.change == .amount) data.change.amount else 0,
             .source = @backingInt(sdk.InputSource.test_input),
         };
     }
@@ -900,15 +1010,30 @@ pub const Document = struct {
         if ((kind == .keydown) != (key != .none)) return;
         if (kind != .keydown and input.modifiers != 0) return;
         if ((input.modifiers & ~sdk.Modifiers.valid_mask) != 0) return;
+        if (kind != .keydown and kind != .change and input.value != 0) return;
+        if (input.real != 0 and !(kind == .change and self.slots.items[id].element == .number)) return;
         if (kind != .edit and (input.bytes != null or input.len != 0)) return;
         switch (kind) {
             .edit => {
-                if (input.checked != 0 or input.len > std.math.maxInt(c_int) or
+                if (input.checked != 0 or input.len > sdk.max_field_bytes or
                     (input.bytes == null and input.len != 0)) return;
                 validText(input.payload()) catch return;
             },
             .toggle => if (input.checked > 1) return,
-            .click, .keydown, .focus, .blur => if (input.checked != 0) return,
+            .keydown => {
+                if (input.checked != 0 or (input.value != 0) != (key == .character)) return;
+                const character = std.math.cast(u21, input.value) orelse return;
+                if (!std.unicode.utf8ValidCodepoint(character)) return;
+            },
+            .change => {
+                if (input.checked != 0) return;
+                switch (self.slots.items[id].element) {
+                    .list_item => if (input.value > 1) return,
+                    .number => if (input.value != 0 or !std.math.isFinite(input.real)) return,
+                    else => if (input.value > std.math.maxInt(c_int)) return,
+                }
+            },
+            .click, .focus, .blur, .activate, .reject => if (input.checked != 0) return,
         }
         self.queue.push(self.allocator, input) catch |err| {
             self.stop(err);
@@ -916,25 +1041,38 @@ pub const Document = struct {
         };
         if (self.busy) return;
         self.busy = true;
+        self.default_prevented = false;
         defer self.finish();
+        // Nothing waits while the document is idle, so the first is this one.
+        try self.deliverNext(&self.default_prevented);
         try self.drain();
     }
 
-    fn deliver(self: *Document, input: sdk.Input) !void {
+    /// `dispatch` for a host's callback, which must give back a number. The
+    /// error behind a `stop` is in `failure`.
+    pub fn answer(self: *Document, input: *const sdk.Input) sdk.Answer {
+        self.dispatch(input.*) catch return .stop;
+        return if (self.default_prevented) .prevent else .proceed;
+    }
+
+    fn deliver(self: *Document, input: sdk.Input, prevented: *bool) !void {
         const target: Node = .init(self.owner, input.target);
         const origin = self.liveInput(target, input.attachment) orelse return;
         const kind: events.Kind = @fromBackingInt(@intCast(input.kind));
-        // The widget has changed whether or not anyone may hear of it.
-        try self.adopt(origin, kind, input);
+        const simulated = input.source == @backingInt(sdk.InputSource.test_input);
         var cursor = origin;
         var depth: usize = 0;
+        var disabled = false;
         while (true) {
             const slot = self.slots.items[cursor];
-            // Disabling the focused widget is itself a way to lose focus.
-            if (slot.disabled == true and kind != .blur) return;
+            if (slot.disabled == true) disabled = true;
             depth += 1;
             cursor = slot.parent orelse break;
         }
+        // The widget has changed whether or not anyone may hear of it.
+        if (!simulated or !disabled) try self.adopt(origin, kind, input);
+        // Disabling the focused widget is itself a way to lose focus.
+        if (disabled and kind != .blur) return;
         const should_bubble = bubbles(kind);
         const path_len: usize = if (should_bubble) depth else 1;
         var local_path: [16]Node = undefined;
@@ -952,10 +1090,18 @@ pub const Document = struct {
             .toggle => .{ .toggle = input.checked != 0 },
             .keydown => .{ .keydown = .{
                 .key = @fromBackingInt(input.key),
+                .character = @intCast(input.value),
                 .modifiers = sdk.Modifiers.fromBits(input.modifiers),
             } },
             .focus => .focus,
             .blur => .blur,
+            .change => .{ .change = switch (self.slots.items[origin].element) {
+                .number => .{ .amount = input.real },
+                .list_item => .{ .selected = input.value != 0 },
+                else => .{ .index = input.value },
+            } },
+            .activate => .activate,
+            .reject => .reject,
         };
         const source: sdk.InputSource = @fromBackingInt(input.source);
         // Listeners added from here on wait for the next event.
@@ -975,6 +1121,7 @@ pub const Document = struct {
                     .data = data,
                     .source = source,
                     .propagation_stopped = &stopped,
+                    .default_prevented = prevented,
                 }) catch |err| try self.report(err);
                 delivered = true;
                 try self.running();
@@ -982,7 +1129,8 @@ pub const Document = struct {
             }
             if (stopped) break;
         }
-        if (!delivered) return;
+        // What a simulated act changed has still to reach the widget.
+        if (!delivered) return if (simulated and self.batch.ops.items.len != 0) self.flush();
         if (self.hooks.settle) |settle| settle(self.hooks.context, self) catch |err| try self.report(err);
         try self.running();
         try self.flush();
@@ -998,48 +1146,68 @@ pub const Document = struct {
     /// runs. Setting the old value again is then a change, and reaches the host.
     fn adopt(self: *Document, id: Index, kind: events.Kind, input: sdk.Input) !void {
         const slot = &self.slots.items[id];
-        const key: Attribute = switch (kind) {
-            .edit => .value,
-            .toggle => if (slot.element == .popover) .open else .checked,
-            else => return,
-        };
-        // A write still waiting to be sent will land on top of what the user did.
-        for (self.batch.ops.items) |op| {
-            if (op.code == .attr and op.detail == @backingInt(key) and op.target.eql(input.target)) return;
-        }
-        const node = self.handle(id);
-        // Simulated input has no widget behind it that has changed, so the
-        // document changes it, as the user's own act would have.
         const simulated = input.source == @backingInt(sdk.InputSource.test_input);
-        switch (key) {
-            .value => {
+        switch (kind) {
+            .edit => {
+                if (self.overwritten(input.target, .value)) return;
                 const owned = try self.allocator.dupe(u8, input.payload());
                 errdefer self.allocator.free(owned);
-                if (simulated) try self.queueAttribute(node, .value, owned);
+                if (simulated) try self.queueAttribute(self.handle(id), .value, owned);
                 if (slot.value) |old| self.allocator.free(old);
                 slot.value = owned;
             },
-            .open => {
-                if (simulated) try self.queueAttribute(node, .open, input.checked != 0);
-                slot.open = input.checked != 0;
+            .toggle => if (floats(slot.element)) {
+                try self.take(id, .open, input.checked != 0, simulated);
+            } else {
+                try self.take(id, .checked, input.checked != 0, simulated);
+                if (slot.checked == true) self.uncheckOthers(id);
             },
-            .checked => {
-                if (simulated) try self.queueAttribute(node, .checked, input.checked != 0);
-                slot.checked = input.checked != 0;
+            .change => switch (slot.element) {
+                .select => try self.take(id, .selected_index, input.value, simulated),
+                .split => try self.take(id, .position, input.value, simulated),
+                .number => try self.take(id, .amount, input.real, simulated),
+                .list_item => {
+                    try self.take(id, .selected, input.value != 0, simulated);
+                    if (slot.selected == true) self.deselectOthers(id);
+                },
+                else => unreachable,
             },
-            else => unreachable,
+            else => {},
         }
     }
 
-    fn drain(self: *Document) !void {
-        while (self.queue.pop()) |input| {
-            defer events.Queue.release(self.allocator, input);
-            self.deliver(input) catch |err| {
-                self.stop(err);
-                return err;
-            };
-            self.sweepListeners();
+    /// Whether a write is still waiting to be sent, and will land on top of
+    /// what the user did.
+    fn overwritten(self: *const Document, target: sdk.Ref, key: Attribute) bool {
+        for (self.batch.ops.items) |op| {
+            if (op.code == .attr and op.detail == @backingInt(key) and op.target.eql(target)) return true;
         }
+        return false;
+    }
+
+    /// Simulated input has no widget behind it that has changed, so the
+    /// document changes it, as the user's own act would have.
+    fn take(self: *Document, id: Index, comptime key: Attribute, value: AttributeValue(key), simulated: bool) !void {
+        const node = self.handle(id);
+        if (self.overwritten(node.nativeRef(), key)) return;
+        if (simulated) try self.queueAttribute(node, key, value);
+        @field(self.slots.items[id], @tagName(key)) = value;
+    }
+
+    /// Delivers the next input, if there is one.
+    fn deliverNext(self: *Document, prevented: *bool) !void {
+        const input = self.queue.pop() orelse return;
+        defer events.Queue.release(self.allocator, input);
+        self.deliver(input, prevented) catch |err| {
+            self.stop(err);
+            return err;
+        };
+        self.sweepListeners();
+    }
+
+    fn drain(self: *Document) !void {
+        var unheard = false;
+        while (self.queue.next != self.queue.items.items.len) try self.deliverNext(&unheard);
     }
 
     fn finish(self: *Document) void {

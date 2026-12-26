@@ -57,7 +57,10 @@ pub const Record = struct {
                     try out.writeAll(" unset");
                 } else if (op.bytes != null) {
                     try out.print(" \"{s}\"", .{op.payload()});
-                } else try out.print(" {d}", .{op.value});
+                } else switch (key) {
+                    .amount, .min, .max, .step, .fraction => try out.print(" {d}", .{op.real}),
+                    else => try out.print(" {d}", .{op.value}),
+                }
             },
             .perform => try out.print(" {s}", .{@tagName(@as(sdk.Command, @fromBackingInt(op.detail)))}),
             .attachment => try out.print(" {d}", .{op.attachment}),
