@@ -1,0 +1,23 @@
+<script lang="zig">
+const ui = @import("z_kit").native;
+
+pub const Line = struct {
+    label: []const u8,
+    swatch: ?ui.Node = null,
+};
+
+pub const Props = struct { lines: []Line };
+</script>
+
+<column class="card transit-key" gap="2" justify="start" a11y_label="Key to the lines">
+    {#each props.lines as line, i (line.label)}
+        <row gap="8">
+            <surface kind="transit-swatch" min_width="34" min_height="12"
+                     align="center" bind:this={props.lines[i].swatch} />
+            <label justify="start">{line.label}</label>
+        </row>
+    {/each}
+    <label class="transit-key-note" justify="start" wrap="word">
+        {"Colours show the kind of\nline. This map has no service\ncolours or line numbers."}
+    </label>
+</column>
