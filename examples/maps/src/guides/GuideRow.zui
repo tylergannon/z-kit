@@ -1,0 +1,60 @@
+<script lang="zig">
+const std = @import("std");
+const g = @import("reactive_graph");
+
+pub const Guide = struct {
+    id: u32 = 0,
+    name: [81]u8 = @splat(0),
+    symbol: u8 = 0,
+    colour: u8 = 0,
+    count: usize = 0,
+    member: bool = false,
+
+    pub fn title(self: *const Guide) []const u8 {
+        return std.mem.sliceTo(&self.name, 0);
+    }
+};
+pub const Index = @import("reactive_stores").Vec(Guide, 12);
+pub const Palette = struct {
+    symbols: [6][:0]const u8,
+    pub const shapes = [_][]const u8{ "Diamond", "Triangle", "Heart", "Star", "Square", "Club" };
+    pub const hues = [_][]const u8{ "Teal", "Purple", "Orange", "Green", "Pink", "Grey" };
+    pub fn tint(number: usize) []const u8 {
+        const classes = [_][]const u8{ "guide-teal", "guide-purple", "guide-orange", "guide-green", "guide-pink", "guide-grey" };
+        return classes[number % classes.len];
+    }
+};
+pub const Props = struct {
+    id: u32,
+    index: g.Memo(Index),
+    palette: Palette,
+    open: g.RwSignal(?u32),
+};
+
+guide: g.Memo(Guide) = undefined,
+number: [20]u8 = undefined,
+spoken: [40]u8 = undefined,
+
+fn init(self: *Self, owner: g.Owner) !void {
+    self.guide = try .new(owner, self.props, find);
+}
+
+fn find(p: Props) !Guide {
+    var guard = try p.index.read();
+    defer guard.deinit();
+    for (guard.value.slice()) |item| if (item.id == p.id) return item;
+    return .{};
+}
+
+fn countLabel(self: *Self, n: usize) ![]const u8 {
+    return std.fmt.bufPrint(&self.spoken, "{d} {s}", .{ n, if (n == 1) "place" else "places" });
+}
+</script>
+
+<button class="world-row guide-row" tooltip="Open this guide" onclick={try open.set(id)}>
+    <row gap="9">
+        <label class:guide-mark={true} class={Palette.tint((try guide.get()).colour)} align="center">{palette.symbols[(try guide.get()).symbol]}</label>
+        <label class="row-name" ellipsize="end" max_width="48" grow>{(try guide.get()).title()}</label>
+        <label class="guide-count" justify="end" align="center" a11y_label={try countLabel((try guide.get()).count)}>{try std.fmt.bufPrint(&number, "{d}", .{(try guide.get()).count})}</label>
+    </row>
+</button>
