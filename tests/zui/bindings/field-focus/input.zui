@@ -1,0 +1,18 @@
+<script lang="zig">
+const ui = @import("z_kit").native;
+pub const Props = struct { focused: *?ui.Node, changes: *usize };
+fn enter(self: *State, event: ui.Event) !void {
+    if (event.data != .focus or event.currentTarget != event.target) return error.WrongFocus;
+    self.props.focused.* = event.target;
+    self.props.changes.* += 1;
+}
+fn leave(self: *State, event: ui.Event) !void {
+    if (event.data != .blur or event.currentTarget != event.target) return error.WrongBlur;
+    if (self.props.focused.* != event.target) return error.WrongTarget;
+    self.props.focused.* = null;
+    self.props.changes.* += 1;
+}
+</script>
+<field id="search" onfocus={enter} onblur={leave} />
+<button id="save" onfocus={enter} onblur={leave}>Save</button>
+<checkbox id="remember" onfocus={enter} onblur={leave} />

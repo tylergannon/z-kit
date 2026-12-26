@@ -24,5 +24,9 @@ pub const Stats = extern struct {
     edits: usize,
     toggles: usize,
     suppressed: usize,
+    clicks: usize,
+    keys: usize,
+    focuses: usize,
+    blurs: usize,
 };
 pub extern fn zv_gtk_stats(*desktop.Host) Stats;

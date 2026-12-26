@@ -1,0 +1,89 @@
+<script lang="zig">
+// The frame preview owns cost, refusal and submission policy.
+const std = @import("std");
+const g = @import("reactive_graph");
+const ui = @import("z_kit").native;
+const rt = @import("zui_rt");
+pub const Name = @import("reactive_stores").Vec(u8, 160);
+
+pub const Preview = struct {
+    ground: bool = false,
+    allowed: bool = false,
+    space: bool = true,
+    low: bool = false,
+    estimate: [80]u8 = @splat(0),
+    disk: [72]u8 = @splat(0),
+    refusal: []const u8 = "",
+
+    fn canSave(p: Preview) bool {
+        return p.ground and p.allowed and p.space;
+    }
+
+    fn problem(p: Preview, offline: bool) []const u8 {
+        if (!p.ground) return "Move the map so the frame holds some ground.";
+        if (!p.allowed) return "This frame is over the limit for one area, so it can't be downloaded. Zoom in until it holds a city or a district, and save a second area for the rest.";
+        if (!p.space) return "There is not enough free room on this disk for this area.";
+        if (p.refusal.len != 0) return p.refusal;
+        return if (offline) "Offline Only is on: the area is saved now. What of its map is not on this computer yet is fetched once you switch that off and press Resume." else "";
+    }
+};
+
+pub const Action = union(enum) { cancel, download: Name };
+pub const Props = struct {
+    preview: g.Memo(Preview),
+    saving: g.ReadSignal(bool),
+    offline_only: g.ReadSignal(bool),
+    draft: g.RwSignal(Name),
+    action: rt.Callback(Action),
+    width: u32,
+};
+
+too_long: g.RwSignal(bool) = undefined,
+
+fn init(self: *Self, owner: g.Owner) !void {
+    self.too_long = try .new(owner, false);
+}
+
+fn download(self: *Self) !void {
+    const p = self.props;
+    if (!(try p.preview.getUntracked()).canSave() or try p.saving.getUntracked()) return;
+    try p.action.call(.{ .download = try p.draft.getUntracked() });
+}
+
+fn key(self: *Self, event: ui.Event) !void {
+    if (event.data.keydown.key != .escape) return;
+    event.preventDefault();
+    try self.props.action.call(.cancel);
+}
+</script>
+
+{#snippet point(sign, words)}
+    <row gap="7">
+        <label align="start" min_width="12">{sign}</label>
+        <label max_width="320" wrap="word">{words}</label>
+    </row>
+{/snippet}
+<column class="card frame-card" class:low={(try preview.get()).low} min_width={width}
+        justify={if ((try preview.get()).low) .fill else .end} align={if ((try preview.get()).low) .end else .center}
+        gap="6" a11y_label="New offline area" onkeydown={key}>
+    <label class="frame-title">New Offline Area</label>
+    <label class="dim" max_width="320" wrap="word">Move and zoom the map until the frame holds what you want to keep.</label>
+    <field id="area-name" placeholder="Name (optional)" a11y_label="Area name" bind:value={draft}
+           max_bytes={@sizeOf(@FieldType(Name, "buffer"))} onreject={try too_long.set(true)} oninput={try too_long.set(false)}
+           class:error={try too_long.get()} tooltip={if (try too_long.get()) "No room for that: it would not fit whole, so nothing was added." else ""}
+           onblur={try too_long.set(false)} onactivate={try download()} />
+    <label class="frame-cost">{if ((try preview.get()).ground) std.mem.sliceTo(&(try preview.get()).estimate, 0) else "No map to frame here"}</label>
+    <label class="dim" max_width="320" wrap="word">Zoom levels 0–14. Closer views, 15 to 19, are drawn sharp from level 14.</label>
+    <label class="dim">{std.mem.sliceTo(&(try preview.get()).disk, 0)}</label>
+    <label class="dim" max_width="320" wrap="word">One area may hold up to 3,000 tiles and 50 MB: the free map service's limit for a guest.</label>
+    <label class="problem" max_width="320" wrap="word" hidden={(try preview.get()).problem(try offline_only.get()).len == 0}>{(try preview.get()).problem(try offline_only.get())}</label>
+    <label class="frame-section">What works there offline</label>
+    {@render point("✓", "The map, and your saved places and guides")}
+    {@render point("≈", "Search by the names on the downloaded map: a street is found at about the right spot; house numbers and some businesses are not")}
+    {@render point("✗", "Directions outside Portland still need a connection")}
+    <row gap="8" justify="end">
+        <button onclick={try action.call(.cancel)}>Cancel</button>
+        <button class="suggested-action" disabled={!(try preview.get()).canSave() or try saving.get()}
+                onclick={try download()}>{if (try saving.get()) "Saving…" else "Download"}</button>
+    </row>
+</column>

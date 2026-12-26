@@ -1,0 +1,26 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+pub const Item = struct { id: []const u8, title: []const u8 };
+pub const Selection = struct { title: []const u8, index: usize };
+pub const Props = struct {
+    rows: g.ReadSignal([]const Item),
+    selected: *?Selection,
+    runtime: *g.Runtime,
+    owners: *[2]?g.Owner,
+};
+fn captureId(self: *State, id: []const u8, index: usize) ![]const u8 {
+    self.props.owners[index] = g.Owner.current(self.props.runtime) orelse return error.NoRow;
+    return id;
+}
+fn select(self: *State, title: []const u8, index: usize) !void {
+    self.props.selected.* = .{ .title = title, .index = index };
+}
+</script>
+{#each try props.rows.get() as item, idx (item.id)}
+    {#snippet row(id)}
+        <button id={id} onclick={try select(item.title, idx)}>{item.title}</button>
+    {/snippet}
+    {@render row(try captureId(item.id, idx))}
+{:else}
+    <label id="empty">No items</label>
+{/each}

@@ -1,9 +1,10 @@
-//! One map view: a drawing area with pan, zoom and pins, plus its floating controls.
+//! One map view: a drawing area with pan, zoom and pins. Its floating controls
+//! are `PaneChrome.zui` and its menu `PointMenu.zui`; they are given what to show from here.
 //!
 //! Owns the order everything is painted in and which marks and names get room
 //! first (`onSnapshot`); a new layer is added there and nowhere else. The hand
 //! is `gestures.zig`, movement `motion.zig`, hits `pick.zig`, marks `marks.zig`.
-//! Painting, the readout, the scale bar and the cursor each follow from effects.
+//! Painting follows from effects, and what floats over the map from the memos given to it.
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
@@ -22,7 +23,12 @@ const Pick = @import("pick.zig").Pick;
 const Motion = @import("motion.zig").Motion;
 const Gestures = @import("gestures.zig").Gestures;
 const TransitKey = @import("transit_key.zig").TransitKey;
-const tools_ui = @import("../points/tools_ui.zig");
+const sdk = @import("z_kit").native.sdk;
+const window_mod = @import("../shell/window.zig");
+const Window = window_mod.Window;
+const Chrome = @import("pane/PaneChrome.zui");
+const PointMenu = @import("pane/PointMenu.zui");
+const tools_mod = @import("../points/tools.zig");
 const Overlay = @import("../offline/overlay.zig").Overlay;
 const Camera = geo.Camera;
 
@@ -31,15 +37,12 @@ pub const MapPane = struct {
     app: *state.App,
     state: state.Pane,
     fonts: *const render.Fonts,
-    root: *c.GtkWidget,
+    window: *Window,
     area: *c.GtkWidget,
-    readout: *c.GtkWidget,
-    corner: *c.GtkWidget,
     scale_area: *c.GtkWidget,
-    scale_label: *c.GtkWidget,
-    key: TransitKey = undefined,
-
-    signals: ui.Connections = .{},
+    key: TransitKey,
+    /// What `PaneChrome.zui` is given to show this map.
+    chrome: Chrome.Props = undefined,
 
     draws: u64 = 0,
     draw_micros: i64 = 0,
@@ -50,8 +53,6 @@ pub const MapPane = struct {
     areas: Overlay = undefined,
     /// The user's own marks on this map: pins, the measured line, the menu's point.
     marks: marks_mod.Marks = undefined,
-    /// The menu for a point of this map.
-    menu: tools_ui.Menu = undefined,
     /// What is under a point of this map.
     pick: Pick = undefined,
     /// How the map moves by itself.
@@ -59,15 +60,9 @@ pub const MapPane = struct {
     /// What the hand does to it.
     gestures: Gestures = undefined,
     busy: g.Suspense = undefined,
-    busy_pill: *c.GtkWidget,
-    busy_spinner: *c.GtkWidget,
     /// The world's ground and names as GPU textures. Only the frame builder touches it.
     world: layer_mod.Layer = undefined,
     canvas_host: canvas.Host = undefined,
-    /// Says when the map shown is not the newest there is: offline, or the server out of reach.
-    notice: *c.GtkWidget,
-    notice_text: *c.GtkWidget,
-    notice_retry: *c.GtkWidget,
     /// How long each frame took to build and the gaps between frames while moving, for the stats line.
     frame_micros: [stat_samples]u32 = undefined,
     gap_micros: [stat_samples]u32 = undefined,
@@ -78,7 +73,7 @@ pub const MapPane = struct {
     last_frame: i64 = 0,
     const stat_samples = 8192;
 
-    pub fn create(gpa: std.mem.Allocator, app: *state.App, index: u8, camera: Camera, fonts: *const render.Fonts) !*MapPane {
+    pub fn create(gpa: std.mem.Allocator, app: *state.App, window: *Window, index: u8, camera: Camera, fonts: *const render.Fonts) !*MapPane {
         const self = try gpa.create(MapPane);
         errdefer gpa.destroy(self);
         self.* = .{
@@ -86,17 +81,10 @@ pub const MapPane = struct {
             .app = app,
             .state = undefined,
             .fonts = fonts,
-            .root = ui.widget(c.gtk_overlay_new()),
+            .window = window,
             .area = undefined,
-            .notice = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8),
-            .notice_text = ui.label("", null),
-            .notice_retry = ui.widget(c.gtk_button_new_with_label("Try Again")),
-            .readout = ui.label("", "readout"),
-            .corner = ui.box(c.GTK_ORIENTATION_VERTICAL, 6),
             .scale_area = ui.widget(c.gtk_drawing_area_new()),
-            .scale_label = ui.label("", "scale-label"),
-            .busy_pill = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 7),
-            .busy_spinner = ui.widget(c.gtk_spinner_new()),
+            .key = .init(app.looks.shown.split()[0]),
             .sprites = .init(gpa),
         };
         errdefer self.sprites.deinit();
@@ -105,14 +93,13 @@ pub const MapPane = struct {
         // ZKIT_MAPS_SPRITES=off draws every label and pin afresh each frame, for comparing speed.
         const sprites_wanted = c.g_getenv("ZKIT_MAPS_SPRITES");
         self.use_sprites = sprites_wanted == null or !std.mem.eql(u8, std.mem.span(sprites_wanted), "off");
-        _ = c.g_object_ref_sink(self.root);
-        errdefer c.g_object_unref(self.root);
+        for ([_]*c.GtkWidget{ self.area, self.scale_area }) |widget| _ = c.g_object_ref_sink(widget);
+        errdefer self.releaseWidgets();
         self.marks = .{ .app = app, .area = self.area, .index = index };
         self.pick = .{ .app = app, .view = &self.state, .marks = &self.marks };
         self.motion = .{ .app = app, .view = &self.state, .area = self.area, .ground = &self.world };
         self.gestures = .{ .app = app, .view = &self.state, .area = self.area, .motion = &self.motion, .pick = &self.pick, .marks = &self.marks, .ground = &self.world };
-        self.build(index);
-        errdefer self.signals.disconnectAll();
+        c.gtk_drawing_area_set_draw_func(@ptrCast(self.scale_area), onDrawScale, self, null);
         self.gestures.connect();
         errdefer self.gestures.disconnect();
         try self.state.init(app, index, app.map.world.limit(camera, .{}));
@@ -121,152 +108,89 @@ pub const MapPane = struct {
         const owner = self.state.owner;
         try self.world.init(gpa, owner, app.world_hub, app.map.world);
         errdefer self.world.deinit();
-        _ = try g.RenderEffect.new(owner, self, showNotice);
         _ = try g.watch(owner, self, offlineWanted, offlineChanged, false);
         // This pane's own count of loads it is waiting for. It goes with the pane.
         self.busy = try g.Suspense.provide(owner);
-        _ = try g.RenderEffect.new(owner, self, showBusy);
+        _ = try g.RenderEffect.new(owner, self, awaitRoute);
         _ = try g.RenderEffect.new(owner, self, repaint);
         _ = try g.ImmediateEffect.new(owner, self, repaintLook);
         _ = try g.RenderEffect.new(owner, self, repaintWorldPins);
-        self.menu.build(app, index, self.area);
-        try self.menu.watch(owner);
         _ = try g.RenderEffect.new(owner, self, repaintTools);
         _ = try g.RenderEffect.new(owner, self, repaintReach);
         self.areas = .{ .app = app, .area = self.area, .index = index };
         try self.areas.watch(owner);
         _ = try g.watch(owner, self, arrivals, onArrival, false);
         _ = try g.watch(owner, self, chosenLook, onChosen, true);
-        _ = try g.RenderEffect.new(owner, self, showReadout);
-        _ = try g.RenderEffect.new(owner, self, showScale);
-        try self.key.watch(owner);
-        _ = try g.RenderEffect.new(owner, self, showCursor);
+        _ = try g.RenderEffect.new(owner, self, repaintScale);
+        self.chrome = try self.chromeProps(owner);
         try self.motion.watch(owner);
         return self;
     }
 
     /// Stops the pane's effects, cuts every callback into it, then releases its
-    /// widgets and frees it. The caller has already taken `root` out of its parent.
+    /// widgets and frees it. The document has already let go of its chrome and surfaces.
     pub fn destroy(self: *MapPane) void {
         self.motion.deinit();
         self.state.deinit();
-        self.signals.disconnectAll();
         self.gestures.disconnect();
-        self.menu.deinit();
         self.marks.deinit();
         canvas.detach(self.area);
         self.world.deinit();
         self.sprites.deinit();
         self.areas.deinit();
         c.gtk_drawing_area_set_draw_func(@ptrCast(self.scale_area), null, null, null);
-        self.key.deinit();
-        c.g_object_unref(self.root);
+        self.releaseWidgets();
         self.gpa.destroy(self);
     }
 
-    fn build(self: *MapPane, index: u8) void {
-        const area = self.area;
-        c.gtk_widget_set_hexpand(area, 1);
-        c.gtk_widget_set_vexpand(area, 1);
-        c.gtk_widget_set_focusable(area, 1);
-        // The main map keeps room for the details card that floats over it.
-        // Small enough that a narrow tiled window still fits the map beside the directions.
-        c.gtk_widget_set_size_request(area, 180, 220);
-        ui.a11yName(area, if (index == 0) "Map" else "Comparison map");
-        ui.addClass(self.root, "map-pane");
-        c.gtk_overlay_set_child(@ptrCast(self.root), area);
-
-        // Bottom middle: what the map cannot show right now, in plain words.
-        ui.addClass(self.notice, "card");
-        ui.addClass(self.notice, "map-notice");
-        c.gtk_widget_set_halign(self.notice, c.GTK_ALIGN_CENTER);
-        c.gtk_widget_set_valign(self.notice, c.GTK_ALIGN_END);
-        // A long notice takes a second line in a narrow map; it is never cut off at the window's edge.
-        c.gtk_label_set_wrap(@ptrCast(self.notice_text), 1);
-        c.gtk_label_set_max_width_chars(@ptrCast(self.notice_text), 90);
-        ui.append(self.notice, self.notice_text);
-        ui.addClass(self.notice_retry, "flat");
-        self.signals.connect(self.notice_retry, "clicked", onRetry, self);
-        ui.append(self.notice, self.notice_retry);
-        c.gtk_widget_set_visible(self.notice, 0);
-        c.gtk_overlay_add_overlay(@ptrCast(self.root), self.notice);
-
-        ui.addClass(self.busy_pill, "card");
-        ui.addClass(self.busy_pill, "busy-pill");
-        c.gtk_widget_set_halign(self.busy_pill, c.GTK_ALIGN_CENTER);
-        c.gtk_widget_set_valign(self.busy_pill, c.GTK_ALIGN_START);
-        c.gtk_widget_set_can_target(self.busy_pill, 0);
-        ui.append(self.busy_pill, self.busy_spinner);
-        ui.append(self.busy_pill, ui.label("Finding route\u{2026}", null));
-        c.gtk_widget_set_visible(self.busy_pill, 0);
-        c.gtk_overlay_add_overlay(@ptrCast(self.root), self.busy_pill);
-
-        // Zoom buttons, top right.
-        const zoom = ui.box(c.GTK_ORIENTATION_VERTICAL, 0);
-        ui.addClass(zoom, "card");
-        ui.addClass(zoom, "zoom-box");
-        c.gtk_widget_set_halign(zoom, c.GTK_ALIGN_END);
-        c.gtk_widget_set_valign(zoom, c.GTK_ALIGN_START);
-        const plus = ui.widget(c.gtk_button_new_with_label("+"));
-        const minus = ui.widget(c.gtk_button_new_with_label("\u{2212}"));
-        c.gtk_widget_set_tooltip_text(plus, "Zoom in (+)");
-        c.gtk_widget_set_tooltip_text(minus, "Zoom out (\u{2212})");
-        ui.a11yName(plus, "Zoom in");
-        ui.a11yName(minus, "Zoom out");
-        self.signals.connect(plus, "clicked", onZoomIn, self);
-        self.signals.connect(minus, "clicked", onZoomOut, self);
-        ui.append(zoom, plus);
-        ui.append(zoom, ui.widget(c.gtk_separator_new(c.GTK_ORIENTATION_HORIZONTAL)));
-        ui.append(zoom, minus);
-        c.gtk_overlay_add_overlay(@ptrCast(self.root), zoom);
-
-        // Scale bar and coordinate readout, bottom left.
-        const corner = self.corner;
-        c.gtk_widget_set_halign(corner, c.GTK_ALIGN_START);
-        c.gtk_widget_set_valign(corner, c.GTK_ALIGN_END);
-        ui.addClass(corner, "map-corner");
-        c.gtk_widget_set_can_target(corner, 0);
-        // The key to the lines, above them.
-        self.key.build(self.app.looks.shown);
-        ui.append(corner, self.key.root);
-        ui.addClass(self.readout, "card");
-        ui.append(corner, self.readout);
-        const scale = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 6);
-        c.gtk_widget_set_size_request(self.scale_area, 150, 12);
-        c.gtk_widget_set_valign(self.scale_area, c.GTK_ALIGN_END);
-        c.gtk_drawing_area_set_draw_func(@ptrCast(self.scale_area), onDrawScale, self, null);
-        ui.append(scale, self.scale_label);
-        ui.append(scale, self.scale_area);
-        ui.append(corner, scale);
-        c.gtk_overlay_add_overlay(@ptrCast(self.root), corner);
-
-        const credit = ui.label("\u{00A9} OpenStreetMap contributors \u{00B7} OpenFreeMap \u{00B7} OpenMapTiles", "attribution");
-        c.gtk_widget_set_halign(credit, c.GTK_ALIGN_END);
-        c.gtk_widget_set_valign(credit, c.GTK_ALIGN_END);
-        c.gtk_widget_set_can_target(credit, 0);
-        // In a narrow view the credit takes two lines rather than losing its start.
-        c.gtk_label_set_wrap(@ptrCast(credit), 1);
-        c.gtk_label_set_xalign(@ptrCast(credit), 1);
-        c.gtk_label_set_justify(@ptrCast(credit), c.GTK_JUSTIFY_RIGHT);
-        c.gtk_overlay_add_overlay(@ptrCast(self.root), credit);
+    fn releaseWidgets(self: *MapPane) void {
+        for ([_]*c.GtkWidget{ self.scale_area, self.area }) |widget| c.g_object_unref(widget);
     }
 
-    fn of(data: ?*anyopaque) *MapPane {
-        return @ptrCast(@alignCast(data.?));
+    /// The surfaces of one map are its own, as two can be open.
+    const Kinds = struct { map: [:0]const u8, scale: [:0]const u8, swatch: [:0]const u8 };
+    const kinds = [state.pane_count]Kinds{
+        .{ .map = "map-canvas", .scale = "map-scale", .swatch = "transit-swatch" },
+        .{ .map = "comparison-canvas", .scale = "comparison-scale", .swatch = "comparison-swatch" },
+    };
+
+    fn chromeProps(self: *MapPane, owner: g.Owner) !Chrome.Props {
+        const app = self.app;
+        const kind = kinds[self.state.index];
+        self.window.register(kind.map, .of(self.area));
+        self.window.register(kind.scale, .of(self.scale_area));
+        self.window.register(kind.swatch, self.key.surface());
+        return .{
+            .surfaces = .{ .map = kind.map, .scale = kind.scale },
+            .name = if (self.state.index == 0) "Map" else "Comparison map",
+            .second = self.state.index != 0,
+            .cursor = try .new(owner, self, cursorNow),
+            .active = try .new(owner, self, isMarked),
+            .notice = try .new(owner, self, noticeNow),
+            .busy = try .new(owner, self.busy, g.Suspense.pending),
+            .room = try .new(owner, self, roomNow),
+            .transit_key = .{
+                .swatch = kind.swatch,
+                .lines = &self.key.lines,
+                .visible = try .new(owner, app, transitShown),
+            },
+            .readout = try .new(owner, self, readoutNow),
+            .scale = try .new(owner, self, scaleShown),
+            .on_action = try .init(owner, self, act),
+            .menu = try .newWithCompare(owner, self, menuNow, sameMenu),
+            .address = try .new(owner, self, addressNow),
+            .on_choose = try .init(owner, self, choose),
+            .on_dismiss = try .init(owner, self, dismiss),
+        };
     }
 
-    // ---- effects: the only code that touches this pane's widgets after build ----
+    // ---- effects: they ask for a new picture, and nothing else ----
 
-    /// The "Finding route" pill. Reading the plan in this pane's own effect is what
-    /// registers the pane with it; `busy` counts the loads this pane then waits for.
-    fn showBusy(self: *MapPane) anyerror!void {
-        {
-            var plan = try self.app.trips.plan.read();
-            plan.deinit();
-        }
-        const pending = try self.busy.pending();
-        c.gtk_widget_set_visible(self.busy_pill, @intFromBool(pending));
-        c.gtk_spinner_set_spinning(@ptrCast(self.busy_spinner), @intFromBool(pending));
+    /// Reading the plan in this pane's own effect is what registers the pane with
+    /// it; `busy` counts the loads this pane then waits for.
+    fn awaitRoute(self: *MapPane) anyerror!void {
+        var plan = try self.app.trips.plan.read();
+        plan.deinit();
     }
 
     // The window publishes this at the start of the frame. Invalidate this
@@ -274,6 +198,7 @@ pub const MapPane = struct {
     fn repaintLook(self: *MapPane) anyerror!void {
         _ = try self.app.looks.shown.get();
         c.gtk_widget_queue_draw(self.area);
+        self.key.repaint();
     }
 
     /// World places marked on the map changed: results came, a card opened, one was saved.
@@ -320,35 +245,37 @@ pub const MapPane = struct {
         _ = try self.app.trail.count.get();
         _ = try self.app.trips.inspected.get();
         _ = try self.app.trips.turn.get();
-        _ = try self.isMarked();
         try self.world.arrived.track();
         // The look chosen sets the workers going; the look on show is what is drawn.
         _ = try self.app.prefs.look.get();
         c.gtk_widget_queue_draw(self.area);
     }
 
-    /// Says what the ground on show could not be fetched for, and offers the way out.
-    fn showNotice(self: *MapPane) anyerror!void {
+    fn repaintScale(self: *MapPane) anyerror!void {
+        _ = try self.state.camera.get();
+        _ = try self.app.prefs.units.get();
+        c.gtk_widget_queue_draw(self.scale_area);
+    }
+
+    // ---- what the controls are given to show ----
+
+    /// What the ground on show could not be fetched for.
+    fn noticeNow(self: *MapPane) anyerror!?Chrome.Notice {
         const trouble = try self.world.trouble.get();
         // With areas of the user's own, the outlines on the map say where the saved map is; the notice points at them.
         const areas = &self.app.areas;
         const list = try areas.list();
-        const kept = trouble == .offline and list.len != 0;
-        // An outline round an area that is not whole promises less than one round a whole area.
-        var part = false;
-        for (list) |*info| part = part or !(info.progress.complete() and !info.updating) or info.updated_at == 0;
         // While a new area is framed the frame is the outline in sight, and it is saved nowhere: nothing is said of outlines.
         const framing = self.state.index == 0 and try areas.framing.get();
-        const text: ?[*:0]const u8 = switch (trouble) {
+        return switch (trouble) {
             .none => null,
-            .offline => if (kept and framing) null else if (kept and part) "Offline \u{2014} the map is saved inside the outlined areas, in part where one isn\u{2019}t whole yet" else if (kept) "Offline \u{2014} the map is only saved inside the outlined areas" else "This area isn\u{2019}t saved for offline use",
-            .offline_own => "Offline \u{2014} showing the Portland map that came with the app",
-            .no_server => "Can\u{2019}t reach the map server \u{2014} showing what is saved",
+            .offline => if (list.len == 0) .not_saved else if (framing) null else for (list) |*info| {
+                // An outline round an area that is not whole promises less than one round a whole area.
+                if (!(info.progress.complete() and !info.updating) or info.updated_at == 0) break .areas_in_part;
+            } else .areas,
+            .offline_own => .bundled,
+            .no_server => .no_server,
         };
-        c.gtk_widget_set_visible(self.notice, @intFromBool(text != null));
-        if (text) |words| c.gtk_label_set_text(@ptrCast(self.notice_text), words);
-        c.gtk_widget_set_visible(self.notice_retry, @intFromBool(text != null and (trouble == .no_server or trouble == .offline)));
-        c.gtk_button_set_label(@ptrCast(self.notice_retry), if (kept) "Offline Areas" else if (trouble == .offline) "Go to Portland" else "Try Again");
     }
 
     fn offlineWanted(self: *MapPane) anyerror!u32 {
@@ -361,8 +288,8 @@ pub const MapPane = struct {
         try self.world.retry();
     }
 
-    fn onRetry(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
+    /// The way out that the notice offers.
+    fn answerNotice(self: *MapPane) void {
         const trouble = self.world.trouble.getUntracked() catch return;
         // Offline over ground that was never saved: the bundled map is the one place to go.
         if (trouble == .offline) {
@@ -375,24 +302,29 @@ pub const MapPane = struct {
     }
 
     /// With two maps open, the one the sidebar follows gets a thin frame.
-    fn isMarked(self: *MapPane) !bool {
+    fn isMarked(self: *MapPane) anyerror!bool {
         return try self.app.layout.compare.get() and try self.app.active_pane.get() == self.state.index;
     }
 
-    fn showReadout(self: *MapPane) anyerror!void {
-        const visible = try self.app.layout.readout.get();
-        c.gtk_widget_set_visible(self.readout, @intFromBool(visible));
-        if (!visible) return;
+    /// The point under the pointer when it is over this map, otherwise the map's centre.
+    fn readoutNow(self: *MapPane) anyerror!?Chrome.Readout {
+        if (!try self.app.layout.readout.get()) return null;
         const cam = try self.state.camera.get();
         const world = self.app.map.world;
-        // Under the pointer when it is over this map, otherwise the map's centre.
         const at: geo.World.Spot = if (try self.state.pointer.get()) |p| cam.toSpot(try self.state.size.get(), p) else .{ .x = cam.x, .y = cam.y };
         const ll = world.latLon(at);
         // Web-map zoom level, the number map users know.
-        const level = world.level(cam.zoom);
-        ui.setTextFmt(self.readout, "{d:.5}\u{00B0} {s}   {d:.5}\u{00B0} {s}   \u{00B7}   zoom {d:.1}", .{
-            @abs(ll.lat), if (ll.lat >= 0) "N" else "S", @abs(ll.lon), if (ll.lon >= 0) "E" else "W", level,
-        });
+        return .{ .lat = ll.lat, .lon = ll.lon, .zoom = world.level(cam.zoom) };
+    }
+
+    /// In a narrow view the scale sits above the credit line, not under it.
+    fn roomNow(self: *MapPane) anyerror!Chrome.Room {
+        const w = (try self.state.size.get()).w;
+        return if (w < 330) .slim else if (w < 560) .narrow else .wide;
+    }
+
+    fn transitShown(app: *state.App) anyerror!bool {
+        return (try app.looks.shown.get()).style == .transit;
     }
 
     /// The scale bar for the ground at the middle of the view: Mercator stretches
@@ -403,19 +335,59 @@ pub const MapPane = struct {
         return .of(world.metresPerPixel(lat, cam.zoom), units, 90);
     }
 
-    fn showScale(self: *MapPane) anyerror!void {
+    fn scaleShown(self: *MapPane) anyerror!Chrome.Scale {
         const bar = self.scaleNow(try self.state.camera.get(), try self.app.prefs.units.get());
-        ui.setTextFmt(self.scale_label, "{d} {s}", .{ bar.amount, bar.unit });
-        c.gtk_widget_set_size_request(self.scale_area, @intFromFloat(@ceil(bar.pixels) + 4), 12);
-        c.gtk_widget_queue_draw(self.scale_area);
+        return .{ .amount = bar.amount, .unit = bar.unit, .width = @intFromFloat(@ceil(bar.pixels) + 4) };
     }
 
-    fn showCursor(self: *MapPane) anyerror!void {
+    fn cursorNow(self: *MapPane) anyerror!sdk.Cursor {
         const dragging = try self.state.dragging.get();
         const over_pin = try self.state.pin_hover.get() != null;
         // Measuring, or placing a pin: the next click sets a point.
         const placing = (try self.app.tools.measure.get()).on or (if (try self.app.tools.card.get()) |card| card.moving else false);
-        c.gtk_widget_set_cursor_from_name(self.area, if (dragging) "grabbing" else if (placing) "crosshair" else if (over_pin) "pointer" else "grab");
+        return if (dragging) .grabbing else if (placing) .crosshair else if (over_pin) .pointer else .grab;
+    }
+
+    /// The menu open on this map. Only its opening is followed: the items are
+    /// those that suited the point then, whatever changes while it is read.
+    fn menuNow(self: *MapPane) anyerror!?PointMenu.View {
+        const tools = &self.app.tools;
+        const menu = try tools.menu.get() orelse return null;
+        if (menu.pane != self.state.index) return null;
+        var view: PointMenu.View = .{
+            .serial = menu.serial,
+            .x = @intFromFloat(@round(@max(0, menu.x))),
+            .y = @intFromFloat(@round(@max(0, menu.y))),
+            .lat = menu.lat,
+            .lon = menu.lon,
+        };
+        var buf: [tools_mod.max_items]tools_mod.Item = undefined;
+        const items = tools_mod.items(menu.target, try self.app.prefs.offline_only.getUntracked(), (try tools.measure.getUntracked()).on, &buf);
+        for (items, 0..) |item, i| try view.items.append(.{
+            .key = menu.serial *% tools_mod.max_items +% @as(u32, @intCast(i)),
+            .id = @backingInt(item.command),
+            .label = item.label,
+            .reason = item.reason,
+            .starts_group = i != 0 and items[i - 1].group != item.group,
+        });
+        return view;
+    }
+
+    fn sameMenu(old: ?PointMenu.View, new: ?PointMenu.View) bool {
+        return if (old) |a| if (new) |b| a.serial == b.serial else false else new == null;
+    }
+
+    fn addressNow(self: *MapPane) anyerror!PointMenu.Address {
+        const menu = try self.app.tools.menu.get() orelse return .none;
+        if (menu.pane != self.state.index) return .none;
+        return switch (try self.app.tools.here.get()) {
+            .ready => |found| ready: {
+                var text: @FieldType(PointMenu.Address, "ready") = .{};
+                for (found.text()) |byte| try text.append(byte);
+                break :ready .{ .ready = text };
+            },
+            inline else => |_, tag| @unionInit(PointMenu.Address, @tagName(tag), {}),
+        };
     }
 
     fn arrivals(self: *MapPane) anyerror!u64 {
@@ -532,17 +504,6 @@ pub const MapPane = struct {
         self.marks.paint(snapshot, mine, shown.dark);
         self.marks.paintStops(snapshot, mine);
         self.areas.paint(snapshot, view.cam, view.size, shown.dark);
-        const marked = (self.app.layout.compare.getUntracked() catch false) and (self.app.active_pane.getUntracked() catch 0) == self.state.index;
-        if (marked) {
-            const rgb = render.activeFrameColor(self.state.index);
-            const rgba: c.GdkRGBA = .{ .red = @floatCast(rgb[0]), .green = @floatCast(rgb[1]), .blue = @floatCast(rgb[2]), .alpha = 0.9 };
-            const w = view.size.w;
-            const h = view.size.h;
-            for ([_][4]f32{ .{ 0, 0, w, 3 }, .{ 0, h - 3, w, 3 }, .{ 0, 3, 3, h - 6 }, .{ w - 3, 3, 3, h - 6 } }) |r| {
-                const edge: c.graphene_rect_t = .{ .origin = .{ .x = r[0], .y = r[1] }, .size = .{ .width = r[2], .height = r[3] } };
-                c.gtk_snapshot_append_color(snapshot, &rgba, &edge);
-            }
-        }
     }
 
     /// Close enough in for Portland's pins to stand as badges, or with the bundled
@@ -667,7 +628,7 @@ pub const MapPane = struct {
     }
 
     fn onDrawScale(_: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, _: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
+        const self: *MapPane = @ptrCast(@alignCast(data.?));
         const cam = self.state.camera.getUntracked() catch return;
         const units = self.app.prefs.units.getUntracked() catch return;
         render.drawScaleBar(cr.?, self.scaleNow(cam, units).pixels, @floatFromInt(h));
@@ -675,21 +636,36 @@ pub const MapPane = struct {
 
     fn onResized(ctx: *anyopaque, w: f32, h: f32) void {
         const self: *MapPane = @ptrCast(@alignCast(ctx));
-        // In a narrow view the scale sits above the credit line, not under it.
-        if (w < 560) c.gtk_widget_add_css_class(self.corner, "narrow") else c.gtk_widget_remove_css_class(self.corner, "narrow");
-        if (w < 330) c.gtk_widget_add_css_class(self.corner, "slim") else c.gtk_widget_remove_css_class(self.corner, "slim");
         ui.report(self.state.resize(.{ .w = w, .h = h }));
     }
 
-    fn onZoomIn(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        ui.report(self.app.activate(self.state.index));
-        self.motion.zoomBy(1.6, self.motion.centre());
+    // ---- what the controls ask for ----
+
+    fn act(self: *MapPane, action: Chrome.Action) !void {
+        switch (action) {
+            .notice => self.answerNotice(),
+            .zoom_in, .zoom_out => {
+                ui.report(self.app.activate(self.state.index));
+                self.motion.zoomBy(if (action == .zoom_in) 1.6 else 1.0 / 1.6, self.motion.centre());
+            },
+        }
     }
 
-    fn onZoomOut(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        ui.report(self.app.activate(self.state.index));
-        self.motion.zoomBy(1.0 / 1.6, self.motion.centre());
+    fn choose(self: *MapPane, id: u8) !void {
+        const tools = &self.app.tools;
+        const command: tools_mod.Command = @fromBackingInt(@intCast(id));
+        if (command == .copy_coordinates) {
+            const menu = try tools.menu.getUntracked() orelse return;
+            // Latitude first, to five places: what this app's search box and other maps take.
+            var buf: [64]u8 = undefined;
+            const text = try std.fmt.bufPrintSentinel(&buf, "{d:.5}, {d:.5}", .{ menu.lat, menu.lon }, 0);
+            self.window.copy(text.ptr);
+        }
+        ui.report(tools.act(command));
+    }
+
+    fn dismiss(self: *MapPane, _: void) !void {
+        const menu = try self.app.tools.menu.getUntracked() orelse return;
+        if (menu.pane == self.state.index) ui.report(self.app.tools.closeMenu());
     }
 };

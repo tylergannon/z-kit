@@ -1,0 +1,3 @@
+tests/zui/syntax/invalid-attr/input.zui:1:10: error: invalid attribute 'selectable' on <spinner>
+<spinner selectable />
+         ^

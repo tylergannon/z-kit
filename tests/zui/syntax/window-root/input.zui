@@ -1,0 +1,15 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+pub const Props = struct {
+    title: g.ReadSignal([]const u8),
+    open: g.RwSignal(bool),
+};
+</script>
+{#snippet caption()}
+    <label>{try title.get()}</label>
+{/snippet}
+<window id="main" title={try title.get()} width="800" height="600"
+        open={try open.get()} ontoggle={try open.set(event.data.toggle)}>
+    <header id="bar">{@render caption()}</header>
+    <column id="content"><button>Continue</button></column>
+</window>

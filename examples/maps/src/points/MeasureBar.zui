@@ -1,0 +1,45 @@
+<script lang="zig">
+const std = @import("std");
+const g = @import("reactive_graph");
+const zui = @import("zui_rt");
+
+pub const Measurement = struct {
+    on: bool,
+    count: u8,
+    total: [48]u8 = @splat(0),
+    last: [48]u8 = @splat(0),
+};
+pub const Action = enum { undo, clear, done };
+pub const Props = struct {
+    measure: g.Memo(Measurement),
+    action: zui.Callback(Action),
+};
+
+total_buffer: [48]u8 = undefined,
+detail_buffer: [96]u8 = undefined,
+
+fn totalText(self: *Self, value: Measurement) []const u8 {
+    if (value.count < 2) return "Measure distance";
+    self.total_buffer = value.total;
+    return std.mem.sliceTo(&self.total_buffer, 0);
+}
+
+fn detailText(self: *Self, value: Measurement) []const u8 {
+    return switch (value.count) {
+        0 => "Click the map to set the first point.",
+        1 => "Click the next point.",
+        2 => "2 points \u{00B7} click to add more",
+        else => std.fmt.bufPrint(&self.detail_buffer, "{d} points \u{00B7} last leg {s}", .{ value.count, std.mem.sliceTo(&value.last, 0) }) catch "",
+    };
+}
+</script>
+
+<row gap="10" class="card measure-bar" justify="center" align="end" hidden={!(try measure.get()).on}>
+    <column>
+        <label class="measure-total" justify="start">{totalText(try measure.get())}</label>
+        <label class="measure-detail" justify="start">{detailText(try measure.get())}</label>
+    </column>
+    <button tooltip="Take back the last point" disabled={(try measure.get()).count == 0} onclick={try action.call(.undo)}>Undo</button>
+    <button tooltip="Take away every point and start again" disabled={(try measure.get()).count == 0} onclick={try action.call(.clear)}>Clear</button>
+    <button class="suggested-action" tooltip="Stop measuring (Esc)" onclick={try action.call(.done)}>Done</button>
+</row>

@@ -1,0 +1,3 @@
+tests/zui/props/duplicate-prop/input.zui:4:27: error: duplicate component prop 'value'
+<Child value={first} bind:value={second} />
+                          ^

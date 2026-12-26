@@ -1,0 +1,3 @@
+tests/zui/syntax/directive-missing-name/input.zui:1:13: error: expected name after 'bind:'
+<field bind:={value} />
+            ^

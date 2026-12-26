@@ -155,3 +155,7 @@ test "GTK mappings and document slots stay bounded through 10,000 fixed-populati
         }
     }
 }
+
+test {
+    _ = @import("host.zig");
+}

@@ -1,0 +1,21 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+pub const Props = struct {
+    page: g.ReadSignal(u8),
+    title: g.ReadSignal([]const u8),
+    runtime: *g.Runtime,
+    branch: *?g.Owner,
+};
+fn captureTitle(self: *State) !g.ReadSignal([]const u8) {
+    self.props.branch.* = g.Owner.current(self.props.runtime) orelse return error.NoBranch;
+    return self.props.title;
+}
+</script>
+{#snippet heading(value)}<heading>{try value.get()}</heading>{/snippet}
+{#if try props.page.get() < 2}
+    {@render heading(try captureTitle())}
+{:else if try props.page.get() == 2}
+    <label id="loading">Loading</label>
+{:else}
+    <label id="empty">Nothing here</label>
+{/if}

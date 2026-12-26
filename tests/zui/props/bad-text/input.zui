@@ -1,0 +1,4 @@
+<script lang="zig">
+const number: u32 = 123;
+</script>
+<heading>{number}</heading>

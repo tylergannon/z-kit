@@ -1,0 +1,3 @@
+tests/zui/bindings/missing-draggable/input.zui:1:9: error: 'draggable' requires a value
+<button draggable>Move</button>
+        ^

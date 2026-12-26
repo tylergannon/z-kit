@@ -6,5 +6,7 @@ comptime {
     _ = @import("prefs_dialog.zig");
     _ = @import("save_notice.zig");
     _ = @import("shell.zig");
+    _ = @import("shortcuts.zig");
     _ = @import("sidebar.zig");
+    _ = @import("window.zig");
 }

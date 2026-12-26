@@ -1,0 +1,5 @@
+{#if ready}
+    {#each items as item (item.id)}
+        <label>{item.name}</label>
+    {/if}
+{/each}

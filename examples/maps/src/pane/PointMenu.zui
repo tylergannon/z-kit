@@ -1,0 +1,94 @@
+<script lang="zig">
+const std = @import("std");
+const g = @import("reactive_graph");
+const zui = @import("zui_rt");
+const Vec = @import("reactive_stores").Vec;
+
+pub const Item = struct {
+    /// Never the same in two openings of the menu.
+    key: u32,
+    /// What `on_choose` is given.
+    id: u8,
+    label: []const u8,
+    /// Why it cannot be used now. Empty when it can.
+    reason: []const u8,
+    /// The first of its group: a line goes above it.
+    starts_group: bool,
+};
+
+/// The menu as it was when it opened. Nothing that happens after changes its items.
+pub const View = struct {
+    serial: u32 = 0,
+    x: u32 = 0,
+    y: u32 = 0,
+    lat: f64 = 0,
+    lon: f64 = 0,
+    items: Vec(Item, 14) = .{},
+};
+
+pub const Address = union(enum) { none, offline, loading, ready: Vec(u8, 160), nothing, unavailable };
+
+pub const Props = struct {
+    /// Null while it is closed.
+    menu: g.Memo(?View),
+    address: g.Memo(Address),
+    on_choose: zui.Callback(u8),
+    /// Esc, or a click elsewhere.
+    on_dismiss: zui.Callback(void),
+};
+
+/// Kept while the menu closes, so that it does not change on its way out.
+shown: View = .{},
+coords_buffer: [64]u8 = undefined,
+address_buffer: Vec(u8, 160) = .{},
+
+fn latest(self: *Self) !*const View {
+    if (try self.props.menu.get()) |view| self.shown = view;
+    return &self.shown;
+}
+
+// Latitude first, marked to read left to right whatever writing surrounds it.
+fn coordinates(self: *Self) ![]const u8 {
+    const at = try latest(self);
+    return std.fmt.bufPrint(&self.coords_buffer, "\u{2066}{d:.5}, {d:.5}\u{2069}", .{ at.lat, at.lon });
+}
+
+fn addressText(self: *Self) ![]const u8 {
+    return switch (try self.props.address.get()) {
+        .none => "",
+        .offline => "No address: Offline Only is on",
+        .loading => "Looking up the address\u{2026}",
+        .ready => |text| ready: {
+            self.address_buffer = text;
+            break :ready self.address_buffer.slice();
+        },
+        .nothing => "No address is known here",
+        .unavailable => "Address unavailable",
+    };
+}
+</script>
+
+<popover class="point-menu" justify="start" open={try props.menu.get() != null}
+         anchor_x={(try latest()).x} anchor_y={(try latest()).y}
+         ontoggle={if (!event.data.toggle) try props.on_dismiss.call({})}>
+    <column class="menu" min_width="250">
+        <label class="point-coords" justify="start">{try coordinates()}</label>
+        <!-- One height, whatever is found: a menu that changes size is taken down by the window system.
+             The stylesheet gives the line one height in every script, less than this. -->
+        <row class="point-here-box" min_height="26">
+            <label class="point-here" grow align="center" ellipsize="end" max_width="60">{try addressText()}</label>
+        </row>
+        <separator />
+        {#each (try latest()).items.slice() as item (item.key)}
+            {#if item.starts_group}<separator />{/if}
+            <button class="item" disabled={item.reason.len != 0} onclick={try props.on_choose.call(item.id)}>
+                <column>
+                    <label justify="start">{item.label}</label>
+                    {#if item.reason.len != 0}
+                        <label class="why" wrap="word_char" max_width="60">{item.reason}</label>
+                    {/if}
+                </column>
+            </button>
+        {/each}
+    </column>
+</popover>

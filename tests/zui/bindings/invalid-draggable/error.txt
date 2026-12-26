@@ -1,0 +1,3 @@
+tests/zui/bindings/invalid-draggable/input.zui:1:10: error: invalid attribute 'draggable' on <popover>
+<popover draggable="17" />
+         ^

@@ -1,0 +1,3 @@
+tests/zui/blocks/const-self/input.zui:2:27: error: @const binding 'v' references itself
+    {@const v = if (true) v else "no"}
+                          ^

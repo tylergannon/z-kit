@@ -1,0 +1,95 @@
+<script lang="zig">
+const std = @import("std");
+const g = @import("reactive_graph");
+const rt = @import("zui_rt");
+const Row = @import("GuideRow.zui");
+
+pub const Membership = struct {
+    available: bool = false,
+    home: bool = false,
+    work: bool = false,
+    guides: Row.Index = .{ .buffer = @splat(.{}) },
+};
+pub const Action = union(enum) { home, work, guide: u32, create };
+pub const Model = struct {
+    membership: g.Memo(Membership),
+    notice: g.Memo([]const u8),
+    palette: Row.Palette,
+    action: rt.Callback(Action),
+};
+pub const Props = struct { model: Model };
+
+opened: g.RwSignal(bool) = undefined,
+line: [1100]u8 = undefined,
+
+fn init(self: *Self, owner: g.Owner) !void {
+    self.opened = try .new(owner, false);
+}
+
+fn choose(self: *Self, action: Action) !void {
+    if (action != .guide) try self.opened.set(false);
+    try self.props.model.action.call(action);
+}
+
+fn summary(self: *Self) ![]const u8 {
+    var held = try self.props.model.membership.read();
+    defer held.deinit();
+    const info = held.value;
+    var out = std.Io.Writer.fixed(&self.line);
+    if (info.home) try out.writeAll("Home");
+    if (info.work) try out.writeAll(if (info.home) " · Work" else "Work");
+    var first = true;
+    for (info.guides.slice()) |*guide| {
+        if (!guide.member) continue;
+        try out.writeAll(if (!first) ", " else if (info.home or info.work) " · In " else "In ");
+        try out.writeAll(guide.title());
+        first = false;
+    }
+    return out.buffered();
+}
+</script>
+
+{#if (try model.membership.get()).available}
+    <column class="keeper" gap="4">
+        <button class="keeper-button" tooltip="Put this in a guide, or make it Home or Work"
+                onclick={try opened.set(true)}>
+            <row gap="6" justify="center">
+                <label>Add to Guide, Home or Work</label>
+                <icon name="pan-down-symbolic" />
+            </row>
+            <popover open={try opened.get()} onclick={event.stopPropagation()}
+                     ontoggle={try opened.set(event.data.toggle)}>
+                <column class="menu" min_width="250">
+                    <button class="item" tooltip={if ((try model.membership.get()).home) "Click to clear" else ""} onclick={try choose(.home)}>
+                        <row gap="7">
+                            <label class="keeper-tick" min_width="12">{if ((try model.membership.get()).home) "✓" else ""}</label>
+                            <label>{if ((try model.membership.get()).home) "Home" else "Set as Home"}</label>
+                        </row>
+                    </button>
+                    <button class="item" tooltip={if ((try model.membership.get()).work) "Click to clear" else ""} onclick={try choose(.work)}>
+                        <row gap="7">
+                            <label class="keeper-tick" min_width="12">{if ((try model.membership.get()).work) "✓" else ""}</label>
+                            <label>{if ((try model.membership.get()).work) "Work" else "Set as Work"}</label>
+                        </row>
+                    </button>
+                    <separator />
+                    {#each (try model.membership.get()).guides as guide (guide.id)}
+                        <button class="item" tooltip={if (guide.member) "Take it out of this guide" else "Add it to this guide"}
+                                onclick={try choose(.{ .guide = guide.id })}>
+                            <row gap="7">
+                                <label class="keeper-tick" min_width="12">{if (guide.member) "✓" else ""}</label>
+                                <label class={Row.Palette.tint(guide.colour)}>{model.palette.symbols[guide.symbol]}</label>
+                                <label ellipsize="end" max_width="48" grow>{guide.title()}</label>
+                            </row>
+                        </button>
+                    {/each}
+                    <button class="item" onclick={try choose(.create)}><label justify="start">New Guide with This…</label></button>
+                    {#if (try model.notice.get()).len != 0}
+                        <label class="dim spot-hint" wrap="word_char" max_width="80">{try model.notice.get()}</label>
+                    {/if}
+                </column>
+            </popover>
+        </button>
+        <label class="keeper-line" wrap="word_char" max_width="80" hidden={(try summary()).len == 0}>{try summary()}</label>
+    </column>
+{/if}

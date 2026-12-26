@@ -1,0 +1,13 @@
+<script lang="zig">
+const Panel = @import("Panel.zui");
+const g = @import("reactive_graph");
+pub const Props = struct { caption: g.ReadSignal([]const u8) };
+</script>
+{#snippet label(id, value)}
+    <label id={id}>{try value.get()}</label>
+{/snippet}
+<Panel>
+    {@render label("first", props.caption)}
+    {@render label("second", props.caption)}
+</Panel>
+<Panel />

@@ -1,0 +1,58 @@
+<script lang="zig">
+const std = @import("std");
+const g = @import("reactive_graph");
+
+pub const Saving = enum { fine, not_written, unreadable, damaged, newer, no_copy, changed_elsewhere };
+pub const Props = struct {
+    saving: g.Memo(Saving),
+    path: []const u8,
+    offline_forced: bool,
+};
+
+explanation_buffer: [512]u8 = undefined,
+file_buffer: [1024]u8 = undefined,
+
+fn title(saving: Saving) []const u8 {
+    return switch (saving) {
+        .fine => "",
+        .not_written => "Your last change has not been saved yet.",
+        else => "Changes to saved places and settings won\u{2019}t be kept in this window. Trips are still saved.",
+    };
+}
+
+fn explanation(self: *Self, saving: Saving) []const u8 {
+    const file_is = "The file that holds your saved places and settings ";
+    const untouched = " It has been left exactly as it is.";
+    const reason = switch (saving) {
+        .fine => return "",
+        .not_written => file_is ++ "could not be written. Maps will try again the next time something changes.",
+        .unreadable => file_is ++ "is there but could not be opened." ++ untouched,
+        .damaged => file_is ++ "is damaged or incomplete." ++ untouched ++ " What could be read from it is shown.",
+        .newer => file_is ++ "was written by a newer version of Maps." ++ untouched,
+        .no_copy => "Your saved places are in an older format, and a safety copy could not be made before updating the file." ++ untouched,
+        .changed_elsewhere => "Another window of Maps changed the file that holds your saved places and settings. It has been left as that window wrote it. Close this window and open Maps again to carry on from there.",
+    };
+    if (!self.props.offline_forced) return reason;
+    return std.fmt.bufPrint(&self.explanation_buffer, "{s} Offline Only is on because that setting could not be read; you can switch it off in Preferences.", .{reason}) catch reason;
+}
+
+fn fileLine(self: *Self, saving: Saving) []const u8 {
+    const path = self.props.path;
+    const next = "To save again: close Maps, repair the file or move it aside, and open Maps again.";
+    return switch (saving) {
+        .no_copy => std.fmt.bufPrint(&self.file_buffer, "File: {s}\nThe copy would be: {s}.pre-w4.bak\nTo save again: close Maps, make room for that copy, and open Maps again.", .{ path, path }),
+        .unreadable, .damaged, .newer => std.fmt.bufPrint(&self.file_buffer, "File: {s}\n" ++ next, .{path}),
+        else => std.fmt.bufPrint(&self.file_buffer, "File: {s}", .{path}),
+    } catch "";
+}
+</script>
+
+{#if try saving.get() != .fine}
+    <column gap="2" class="save-notice">
+        <label class="save-notice-title" justify="start" wrap="word_char" selectable focusable="false">{title(try saving.get())}</label>
+        <label justify="start" wrap="word_char" selectable focusable="false">{explanation(try saving.get())}</label>
+        {#if path.len != 0}
+            <label class="save-notice-file" justify="start" wrap="word_char" selectable focusable="false">{fileLine(try saving.get())}</label>
+        {/if}
+    </column>
+{/if}

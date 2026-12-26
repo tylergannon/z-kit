@@ -1,0 +1,3 @@
+tests/zui/syntax/surface-child/input.zui:1:24: error: <surface> takes no children
+<surface kind="canvas"><button /></surface>
+                       ^

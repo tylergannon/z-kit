@@ -1,0 +1,3 @@
+tests/zui/blocks/const-missing-equals/input.zui:1:14: error: expected '=' after @const name
+{@const name "ok"}
+             ^

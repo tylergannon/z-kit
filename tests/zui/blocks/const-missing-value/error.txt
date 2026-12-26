@@ -1,0 +1,3 @@
+tests/zui/blocks/const-missing-value/input.zui:1:16: error: expected an expression after '='
+{@const name = }
+               ^

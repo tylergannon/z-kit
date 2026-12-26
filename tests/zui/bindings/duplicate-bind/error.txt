@@ -1,0 +1,3 @@
+tests/zui/bindings/duplicate-bind/input.zui:1:33: error: duplicate attribute 'value'
+<field bind:value={props.title} value="fixed" />
+                                ^

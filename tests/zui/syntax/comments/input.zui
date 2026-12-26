@@ -1,0 +1,5 @@
+<column>
+    <!-- <MyComp bind:prop={bad}> {#if { -->
+    <label>Visible<!-- {/if} </column> --> text</label>
+    <!-- {@render missing()} -->
+</column>

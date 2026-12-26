@@ -1,0 +1,3 @@
+tests/zui/syntax/window-extra-header/input.zui:4:5: error: <window> takes at most one <header>
+    <header />
+    ^

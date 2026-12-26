@@ -1,0 +1,9 @@
+<label tooltip={"Use \"}\" <here>"}>{// } is inside a line comment
+    caption: {
+        const data = .{ .names = [_][]const u8{ "first", "second" } };
+        break :caption data.names[@intFromBool('}' == '}')];
+    }
+}{@as([]const u8,
+    \\} <label> ] )
+    \\still text
+)}</label>

@@ -1,0 +1,5 @@
+<script lang="zig">
+const ui = @import("z_kit").native;
+pub const Props = struct { node: *?ui.Node };
+</script>
+<field bind:this={props.node.*} />
