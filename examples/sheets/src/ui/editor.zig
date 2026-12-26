@@ -57,13 +57,12 @@ pub const Document = struct {
         return .{ .delta = delta };
     }
 
-    /// Reads History's own links, because it does not yet answer this itself.
     pub fn canUndo(self: Document) bool {
-        return self.history.cursor != null;
+        return self.history.canUndo();
     }
 
     pub fn canRedo(self: Document) bool {
-        return if (self.history.cursor) |step| step.next != null else self.history.oldest != null;
+        return self.history.canRedo();
     }
 };
 

@@ -264,3 +264,40 @@
   color: var(--ink);
   font-feature-settings: "tnum";
 }
+
+/* The File menu's button, and the import preview, which is a window of its own. */
+
+.sheet-toolbar .sheet-file > button {
+  padding: 0 6px;
+}
+
+.sheet-dialog {
+  padding: 16px;
+}
+
+.sheet-dialog-caption,
+.sheet-dialog-note {
+  color: var(--dim);
+  font-size: 12px;
+}
+
+.sheet-dialog-where {
+  font-weight: 600;
+}
+
+.sheet-dialog-where.bad {
+  color: var(--bad);
+}
+
+.sheet-preview {
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  background: var(--paper);
+}
+
+.sheet-preview-cell {
+  padding: 4px 8px;
+  border-right: 1px solid var(--edge);
+  border-bottom: 1px solid var(--edge);
+  font-feature-settings: "tnum";
+}

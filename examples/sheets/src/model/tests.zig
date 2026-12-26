@@ -461,3 +461,25 @@ fn bindingFailures(allocator: std.mem.Allocator) !void {
     try testing.expectEqualSlices(t.SheetId, &.{.first}, grid.sheetBindings(a));
     try testing.expectEqualSlices(t.SheetId, &.{second}, grid.sheetBindings(last));
 }
+
+test "history says when undo and redo have a step, and a save covers only what it began with" {
+    var w: Workbook = undefined;
+    try w.init(testing.allocator, 10, 100, 8192);
+    defer w.deinit();
+    const h = &w.history;
+    try testing.expect(!h.canUndo() and !h.canRedo() and !h.isDirty());
+    try w.commit(&.{change(a, .{}, number(1))});
+    try testing.expect(h.canUndo() and !h.canRedo());
+    const saving = h.state();
+    try w.commit(&.{change(a, number(1), number(2))});
+    // The save that began before the second edit finishes after it.
+    h.markSavedAt(saving);
+    try testing.expect(h.isDirty());
+    _ = try h.undo(&w.grid);
+    try testing.expect(!h.isDirty() and h.canUndo() and h.canRedo());
+    _ = try h.undo(&w.grid);
+    try testing.expect(h.isDirty() and !h.canUndo() and h.canRedo());
+    // Another way to the same number of steps is not the saved workbook.
+    try w.commit(&.{change(a, .{}, number(3))});
+    try testing.expect(h.isDirty() and h.canUndo() and !h.canRedo());
+}

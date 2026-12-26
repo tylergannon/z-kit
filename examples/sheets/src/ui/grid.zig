@@ -15,6 +15,10 @@
 //! - `scratch` belongs to the one user action in progress, from `borrow` to
 //!   `giveBack`. Effects run on the executor's schedule, not the action's,
 //!   so they never use it.
+//! - One file task runs at a time (`task`), and at most one file chooser or
+//!   question is open (`asking`). Whatever a file task needs of the workbook
+//!   it copies when it starts, and what it brings back changes the workbook
+//!   only once all of it has proved good.
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
@@ -24,6 +28,9 @@ const History = @import("../model/history.zig").History;
 const Engine = @import("../recalc/engine.zig").Engine;
 const vp = @import("viewport.zig");
 const ed = @import("editor.zig");
+const files = @import("files.zig");
+const workbook = @import("../io/workbook.zig");
+const Jobs = @import("../recalc/jobs.zig").Jobs;
 const Viewport = vp.Viewport;
 const Editor = ed.Editor;
 
@@ -303,8 +310,29 @@ const Drag = union(enum) {
     point: t.CellCoord,
 };
 
+/// What is being done with a file. The first three may not be cut short.
+const FileTask = enum { none, saving, exporting, opening, importing };
+
+/// What waits on the answer to "save your changes?" or on the save it led to.
+const Next = enum { none, close, open };
+
+pub const Answer = enum(c_int) { cancel, discard, save };
+
+/// The workbook as a file task found it.
+const Mark = struct { edits: u64, sizes: u64 };
+
+/// A CSV between being chosen and being imported or turned down.
+const Import = struct {
+    path: []u8,
+    at: t.Address,
+    parsed: ?files.Parsed = null,
+    dialog: ?*files.ImportDialog = null,
+    /// Other options were chosen, and the file is being read again under them.
+    stale: bool = false,
+};
+
 const Notice = struct {
-    buf: [240]u8 = undefined,
+    buf: [480]u8 = undefined,
     len: usize = 0,
     bad: bool = false,
 };
@@ -319,6 +347,7 @@ const Widgets = struct {
     formula: *c.GtkWidget,
     hbar: *c.GtkAdjustment,
     vbar: *c.GtkAdjustment,
+    file: *c.GtkWidget,
     undo: *c.GtkWidget,
     redo: *c.GtkWidget,
     menu: *c.GtkWidget,
@@ -337,7 +366,7 @@ const Widgets = struct {
 
 /// Signal connections whose callback data dies before the widgets might.
 const Connections = struct {
-    items: [64]Item = undefined,
+    items: [96]Item = undefined,
     len: usize = 0,
 
     const Item = struct { instance: *c.GObject, id: c.gulong };
@@ -384,6 +413,17 @@ const menu_items = [_]struct { item: MenuItem, label: [*:0]const u8, action: [:0
     .{ .item = .paste_values, .label = "Paste Values Only", .action = "paste-values" },
     .{ .item = .clear, .label = "Clear Contents", .action = "clear", .rule = true },
     .{ .item = .fit, .label = "Auto-Fit Column", .action = "fit", .rule = true },
+};
+
+pub const FileItem = enum { open, save, save_as, import_csv, export_csv };
+
+/// The File menu. The keys work wherever the focus is: see `onRootKey`.
+const file_items = [_]struct { item: FileItem, label: [*:0]const u8, action: [:0]const u8, keys: ?[*:0]const u8 = null, rule: bool = false }{
+    .{ .item = .open, .label = "Open…", .action = "open", .keys = "<Control>o" },
+    .{ .item = .save, .label = "Save", .action = "save", .keys = "<Control>s" },
+    .{ .item = .save_as, .label = "Save As…", .action = "save-as", .keys = "<Control><Shift>s" },
+    .{ .item = .import_csv, .label = "Import CSV…", .action = "import-csv", .rule = true },
+    .{ .item = .export_csv, .label = "Export CSV…", .action = "export-csv" },
 };
 
 /// One change made to every selected cell in a single step.
@@ -440,6 +480,8 @@ const number_formats = [_]struct { format: t.NumberFormat, label: [*:0]const u8 
 
 pub const GridView = struct {
     owner: g.Owner,
+    /// The scope the workbook itself lives in. A workbook being opened joins it there.
+    root: g.Owner,
     grid: *Grid,
     history: *History,
     engine: *Engine,
@@ -456,6 +498,8 @@ pub const GridView = struct {
     /// The mode or the notice changed.
     status: g.Trigger,
     dark: g.RwSignal(bool),
+    /// The file's name, or whether everything in it is saved, may have changed.
+    file: g.Trigger,
     totals: ?g.Memo(Totals) = null,
 
     /// Lives for one user action. See `borrow`.
@@ -495,6 +539,28 @@ pub const GridView = struct {
     paste_cancel: ?*c.GCancellable = null,
     paste_target: t.Range = undefined,
     paste_values: bool = false,
+    /// Where the workbook is saved. Null until it has been.
+    path: ?[]u8 = null,
+    /// The views of every sheet as the file had them. The sheet on screen has
+    /// a newer one in `viewport`.
+    views: std.heap.ArenaAllocator,
+    sheet_views: []const workbook.SheetView = &.{},
+    /// Counts changes to row and column sizes, which the file keeps but undo does not.
+    sizes: u64 = 0,
+    sizes_saved: u64 = 0,
+    jobs: Jobs,
+    task: FileTask = .none,
+    /// The file and the workbook's state when the save or open in progress began.
+    task_path: ?[]u8 = null,
+    task_mark: Mark = undefined,
+    import: ?Import = null,
+    next: Next = .none,
+    /// The question or file chooser now open.
+    asking: ?*c.GCancellable = null,
+    /// The idle source that returns the keys after the File menu closes.
+    refocus: c_uint = 0,
+    /// The user has settled what happens to unsaved changes, so the window may go.
+    may_close: bool = false,
     widgets: ?Widgets = null,
     connections: Connections = .{},
 
@@ -504,6 +570,10 @@ pub const GridView = struct {
         const gpa = owner.rt.allocator;
         return .{
             .owner = scope,
+            .root = owner,
+            .file = try .new(scope),
+            .views = .init(gpa),
+            .jobs = try .init(scope, engine.jobs.worker),
             .grid = grid,
             .history = history,
             .engine = engine,
@@ -520,7 +590,12 @@ pub const GridView = struct {
 
     pub fn deinit(self: *GridView) void {
         self.unmount();
+        self.dropImport();
+        self.jobs.deinit();
         self.owner.deinit();
+        if (self.path) |path| self.gpa.free(path);
+        if (self.task_path) |path| self.gpa.free(path);
+        self.views.deinit();
         if (self.clip) |*clip| clip.deinit();
         self.edit_offered.deinit(self.gpa);
         self.frame.arena.deinit();
@@ -540,6 +615,13 @@ pub const GridView = struct {
         const w = self.widgets orelse return;
         self.stopTick();
         self.cancelPaste();
+        self.withdrawQuestion();
+        if (self.refocus != 0) _ = c.g_source_remove(self.refocus);
+        self.refocus = 0;
+        if (self.import) |*import| if (import.dialog) |dialog| {
+            dialog.close();
+            import.dialog = null;
+        };
         c.gtk_drawing_area_set_draw_func(@ptrCast(w.area), null, null, null);
         // The canvas must not be finalized with the menu still its child.
         c.gtk_widget_unparent(w.menu);
@@ -623,6 +705,12 @@ pub const GridView = struct {
         // Toolbar
         const bar = widget(c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 2));
         c.gtk_widget_add_css_class(bar, "sheet-toolbar");
+        const file = widget(c.gtk_menu_button_new());
+        c.gtk_widget_add_css_class(file, "sheet-file");
+        c.gtk_menu_button_set_label(@ptrCast(file), "File");
+        c.gtk_menu_button_set_has_frame(@ptrCast(file), 0);
+        c.gtk_widget_set_focus_on_click(file, 0);
+        c.gtk_widget_set_tooltip_text(file, "Open, save, import and export  (Alt+F)");
         const undo = toolButton("edit-undo-symbolic", "Undo", "Undo  (Ctrl+Z)");
         const redo = toolButton("edit-redo-symbolic", "Redo", "Redo  (Ctrl+Shift+Z)");
         const bold = styleToggle("B", "sheet-bold", "Bold  (Ctrl+B)");
@@ -640,8 +728,10 @@ pub const GridView = struct {
         // The label and tooltip are written by `themeEffect`, which knows which look is on.
         const theme = widget(c.gtk_button_new_with_label(""));
         c.gtk_widget_add_css_class(theme, "sheet-theme");
+        // In a narrow column its label gives way first, so every tool stays in reach.
+        c.gtk_button_set_can_shrink(@ptrCast(theme), 1);
         c.gtk_widget_set_focus_on_click(theme, 0);
-        for ([_]*c.GtkWidget{ undo, redo, separator(), bold, italic, underline, separator(), number_format, spacer, theme }) |child| {
+        for ([_]*c.GtkWidget{ file, separator(), undo, redo, separator(), bold, italic, underline, separator(), number_format, spacer, theme }) |child| {
             c.gtk_box_append(@ptrCast(bar), child);
         }
 
@@ -741,6 +831,32 @@ pub const GridView = struct {
         c.gtk_widget_set_halign(menu, c.GTK_ALIGN_START);
         c.gtk_widget_set_parent(menu, area);
 
+        // The File menu. Its actions live on the root under the name "file".
+        const file_actions = c.g_simple_action_group_new();
+        defer c.g_object_unref(file_actions);
+        const file_model = c.g_menu_new();
+        defer c.g_object_unref(file_model);
+        section = c.g_menu_new();
+        inline for (file_items) |entry| {
+            if (entry.rule) {
+                c.g_menu_append_section(file_model, null, @ptrCast(@alignCast(section)));
+                c.g_object_unref(section);
+                section = c.g_menu_new();
+            }
+            const action = c.g_simple_action_new(entry.action.ptr, null);
+            defer c.g_object_unref(action);
+            self.connections.connect(action, "activate", fileHandler(entry.item), self);
+            c.g_action_map_add_action(@ptrCast(file_actions), @ptrCast(action));
+            const line = c.g_menu_item_new(entry.label, "file." ++ entry.action);
+            defer c.g_object_unref(line);
+            if (entry.keys) |keys| c.g_menu_item_set_attribute(line, "accel", "s", keys);
+            c.g_menu_append_item(section, line);
+        }
+        c.g_menu_append_section(file_model, null, @ptrCast(@alignCast(section)));
+        c.g_object_unref(section);
+        c.gtk_widget_insert_action_group(root, "file", @ptrCast(file_actions));
+        c.gtk_menu_button_set_menu_model(@ptrCast(file), @ptrCast(@alignCast(file_model)));
+
         self.widgets = .{
             .window = window,
             .root = root,
@@ -751,6 +867,7 @@ pub const GridView = struct {
             .formula = formula,
             .hbar = hbar,
             .vbar = vbar,
+            .file = file,
             .undo = undo,
             .redo = redo,
             .menu = menu,
@@ -769,6 +886,7 @@ pub const GridView = struct {
 
         const on = &self.connections;
         on.connect(root, "destroy", onDestroy, self);
+        on.connect(c.gtk_menu_button_get_popover(@ptrCast(file)).?, "closed", onFileMenuClosed, self);
         on.connect(undo, "clicked", onUndo, self);
         on.connect(redo, "clicked", onRedo, self);
         on.connect(bold, "toggled", onBold, self);
@@ -787,6 +905,12 @@ pub const GridView = struct {
         on.connect(hbar, "value-changed", onScrollbar, self);
         on.connect(vbar, "value-changed", onScrollbar, self);
         c.gtk_drawing_area_set_draw_func(@ptrCast(area), onDraw, self, null);
+
+        // The File keys come first, whatever has the focus.
+        const file_keys = c.gtk_event_controller_key_new();
+        c.gtk_event_controller_set_propagation_phase(file_keys, c.GTK_PHASE_CAPTURE);
+        on.connect(file_keys, "key-pressed", onRootKey, self);
+        c.gtk_widget_add_controller(root, file_keys);
 
         const keys = c.gtk_event_controller_key_new();
         on.connect(keys, "key-pressed", onGridKey, self);
@@ -908,6 +1032,7 @@ pub const GridView = struct {
         _ = try g.RenderEffect.new(self.owner, self, selectionEffect);
         _ = try g.RenderEffect.new(self.owner, self, statusEffect);
         _ = try g.RenderEffect.new(self.owner, self, themeEffect);
+        _ = try g.RenderEffect.new(self.owner, self, titleEffect);
     }
 
     /// What a cell shows. A literal is its own value whatever the engine
@@ -1113,7 +1238,7 @@ pub const GridView = struct {
         c.gtk_label_set_text(@ptrCast(w.mode), if (editing) "EDIT" else "READY");
         if (editing) c.gtk_widget_add_css_class(w.mode, "editing") else c.gtk_widget_remove_css_class(w.mode, "editing");
 
-        var buf: [320]u8 = undefined;
+        var buf: [500]u8 = undefined;
         const notice = std.fmt.bufPrintSentinel(&buf, "{s}", .{self.notice.buf[0..self.notice.len]}, 0) catch "";
         c.gtk_label_set_text(@ptrCast(w.notice), notice.ptr);
         c.gtk_widget_set_tooltip_text(w.notice, if (notice.len == 0) null else notice.ptr);
@@ -1191,6 +1316,16 @@ pub const GridView = struct {
         c.gtk_widget_set_tooltip_text(w.theme, tip);
         c.gtk_accessible_update_property(@ptrCast(w.theme), c.GTK_ACCESSIBLE_PROPERTY_LABEL, tip, @as(c_int, -1));
         c.gtk_widget_queue_draw(w.area);
+    }
+
+    /// The file's name, with a dot in front while anything in it is unsaved.
+    fn titleEffect(self: *GridView) anyerror!void {
+        try self.file.track();
+        try self.document.track();
+        const w = self.widgets orelse return;
+        var buf: [160]u8 = undefined;
+        const title = std.fmt.bufPrintSentinel(&buf, "{s}{s} - Z-Kit Sheets", .{ if (self.isDirty()) "• " else "", self.fileName() }, 0) catch return;
+        c.gtk_window_set_title(w.window, title.ptr);
     }
 
     // Drawing
@@ -2124,6 +2259,794 @@ pub const GridView = struct {
         return 1;
     }
 
+    // Files
+
+    /// Anything the file would keep that it does not have yet.
+    pub fn isDirty(self: *const GridView) bool {
+        return self.history.isDirty() or self.sizes != self.sizes_saved;
+    }
+
+    fn mark(self: *const GridView) Mark {
+        return .{ .edits = self.history.state(), .sizes = self.sizes };
+    }
+
+    fn fileName(self: *const GridView) []const u8 {
+        return if (self.path) |path| files.shownName(path) else "Untitled";
+    }
+
+    /// One place for every failure with a file: its name, why, and what is still safe.
+    fn fileFailed(self: *GridView, what: []const u8, path: []const u8, err: anyerror, safe: []const u8) void {
+        self.say(true, "{s} was not {s}: {s} ({t}). {s}", .{ files.shownName(path), what, files.problem(err), err, safe });
+        if (self.widgets) |w| c.gtk_widget_error_bell(w.area);
+    }
+
+    /// False, with a notice, while another file task is under way.
+    fn idle(self: *GridView) bool {
+        const doing = switch (self.task) {
+            .none => return true,
+            .saving => "saved",
+            .exporting => "exported",
+            .opening => "opened",
+            .importing => "imported",
+        };
+        self.say(false, "A file is still being {s}. Try again in a moment.", .{doing});
+        return false;
+    }
+
+    fn endTask(self: *GridView) void {
+        self.task = .none;
+        if (self.task_path) |path| self.gpa.free(path);
+        self.task_path = null;
+    }
+
+    /// Whether the window may close now. When it may not, this has asked the
+    /// user about unsaved changes, or a file is still being written, and the
+    /// window closes itself once that is settled.
+    pub fn requestClose(self: *GridView) bool {
+        if (self.may_close) return true;
+        // Text still being typed is a change too.
+        if (!self.commitEdit()) return false;
+        if (self.task == .saving or self.task == .exporting) {
+            self.next = .close;
+            self.say(false, "Closing as soon as the file is written.", .{});
+            return false;
+        }
+        if (!self.isDirty()) return true;
+        self.dropImport();
+        self.askToSave(.close);
+        return false;
+    }
+
+    /// Asks once. Asking again while the question is open changes nothing.
+    fn askToSave(self: *GridView, next: Next) void {
+        if (self.asking != null) return;
+        self.next = next;
+        const w = self.widgets orelse return;
+        var buf: [200]u8 = undefined;
+        const message = std.fmt.bufPrintSentinel(&buf, "Save changes to {s}?", .{self.fileName()}, 0) catch "Save changes?";
+        const buttons = [_:null]?[*:0]const u8{ "Cancel", "Discard", "Save" };
+        const detail = if (next == .close)
+            "If you discard them, everything since the last save is lost."
+        else
+            "If you discard them, everything since the last save is lost once another workbook opens.";
+        self.question(w, message, detail, &buttons, @backingInt(Answer.save), onAnswer);
+    }
+
+    fn question(self: *GridView, w: Widgets, message: [:0]const u8, detail: [*:0]const u8, buttons: [*:null]const ?[*:0]const u8, default: c_int, callback: c.GAsyncReadyCallback) void {
+        const dialog = c.gtk_alert_dialog_new("%s", message.ptr);
+        defer c.g_object_unref(dialog);
+        c.gtk_alert_dialog_set_modal(dialog, 1);
+        c.gtk_alert_dialog_set_detail(dialog, detail);
+        c.gtk_alert_dialog_set_buttons(dialog, @ptrCast(buttons));
+        c.gtk_alert_dialog_set_cancel_button(dialog, 0);
+        c.gtk_alert_dialog_set_default_button(dialog, default);
+        self.asking = c.g_cancellable_new();
+        c.gtk_alert_dialog_choose(dialog, w.window, self.asking, callback, self);
+    }
+
+    /// Closes whatever question or chooser is open. Its callback then finds itself withdrawn.
+    fn withdrawQuestion(self: *GridView) void {
+        const cancel = self.asking orelse return;
+        self.asking = null;
+        c.g_cancellable_cancel(cancel);
+        c.g_object_unref(cancel);
+    }
+
+    /// The view a question was asked for, or null when it was withdrawn. The
+    /// view may be gone by then, so `data` is not touched.
+    fn answered(result: ?*c.GAsyncResult, data: ?*anyopaque) ?*GridView {
+        const cancel = c.g_task_get_cancellable(@ptrCast(@alignCast(result)));
+        if (cancel == null or c.g_cancellable_is_cancelled(cancel) != 0) return null;
+        const self: *GridView = @ptrCast(@alignCast(data));
+        if (self.asking) |mine| c.g_object_unref(mine);
+        self.asking = null;
+        return self;
+    }
+
+    fn onAnswer(source: ?*c.GObject, result: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+        const self = answered(result, data) orelse return;
+        const button = c.gtk_alert_dialog_choose_finish(@ptrCast(source), result, null);
+        self.resolve(switch (button) {
+            1 => .discard,
+            2 => .save,
+            else => .cancel,
+        });
+    }
+
+    /// Acts on the answer to "save your changes?".
+    pub fn resolve(self: *GridView, answer: Answer) void {
+        switch (answer) {
+            .cancel => self.next = .none,
+            .discard => self.proceed(),
+            .save => self.save(),
+        }
+    }
+
+    fn proceed(self: *GridView) void {
+        const next = self.next;
+        self.next = .none;
+        switch (next) {
+            .none => {},
+            .open => self.chooseOpen(),
+            .close => {
+                self.may_close = true;
+                if (self.widgets) |w| c.gtk_window_close(w.window);
+            },
+        }
+    }
+
+    /// After a file is written: goes on with what waited for it, unless the
+    /// write failed. Edits made meanwhile are asked about afresh.
+    fn afterWrite(self: *GridView, ok: bool) void {
+        if (!ok) self.next = .none;
+        if (self.next == .none) return;
+        if (self.isDirty()) self.askToSave(self.next) else self.proceed();
+    }
+
+    // Choosing a file
+
+    const FileFilter = struct { [*:0]const u8, [*:0]const u8 };
+    const workbook_kinds = [_]FileFilter{ .{ "Workbooks (.zksheet)", "*.zksheet" }, .{ "All files", "*" } };
+    const import_kinds = [_]FileFilter{ .{ "CSV and TSV", "*.csv *.tsv *.tab *.txt" }, .{ "All files", "*" } };
+    const export_kinds = [_]FileFilter{ .{ "CSV, comma separated", "*.csv" }, .{ "TSV, tab separated", "*.tsv" } };
+
+    /// The caller drops the dialog once it is shown.
+    fn chooser(self: *GridView, title: [*:0]const u8, kinds: []const FileFilter) ?*c.GtkFileDialog {
+        if (self.asking != null) return null;
+        const dialog = c.gtk_file_dialog_new();
+        c.gtk_file_dialog_set_title(dialog, title);
+        c.gtk_file_dialog_set_modal(dialog, 1);
+        const filters = c.g_list_store_new(c.gtk_file_filter_get_type());
+        defer c.g_object_unref(filters);
+        for (kinds) |kind| {
+            const filter = c.gtk_file_filter_new();
+            defer c.g_object_unref(filter);
+            c.gtk_file_filter_set_name(filter, kind[0]);
+            var patterns = std.mem.tokenizeScalar(u8, std.mem.span(kind[1]), ' ');
+            while (patterns.next()) |pattern| {
+                var buf: [32]u8 = undefined;
+                const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{pattern}, 0) catch continue;
+                c.gtk_file_filter_add_pattern(filter, z.ptr);
+            }
+            c.g_list_store_append(filters, filter);
+        }
+        c.gtk_file_dialog_set_filters(dialog, @ptrCast(filters));
+        // Beside the workbook, where its other files most likely are.
+        if (self.path) |path| if (self.gpa.dupeSentinel(u8, path, 0)) |z| {
+            defer self.gpa.free(z);
+            const file = c.g_file_new_for_path(z.ptr);
+            defer c.g_object_unref(file);
+            if (c.g_file_get_parent(file)) |folder| {
+                defer c.g_object_unref(folder);
+                c.gtk_file_dialog_set_initial_folder(dialog, folder);
+            }
+        } else |_| {};
+        self.asking = c.g_cancellable_new();
+        return dialog;
+    }
+
+    /// The workbook's own name with another extension.
+    fn suggestName(self: *GridView, dialog: *c.GtkFileDialog, extension: []const u8) void {
+        var buf: [160]u8 = undefined;
+        const name = std.fs.path.stem(self.fileName());
+        const z = std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ if (self.path == null) "Untitled" else name, extension }, 0) catch return;
+        c.gtk_file_dialog_set_initial_name(dialog, z.ptr);
+    }
+
+    /// The local path of a chosen file, to be freed with `g_free`. Null, with
+    /// a notice where one is due, when there is none.
+    fn chosenPath(self: *GridView, file: ?*c.GFile, failure: ?*c.GError) ?[:0]u8 {
+        if (failure) |err| {
+            defer c.g_error_free(err);
+            const dismissed = c.g_error_matches(err, c.gtk_dialog_error_quark(), c.GTK_DIALOG_ERROR_DISMISSED) != 0;
+            if (!dismissed) self.say(true, "The file chooser could not be used. Nothing was changed.", .{});
+        }
+        const chosen = file orelse return null;
+        defer c.g_object_unref(chosen);
+        const path = c.g_file_get_path(chosen) orelse {
+            self.say(true, "Only files on this computer can be used. Nothing was changed.", .{});
+            return null;
+        };
+        return std.mem.span(@as([*:0]u8, path));
+    }
+
+    /// The path with `extension` when it has none of its own kind. The chooser
+    /// asked about replacing the name as typed, not the longer one, so a file
+    /// already there is refused. The caller owns the result.
+    fn namedPath(self: *GridView, path: []const u8, extension: []const u8, fits: bool) !?[]u8 {
+        if (fits) return try self.gpa.dupe(u8, path);
+        const full = try std.fmt.allocPrint(self.gpa, "{s}{s}", .{ path, extension });
+        errdefer self.gpa.free(full);
+        if (std.Io.Dir.cwd().statFile(self.jobs.worker.io, full, .{ .follow_symlinks = false })) |_| {
+            self.say(true, "{s} already exists. To replace it, choose it by its full name. Nothing was written.", .{files.shownName(full)});
+            self.gpa.free(full);
+            return null;
+        } else |err| if (err != error.FileNotFound) return err;
+        return full;
+    }
+
+    fn fileHandler(comptime item: FileItem) fn (?*c.GSimpleAction, ?*c.GVariant, ?*anyopaque) callconv(.c) void {
+        return struct {
+            fn activate(_: ?*c.GSimpleAction, _: ?*c.GVariant, data: ?*anyopaque) callconv(.c) void {
+                const self: *GridView = @ptrCast(@alignCast(data));
+                self.chooseFile(item);
+            }
+        }.activate;
+    }
+
+    fn onRootKey(_: ?*c.GtkEventControllerKey, keyval: c.guint, _: c.guint, state: c.GdkModifierType, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self: *GridView = @ptrCast(@alignCast(data));
+        const w = self.widgets orelse return 0;
+        const ctrl = has(state, c.GDK_CONTROL_MASK);
+        const shift = has(state, c.GDK_SHIFT_MASK);
+        if (has(state, c.GDK_ALT_MASK)) {
+            if (ctrl or shift or c.gdk_keyval_to_lower(keyval) != c.GDK_KEY_f) return 0;
+            c.gtk_menu_button_popup(@ptrCast(w.file));
+            return 1;
+        }
+        if (!ctrl) return 0;
+        switch (c.gdk_keyval_to_lower(keyval)) {
+            c.GDK_KEY_s => self.chooseFile(if (shift) .save_as else .save),
+            c.GDK_KEY_o => if (shift) return 0 else self.chooseFile(.open),
+            else => return 0,
+        }
+        return 1;
+    }
+
+    /// GTK gives the keys to the menu's button once this returns, so taking
+    /// them back waits for the next turn of the loop.
+    fn onFileMenuClosed(_: ?*c.GtkPopover, data: ?*anyopaque) callconv(.c) void {
+        const self: *GridView = @ptrCast(@alignCast(data));
+        if (self.refocus == 0) self.refocus = c.g_idle_add(onRefocus, self);
+    }
+
+    /// The keys go back to the sheet, or to the edit that is open.
+    fn onRefocus(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self: *GridView = @ptrCast(@alignCast(data));
+        self.refocus = 0;
+        const w = self.widgets orelse return 0;
+        if (self.editor.editing == null) {
+            _ = c.gtk_widget_grab_focus(w.area);
+        } else if (self.typing_in_bar) {
+            _ = c.gtk_entry_grab_focus_without_selecting(@ptrCast(w.formula));
+        } else _ = c.gtk_text_grab_focus_without_selecting(@ptrCast(w.cell_text));
+        return 0;
+    }
+
+    /// Everything the File menu does. An open edit is finished first, and one
+    /// that is refused stops the action.
+    pub fn chooseFile(self: *GridView, item: FileItem) void {
+        const w = self.widgets orelse return;
+        if (self.asking != null or self.import != null) return;
+        if (self.editor.editing == null) _ = c.gtk_widget_grab_focus(w.area);
+        if (!self.commitEdit() or !self.idle()) return;
+        self.settle();
+        switch (item) {
+            .open => if (self.isDirty()) self.askToSave(.open) else self.chooseOpen(),
+            .save => self.save(),
+            .save_as => self.chooseSaveAs(),
+            .import_csv => {
+                const dialog = self.chooser("Import CSV or TSV", &import_kinds) orelse return;
+                defer c.g_object_unref(dialog);
+                c.gtk_file_dialog_open(dialog, w.window, self.asking, onImportChosen, self);
+            },
+            .export_csv => {
+                const buttons = [_:null]?[*:0]const u8{ "Cancel", "Export…" };
+                self.question(w, "Export values only?", "A CSV file holds the values of this sheet and nothing else. Formulas, formats, column widths and other sheets are left out. " ++
+                    "Text that looks like a formula may be run by other apps that open the file. Your workbook still needs saving separately.", &buttons, 1, onExportAgreed);
+            },
+        }
+    }
+
+    // Saving
+
+    /// Saves to the workbook's own file, or asks for one when it has none.
+    pub fn save(self: *GridView) void {
+        if (self.path) |path| self.saveTo(path) else self.chooseSaveAs();
+    }
+
+    fn chooseSaveAs(self: *GridView) void {
+        const w = self.widgets orelse return;
+        const dialog = self.chooser("Save Workbook", &workbook_kinds) orelse return;
+        defer c.g_object_unref(dialog);
+        self.suggestName(dialog, files.workbook_extension);
+        c.gtk_file_dialog_save(dialog, w.window, self.asking, onSaveChosen, self);
+    }
+
+    fn onSaveChosen(source: ?*c.GObject, result: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+        const self = answered(result, data) orelse return;
+        var failure: ?*c.GError = null;
+        const file = c.gtk_file_dialog_save_finish(@ptrCast(source), result, &failure);
+        // Without a file there is no save, and so nothing that waited for one goes ahead.
+        const path = self.chosenPath(file, failure) orelse return self.afterWrite(false);
+        defer c.g_free(path.ptr);
+        const named = self.namedPath(path, files.workbook_extension, files.hasExtension(path, files.workbook_extension)) catch |err| {
+            self.fileFailed("saved", path, err, "Your changes are still here.");
+            return self.afterWrite(false);
+        } orelse return self.afterWrite(false);
+        defer self.gpa.free(named);
+        self.saveTo(named);
+    }
+
+    /// Writes the workbook as it stands now. The file is replaced in one step
+    /// or not at all. The view stays live meanwhile, and what is edited before
+    /// the file is written stays unsaved. `path` may be the workbook's own.
+    pub fn saveTo(self: *GridView, path: []const u8) void {
+        if (!self.idle()) return self.afterWrite(false);
+        self.startSave(path) catch |err| {
+            self.endTask();
+            self.saveFailed(path, err);
+        };
+    }
+
+    fn startSave(self: *GridView, path: []const u8) !void {
+        self.task_path = try self.gpa.dupe(u8, path);
+        self.task_mark = self.mark();
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const bytes = try workbook.encode(self.gpa, self.grid, try self.fileView(arena.allocator()));
+        var input = try files.Write.init(self.gpa, path, bytes);
+        errdefer input.deinit();
+        try self.jobs.start(files.Write, void, input, self, files.Write.run, onSaved);
+        self.task = .saving;
+        self.say(false, "Saving {s}…", .{files.shownName(path)});
+    }
+
+    fn saveFailed(self: *GridView, path: []const u8, err: anyerror) void {
+        self.fileFailed("saved", path, err, "Any earlier file and your changes are both as they were.");
+        self.afterWrite(false);
+    }
+
+    fn onSaved(self: *GridView, result: anyerror!void) anyerror!void {
+        const path = self.task_path.?;
+        self.task_path = null;
+        self.endTask();
+        result catch |err| {
+            defer self.gpa.free(path);
+            return self.saveFailed(path, err);
+        };
+        if (self.path) |old| self.gpa.free(old);
+        self.path = path;
+        self.history.markSavedAt(self.task_mark.edits);
+        self.sizes_saved = self.task_mark.sizes;
+        self.touch(self.file);
+        if (self.isDirty())
+            self.say(false, "Saved {s}. What you changed while it was being written is not in it yet.", .{self.fileName()})
+        else
+            self.say(false, "Saved {s}.", .{self.fileName()});
+        self.afterWrite(true);
+    }
+
+    fn fileSelection(sel: vp.Selection) workbook.Selection {
+        const FileKind = @FieldType(workbook.Selection, "kind");
+        return .{
+            .kind = switch (sel.kind) {
+                inline else => |kind| @field(FileKind, @tagName(kind)),
+            },
+            .anchor = sel.anchor,
+            .cursor = sel.cursor,
+            .active = sel.active,
+        };
+    }
+
+    fn fileSizes(arena: std.mem.Allocator, axis: *const vp.Axis) ![]const workbook.Size {
+        const sizes = try arena.alloc(workbook.Size, axis.overrides.items.len);
+        for (sizes, axis.overrides.items) |*size, item| size.* = .{ .index = item.index, .size = @intCast(item.size) };
+        return sizes;
+    }
+
+    /// How the sheets look: the one on screen as it is now, the others as they were opened.
+    fn fileView(self: *GridView, arena: std.mem.Allocator) !workbook.View {
+        const v = &self.viewport;
+        var sheets: std.ArrayList(workbook.SheetView) = .empty;
+        for (self.sheet_views) |view| if (view.sheet != v.sheet) try sheets.append(arena, view);
+        try sheets.append(arena, .{
+            .sheet = v.sheet,
+            .column_widths = try fileSizes(arena, &v.cols),
+            .row_heights = try fileSizes(arena, &v.rows),
+            .frozen_rows = v.frozen_rows,
+            .frozen_cols = v.frozen_cols,
+            .selection = fileSelection(v.selection),
+            .scroll_x = v.scroll_x,
+            .scroll_y = v.scroll_y,
+        });
+        std.mem.sortUnstable(workbook.SheetView, sheets.items, {}, struct {
+            fn before(_: void, a: workbook.SheetView, b: workbook.SheetView) bool {
+                return @backingInt(a.sheet) < @backingInt(b.sheet);
+            }
+        }.before);
+        return .{ .active_sheet = v.sheet, .sheets = sheets.items };
+    }
+
+    // Opening
+
+    fn chooseOpen(self: *GridView) void {
+        const w = self.widgets orelse return;
+        const dialog = self.chooser("Open Workbook", &workbook_kinds) orelse return;
+        defer c.g_object_unref(dialog);
+        c.gtk_file_dialog_open(dialog, w.window, self.asking, onOpenChosen, self);
+    }
+
+    fn onOpenChosen(source: ?*c.GObject, result: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+        const self = answered(result, data) orelse return;
+        var failure: ?*c.GError = null;
+        const file = c.gtk_file_dialog_open_finish(@ptrCast(source), result, &failure);
+        const path = self.chosenPath(file, failure) orelse return;
+        defer c.g_free(path.ptr);
+        self.openPath(path);
+    }
+
+    /// Opens a workbook in place of this one, or starts importing a CSV into
+    /// it. Unsaved changes made before this call are the caller's to ask about.
+    /// Any made while the file is read stop it.
+    pub fn openPath(self: *GridView, path: []const u8) void {
+        if (files.isDelimitedText(path)) return self.importPath(path);
+        if (!self.idle()) return;
+        self.startOpen(path) catch |err| {
+            self.endTask();
+            self.openFailed(path, err);
+        };
+    }
+
+    fn startOpen(self: *GridView, path: []const u8) !void {
+        // Absolute, so the workbook is saved back to the same file whatever happens to the working folder.
+        self.task_path = if (std.fs.path.isAbsolute(path)) try self.gpa.dupe(u8, path) else absolute: {
+            const cwd = try std.Io.Dir.cwd().realPathFileAlloc(self.jobs.worker.io, ".", self.gpa);
+            defer self.gpa.free(cwd);
+            break :absolute try std.fs.path.join(self.gpa, &.{ cwd, path });
+        };
+        self.task_mark = self.mark();
+        var input = try files.Read.init(self.gpa, self.task_path.?, self.grid.limits.max_import_bytes);
+        errdefer input.deinit();
+        try self.jobs.start(files.Read, files.Bytes, input, self, files.Read.run, onRead);
+        self.task = .opening;
+        self.say(false, "Opening {s}…", .{files.shownName(path)});
+    }
+
+    fn openFailed(self: *GridView, path: []const u8, err: anyerror) void {
+        self.fileFailed("opened", path, err, "The workbook here is unchanged.");
+    }
+
+    fn onRead(self: *GridView, result: anyerror!files.Bytes) anyerror!void {
+        const path = self.task_path.?;
+        self.task_path = null;
+        self.endTask();
+        var kept = false;
+        defer if (!kept) self.gpa.free(path);
+        var bytes = result catch |err| return self.openFailed(path, err);
+        defer bytes.deinit();
+        if (self.editor.editing != null or !std.meta.eql(self.task_mark, self.mark())) {
+            return self.say(true, "{s} was not opened, because this workbook was changed meanwhile. Open it again when you are ready.", .{files.shownName(path)});
+        }
+        self.adopt(bytes.items) catch |err| return self.openFailed(path, err);
+        kept = true;
+        if (self.path) |old| self.gpa.free(old);
+        self.path = path;
+        self.touch(self.file);
+        self.say(false, "Opened {s}.", .{self.fileName()});
+    }
+
+    /// Replaces the workbook with the one in `bytes`. Everything that can
+    /// fail comes first and works on new parts only. The three parts keep
+    /// their addresses, so whoever points at them sees the new workbook.
+    fn adopt(self: *GridView, bytes: []const u8) !void {
+        var views = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer views.deinit();
+        var opened = try workbook.decode(views.allocator(), bytes, self.root, self.grid.limits);
+        errdefer opened.grid.deinit();
+        var viewport: Viewport = .{ .sheet = opened.view.active_sheet };
+        errdefer viewport.deinit(self.gpa);
+        for (opened.view.sheets) |sheet| if (sheet.sheet == viewport.sheet) try self.showAs(&viewport, sheet);
+        viewport.setSize(self.viewport.width, self.viewport.height);
+        const history = try History.init(self.gpa, self.history.max_bytes);
+        const engine = try Engine.init(self.root, self.jobs.worker, self.grid);
+
+        // Nothing fails from here on.
+        self.cancelPaste();
+        self.forgetClip();
+        self.endPointing();
+        self.stopTick();
+        self.drag = .none;
+        self.fill_to = null;
+        self.engine.deinit();
+        self.history.deinit();
+        self.grid.deinit();
+        self.grid.* = opened.grid;
+        self.history.* = history;
+        self.engine.* = engine;
+        self.viewport.deinit(self.gpa);
+        self.viewport = viewport;
+        self.views.deinit();
+        self.views = views;
+        self.sheet_views = opened.view.sheets;
+        self.sizes = 0;
+        self.sizes_saved = 0;
+        self.dropped_seen = 0;
+        self.logged = null;
+        self.extent = .{ .row = 0, .col = 0 };
+        for (self.grid.populatedAddresses()) |at| if (at.sheet == self.viewport.sheet) self.grow(at.cell);
+        self.touch(self.document);
+        self.moved();
+    }
+
+    fn showAs(self: *GridView, viewport: *Viewport, view: workbook.SheetView) !void {
+        for (view.column_widths) |size| try viewport.cols.resize(self.gpa, size.index, viewport.clampSize(@floatFromInt(size.size)));
+        for (view.row_heights) |size| try viewport.rows.resize(self.gpa, size.index, viewport.clampSize(@floatFromInt(size.size)));
+        viewport.frozen_rows = view.frozen_rows;
+        viewport.frozen_cols = view.frozen_cols;
+        viewport.selection = .{
+            .kind = switch (view.selection.kind) {
+                inline else => |kind| @field(vp.Selection.Kind, @tagName(kind)),
+            },
+            .anchor = view.selection.anchor,
+            .cursor = view.selection.cursor,
+            .active = view.selection.active,
+        };
+        // Held to what the window can show by the `setSize` that follows.
+        viewport.scroll_x = view.scroll_x;
+        viewport.scroll_y = view.scroll_y;
+    }
+
+    // Importing
+
+    fn onImportChosen(source: ?*c.GObject, result: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+        const self = answered(result, data) orelse return;
+        var failure: ?*c.GError = null;
+        const file = c.gtk_file_dialog_open_finish(@ptrCast(source), result, &failure);
+        const path = self.chosenPath(file, failure) orelse return;
+        defer c.g_free(path.ptr);
+        self.importPath(path);
+    }
+
+    /// Reads a CSV and shows how it would come in. Nothing is imported until
+    /// `acceptImport`. It lands with its first field in the selection's first cell.
+    pub fn importPath(self: *GridView, path: []const u8) void {
+        if (!self.idle()) return;
+        self.startImport(path) catch |err| {
+            self.importFailed(path, err);
+            self.dropImport();
+        };
+    }
+
+    fn startImport(self: *GridView, path: []const u8) !void {
+        self.import = .{
+            .path = try self.gpa.dupe(u8, path),
+            .at = self.address(self.viewport.selection.range(self.viewport.sheet).first),
+        };
+        self.task = .importing;
+        var input = try files.Parse.first(self.gpa, path, self.grid.limits);
+        errdefer input.deinit();
+        try self.jobs.start(files.Parse, files.Parsed, input, self, files.Parse.run, onParsed);
+        self.say(false, "Reading {s}…", .{files.shownName(path)});
+    }
+
+    fn importFailed(self: *GridView, path: []const u8, err: anyerror) void {
+        self.fileFailed("imported", path, err, "The workbook here is unchanged.");
+    }
+
+    /// Ends an import that has not landed. The workbook has not been touched.
+    pub fn dropImport(self: *GridView) void {
+        const import = if (self.import) |*held| held else return;
+        self.jobs.cancel();
+        if (import.dialog) |dialog| dialog.close();
+        if (import.parsed) |*parsed| parsed.deinit();
+        self.gpa.free(import.path);
+        self.import = null;
+        self.task = .none;
+    }
+
+    /// Reads the same bytes again under other options. A reading still in
+    /// progress is given up, so the last choice wins.
+    pub fn reparse(self: *GridView, options: @FieldType(files.Parsed, "options")) void {
+        const import = if (self.import) |*held| held else return;
+        const parsed = if (import.parsed) |*held| held else return;
+        self.startReparse(parsed.source, options) catch |err| {
+            self.importFailed(import.path, err);
+            return self.dropImport();
+        };
+        // The reading on screen is no longer what was asked for.
+        import.stale = true;
+        if (import.dialog) |dialog| dialog.wait();
+    }
+
+    fn startReparse(self: *GridView, source: files.Source, options: @FieldType(files.Parsed, "options")) !void {
+        var input = try files.Parse.again(self.gpa, source, options, self.grid.limits);
+        errdefer input.deinit();
+        try self.jobs.start(files.Parse, files.Parsed, input, self, files.Parse.run, onParsed);
+    }
+
+    fn onParsed(self: *GridView, result: anyerror!files.Parsed) anyerror!void {
+        const import = &self.import.?;
+        const parsed = result catch |err| {
+            self.importFailed(import.path, err);
+            return self.dropImport();
+        };
+        if (import.parsed) |*old| old.deinit();
+        import.parsed = parsed;
+        import.stale = false;
+        self.showImport() catch |err| {
+            self.importFailed(import.path, err);
+            self.dropImport();
+        };
+    }
+
+    fn showImport(self: *GridView) !void {
+        const import = &self.import.?;
+        const parsed = &import.parsed.?;
+        var buf: [400]u8 = undefined;
+        const outlook = try self.importOutlook(&buf);
+        if (!outlook.ready) self.say(true, "{s}", .{outlook.text}) else self.quiet();
+        const w = self.widgets orelse return;
+        const fresh = import.dialog == null;
+        if (fresh) import.dialog = try files.ImportDialog.open(self.gpa, .{
+            .data = self,
+            .changed = onImportOptions,
+            .accept = onImportAccept,
+            .cancel = onImportCancel,
+        }, w.window, files.shownName(import.path), self.dark.getUntracked() catch false);
+        import.dialog.?.show(parsed, outlook.text, outlook.ready);
+        // Over a window that is not on screen there is nothing to show it on.
+        if (fresh and c.gtk_widget_get_mapped(widget(w.window)) != 0) import.dialog.?.present();
+    }
+
+    /// Where the import lands and what it replaces, or why it cannot be done as it is being read.
+    fn importOutlook(self: *GridView, buf: *[400]u8) !struct { text: [:0]const u8, ready: bool } {
+        const import = &self.import.?;
+        const parsed = &import.parsed.?;
+        if (parsed.failure) |err| {
+            if (parsed.where) |where| {
+                return .{ .ready = false, .text = try std.fmt.bufPrintSentinel(buf, "This cannot be imported as it is: {s}, at line {d}, column {d} ({t}). The workbook is unchanged.", .{ files.problem(err), where.line, where.column, err }, 0) };
+            }
+            return .{ .ready = false, .text = try std.fmt.bufPrintSentinel(buf, "This cannot be imported as it is: {s} ({t}). The workbook is unchanged.", .{ files.problem(err), err }, 0) };
+        }
+        if (parsed.table.len == 0) return .{ .ready = false, .text = "There are no rows to import." };
+        const range = files.landing(parsed.table, parsed.width, import.at) catch |err| {
+            return .{ .ready = false, .text = try std.fmt.bufPrintSentinel(buf, "It would run off the edge of the sheet from the selected cell ({t}). Select a cell nearer A1 and import again.", .{err}, 0) };
+        };
+        var label: [2 * vp.max_cell_label + 1]u8 = undefined;
+        var rows: [display_max]u8 = undefined;
+        var cols: [display_max]u8 = undefined;
+        var filled_text: [display_max]u8 = undefined;
+        const replaced = try files.filledIn(self.grid, range);
+        const lands = .{
+            grouped(&rows, @floatFromInt(parsed.table.len)), if (parsed.table.len == 1) "" else "s",
+            grouped(&cols, @floatFromInt(parsed.width)),     if (parsed.width == 1) "" else "s",
+            vp.rangeLabel(&label, range),
+        };
+        return .{ .ready = true, .text = if (replaced == 0)
+            try std.fmt.bufPrintSentinel(buf, "{s} row{s} and {s} column{s} will fill {s}, which is empty now.", lands, 0)
+        else
+            try std.fmt.bufPrintSentinel(buf, "{s} row{s} and {s} column{s} will fill {s} and replace {s} filled cell{s} there. Undo brings them back.", lands ++ .{ grouped(&filled_text, @floatFromInt(replaced)), if (replaced == 1) "" else "s" }, 0) };
+    }
+
+    /// Puts what the preview shows into the workbook as one undo step. False
+    /// when there is nothing sound to import or the workbook refused it.
+    pub fn acceptImport(self: *GridView) bool {
+        const import = if (self.import) |*held| held else return false;
+        const parsed = if (import.parsed) |*held| held else return false;
+        if (import.stale or parsed.failure != null or parsed.table.len == 0) return false;
+        const arena = self.borrow();
+        defer self.giveBack();
+        defer self.dropImport();
+        const changes = files.importChanges(arena, self.grid, parsed.table, parsed.width, import.at) catch |err| {
+            self.importFailed(import.path, err);
+            return false;
+        };
+        const after: vp.Selection = .single(import.at.cell);
+        if (!self.apply("Import", changes, after)) return false;
+        self.reveal(after);
+        if (self.notice.len == 0) {
+            var rows: [display_max]u8 = undefined;
+            var cols: [display_max]u8 = undefined;
+            self.say(false, "Imported {s} rows and {s} columns from {s}{s}.", .{
+                grouped(&rows, @floatFromInt(parsed.table.len)),
+                grouped(&cols, @floatFromInt(parsed.width)),
+                files.shownName(import.path),
+                if (parsed.options.mode == .text) " as text" else "",
+            });
+        }
+        return true;
+    }
+
+    fn onImportOptions(data: *anyopaque, options: @FieldType(files.Parsed, "options")) void {
+        const self: *GridView = @ptrCast(@alignCast(data));
+        self.reparse(options);
+    }
+
+    fn onImportAccept(data: *anyopaque) void {
+        const self: *GridView = @ptrCast(@alignCast(data));
+        _ = self.acceptImport();
+    }
+
+    fn onImportCancel(data: *anyopaque) void {
+        const self: *GridView = @ptrCast(@alignCast(data));
+        self.dropImport();
+        self.quiet();
+    }
+
+    // Exporting
+
+    fn onExportAgreed(source: ?*c.GObject, result: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+        const self = answered(result, data) orelse return;
+        if (c.gtk_alert_dialog_choose_finish(@ptrCast(source), result, null) != 1) return;
+        const w = self.widgets orelse return;
+        const dialog = self.chooser("Export CSV or TSV", &export_kinds) orelse return;
+        defer c.g_object_unref(dialog);
+        self.suggestName(dialog, ".csv");
+        c.gtk_file_dialog_save(dialog, w.window, self.asking, onExportChosen, self);
+    }
+
+    fn onExportChosen(source: ?*c.GObject, result: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+        const self = answered(result, data) orelse return;
+        var failure: ?*c.GError = null;
+        const file = c.gtk_file_dialog_save_finish(@ptrCast(source), result, &failure);
+        const path = self.chosenPath(file, failure) orelse return;
+        defer c.g_free(path.ptr);
+        const named = self.namedPath(path, ".csv", files.isDelimitedText(path)) catch |err| {
+            return self.exportFailed(path, err);
+        } orelse return;
+        defer self.gpa.free(named);
+        self.exportTo(named);
+    }
+
+    /// Writes this sheet's values as CSV, or as TSV when the name asks for it.
+    /// The workbook is as saved or unsaved afterwards as it was before.
+    pub fn exportTo(self: *GridView, path: []const u8) void {
+        if (!self.idle()) return;
+        self.startExport(path) catch |err| {
+            self.endTask();
+            self.exportFailed(path, err);
+        };
+    }
+
+    fn startExport(self: *GridView, path: []const u8) !void {
+        self.task_path = try self.gpa.dupe(u8, path);
+        const tabs = files.hasExtension(path, ".tsv") or files.hasExtension(path, ".tab");
+        const bytes = try files.exportText(self.gpa, self.grid, self.engine, self.viewport.sheet, .{ .delimiter = if (tabs) '\t' else ',' });
+        var input = try files.Write.init(self.gpa, path, bytes);
+        errdefer input.deinit();
+        try self.jobs.start(files.Write, void, input, self, files.Write.run, onExported);
+        self.task = .exporting;
+        self.say(false, "Exporting {s}…", .{files.shownName(path)});
+    }
+
+    fn exportFailed(self: *GridView, path: []const u8, err: anyerror) void {
+        self.fileFailed("exported", path, err, "Any earlier file is as it was.");
+    }
+
+    fn onExported(self: *GridView, result: anyerror!void) anyerror!void {
+        const path = self.task_path.?;
+        self.task_path = null;
+        self.endTask();
+        defer self.gpa.free(path);
+        result catch |err| {
+            self.exportFailed(path, err);
+            return self.afterWrite(false);
+        };
+        self.say(false, "Exported the values to {s}.{s}", .{ files.shownName(path), if (self.isDirty()) " The workbook itself still has unsaved changes." else "" });
+        self.afterWrite(true);
+    }
+
     // Widget callbacks
 
     fn onDestroy(_: ?*c.GtkWidget, data: ?*anyopaque) callconv(.c) void {
@@ -2461,7 +3384,7 @@ pub const GridView = struct {
                 self.answerPress();
             },
             .row_resize => |row| {
-                self.viewport.resizeRow(self.gpa, row, @floatFromInt(self.viewport.metrics.row_height)) catch {};
+                self.resizeRow(row, @floatFromInt(self.viewport.metrics.row_height));
                 self.touch(self.layout);
                 self.answerPress();
             },
@@ -2498,8 +3421,26 @@ pub const GridView = struct {
             widest = @max(widest, text_w);
         }
         const size: f64 = if (widest == 0) @floatFromInt(self.viewport.metrics.col_width) else @as(f64, @floatFromInt(widest)) + 2 * pad + 2;
-        self.viewport.resizeCol(self.gpa, col, size) catch {};
+        self.resizeCol(col, size);
         self.touch(self.layout);
+    }
+
+    /// The one way the view changes a column's width, so the file knows of it.
+    fn resizeCol(self: *GridView, col: u16, size: f64) void {
+        const before = self.viewport.cols.size(col);
+        self.viewport.resizeCol(self.gpa, col, size) catch return;
+        if (self.viewport.cols.size(col) != before) self.resized();
+    }
+
+    fn resizeRow(self: *GridView, row: u32, size: f64) void {
+        const before = self.viewport.rows.size(row);
+        self.viewport.resizeRow(self.gpa, row, size) catch return;
+        if (self.viewport.rows.size(row) != before) self.resized();
+    }
+
+    fn resized(self: *GridView) void {
+        self.sizes += 1;
+        self.touch(self.file);
     }
 
     fn onDragBegin(gesture: ?*c.GtkGestureDrag, x: f64, y: f64, data: ?*anyopaque) callconv(.c) void {
@@ -2575,8 +3516,8 @@ pub const GridView = struct {
         switch (self.drag) {
             .none => return,
             .cells, .rows, .columns => v.extendTo(v.nearestCell(x, y)),
-            .resize_col => |from| v.resizeCol(self.gpa, from.col, from.size + (x - self.drag_start_x)) catch {},
-            .resize_row => |from| v.resizeRow(self.gpa, from.row, from.size + (y - self.drag_start_y)) catch {},
+            .resize_col => |from| self.resizeCol(from.col, from.size + (x - self.drag_start_x)),
+            .resize_row => |from| self.resizeRow(from.row, from.size + (y - self.drag_start_y)),
             .fill => |source| {
                 self.fill_to = fillTarget(source, v.nearestCell(x, y));
                 v.ensureVisible(v.nearestCell(x, y));

@@ -777,6 +777,17 @@ const Workbook = struct {
         return .{ .sheet = .first, .cell = coord };
     }
 
+    /// Runs file jobs to their end and lets everything they set off settle.
+    fn finish(self: *Workbook) !void {
+        for (0..20_000) |_| {
+            self.worker.pump();
+            try self.rt.executor.runUntilIdle();
+            if (self.worker.count == 0 and !self.rt.executor.hasWork()) return;
+            std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+        return error.Timeout;
+    }
+
     /// Stores typed text in a cell. A model that cannot store yet skips the test.
     fn put(self: *Workbook, coord: t.CellCoord, text: []const u8) !void {
         try self.set(coord, .{ .content = ed.recognize(text).content });
@@ -2082,5 +2093,479 @@ test "the toolbar, name box and context menu each say and do what they show" {
     try expect(std.mem.startsWith(u8, m.gv.notice.buf[0..m.gv.notice.len], "This formula could not be read: a value, cell or function is missing."));
     m.gv.choose(.clear);
     try expectEqual(0, m.gv.notice.len);
+    try m.close();
+}
+
+// Files
+
+/// A view without widgets over a folder of its own. Files are reached by absolute path, as the choosers give them.
+const Desk = struct {
+    sheet: Sheet,
+    tmp: std.testing.TmpDir,
+    folder: [:0]u8,
+    arena: std.heap.ArenaAllocator,
+
+    fn init(self: *Desk) !void {
+        self.tmp = std.testing.tmpDir(.{ .iterate = true });
+        self.folder = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        self.arena = .init(std.testing.allocator);
+        try self.sheet.init();
+        // The size a shown window would give the canvas.
+        self.sheet.gv.viewport.setSize(1000, 700);
+    }
+
+    fn deinit(self: *Desk) void {
+        self.sheet.deinit();
+        self.arena.deinit();
+        std.testing.allocator.free(self.folder);
+        self.tmp.cleanup();
+    }
+
+    /// The path of a file here. Lives as long as the desk.
+    fn path(self: *Desk, name: []const u8) ![]const u8 {
+        return std.fs.path.join(self.arena.allocator(), &.{ self.folder, name });
+    }
+
+    fn read(self: *Desk, name: []const u8) ![]const u8 {
+        return self.tmp.dir.readFileAlloc(std.testing.io, name, self.arena.allocator(), .unlimited);
+    }
+
+    fn write(self: *Desk, name: []const u8, bytes: []const u8) !void {
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = bytes });
+    }
+
+    fn save(self: *Desk, name: []const u8) !void {
+        self.sheet.gv.saveTo(try self.path(name));
+        try self.sheet.book.finish();
+    }
+
+    fn open(self: *Desk, name: []const u8) !void {
+        self.sheet.gv.openPath(try self.path(name));
+        try self.sheet.book.finish();
+    }
+
+    fn says(self: *Desk, text: []const u8) !void {
+        if (std.mem.indexOf(u8, self.sheet.notice(), text) != null) return;
+        std.debug.print("the notice says \"{s}\", not \"{s}\"\n", .{ self.sheet.notice(), text });
+        return error.WrongNotice;
+    }
+};
+
+test "a workbook saved and opened again keeps its values, formulas, formats, sizes and place" {
+    var desk: Desk = undefined;
+    try desk.init();
+    defer desk.deinit();
+    const book = &desk.sheet.book;
+    const gv = &desk.sheet.gv;
+    try expect(!gv.isDirty() and gv.path == null);
+    try book.put(cell(0, 0), "007");
+    try book.put(cell(1, 0), "41.5");
+    try book.put(cell(2, 0), "=A2*2");
+    try book.set(cell(3, 0), .{
+        .content = .{ .literal = .{ .number = 0.25 } },
+        .format = .{ .number = .percent, .decimals = 1, .style = .{ .bold = true, .fill_rgb = 0xffeeaa } },
+    });
+    const other = try book.grid.addSheetNamed("Other");
+    try book.putOn(other, cell(5, 5), "elsewhere");
+    try gv.viewport.resizeCol(std.testing.allocator, 1, 222);
+    try gv.viewport.resizeRow(std.testing.allocator, 4, 55);
+    gv.viewport.select(.span(cell(300, 40), cell(301, 41)));
+    gv.viewport.ensureVisible(cell(300, 40));
+    const place = .{ gv.viewport.selection, gv.viewport.scroll_x, gv.viewport.scroll_y };
+    try expect(gv.isDirty());
+
+    try desk.save("book.zksheet");
+    try desk.says("Saved book.zksheet.");
+    try expect(!gv.isDirty());
+    try expectEqualStrings(try desk.path("book.zksheet"), gv.path.?);
+
+    // Everything on screen changes, so what is found afterwards came from the file.
+    try book.put(cell(1, 0), "1");
+    try book.put(cell(9, 9), "gone");
+    try gv.viewport.resizeCol(std.testing.allocator, 1, 50);
+    gv.viewport.goTo(cell(0, 0));
+    try gv.snapshotSelection(true);
+    try expect(gv.isDirty());
+    try desk.open("book.zksheet");
+    try desk.says("Opened book.zksheet.");
+    try expect(!gv.isDirty() and !gv.hasPendingCut());
+    try expect(!book.doc().canUndo() and !book.doc().canRedo());
+    try expectEqualStrings("007", try book.textAt(cell(0, 0)));
+    try expectEqualStrings("=A2*2", try book.textAt(cell(2, 0)));
+    try expectEqual(83, try book.numberAt(cell(2, 0)));
+    try expectEqualStrings("", try book.textAt(cell(9, 9)));
+    try expectEqualStrings("elsewhere", try book.textOn(other, cell(5, 5)));
+    const styled = try book.grid.read(book.at(cell(3, 0)));
+    try expectEqual(0.25, styled.content.literal.number);
+    try expectEqual(t.Format{ .number = .percent, .decimals = 1, .style = .{ .bold = true, .fill_rgb = 0xffeeaa } }, styled.format);
+    try expectEqual(222, gv.viewport.cols.size(1));
+    try expectEqual(55, gv.viewport.rows.size(4));
+    try expectEqual(place, .{ gv.viewport.selection, gv.viewport.scroll_x, gv.viewport.scroll_y });
+
+    // The opened workbook is a working one: it calculates, undoes and saves back to its file.
+    try book.put(cell(1, 0), "10");
+    try expectEqual(20, try book.numberAt(cell(2, 0)));
+    try expect(gv.isDirty());
+    _ = try book.doc().undo();
+    try expectEqual(83, try book.numberAt(cell(2, 0)));
+    try expect(!gv.isDirty());
+    const before = try desk.read("book.zksheet");
+    gv.save();
+    try book.finish();
+    try expectEqualStrings(before, try desk.read("book.zksheet"));
+}
+
+test "what is edited while a save is being written stays unsaved" {
+    var desk: Desk = undefined;
+    try desk.init();
+    defer desk.deinit();
+    const book = &desk.sheet.book;
+    const gv = &desk.sheet.gv;
+    try book.put(cell(0, 0), "in the file");
+    gv.saveTo(try desk.path("book.zksheet"));
+    try book.put(cell(0, 0), "typed meanwhile");
+    // Another file task has to wait, and is told so.
+    gv.exportTo(try desk.path("no.csv"));
+    try desk.says("still being saved");
+    try book.finish();
+    try desk.says("not in it yet");
+    try expect(gv.isDirty());
+    // Undoing back to what was saved leaves nothing unsaved.
+    _ = try book.doc().undo();
+    try expect(!gv.isDirty());
+    _ = try book.doc().redo();
+    try expect(gv.isDirty());
+
+    // So does a column resized meanwhile, which undo knows nothing of.
+    gv.save();
+    gv.sizes += 1;
+    try book.finish();
+    try expect(gv.isDirty());
+
+    // An edit made while a file is being read is not thrown away by opening it.
+    gv.save();
+    try book.finish();
+    try expect(!gv.isDirty());
+    gv.openPath(try desk.path("book.zksheet"));
+    try book.put(cell(0, 0), "just in time");
+    try book.finish();
+    try desk.says("was not opened, because this workbook was changed meanwhile");
+    try expectEqualStrings("just in time", try book.textAt(cell(0, 0)));
+}
+
+test "a failed save or open keeps the old file, the unsaved edits and the workbook" {
+    var desk: Desk = undefined;
+    try desk.init();
+    defer desk.deinit();
+    const book = &desk.sheet.book;
+    const gv = &desk.sheet.gv;
+    const io = std.testing.io;
+    try book.put(cell(0, 0), "first");
+    try desk.save("book.zksheet");
+    const saved = try desk.read("book.zksheet");
+    try book.put(cell(0, 0), "second");
+
+    // The file has become read-only.
+    try desk.tmp.dir.setFilePermissions(io, "book.zksheet", .fromMode(0o444), .{});
+    gv.save();
+    try book.finish();
+    try desk.says("book.zksheet was not saved");
+    try expect(gv.notice.bad and gv.isDirty() and gv.task == .none);
+    try expectEqualStrings(saved, try desk.read("book.zksheet"));
+    try expectEqualStrings("second", try book.textAt(cell(0, 0)));
+    // A failed Save As does not move the workbook to the file it could not write.
+    try desk.save("absent/book.zksheet");
+    try desk.says("there is no such file or folder (FileNotFound)");
+    try expectEqualStrings(try desk.path("book.zksheet"), gv.path.?);
+    try expect(gv.isDirty());
+
+    // Damaged, foreign and missing files leave everything here alone.
+    try desk.write("cut.zksheet", saved[0 .. saved.len - 1]);
+    try desk.write("other.zksheet", "not a workbook");
+    for ([_][]const u8{ "cut.zksheet", "other.zksheet", "none.zksheet", "." }, [_][]const u8{ "Truncated", "NotWorkbook", "FileNotFound", "NotRegularFile" }) |name, reason| {
+        try desk.open(name);
+        try desk.says(reason);
+        try expectEqualStrings("second", try book.textAt(cell(0, 0)));
+        try expect(gv.isDirty() and book.doc().canUndo());
+        try expectEqualStrings(try desk.path("book.zksheet"), gv.path.?);
+    }
+}
+
+test "closing asks about unsaved changes, and goes ahead only once they are saved or given up" {
+    var desk: Desk = undefined;
+    try desk.init();
+    defer desk.deinit();
+    const book = &desk.sheet.book;
+    const gv = &desk.sheet.gv;
+    try expect(gv.requestClose());
+    try book.put(cell(0, 0), "x");
+    try expect(!gv.requestClose());
+    try expectEqual(.close, gv.next);
+    gv.resolve(.cancel);
+    try expect(gv.next == .none and !gv.may_close and gv.isDirty());
+
+    // Save that fails: still open, still unsaved, and nothing left waiting to close it later.
+    gv.path = try std.testing.allocator.dupe(u8, try desk.path("absent/book.zksheet"));
+    try expect(!gv.requestClose());
+    gv.resolve(.save);
+    try book.finish();
+    try expect(gv.next == .none and !gv.may_close and gv.isDirty());
+    try expect(!gv.requestClose());
+    gv.resolve(.cancel);
+
+    // Save that is overtaken by an edit: asked again rather than closed.
+    try desk.save("book.zksheet");
+    try book.put(cell(0, 0), "y");
+    try expect(!gv.requestClose());
+    gv.resolve(.save);
+    try book.put(cell(0, 0), "z");
+    try book.finish();
+    try expect(!gv.may_close);
+    try expectEqual(.close, gv.next);
+    // Save that succeeds.
+    gv.resolve(.save);
+    try expect(!gv.requestClose());
+    try desk.says("Closing as soon as the file is written.");
+    try book.finish();
+    try expect(gv.may_close and gv.requestClose() and !gv.isDirty());
+
+    // Discard.
+    gv.may_close = false;
+    try book.put(cell(0, 0), "unwanted");
+    try expect(!gv.requestClose());
+    gv.resolve(.discard);
+    try expect(gv.may_close and gv.requestClose());
+}
+
+test "an imported CSV arrives as text in one undo step, and nothing in it becomes a formula" {
+    var desk: Desk = undefined;
+    try desk.init();
+    defer desk.deinit();
+    const book = &desk.sheet.book;
+    const gv = &desk.sheet.gv;
+    try desk.write("in.csv", "id,amount,note\r\n007,1.50,=1+1\r\n+45,1e5,\r\n");
+    try book.put(cell(1, 1), "=6*7");
+    try book.put(cell(3, 3), "old");
+    try book.set(cell(4, 1), .{ .content = .{ .literal = .{ .number = 9 } }, .format = .{ .style = .{ .bold = true } } });
+    try book.put(cell(9, 9), "outside");
+    const steps = book.history.state();
+    gv.viewport.goTo(cell(1, 1));
+
+    gv.openPath(try desk.path("in.csv"));
+    try expect(!gv.acceptImport());
+    try book.finish();
+    // The preview alone changes nothing.
+    try expectEqual(steps, book.history.state());
+    try expectEqual(.text, gv.import.?.parsed.?.options.mode);
+    try expect(gv.acceptImport());
+    try desk.says("Imported 3 rows and 3 columns from in.csv as text.");
+    try expect(gv.import == null and gv.task == .none and gv.isDirty() and gv.path == null);
+    const expected = [_][3][]const u8{ .{ "id", "amount", "note" }, .{ "007", "1.50", "=1+1" }, .{ "+45", "1e5", "" } };
+    for (expected, 0..) |row, r| for (row, 0..) |text, col| {
+        const got = (try book.grid.read(book.at(cell(@intCast(1 + r), @intCast(1 + col))))).content.literal;
+        if (text.len == 0) try expect(got == .blank) else try expectEqualStrings(text, got.text);
+    };
+    try expectEqualStrings("outside", try book.textAt(cell(9, 9)));
+
+    // One undo brings back all that was there.
+    _ = try book.doc().undo();
+    try expectEqual(steps, book.history.state());
+    try expectEqual(42, try book.numberAt(cell(1, 1)));
+    try expectEqualStrings("old", try book.textAt(cell(3, 3)));
+    try expectEqualStrings("", try book.textAt(cell(2, 1)));
+
+    // An empty field empties the cell under it and leaves its format.
+    try desk.write("gap.csv", "a\n\nb\n");
+    gv.viewport.goTo(cell(3, 1));
+    try desk.open("gap.csv");
+    try expect(gv.acceptImport());
+    const emptied = try book.grid.read(book.at(cell(4, 1)));
+    try expect(emptied.content.literal == .blank and emptied.format.style.bold);
+}
+
+test "a semicolon file with comma decimals is recognized, and its numbers convert when asked to" {
+    var desk: Desk = undefined;
+    try desk.init();
+    defer desk.deinit();
+    const book = &desk.sheet.book;
+    const gv = &desk.sheet.gv;
+    try desk.write("eu.csv", "name;price;when\nA;1,5;2026-03-01\nB;2,25;=A1\n");
+    try book.put(cell(5, 0), "=SUM(B2:B3)");
+    try desk.open("eu.csv");
+    var options = gv.import.?.parsed.?.options;
+    try expectEqual(';', options.delimiter);
+    try expectEqual(',', options.decimal_separator);
+    try expectEqual(.text, options.mode);
+    options.mode = .infer;
+    // Only the last of several quick choices counts, and nothing goes in until it has been read.
+    options.delimiter = ',';
+    gv.reparse(options);
+    options.delimiter = ';';
+    gv.reparse(options);
+    try expect(!gv.acceptImport());
+    try book.finish();
+    try expect(gv.acceptImport());
+    try expectEqual(3.75, try book.numberAt(cell(5, 0)));
+    try expectEqual(2026, (try book.grid.read(book.at(cell(1, 2)))).content.literal.date.year);
+    try expectEqualStrings("=A1", (try book.grid.read(book.at(cell(2, 2)))).content.literal.text);
+    _ = try book.doc().undo();
+
+    // A header left out does not take a row.
+    try desk.open("eu.csv");
+    options.header = true;
+    gv.reparse(options);
+    try book.finish();
+    try expect(gv.acceptImport());
+    try expectEqualStrings("A", try book.textAt(cell(0, 0)));
+}
+
+test "a CSV that cannot be imported says where it goes wrong and leaves the workbook alone" {
+    var desk: Desk = undefined;
+    try desk.init();
+    defer desk.deinit();
+    const book = &desk.sheet.book;
+    const gv = &desk.sheet.gv;
+    try book.put(cell(0, 0), "kept");
+    const state = book.history.state();
+    try desk.write("quote.csv", "a,b\nc,d\"e\n");
+    try desk.write("bytes.csv", "a,b\n\xff,c\n");
+    try desk.write("empty.csv", "");
+    const big = try std.testing.allocator.alloc(u8, book.grid.limits.max_import_bytes + 1);
+    defer std.testing.allocator.free(big);
+    @memset(big, 'x');
+    try desk.write("big.csv", big);
+    for ([_][]const u8{ "quote.csv", "bytes.csv", "empty.csv", "big.csv", "none.csv" }, [_][]const u8{
+        "line 2, column 4 (MalformedQuote)", "line 2, column 1 (InvalidUtf8)", "no rows", "too large (ImportLimit)", "FileNotFound",
+    }) |name, reason| {
+        try desk.open(name);
+        try desk.says(reason);
+        try expect(!gv.acceptImport());
+        gv.dropImport();
+        try expect(gv.task == .none);
+        try expectEqual(state, book.history.state());
+        try expectEqualStrings("kept", try book.textAt(cell(0, 0)));
+    }
+    // Off the edge of the sheet, seen before anything is imported.
+    try desk.write("two.csv", "a,b\n");
+    gv.viewport.goTo(cell(0, 16_383));
+    try desk.open("two.csv");
+    try desk.says("run off the edge of the sheet");
+    // Closing the view with a preview open, or a file still being read, leaks nothing.
+    gv.dropImport();
+    gv.openPath(try desk.path("two.csv"));
+}
+
+test "an export holds values only and leaves the workbook unsaved" {
+    var desk: Desk = undefined;
+    try desk.init();
+    defer desk.deinit();
+    const book = &desk.sheet.book;
+    const gv = &desk.sheet.gv;
+    gv.exportTo(try desk.path("none.csv"));
+    try desk.says("this sheet is empty (NothingToExport)");
+
+    try book.put(cell(0, 0), "1.5");
+    try book.put(cell(0, 1), "=A1*2");
+    try book.put(cell(1, 0), "a \"b\", c");
+    try book.put(cell(2, 1), "=1/0");
+    // A formatted blank further out is not part of the values.
+    try book.set(cell(7, 7), .{ .format = .{ .style = .{ .bold = true } } });
+    try desk.write("out.csv", "earlier");
+    gv.exportTo(try desk.path("out.csv"));
+    try book.finish();
+    try desk.says("still has unsaved changes");
+    try expectEqualStrings("1.5,3\r\n\"a \"\"b\"\", c\",\r\n,#DIV/0!", try desk.read("out.csv"));
+    try expect(gv.isDirty() and gv.path == null);
+    gv.exportTo(try desk.path("out.tsv"));
+    try book.finish();
+    try expect(std.mem.startsWith(u8, try desk.read("out.tsv"), "1.5\t3\r\n"));
+
+    // A failed export leaves the earlier file whole.
+    try desk.tmp.dir.setFilePermissions(std.testing.io, "out.csv", .fromMode(0o444), .{});
+    const earlier = try desk.read("out.csv");
+    try book.put(cell(0, 0), "8");
+    gv.exportTo(try desk.path("out.csv"));
+    try book.finish();
+    try desk.says("out.csv was not exported");
+    try expectEqualStrings(earlier, try desk.read("out.csv"));
+
+    // One far cell would make billions of empty fields.
+    try book.put(cell(999_999, 16_383), "far");
+    gv.exportTo(try desk.path("far.csv"));
+    try desk.says("too far apart (TooLarge)");
+}
+
+test "the title follows the file and its unsaved changes, and the import window opens and closes cleanly" {
+    const c = @import("c");
+    if (!gtkReady()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(folder);
+    var m: Mounted = undefined;
+    try m.init();
+    defer m.deinit();
+    const title = struct {
+        fn of(window: *c.GtkWindow) []const u8 {
+            return std.mem.span(@as([*:0]const u8, c.gtk_window_get_title(window)));
+        }
+    }.of;
+    try expectEqualStrings("Untitled - Z-Kit Sheets", title(m.window));
+    try m.gv.pasteForeign("1", t.Range.init(.first, cell(0, 0), cell(0, 0)));
+    try m.settle();
+    try expectEqualStrings("• Untitled - Z-Kit Sheets", title(m.window));
+    const path = try std.fs.path.join(std.testing.allocator, &.{ folder, "book.zksheet" });
+    defer std.testing.allocator.free(path);
+    m.gv.saveTo(path);
+    try m.book.finish();
+    try expectEqualStrings("book.zksheet - Z-Kit Sheets", title(m.window));
+    // Fitting a column changes what the file would hold.
+    try m.gv.pasteForeign("a rather long piece of text for one column", t.Range.init(.first, cell(0, 0), cell(0, 0)));
+    m.gv.save();
+    try m.book.finish();
+    m.gv.choose(.fit);
+    try m.settle();
+    try expectEqualStrings("• book.zksheet - Z-Kit Sheets", title(m.window));
+
+    // Opening replaces the workbook under the mounted view, which goes on showing and editing it.
+    m.gv.openPath(path);
+    try m.book.finish();
+    try expectEqualStrings("book.zksheet - Z-Kit Sheets", title(m.window));
+    try expectEqual(104, m.gv.viewport.cols.size(0));
+    try expectEqual(1, m.gv.frame.cells.len);
+    try m.gv.pasteForeign("2", t.Range.init(.first, cell(1, 0), cell(1, 0)));
+    try m.settle();
+    try expectEqual(2, m.gv.frame.cells.len);
+
+    const csv_path = try std.fs.path.join(std.testing.allocator, &.{ folder, "in.csv" });
+    defer std.testing.allocator.free(csv_path);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "in.csv", .data = "a;1,5\nb;2,5\n" });
+    m.gv.viewport.goTo(cell(0, 0));
+    m.gv.openPath(csv_path);
+    try m.book.finish();
+    const dialog = m.gv.import.?.dialog.?;
+    try expectEqual(2, c.gtk_drop_down_get_selected(@ptrCast(dialog.delimiter)));
+    try expectEqual(0, c.gtk_drop_down_get_selected(@ptrCast(dialog.convert)));
+    try expect(c.gtk_widget_get_sensitive(dialog.accept) != 0);
+    // A choice reads the file again, and Import waits for it.
+    c.gtk_drop_down_set_selected(@ptrCast(dialog.convert), 1);
+    try expect(c.gtk_widget_get_sensitive(dialog.accept) == 0);
+    try m.book.finish();
+    try expect(c.gtk_widget_get_sensitive(dialog.accept) != 0);
+    c.g_signal_emit_by_name(@ptrCast(dialog.accept), "clicked");
+    try m.settle();
+    try expect(m.gv.import == null);
+    try expectEqual(1.5, try m.book.numberAt(cell(0, 1)));
+    // The window's own close button turns the import down.
+    m.gv.openPath(csv_path);
+    try m.book.finish();
+    var handled: c.gboolean = 0;
+    c.g_signal_emit_by_name(@ptrCast(m.gv.import.?.dialog.?.window), "close-request", &handled);
+    try expect(handled != 0);
+    try expect(m.gv.import == null and m.gv.task == .none);
+    // And one still open goes with the main window.
+    m.gv.openPath(csv_path);
+    try m.book.finish();
+    try expect(m.gv.import != null);
     try m.close();
 }

@@ -544,7 +544,9 @@ const Formula = struct {
 /// Formula inputs still go through the ordinary reader or cycle walk.
 /// Other functions need the original shape and stay with eval.evaluate.
 const ColumnFold = struct {
-    const max_local_tiles = 8;
+    /// Up to 2,048 rows. Sliding sums of 500 and 1,000 rows then rerun only
+    /// for edits near them.
+    const max_local_tiles = 32;
 
     reducer: Reducer,
     data: *anyopaque,

@@ -91,8 +91,30 @@ pub const History = struct {
         return self.retained_bytes;
     }
 
+    /// Whether `undo` has a step to take.
+    pub fn canUndo(self: *const History) bool {
+        return self.cursor != null;
+    }
+
+    /// Whether `redo` has a step to take.
+    pub fn canRedo(self: *const History) bool {
+        return self.nextRedo() != null;
+    }
+
     pub fn markSaved(self: *History) void {
-        self.saved = self.current;
+        self.markSavedAt(self.current);
+    }
+
+    /// Names the workbook as it stands now. Undoing back to it gives the
+    /// same name again, and every new edit gives one never used before.
+    pub fn state(self: *const History) u64 {
+        return self.current;
+    }
+
+    /// Records that `at`, taken from `state` when a save began, is what the
+    /// file holds. Edits made while the file was written stay unsaved.
+    pub fn markSavedAt(self: *History, at: u64) void {
+        self.saved = at;
     }
 
     pub fn isDirty(self: *const History) bool {
