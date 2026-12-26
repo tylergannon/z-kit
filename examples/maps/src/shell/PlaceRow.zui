@@ -1,0 +1,66 @@
+<script lang="zig">
+const std = @import("std");
+const g = @import("reactive_graph");
+const zui = @import("zui_rt");
+
+pub const Point = struct { x: f32 = 0, y: f32 = 0 };
+pub const Place = struct {
+    id: u16,
+    node_id: []const u8,
+    name: []const u8,
+    kind: []const u8,
+    street: []const u8,
+    dot: []const u8,
+    at: Point,
+    visible: g.ReadSignal(bool),
+};
+pub const Origin = struct { id: u16, at: Point };
+pub const Status = struct { text: [64:0]u8 = @splat(0), open: bool = false };
+pub const Saved = std.StaticBitSet(2048);
+
+pub const Props = struct {
+    place: Place,
+    origin: g.Memo(?Origin),
+    statuses: g.Memo([]const Status),
+    selected: g.ReadSignal(?u16),
+    hovered: g.Memo(?u16),
+    saved: g.ReadSignal(Saved),
+    activate: zui.Callback(u16),
+};
+
+distance_buffer: [16]u8 = undefined,
+
+fn hasDistance(self: *Self) !bool {
+    const start = try self.props.origin.get() orelse return false;
+    return start.id != self.props.place.id;
+}
+
+fn distance(self: *Self, from: ?Origin) []const u8 {
+    const start = from orelse return "";
+    const to = self.props.place.at;
+    const metres = std.math.hypot(to.x - start.at.x, to.y - start.at.y);
+    if (metres < 995) {
+        return std.fmt.bufPrint(&self.distance_buffer, "{d} m", .{@as(u32, @intFromFloat(@round(metres / 10) * 10))}) catch "";
+    }
+    return std.fmt.bufPrint(&self.distance_buffer, "{d:.1} km", .{metres / 1000}) catch "";
+}
+</script>
+
+<list_item id={place.node_id} class:hovered={try hovered.get() == place.id}
+           hidden={!(try place.visible.get())} selected={try place.visible.get() and try selected.get() == place.id} onactivate={try activate.call(place.id)}>
+    <row gap="9">
+        <surface kind={place.dot} class="row-dot" grow="false" align="start" min_width="12" min_height="16" passthrough />
+        <column grow gap="2">
+            <label class="row-name" ellipsize="end" justify="fill">{place.name}</label>
+            <label class="dim" ellipsize="end" justify="fill">{place.kind}</label>
+            <label class="dim" ellipsize="end" justify="fill" hidden={place.street.len == 0}>{place.street}</label>
+            <label class="row-status" class:open={(try statuses.get())[place.id].open}
+                   class:closed={!(try statuses.get())[place.id].open}
+                   hidden={(try statuses.get())[place.id].text[0] == 0} justify="start">{std.mem.span(@as([*:0]const u8, &(try statuses.get())[place.id].text))}</label>
+        </column>
+        <column gap="2" align="center">
+            <label class="row-dist" hidden={!(try hasDistance())} justify="end">{distance(try origin.get())}</label>
+            <label class="star" tooltip="Saved" hidden={!(try saved.get()).isSet(place.id)} justify="end">★</label>
+        </column>
+    </row>
+</list_item>
