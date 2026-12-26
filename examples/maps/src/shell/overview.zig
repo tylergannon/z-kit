@@ -2,6 +2,10 @@
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
+const native = @import("z_kit").native;
+const Bridge = @import("../bridge.zig").Bridge;
+const Embedded = @import("../zui_embed.zig").Embedded;
+const component = @import("shell/Overview.zui");
 const wt = @import("world_tiles");
 const carto = @import("../ground/carto.zig");
 const geo = @import("../geo.zig");
@@ -16,10 +20,9 @@ pub const Overview = struct {
     gpa: std.mem.Allocator,
     app: *App,
     owner: g.Owner,
-    /// The box this was put in, and is taken out of again.
-    parent: *c.GtkWidget,
-    root: *c.GtkWidget,
-    area: *c.GtkWidget,
+    embedded: Embedded = .{},
+    area: ?*c.GtkWidget = null,
+    close_idle: c.guint = 0,
     /// The whole planet, painted once per size and look and reused every frame.
     base: ?*c.cairo_surface_t = null,
     base_size: geo.Size = .{},
@@ -28,69 +31,56 @@ pub const Overview = struct {
     planet: ?wt.mvt.Tile = null,
     signals: ui.Connections = .{},
 
-    const height = 204;
-
     /// Puts the overview at the end of `parent`, a box that outlives it.
     pub fn create(gpa: std.mem.Allocator, app: *App, parent: *c.GtkWidget) !*Overview {
         const self = try gpa.create(Overview);
         errdefer gpa.destroy(self);
         const owner = try app.owner.child();
         errdefer owner.deinit();
-        self.* = .{
-            .gpa = gpa,
-            .app = app,
-            .owner = owner,
-            .parent = parent,
-            .root = ui.widget(c.gtk_overlay_new()),
-            .area = ui.widget(c.gtk_drawing_area_new()),
-        };
+        self.* = .{ .gpa = gpa, .app = app, .owner = owner };
         if (app.world_hub) |hub| self.planet = hub.wholePlanet(app.worker.io, gpa) catch null;
         errdefer if (self.planet) |*planet| planet.deinit();
-        ui.addClass(self.root, "card");
-        ui.addClass(self.root, "overview");
-        c.gtk_widget_set_overflow(self.root, c.GTK_OVERFLOW_HIDDEN);
-        c.gtk_widget_set_size_request(self.area, -1, height);
-        ui.a11yName(self.area, "Overview map");
-        c.gtk_widget_set_tooltip_text(self.area, "Click or drag to move the map");
-        c.gtk_widget_set_cursor_from_name(self.area, "crosshair");
-        c.gtk_drawing_area_set_draw_func(@ptrCast(self.area), onDraw, self, null);
-        c.gtk_overlay_set_child(@ptrCast(self.root), self.area);
 
-        errdefer self.signals.disconnectAll();
-        const drag = c.gtk_gesture_drag_new();
-        self.signals.connect(drag, "drag-begin", onDragBegin, self);
-        self.signals.connect(drag, "drag-update", onDragUpdate, self);
-        c.gtk_widget_add_controller(self.area, @ptrCast(drag));
-
-        const close = ui.widget(c.gtk_button_new_with_label("\u{2715}"));
-        c.gtk_widget_set_halign(close, c.GTK_ALIGN_END);
-        c.gtk_widget_set_valign(close, c.GTK_ALIGN_START);
-        c.gtk_widget_set_tooltip_text(close, "Close the overview");
-        ui.a11yName(close, "Close overview");
-        self.signals.connect(close, "clicked", onClose, self);
-        c.gtk_overlay_add_overlay(@ptrCast(self.root), close);
-
-        // It sits under the place list, clear of both maps.
-        _ = c.g_object_ref_sink(self.root);
-        ui.append(parent, self.root);
-        errdefer {
-            c.gtk_box_remove(@ptrCast(parent), self.root);
-            c.g_object_unref(self.root);
-        }
+        const root = try self.embedded.openWithSurfaces(owner, Bridge.fromWorker(app.worker), component, .{
+            .on_close = try .init(owner, self, requestClose),
+        }, &.{.{
+            .kind = "overview-canvas",
+            .surface = .{ .context = self, .create = createCanvas, .destroy = dropCanvas },
+        }});
+        // Clip the map to the card's rounded corners, inside the embedding box.
+        c.gtk_widget_set_overflow(c.gtk_widget_get_first_child(root), c.GTK_OVERFLOW_HIDDEN);
+        ui.append(parent, root);
         _ = try g.RenderEffect.new(owner, self, repaint);
         _ = try g.ImmediateEffect.new(owner, self, repaintLook);
         return self;
     }
 
     pub fn destroy(self: *Overview) void {
+        if (self.close_idle != 0) _ = c.g_source_remove(self.close_idle);
         self.owner.deinit();
-        self.signals.disconnectAll();
-        c.gtk_drawing_area_set_draw_func(@ptrCast(self.area), null, null, null);
-        c.gtk_box_remove(@ptrCast(self.parent), self.root);
-        c.g_object_unref(self.root);
         if (self.base) |base| c.cairo_surface_destroy(base);
         if (self.planet) |*planet| planet.deinit();
         self.gpa.destroy(self);
+    }
+
+    fn createCanvas(raw: ?*anyopaque, _: native.sdk.Ref, _: [*:0]const u8, _: *?*anyopaque) callconv(.c) ?*c.GtkWidget {
+        const self = of(raw);
+        const area = ui.widget(c.gtk_drawing_area_new());
+        self.area = area;
+        c.gtk_widget_set_cursor_from_name(area, "crosshair");
+        c.gtk_drawing_area_set_draw_func(@ptrCast(area), onDraw, self, null);
+        const drag = c.gtk_gesture_drag_new();
+        self.signals.connect(drag, "drag-begin", onDragBegin, self);
+        self.signals.connect(drag, "drag-update", onDragUpdate, self);
+        c.gtk_widget_add_controller(area, @ptrCast(drag));
+        return area;
+    }
+
+    fn dropCanvas(raw: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+        const self = of(raw);
+        self.signals.disconnectAll();
+        c.gtk_drawing_area_set_draw_func(@ptrCast(self.area.?), null, null, null);
+        self.area = null;
     }
 
     fn of(data: ?*anyopaque) *Overview {
@@ -101,7 +91,7 @@ pub const Overview = struct {
     // view before the write returns, while GTK can still paint it this frame.
     fn repaintLook(self: *Overview) anyerror!void {
         _ = try self.app.looks.shown.get();
-        c.gtk_widget_queue_draw(self.area);
+        if (self.area) |area| c.gtk_widget_queue_draw(area);
     }
 
     fn repaint(self: *Overview) anyerror!void {
@@ -109,7 +99,7 @@ pub const Overview = struct {
         for (self.app.panes) |slot| if (try slot.get()) |pane| {
             _ = try pane.viewport.get();
         };
-        c.gtk_widget_queue_draw(self.area);
+        if (self.area) |area| c.gtk_widget_queue_draw(area);
     }
 
     /// The overview shows the Mercator square across its width, cut to its
@@ -164,7 +154,8 @@ pub const Overview = struct {
     /// Centres the active pane on the overview point that was pressed or dragged to.
     /// A flight in progress stops: the hand on the overview wins.
     fn steer(self: *Overview, x: f64, y: f64) !void {
-        const size: geo.Size = .{ .w = @floatFromInt(c.gtk_widget_get_width(self.area)), .h = @floatFromInt(c.gtk_widget_get_height(self.area)) };
+        const area = self.area orelse return;
+        const size: geo.Size = .{ .w = @floatFromInt(c.gtk_widget_get_width(area)), .h = @floatFromInt(c.gtk_widget_get_height(area)) };
         if (size.w < 1) return;
         const spot = self.app.map.world.fromUnit(.{
             .x = std.math.clamp(x / size.w, 0, 1),
@@ -187,7 +178,16 @@ pub const Overview = struct {
         ui.report(of(data).steer(x + dx, y + dy));
     }
 
-    fn onClose(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        ui.report(of(data).app.layout.overview.set(false));
+    // Changing the switch retires this very host. Let dispatch return before
+    // the shell effect can close it, and cancel the idle if the view goes first.
+    fn requestClose(self: *Overview, _: void) anyerror!void {
+        if (self.close_idle == 0) self.close_idle = c.g_idle_add_full(c.G_PRIORITY_HIGH_IDLE, closeLater, self, null);
+    }
+
+    fn closeLater(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = of(data);
+        self.close_idle = 0;
+        ui.report(self.app.layout.overview.set(false));
+        return c.G_SOURCE_REMOVE;
     }
 };
