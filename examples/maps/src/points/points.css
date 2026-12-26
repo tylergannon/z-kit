@@ -19,3 +19,6 @@
 .point-menu .point-coords { line-height: 18px; }
 .point-menu .point-here { line-height: 16px; }
 .measure-bar button:focus-visible, .tool-toast button:focus-visible { outline: 2px solid #0a84ff; outline-offset: 1px; }
+
+/* Shell positions the embedded card's container below the comparison title. */
+.under-title .pin-card { margin-top: 52px; }

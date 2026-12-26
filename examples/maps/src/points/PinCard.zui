@@ -1,0 +1,159 @@
+<script lang="zig">
+const std = @import("std");
+const g = @import("reactive_graph");
+const zui = @import("zui_rt");
+
+pub const View = struct {
+    lat: f64 = 0,
+    lon: f64 = 0,
+    status: enum { temporary, brought, saved, pending, locked } = .temporary,
+    moving: bool = false,
+    confirm: bool = false,
+    home: bool = false,
+    work: bool = false,
+    guides: usize = 0,
+};
+
+pub const Edit = struct {
+    id: ?u32 = null,
+    name: [81]u8 = @splat(0),
+    note: [201]u8 = @splat(0),
+};
+
+pub const Address = union(enum) { none, offline, loading, ready: [161]u8, nothing, unavailable };
+pub const Action = union(enum) { close, name: []const u8, note: []const u8, save, move, remove, copy, to, from, retry };
+
+pub const Props = struct {
+    pin: g.Memo(?View),
+    edit: g.Memo(Edit),
+    address: g.Memo(Address),
+    action: zui.Callback(Action),
+};
+
+coords_buffer: [64]u8 = undefined,
+hint_buffer: [160]u8 = undefined,
+name_buffer: [81]u8 = undefined,
+note_buffer: [201]u8 = undefined,
+address_buffer: [161]u8 = undefined,
+
+fn statusText(view: ?View) []const u8 {
+    return switch ((view orelse return "").status) {
+        .temporary => "Temporary pin \u{00B7} not saved",
+        .brought => "Came with a guide \u{00B7} leaves with it unless saved",
+        .saved => "Saved pin",
+        .pending => "Not saved yet",
+        .locked => "Kept in this window only",
+    };
+}
+
+fn isSaved(view: ?View) bool {
+    return switch ((view orelse return false).status) {
+        .temporary, .brought => false,
+        else => true,
+    };
+}
+
+fn saveText(view: ?View) []const u8 {
+    return switch ((view orelse return "\u{2606} Save").status) {
+        .temporary, .brought => "\u{2606} Save",
+        .saved => "\u{2605} Saved",
+        .pending => "\u{2605} Not saved yet",
+        .locked => "\u{2605} Not on disk",
+    };
+}
+
+fn saveTip(view: ?View) []const u8 {
+    return switch ((view orelse return "").status) {
+        .temporary, .brought => "Keep this pin on this computer",
+        .saved => "Stop keeping this pin between runs",
+        .pending => "Not saved yet: the last write did not arrive. The next change tries again. Click to remove",
+        .locked => "Kept in this window only: saved places are not being written to disk. Click to remove",
+    };
+}
+
+fn moving(view: ?View) bool {
+    return if (view) |pin| pin.moving else false;
+}
+
+fn confirming(view: ?View) bool {
+    return if (view) |pin| pin.confirm else false;
+}
+
+fn coordinates(self: *Self, view: ?View) []const u8 {
+    const pin = view orelse return "";
+    return std.fmt.bufPrint(&self.coords_buffer, "\u{2066}{d:.5}, {d:.5}\u{2069}", .{ pin.lat, pin.lon }) catch "";
+}
+
+fn hint(self: *Self, view: ?View) []const u8 {
+    const pin = view orelse return "";
+    if (pin.moving) return "Click the map where the pin should go.";
+    if (!pin.confirm) return "";
+    var count: [32]u8 = undefined;
+    const guides = if (pin.guides == 0) "" else std.fmt.bufPrint(&count, "in {d} {s}", .{ pin.guides, if (pin.guides == 1) "guide" else "guides" }) catch "in guides";
+    const spot = if (pin.home and pin.work) "Home and Work" else if (pin.home) "Home" else if (pin.work) "Work" else "";
+    return std.fmt.bufPrint(&self.hint_buffer, "This pin is {s}{s}{s}. Removing it takes it out of there too. Press Confirm to remove it, or Esc to keep it.", .{
+        spot, if (spot.len != 0 and guides.len != 0) " and " else "", guides,
+    }) catch "Removing this pin takes it out of Home, Work and guides too.";
+}
+
+fn nameText(self: *Self, fields: Edit) []const u8 {
+    self.name_buffer = fields.name;
+    return std.mem.sliceTo(&self.name_buffer, 0);
+}
+
+fn noteText(self: *Self, fields: Edit) []const u8 {
+    self.note_buffer = fields.note;
+    return std.mem.sliceTo(&self.note_buffer, 0);
+}
+
+fn addressText(self: *Self, status: Address) []const u8 {
+    return switch (status) {
+        .none => "",
+        .offline => "No address: Offline Only is on",
+        .loading => "Looking up the address\u{2026}",
+        .ready => |text| ready: {
+            self.address_buffer = text;
+            break :ready std.mem.sliceTo(&self.address_buffer, 0);
+        },
+        .nothing => "No address is known here",
+        .unavailable => "Address unavailable",
+    };
+}
+</script>
+
+<column class="card details world-card pin-card" gap="3" min_width="324" hidden={try pin.get() == null}>
+    <row gap="8">
+        <field id="pin-name" class="pin-name" grow placeholder="Name this pin" a11y_label="Pin name"
+               value={nameText(try edit.get())} oninput={try action.call(.{ .name = event.data.edit })} />
+        <button class="close" align="center" tooltip="Close (Esc)" a11y_label="Close pin details"
+                onclick={try action.call(.close)}><label justify="center">✕</label></button>
+    </row>
+    <label id="pin-kind" class="kind" wrap="word" justify="fill">{statusText(try pin.get())}</label>
+    <row id="pin-actions" class="actions world-actions" gap="6">
+        <button class="save" class:saved={isSaved(try pin.get())} tooltip={saveTip(try pin.get())} a11y_label={saveText(try pin.get())}
+                onclick={try action.call(.save)}><label justify="center">{saveText(try pin.get())}</label></button>
+        <button a11y_label={if (moving(try pin.get())) "Cancel Move" else "Move"} onclick={try action.call(.move)}><label justify="center">{if (moving(try pin.get())) "Cancel Move" else "Move"}</label></button>
+        <button class:danger={confirming(try pin.get())} a11y_label={if (confirming(try pin.get())) "Confirm" else "Remove"} tooltip="Take this pin off the map. It can be put back."
+                onclick={try action.call(.remove)}><label justify="center">{if (confirming(try pin.get())) "Confirm" else "Remove"}</label></button>
+    </row>
+    <column id="pin-keeper" />
+    <row class="actions world-actions" gap="6">
+        <button grow tooltip="Copy latitude and longitude to the clipboard" onclick={try action.call(.copy)}><label justify="center">Copy Coordinates</label></button>
+    </row>
+    <row id="pin-directions" class="actions world-actions" gap="6">
+        <button tooltip="Make this pin the last visit of the trip" onclick={try action.call(.to)}><label justify="center">Directions To</label></button>
+        <button tooltip="Make this pin the first visit of the trip" onclick={try action.call(.from)}><label justify="center">Directions From</label></button>
+    </row>
+    <label id="pin-hint" class="world-note" justify="fill" wrap="word_char"
+           hidden={!moving(try pin.get()) and !confirming(try pin.get())}>{hint(try pin.get())}</label>
+    <label class="section" justify="start">WHERE</label>
+    <label class="body" justify="start" selectable>{coordinates(try pin.get())}</label>
+    <row gap="6">
+        <label id="pin-address" class="body" grow justify="fill" wrap="word_char" selectable>{addressText(try address.get())}</label>
+        <button class="world-tool" align="center" hidden={try address.get() != .unavailable}
+                onclick={try action.call(.retry)}><label justify="center">Retry</label></button>
+    </row>
+    <label class="section" justify="start">NOTE</label>
+    <field id="pin-note" placeholder="Add a note" a11y_label="Pin note"
+           value={noteText(try edit.get())} oninput={try action.call(.{ .note = event.data.edit })} />
+</column>
