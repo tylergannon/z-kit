@@ -1,4 +1,5 @@
 <script lang="zig">
+const Keeper = @import("guides/Keeper.zui");
 const std = @import("std");
 const g = @import("reactive_graph");
 const zui = @import("zui_rt");
@@ -24,6 +25,7 @@ pub const Address = union(enum) { none, offline, loading, ready: [161]u8, nothin
 pub const Action = union(enum) { close, name: []const u8, note: []const u8, save, move, remove, copy, to, from, retry };
 
 pub const Props = struct {
+    keeper: Keeper.Model,
     pin: g.Memo(?View),
     edit: g.Memo(Edit),
     address: g.Memo(Address),
@@ -151,7 +153,7 @@ fn addressText(self: *Self, status: Address) []const u8 {
         <button class:danger={confirming(try pin.get())} a11y_label={if (confirming(try pin.get())) "Confirm" else "Remove"} tooltip="Take this pin off the map. It can be put back."
                 onclick={try action.call(.remove)}>{if (confirming(try pin.get())) "Confirm" else "Remove"}</button>
     </row>
-    <surface kind="guide-keeper" grow="false" />
+    <Keeper model={keeper} />
     <row class="actions world-actions" gap="6">
         <button grow tooltip="Copy latitude and longitude to the clipboard" onclick={try action.call(.copy)}>Copy Coordinates</button>
     </row>

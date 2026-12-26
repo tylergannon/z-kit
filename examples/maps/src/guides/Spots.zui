@@ -40,7 +40,8 @@ fn offer(self: *Self, spot: Spot, info: Info) ![]const u8 {
 </script>
 
 {#snippet menu(spot, word, info)}
-    <popover open={try opened.get() == spot} ontoggle={if (!event.data.toggle and try opened.getUntracked() == spot) try opened.set(null)}>
+    <popover open={try opened.get() == spot} onclick={event.stopPropagation()}
+             ontoggle={if (!event.data.toggle and try opened.getUntracked() == spot) try opened.set(null)}>
         <column class="menu" min_width="250">
             {#if (try info.get()).offer}
                 <button class="item" onclick={try choose(.{ .spot = spot, .request = .use_open })}>
