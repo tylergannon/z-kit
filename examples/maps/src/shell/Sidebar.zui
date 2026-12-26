@@ -1,0 +1,220 @@
+<script lang="zig">
+const std = @import("std");
+const g = @import("reactive_graph");
+const zui = @import("zui_rt");
+const native = @import("z_kit").native;
+const PlaceRow = @import("PlaceRow.zui");
+const WorldRow = @import("WorldRow.zui");
+
+pub const Mode = enum { in_view, saved, guides };
+pub const Text = [256:0]u8;
+pub const Line = struct {
+    id: usize,
+    name: Text = @splat(0),
+    note: Text = @splat(0),
+};
+pub const Chip = struct { id: u3, name: []const u8, badge: []const u8, tip: []const u8 };
+pub const Header = struct { mode: Mode, chips: u8, typing: bool };
+pub const Order = struct { entries: [2048]u16 = @splat(0), len: u16 = 0 };
+pub const Summary = struct {
+    count: Text = @splat(0),
+    sort: Text = @splat(0),
+    title: Text = @splat(0),
+    hint: Text = @splat(0),
+    listed: u16,
+    empty: bool,
+    searching: bool,
+};
+
+pub const WorldStatus = struct {
+    text: [512:0]u8 = @splat(0),
+    retry: bool = false,
+    busy: bool = false,
+    local: bool = false,
+    moved: bool = false,
+    many: bool = false,
+    recents: bool = false,
+};
+
+pub const Action = union(enum) {
+    input: []const u8,
+    key: native.Event,
+    focus: bool,
+    chip: struct { id: u3, checked: bool },
+    mode: Mode,
+    jump: usize,
+    street: usize,
+    retry,
+    search_here,
+    frame_all,
+    recent: usize,
+    forget: usize,
+    forget_all,
+};
+
+pub const Props = struct {
+    search: g.ReadSignal(Text),
+    chips: []const Chip,
+    header: g.Memo(Header),
+    summary: g.Memo(Summary),
+    order: g.Memo(Order),
+    places: []const PlaceRow.Place,
+    statuses: g.Memo([]const PlaceRow.Status),
+    origin: g.Memo(?PlaceRow.Origin),
+    selected: g.ReadSignal(?u16),
+    hovered: g.Memo(?u16),
+    saved: g.ReadSignal(PlaceRow.Saved),
+    jumps: g.Memo([]const Line),
+    streets: g.Memo([]const Line),
+    recent_rows: g.Memo([]const Line),
+    world_status: g.Memo(WorldStatus),
+    world_rows: g.Memo([]const WorldRow.Entry),
+    world_saved: g.Memo([]const WorldRow.Entry),
+    world_cursor: g.ReadSignal(?u8),
+    action: zui.Callback(Action),
+    open_place: zui.Callback(u16),
+    open_world: zui.Callback(WorldRow.Target),
+};
+
+text_buffer: Text = @splat(0),
+order_buffer: Order = .{},
+world_buffer: [512:0]u8 = @splat(0),
+
+fn text(self: *Self, value: Text) []const u8 {
+    self.text_buffer = value;
+    return std.mem.sliceTo(&self.text_buffer, 0);
+}
+
+fn status(self: *Self, value: WorldStatus) []const u8 {
+    self.world_buffer = value.text;
+    return std.mem.sliceTo(&self.world_buffer, 0);
+}
+
+fn ordered(self: *Self) ![]const u16 {
+    self.order_buffer = try self.props.order.get();
+    return self.order_buffer.entries[0..self.order_buffer.len];
+}
+</script>
+
+<column grow>
+    <surface kind="sidebar-spots" grow="false" />
+    <search id="sidebar-search" placeholder="Search places, cities or coordinates" a11y_label="Search places"
+            value={text(try search.get())} oninput={try action.call(.{ .input = event.data.edit })}
+            onkeydown={try action.call(.{ .key = event })}
+            onfocus={try action.call(.{ .focus = true })} onblur={try action.call(.{ .focus = false })} />
+    <column class="jump-row" hidden={(try jumps.get()).len == 0}>
+        {#each try jumps.get() as hit (hit.id)}
+            <button onclick={try action.call(.{ .jump = hit.id })}>
+                <row gap="9">
+                    <label class="dim">➜</label>
+                    <column gap="1">
+                        <label class="jump-title" justify="start">{text(hit.name)}</label>
+                        <label class="dim" justify="start">{text(hit.note)}</label>
+                    </column>
+                </row>
+            </button>
+        {/each}
+    </column>
+    <column class="world">
+        <row class="world-status-row" gap="8" hidden={(try world_status.get()).text[0] == 0}>
+            <spinner hidden={!(try world_status.get()).busy} />
+            <label class="world-status" wrap="word_char" max_width="10" grow justify="fill">{status(try world_status.get())}</label>
+            <button class="world-tool" align="center" focusable="false" hidden={!(try world_status.get()).retry} onclick={try action.call(.retry)}>Retry</button>
+        </row>
+        <column class="local-note" gap="1" hidden={!(try world_status.get()).local}>
+            <label class="local-note-title" justify="start">From downloaded maps</label>
+            <label class="dim" justify="fill" wrap="word_char" max_width="10">Search names on the downloaded map. Street locations are approximate. House numbers and some businesses won’t appear.</label>
+        </column>
+        <column a11y_label="Places around the world" hidden={(try world_rows.get()).len == 0}>
+            {#each try world_rows.get() as row (row.key)}
+                <WorldRow key={row.key} rows={world_rows} cursor={world_cursor} activate={open_world} />
+            {/each}
+        </column>
+        <row class="world-tools" gap="6" hidden={!(try world_status.get()).moved and !(try world_status.get()).many}>
+            <button class="world-tool" focusable="false" hidden={!(try world_status.get()).moved}
+                    tooltip="Search again for the part of the world the map shows now" onclick={try action.call(.search_here)}>Search This Area</button>
+            <button class="world-tool" focusable="false" hidden={!(try world_status.get()).many}
+                    tooltip="Fit every result into the map, clear of the panels" onclick={try action.call(.frame_all)}>Show All on Map</button>
+        </row>
+        <column hidden={!(try world_status.get()).recents}>
+            <row class="world-head" gap="6">
+                <label class="section" grow justify="start">RECENT SEARCHES</label>
+                <button class="world-tool" focusable="false" onclick={try action.call(.forget_all)}>Clear All</button>
+            </row>
+            {#each try recent_rows.get() as recent (recent.id)}
+                <row>
+                    <button class="world-row" class:cursor={try world_cursor.get() == @as(u8, @intCast(recent.id))} grow focusable="false"
+                            onclick={try action.call(.{ .recent = recent.id })}>
+                        <row gap="9">
+                            <label class="dim">↺</label>
+                            <label class="row-name" grow ellipsize="end" max_width="10" justify="fill">{text(recent.name)}</label>
+                        </row>
+                    </button>
+                    <button class="world-remove" align="center" focusable="false" tooltip="Remove this search from the list"
+                            a11y_label="Remove this recent search" onclick={try action.call(.{ .forget = recent.id })}>✕</button>
+                </row>
+            {/each}
+        </column>
+    </column>
+    <grid columns="4" equal gap="5" class="chips" class:resting={(try header.get()).typing}
+          tooltip={if ((try header.get()).typing and (try header.get()).chips != 0) "A typed search looks in every category" else ""}>
+        {#each chips as chip (chip.id)}
+            <toggle class="category" checked={(try header.get()).chips & (@as(u8, 1) << chip.id) != 0}
+                    tooltip={chip.tip} a11y_label={chip.name}
+                    onchange={try action.call(.{ .chip = .{ .id = chip.id, .checked = event.data.toggle } })}>
+                <row gap="4" justify="center">
+                    <surface kind={chip.badge} grow="false" align="center" min_width="16" min_height="16" passthrough />
+                    <label justify="start">{chip.name}</label>
+                </row>
+            </toggle>
+        {/each}
+    </grid>
+    <row equal class="linked mode-switch">
+        <toggle group="sidebar-mode" tooltip="Places inside the map view" checked={(try header.get()).mode == .in_view}
+                onchange={if (event.data.toggle) try action.call(.{ .mode = .in_view })}>On the map</toggle>
+        <toggle group="sidebar-mode" tooltip="Places you saved" checked={(try header.get()).mode == .saved}
+                onchange={if (event.data.toggle) try action.call(.{ .mode = .saved })}>Saved</toggle>
+        <toggle group="sidebar-mode" tooltip="Lists of places you made, each with your notes" checked={(try header.get()).mode == .guides}
+                onchange={if (event.data.toggle) try action.call(.{ .mode = .guides })}>Guides</toggle>
+    </row>
+    <surface kind="sidebar-guides" grow hidden={(try header.get()).mode != .guides} />
+    <column grow hidden={(try header.get()).mode == .guides}>
+        <column class="world" hidden={(try header.get()).mode != .saved or (try world_saved.get()).len == 0}>
+            <label class="section world-head" justify="start">SAVED AROUND THE WORLD</label>
+            <scroll max_height="230">
+                <column>
+                    {#each try world_saved.get() as row (row.key)}
+                        <WorldRow key={row.key} rows={world_saved} cursor={world_cursor} activate={open_world} />
+                    {/each}
+                </column>
+            </scroll>
+        </column>
+        <label class="count" justify="start" hidden={(try summary.get()).listed == 0}>{text((try summary.get()).count)}</label>
+        <label class="sort-note" justify="fill" max_width="10" ellipsize="end" hidden={(try summary.get()).listed <= 1}
+               tooltip="How the list is ordered. Distances are straight lines, not walking routes.">{text((try summary.get()).sort)}</label>
+        <column class="streets" hidden={(try streets.get()).len == 0}>
+            <label class="section" justify="start">STREETS</label>
+            {#each try streets.get() as street (street.id)}
+                <button class="street" tooltip="Show this street on the map" onclick={try action.call(.{ .street = street.id })}>
+                    <label class="row-name" justify="fill" max_width="10" ellipsize="end">{text(street.name)}</label>
+                </button>
+            {/each}
+        </column>
+        <scroll grow hidden={(try summary.get()).listed == 0}>
+            <column>
+                <column id="sidebar-list-top" />
+                <list class="place-list" a11y_label="Places">
+                    {#each try ordered() as index (index)}
+                        <PlaceRow place={places[index]} origin={origin} statuses={statuses} selected={selected}
+                                  hovered={hovered} saved={saved} activate={open_place} />
+                    {/each}
+                </list>
+            </column>
+        </scroll>
+        <column class="empty" gap="6" grow hidden={!(try summary.get()).empty}>
+            <spinner hidden={!(try summary.get()).searching} />
+            <label class="empty-title" max_width="26" wrap="word" justify="start">{text((try summary.get()).title)}</label>
+            <label max_width="26" wrap="word" justify="start">{text((try summary.get()).hint)}</label>
+        </column>
+    </column>
+</column>

@@ -489,7 +489,7 @@ pub const Shell = struct {
     fn focusSearchNow(data: ?*anyopaque) callconv(.c) c.gboolean {
         const self: *Shell = @ptrCast(@alignCast(data.?));
         self.focus_later = 0;
-        _ = c.gtk_widget_grab_focus(self.sidebar.search);
+        self.sidebar.focusSearch();
         return 0;
     }
 
@@ -536,7 +536,7 @@ pub const Shell = struct {
         const self = of(data);
         const ctrl = mods & c.GDK_CONTROL_MASK != 0;
         if ((ctrl and keyval == c.GDK_KEY_f) or (!ctrl and keyval == c.GDK_KEY_slash)) {
-            _ = c.gtk_widget_grab_focus(self.sidebar.search);
+            self.sidebar.focusSearch();
             return 1;
         }
         if (ctrl and keyval == c.GDK_KEY_comma) {
@@ -564,7 +564,7 @@ pub const Shell = struct {
                 ui.report(self.app.trips.showTurn(null));
                 return 1;
             }
-            if (!closeCard(self)) c.gtk_editable_set_text(@ptrCast(self.sidebar.search), "");
+            if (!closeCard(self)) self.sidebar.clearSearch();
             return 1;
         }
         return 0;

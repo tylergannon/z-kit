@@ -1,0 +1,51 @@
+<script lang="zig">
+const std = @import("std");
+const g = @import("reactive_graph");
+const zui = @import("zui_rt");
+
+pub const Target = union(enum) { result: usize, saved: u32, pin: u32 };
+pub const Entry = struct {
+    key: u64 = 0,
+    target: Target = .{ .result = 0 },
+    title: [161:0]u8 = @splat(0),
+    subtitle: [260:0]u8 = @splat(0),
+    distance: [48:0]u8 = @splat(0),
+};
+pub const Props = struct {
+    key: u64,
+    rows: g.Memo([]const Entry),
+    cursor: g.ReadSignal(?u8),
+    activate: zui.Callback(Target),
+};
+
+const empty: Entry = .{};
+
+fn row(self: *Self) !*const Entry {
+    for (try self.props.rows.get()) |*entry| {
+        if (entry.key == self.props.key) return entry;
+    }
+    return &empty;
+}
+
+fn highlighted(self: *Self) !bool {
+    return switch ((try row(self)).target) {
+        .result => |index| if (try self.props.cursor.get()) |i| i == index else false,
+        else => false,
+    };
+}
+</script>
+
+<button class="world-row" class:cursor={try highlighted()} focusable="false"
+        tooltip={std.mem.sliceTo(&(try row()).title, 0)} onclick={try activate.call((try row()).target)}>
+    <row gap="9">
+        <label class="world-star" hidden={(try row()).target != .saved} align="start">★</label>
+        <label class="world-pin-dot" hidden={(try row()).target != .pin} align="start">●</label>
+        <surface kind="sidebar-world-dot" class="row-dot" hidden={(try row()).target != .result}
+                 grow="false" align="start" min_width="12" min_height="16" passthrough />
+        <column gap="1" grow>
+            <label class="row-name" ellipsize="end" max_width="10" justify="fill">{std.mem.sliceTo(&(try row()).title, 0)}</label>
+            <label class="dim" ellipsize="end" max_width="10" justify="fill">{std.mem.sliceTo(&(try row()).subtitle, 0)}</label>
+        </column>
+        <label class="row-dist" align="center" hidden={(try row()).distance[0] == 0}>{std.mem.sliceTo(&(try row()).distance, 0)}</label>
+    </row>
+</button>
