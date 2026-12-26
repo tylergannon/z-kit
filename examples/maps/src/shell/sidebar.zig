@@ -105,7 +105,8 @@ pub const Sidebar = struct {
             .statuses = try .newWithCompare(owner, self, showHours, neverEqual([]const PlaceRow.Status)),
             .origin = try .new(owner, self.app, origin),
             .selected = model.selected.split()[0],
-            .hovered = model.hovered,
+            .hovered = try .new(owner, model.hovered, hoverId),
+            .hover_place = try .init(owner, .{self}, hoverPlace),
             .saved = model.saved.split()[0],
             .jumps = try .newWithCompare(owner, self, jumps, neverEqual([]const sidebar.Line)),
             .streets = try .newWithCompare(owner, self, streets, neverEqual([]const sidebar.Line)),
@@ -241,10 +242,38 @@ pub const Sidebar = struct {
     /// Match the retained GTK list: panning toggles only the membership delta.
     /// The keyed order changes only when the distance anchor changes.
     fn showMembership(self: *Sidebar) !void {
-        const listed = try self.app.browse.listed.get();
+        const model = &self.app.browse;
+        const listed = try model.listed.get();
+        const visible = try self.placeListVisible();
+        // The list and its ancestors can hide while the pointer is over a retained row.
+        if (try model.row_hover.getUntracked()) |id| {
+            if (!visible or !listed.isSet(id)) try model.hoverRow(null);
+        }
         var delta = listed.xorWith(self.shown).iterator(.{});
         while (delta.next()) |id| try self.row_visibility[id].set(listed.isSet(id));
         self.shown = listed;
+    }
+
+    fn placeListVisible(self: *Sidebar) !bool {
+        return try self.app.layout.sidebarOn() and try self.app.browse.list_mode.get() != .guides;
+    }
+
+    fn hoverId(hovered: g.Memo(?PlaceIndex)) !?PlaceIndex {
+        return hovered.get();
+    }
+
+    fn hoverPlace(ctx: struct { *Sidebar }, event: PlaceRow.Hover) !void {
+        const self = ctx[0];
+        const model = &self.app.browse;
+        switch (event) {
+            .enter => |id| {
+                if (try self.placeListVisible() and (try model.listed.getUntracked()).isSet(id)) try model.hoverRow(id);
+            },
+            .leave => |id| {
+                // A deferred leave or a retired row may follow a new row's enter.
+                if (try model.row_hover.getUntracked() == id) try model.hoverRow(null);
+            },
+        }
     }
 
     fn origin(app: *App) !?PlaceRow.Origin {
@@ -678,4 +707,47 @@ fn format(out: anytype, comptime pattern: []const u8, args: anytype) void {
     _ = std.fmt.bufPrintSentinel(out[0..], pattern, args, 0) catch {
         out[0] = 0;
     };
+}
+
+test "disposing a place row clears its hover without a pointer leave" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var map = try mapdata.Map.load(gpa, mapdata.Map.embedded);
+    defer map.deinit();
+    var route: @import("../trips/route.zig").Box = .{};
+    defer route.deinit();
+    var host: @import("../testing.zig").Host = undefined;
+    host.init();
+    defer host.deinit();
+    var app: App = undefined;
+    try app.init(&host.rt, &map, &host.worker, &route, .{});
+    defer app.deinit();
+
+    var view: Sidebar = .{ .app = &app, .arena = .init(gpa), .root = undefined, .close_card = undefined };
+    defer view.arena.deinit();
+    var doc = native.Document.init(gpa);
+    defer doc.deinit();
+    const list = try doc.createElement(.list);
+    try doc.mount(list);
+    const owner = try app.owner.child();
+    defer owner.deinit();
+    try view.preparePlaces(owner);
+    const row_owner = try owner.child();
+    const model = &app.browse;
+    try PlaceRow.mount(row_owner, &doc, list, null, .{
+        .place = view.rows[0],
+        .origin = try .new(owner, &app, Sidebar.origin),
+        .statuses = try .new(owner, &view, Sidebar.showHours),
+        .selected = model.selected.split()[0],
+        .hovered = try .new(owner, model.hovered, Sidebar.hoverId),
+        .hover = try .init(owner, .{&view}, Sidebar.hoverPlace),
+        .saved = model.saved.split()[0],
+        .activate = try .init(owner, .{&view}, Sidebar.openPlace),
+    });
+    try model.hoverRow(1);
+    try Sidebar.hoverPlace(.{&view}, .{ .leave = 0 });
+    try testing.expectEqual(@as(?PlaceIndex, 1), try model.row_hover.getUntracked());
+    try model.hoverRow(0);
+    row_owner.deinit();
+    try testing.expectEqual(@as(?PlaceIndex, null), try model.row_hover.getUntracked());
 }
