@@ -11,7 +11,7 @@ typedef struct {
 typedef struct {
     Stamp target;
     uint32_t kind;
-} FocusEvent;
+} Notice;
 
 enum { REGION_START, REGION_CENTER, REGION_END, REGIONS };
 
@@ -38,6 +38,10 @@ typedef struct {
     uint32_t justify;
     bool grow, grow_given;
     bool open;       /* Popover: what the document wants, or the user last did. */
+    bool ready;      /* Popover: the window it hangs from has been drawn. */
+    GdkFrameClock *clock; /* Popover: set while waiting for that. */
+    gulong clock_handler;
+    guint ready_source;
     Header *header;
     GtkWidget *guest_widget;
     void *guest;
@@ -56,10 +60,11 @@ struct ZvGtk {
     GHashTable *surfaces;
     /*
      * GTK reports a focus change while it is still walking the tree, and a
-     * handler may change that tree. So changes wait here until GTK is done.
+     * popover's closing while it is still closing it. A handler may change
+     * that tree or destroy that popover, so these wait here until GTK is done.
      */
-    GArray *focus_queue;
-    guint focus_source;
+    GArray *notices;
+    guint notice_source;
     Stamp focused;
     GtkRoot *focus_root;
     gulong focus_handler;
@@ -94,7 +99,7 @@ static ZvGtk *new_host(uint32_t version, ZvDispatchInput dispatch, void *user) {
     ZvGtk *host = g_new0(ZvGtk, 1);
     host->dispatch = dispatch;
     host->user = user;
-    host->focus_queue = g_array_new(FALSE, FALSE, sizeof(FocusEvent));
+    host->notices = g_array_new(FALSE, FALSE, sizeof(Notice));
     host->surfaces = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     return host;
 }
@@ -158,30 +163,28 @@ static void send(ZvGtk *host, Stamp target, uint32_t kind, uint32_t checked, con
 }
 
 /* Delivers what was waiting on entry. A handler that moves the focus adds more for the next turn. */
-static void drain_focus(ZvGtk *host) {
-    for (guint left = host->focus_queue->len; left && host->focus_queue->len && !host->stopped; --left) {
-        const FocusEvent event = g_array_index(host->focus_queue, FocusEvent, 0);
-        g_array_remove_index(host->focus_queue, 0);
+static void drain_notices(ZvGtk *host) {
+    for (guint left = host->notices->len; left && host->notices->len && !host->stopped; --left) {
+        const Notice event = g_array_index(host->notices, Notice, 0);
+        g_array_remove_index(host->notices, 0);
         send(host, event.target, event.kind, 0, NULL, ZV_KEY_NONE, 0);
     }
-    if (!host->focus_queue->len) g_clear_handle_id(&host->focus_source, g_source_remove);
+    if (!host->notices->len) g_clear_handle_id(&host->notice_source, g_source_remove);
 }
 
-static gboolean focus_turn(gpointer user) {
+static gboolean notice_turn(gpointer user) {
     ZvGtk *host = user;
-    host->focus_source = 0;
-    drain_focus(host);
-    if (host->focus_queue->len && !host->focus_source && !host->stopped)
-        host->focus_source = g_idle_add_full(G_PRIORITY_HIGH, focus_turn, host, NULL);
+    host->notice_source = 0;
+    drain_notices(host);
+    if (host->notices->len && !host->notice_source && !host->stopped)
+        host->notice_source = g_idle_add_full(G_PRIORITY_HIGH, notice_turn, host, NULL);
     return G_SOURCE_REMOVE;
 }
 
-static void queue_focus(ZvGtk *host, uint32_t kind, Stamp target) {
-    const FocusEvent event = {.target = target, .kind = kind};
-    if (kind == ZV_FOCUS) host->focuses++;
-    else host->blurs++;
-    g_array_append_val(host->focus_queue, event);
-    if (!host->focus_source) host->focus_source = g_idle_add_full(G_PRIORITY_HIGH, focus_turn, host, NULL);
+static void queue_notice(ZvGtk *host, uint32_t kind, Stamp target) {
+    const Notice event = {.target = target, .kind = kind};
+    g_array_append_val(host->notices, event);
+    if (!host->notice_source) host->notice_source = g_idle_add_full(G_PRIORITY_HIGH, notice_turn, host, NULL);
 }
 
 static bool reports_focus(const Node *node) {
@@ -205,8 +208,14 @@ static void follow_focus(ZvGtk *host) {
     if (same(now.ref, host->focused.ref) && now.attachment == host->focused.attachment) return;
     const Stamp before = host->focused;
     host->focused = now;
-    if (before.ref.generation) queue_focus(host, ZV_BLUR, before);
-    if (now.ref.generation) queue_focus(host, ZV_FOCUS, now);
+    if (before.ref.generation) {
+        host->blurs++;
+        queue_notice(host, ZV_BLUR, before);
+    }
+    if (now.ref.generation) {
+        host->focuses++;
+        queue_notice(host, ZV_FOCUS, now);
+    }
 }
 
 static void focus_moved(GObject *root, GParamSpec *property, gpointer user) {
@@ -241,7 +250,7 @@ static void emit(Node *node, uint32_t kind, uint32_t checked, const char *text, 
     /* A handler may destroy the widget or alter its text. */
     const Stamp target = node->stamp;
     char *owned = g_strdup(text);
-    drain_focus(host);
+    drain_notices(host);
     if (!host->stopped && lookup(host, target.ref)) send(host, target, kind, checked, owned, key, modifiers);
     g_free(owned);
 }
@@ -268,11 +277,24 @@ static void toggled(GtkWidget *widget, Node *node) {
 }
 
 static void popover_closed(GtkPopover *popover, Node *node) {
+    ZvGtk *host = node->host;
     (void)popover;
     if (!node->open) return;
-    node->host->toggles++;
-    if (!node->host->writing) node->open = false;
-    emit(node, ZV_TOGGLE, 0, NULL, ZV_KEY_NONE, 0);
+    host->toggles++;
+    if (host->writing) {
+        host->suppressed++;
+        return;
+    }
+    node->open = false;
+    if (!host->stopped) queue_notice(host, ZV_TOGGLE, node->stamp);
+}
+
+/* The document has since said whether it is open, so an earlier closing is no longer news. */
+static void forget_closing(ZvGtk *host, const Node *node) {
+    for (guint i = host->notices->len; i-- > 0;) {
+        const Notice *notice = &g_array_index(host->notices, Notice, i);
+        if (notice->kind == ZV_TOGGLE && same(notice->target.ref, node->stamp.ref)) g_array_remove_index(host->notices, i);
+    }
 }
 
 static uint32_t map_key(guint keyval) {
@@ -474,17 +496,50 @@ static void measure_overlay(GtkWidget *overlay) {
     }
 }
 
-/* Opens once the widget it hangs from is on screen, and follows the document after that. */
+/* Opens once its window is ready for it, and follows the document after that. */
 static void show_popover(Node *node) {
-    GtkWidget *anchor = gtk_widget_get_parent(node->widget);
-    if (!anchor) return;
     if (!node->open) gtk_popover_popdown(GTK_POPOVER(node->widget));
-    else if (gtk_widget_get_mapped(anchor)) gtk_popover_popup(GTK_POPOVER(node->widget));
+    else if (node->ready) gtk_popover_popup(GTK_POPOVER(node->widget));
 }
 
-static void anchor_mapped(GtkWidget *anchor, Node *node) {
-    (void)anchor;
+static void stop_waiting(Node *node) {
+    if (node->clock) g_signal_handler_disconnect(node->clock, node->clock_handler);
+    g_clear_object(&node->clock);
+    g_clear_handle_id(&node->ready_source, g_source_remove);
+}
+
+static gboolean anchor_ready(gpointer user) {
+    Node *node = user;
+    node->ready_source = 0;
+    node->ready = true;
     if (node->open) show_popover(node);
+    return G_SOURCE_REMOVE;
+}
+
+/* Between frames is a better time to put up another surface than the end of one. */
+static void anchor_painted(GdkFrameClock *clock, Node *node) {
+    (void)clock;
+    stop_waiting(node);
+    node->ready_source = g_idle_add_full(G_PRIORITY_HIGH, anchor_ready, node, NULL);
+}
+
+/*
+ * A widget is mapped before its window has been given a size and drawn. On
+ * Wayland a popup put up in between is never answered, and GTK waits for that
+ * answer for good. The clock stands still until the window has its size, so
+ * the first frame to be painted is the sign that it can take one.
+ */
+static void anchor_mapped(GtkWidget *anchor, Node *node) {
+    stop_waiting(node);
+    node->clock = g_object_ref(gtk_widget_get_frame_clock(anchor));
+    node->clock_handler = g_signal_connect(node->clock, "after-paint", G_CALLBACK(anchor_painted), node);
+    gdk_frame_clock_request_phase(node->clock, GDK_FRAME_CLOCK_PHASE_PAINT);
+}
+
+static void anchor_unmapped(GtkWidget *anchor, Node *node) {
+    (void)anchor;
+    stop_waiting(node);
+    node->ready = false;
 }
 
 /* Takes a widget out of any container it can be in, the document's or an embedder's. */
@@ -520,6 +575,8 @@ static void detach(ZvGtk *host, Node *node) {
         GtkWidget *anchor = gtk_widget_get_parent(widget);
         if (!anchor) return;
         g_signal_handlers_disconnect_by_func(anchor, anchor_mapped, node);
+        g_signal_handlers_disconnect_by_func(anchor, anchor_unmapped, node);
+        anchor_unmapped(anchor, node);
         gtk_widget_unparent(widget);
         return;
     }
@@ -662,8 +719,9 @@ static bool place(ZvGtk *host, Node *node, const ZvOp *op) {
         detach(host, node);
         gtk_widget_set_parent(node->widget, parent->widget);
         g_signal_connect(parent->widget, "map", G_CALLBACK(anchor_mapped), node);
+        g_signal_connect(parent->widget, "unmap", G_CALLBACK(anchor_unmapped), node);
         node->parent = op->parent;
-        if (node->open) show_popover(node);
+        if (gtk_widget_get_mapped(parent->widget)) anchor_mapped(parent->widget, node);
         return true;
     }
     if (!node->widget) {
@@ -689,7 +747,7 @@ static bool show_surface(ZvGtk *host, Node *node, const char *kind) {
     drop_guest(node);
     if (!kind) return true;
     const ZvGtkSurface *surface = g_hash_table_lookup(host->surfaces, kind);
-    GtkWidget *widget = surface ? surface->create(surface->context, kind, &node->guest) : NULL;
+    GtkWidget *widget = surface ? surface->create(surface->context, node->stamp.ref, kind, &node->guest) : NULL;
     if (!widget) {
         fprintf(stderr, "GTK surface \"%s\" %s\n", kind, surface ? "could not be created" : "is not registered");
         return false;
@@ -836,6 +894,7 @@ static bool apply_attribute(ZvGtk *host, Node *node, const ZvOp *op, char *text)
         case ZV_ATTR_OPEN:
             if (node->kind != ZV_POPOVER) return false;
             node->open = number != 0;
+            forget_closing(host, node);
             show_popover(node);
             break;
         case ZV_ATTR_FOCUSABLE:
@@ -978,8 +1037,15 @@ void zv_gtk_free(ZvGtk *host) {
     host->stopped = true;
     /* Letting go of the window can queue one last blur. */
     follow_root(host, NULL);
-    g_clear_handle_id(&host->focus_source, g_source_remove);
+    g_clear_handle_id(&host->notice_source, g_source_remove);
     host->writing = true;
+    /*
+     * A popover is not among its anchor's own children, so GTK does not let go
+     * of it when the anchor ends. It must be gone by then.
+     */
+    for (size_t i = 0; i < host->len; ++i) {
+        if (host->nodes[i] && host->nodes[i]->kind == ZV_POPOVER) detach(host, host->nodes[i]);
+    }
     /* The root first, so the rest comes apart off screen. */
     Node *root = lookup(host, host->root);
     if (root) {
@@ -994,7 +1060,7 @@ void zv_gtk_free(ZvGtk *host) {
         g_object_unref(host->window);
         g_main_loop_unref(host->loop);
     }
-    g_array_unref(host->focus_queue);
+    g_array_unref(host->notices);
     g_hash_table_unref(host->surfaces);
     g_free(host->nodes);
     g_free(host);
