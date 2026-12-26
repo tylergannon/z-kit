@@ -84,6 +84,21 @@ fn readWhole(io: Io, gpa: Allocator, path: []const u8, limit: usize) ![]u8 {
     };
 }
 
+/// As `readWhole`, but a file past the limit gives its first `limit + 1`
+/// bytes: enough to say where it passes, however large it is.
+fn readBounded(io: Io, gpa: Allocator, path: []const u8, limit: usize) ![]u8 {
+    return readWhole(io, gpa, path, limit) catch |err| {
+        if (err != error.ImportLimit) return err;
+        var file = try Io.Dir.cwd().openFile(io, path, .{});
+        defer file.close(io);
+        const start = try gpa.alloc(u8, limit + 1);
+        errdefer gpa.free(start);
+        // Shortened since it was found too large. It is not the file we looked at.
+        if (try file.readPositionalAll(io, start, 0) != start.len) return error.ImportLimit;
+        return start;
+    };
+}
+
 pub const Bytes = struct {
     gpa: Allocator,
     items: []u8,
@@ -141,7 +156,7 @@ pub const Source = struct {
     const Shared = struct { refs: std.atomic.Value(usize), gpa: Allocator, bytes: []u8 };
 
     fn read(io: Io, gpa: Allocator, path: []const u8, limit: usize) !Source {
-        const bytes = try readWhole(io, gpa, path, limit);
+        const bytes = try readBounded(io, gpa, path, limit);
         errdefer gpa.free(bytes);
         const shared = try gpa.create(Shared);
         shared.* = .{ .refs = .init(1), .gpa = gpa, .bytes = bytes };
@@ -208,7 +223,8 @@ pub const Parse = struct {
         errdefer source.deinit();
         try ctl.check();
         const bytes = source.shared.bytes;
-        const options = self.options orelse csv.detect(bytes);
+        // A file past the limit is refused under any options, so none are looked for.
+        const options = self.options orelse if (bytes.len > self.limits.max_import_bytes) csv.Options{} else csv.detect(bytes);
         try ctl.check();
         var arena = std.heap.ArenaAllocator.init(ctl.gpa);
         errdefer arena.deinit();
@@ -357,6 +373,8 @@ pub const ImportDialog = struct {
     where: *c.GtkWidget,
     note: *c.GtkWidget,
     accept: *c.GtkWidget,
+    cancel: *c.GtkWidget,
+    keys: *c.GtkEventController,
     syncing: bool = false,
 
     pub fn open(gpa: Allocator, host: Host, parent: *c.GtkWindow, name: []const u8, dark: bool) !*ImportDialog {
@@ -403,6 +421,7 @@ pub const ImportDialog = struct {
         c.gtk_window_set_child(window, root);
         c.gtk_window_set_default_widget(window, accept);
 
+        const keys = c.gtk_event_controller_key_new().?;
         self.* = .{
             .gpa = gpa,
             .host = host,
@@ -415,13 +434,14 @@ pub const ImportDialog = struct {
             .where = where,
             .note = note,
             .accept = accept,
+            .cancel = cancel,
+            .keys = keys,
         };
         for ([_]*c.GtkWidget{ delimiter, decimal, convert }) |drop| connect(drop, "notify::selected", onSelected, self);
         connect(skip, "toggled", onToggled, self);
         connect(accept, "clicked", onAccept, self);
         connect(cancel, "clicked", onCancel, self);
         connect(window, "close-request", onCloseRequest, self);
-        const keys = c.gtk_event_controller_key_new();
         connect(keys, "key-pressed", onKey, self);
         c.gtk_widget_add_controller(widget(window), keys);
         return self;
@@ -430,8 +450,9 @@ pub const ImportDialog = struct {
     /// Safe from inside the dialog's own callbacks.
     pub fn close(self: *ImportDialog) void {
         // Widgets may still report changes while they are taken apart.
-        for ([_]*c.GtkWidget{ self.delimiter, self.decimal, self.convert, self.skip, self.accept, widget(self.window) }) |from| {
-            _ = c.g_signal_handlers_disconnect_matched(from, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
+        // GTK may also hold any of them past this call, so every handler from `open` goes.
+        for ([_]*anyopaque{ self.delimiter, self.decimal, self.convert, self.skip, self.accept, self.cancel, self.window, self.keys }) |from| {
+            _ = c.g_signal_handlers_disconnect_matched(@ptrCast(@alignCast(from)), c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
         }
         c.gtk_window_destroy(self.window);
         self.gpa.destroy(self);

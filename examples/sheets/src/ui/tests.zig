@@ -2433,9 +2433,11 @@ test "a CSV that cannot be imported says where it goes wrong and leaves the work
     const big = try std.testing.allocator.alloc(u8, book.grid.limits.max_import_bytes + 1);
     defer std.testing.allocator.free(big);
     @memset(big, 'x');
+    // The newline is followed by nine bytes within the limit and one past it.
+    big[big.len - 11] = '\n';
     try desk.write("big.csv", big);
     for ([_][]const u8{ "quote.csv", "bytes.csv", "empty.csv", "big.csv", "none.csv" }, [_][]const u8{
-        "line 2, column 4 (MalformedQuote)", "line 2, column 1 (InvalidUtf8)", "no rows", "too large (ImportLimit)", "FileNotFound",
+        "line 2, column 4 (MalformedQuote)", "line 2, column 1 (InvalidUtf8)", "no rows", "it is too large, at line 2, column 10 (ImportLimit)", "FileNotFound",
     }) |name, reason| {
         try desk.open(name);
         try desk.says(reason);
@@ -2544,6 +2546,10 @@ test "the title follows the file and its unsaved changes, and the import window 
     m.gv.openPath(csv_path);
     try m.book.finish();
     const dialog = m.gv.import.?.dialog.?;
+    // Kept past the dialog, as GTK itself may, to prove nothing on them still points at it.
+    const kept = [_]*c.GObject{ @ptrCast(@alignCast(c.g_object_ref(dialog.cancel))), @ptrCast(@alignCast(c.g_object_ref(dialog.keys))) };
+    defer for (kept) |object| c.g_object_unref(object);
+    const dialog_data = dialog;
     try expectEqual(2, c.gtk_drop_down_get_selected(@ptrCast(dialog.delimiter)));
     try expectEqual(0, c.gtk_drop_down_get_selected(@ptrCast(dialog.convert)));
     try expect(c.gtk_widget_get_sensitive(dialog.accept) != 0);
@@ -2555,6 +2561,7 @@ test "the title follows the file and its unsaved changes, and the import window 
     c.g_signal_emit_by_name(@ptrCast(dialog.accept), "clicked");
     try m.settle();
     try expect(m.gv.import == null);
+    for (kept) |object| try expectEqual(0, c.g_signal_handler_find(object, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, dialog_data));
     try expectEqual(1.5, try m.book.numberAt(cell(0, 1)));
     // The window's own close button turns the import down.
     m.gv.openPath(csv_path);
