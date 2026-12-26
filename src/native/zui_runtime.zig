@@ -171,7 +171,7 @@ pub fn Callback(comptime T: type) type {
             ctx.* = context;
             return .{ .entry = try g.ArenaItem(Entry).newWithDrop(owner, .{
                 .owner = owner,
-                .data = ctx,
+                .data = @ptrCast(ctx),
                 .invoke = Box.invoke,
                 .destroy = Box.destroy,
             }, Entry.drop) };
@@ -313,6 +313,17 @@ const Range = struct {
     }
 };
 
+// Structural effects retire stale subtrees before ordinary effects can
+// read them. Inherit depth through row, component and snippet scopes so
+// nested selectors also run only after their enclosing blocks settle.
+const BlockDepth = struct { value: u32 };
+
+fn blockEffect(owner: g.Owner, context: anytype, comptime run: anytype) !void {
+    const depth = if (owner.useContext(BlockDepth)) |parent| parent.value + 1 else 0;
+    try owner.provideContext(BlockDepth{ .value = depth });
+    _ = try g.RenderEffect.newOrdered(owner, depth, context, run);
+}
+
 pub const IfBlock = struct {
     owner: g.Owner,
     anchor: Anchor,
@@ -336,7 +347,7 @@ pub const IfBlock = struct {
                 try state.update(tag, self.context, render);
             }
         };
-        _ = try g.RenderEffect.new(owner, Effect{ .state = cell, .context = context }, Effect.run);
+        try blockEffect(owner, Effect{ .state = cell, .context = context }, Effect.run);
     }
 
     fn update(self: *IfBlock, tag: ?usize, context: anytype, comptime render: anytype) !void {
@@ -453,7 +464,7 @@ pub fn EachBlock(comptime Key: type, comptime Value: type) type {
                     try state.update(entries, scratch.allocator(), self.context, render, render_empty);
                 }
             };
-            _ = try g.RenderEffect.new(owner, Effect{ .state = cell, .owner = owner, .context = context }, Effect.run);
+            try blockEffect(owner, Effect{ .state = cell, .owner = owner, .context = context }, Effect.run);
         }
 
         fn newRow(self: *Self, entry: Entry, index: usize, context: anytype, comptime render: anytype) !*RowState {

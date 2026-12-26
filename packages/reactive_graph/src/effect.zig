@@ -41,13 +41,14 @@ const Runner = struct {
         }
     }
 
-    fn create(handle: Observer, needs_start: bool) !void {
+    fn create(handle: Observer, needs_start: bool, order: u32) !void {
         const n = handle.get();
         const rt = n.rt;
         const runner = try rt.allocator.create(Runner);
         errdefer rt.allocator.destroy(runner);
         const channel = try ch.Channel.init(rt.allocator, &rt.executor, &runner.task);
         runner.* = .{ .rt = rt, .receiver = channel.receiver, .weak = handle.downgrade(), .needs_start = needs_start };
+        runner.task.order = order;
         n.sender = channel.sender;
         rt.stats.tasks += 1;
     }
@@ -64,10 +65,17 @@ fn Subscription(comptime timing: enum { render, deferred, immediate }) type {
         item: ArenaItem(Observer),
 
         pub fn new(owner: Owner, context: anytype, comptime callback: anytype) anyerror!Self {
-            return init(owner, context, callback, false);
+            return init(owner, context, callback, false, Task.unordered);
         }
 
-        fn init(owner: Owner, context: anytype, comptime callback: anytype, comptime by_ref: bool) anyerror!Self {
+        /// Mount synchronously like new. On later turns, lower orders run
+        /// first, ahead of ordinary effects. Equal orders retain FIFO order.
+        pub fn newOrdered(owner: Owner, order: u32, context: anytype, comptime callback: anytype) anyerror!Self {
+            if (timing != .render) @compileError("only render effects support ordering");
+            return init(owner, context, callback, false, order);
+        }
+
+        fn init(owner: Owner, context: anytype, comptime callback: anytype, comptime by_ref: bool, order: u32) anyerror!Self {
             const Payload = struct {
                 context: @TypeOf(context),
                 rt: *Runtime,
@@ -89,7 +97,7 @@ fn Subscription(comptime timing: enum { render, deferred, immediate }) type {
             const n = handle.get();
             n.compute = Payload.run;
             n.scope = try owner.child();
-            if (timing == .immediate) n.immediate = handle else try Runner.create(handle, timing == .deferred);
+            if (timing == .immediate) n.immediate = handle else try Runner.create(handle, timing == .deferred, order);
             const item = try ArenaItem(Observer).newWithDrop(owner, handle, stop);
             _ = handle.clone();
             errdefer item.dispose();
@@ -153,5 +161,5 @@ pub fn watch(owner: Owner, context: anytype, comptime dependency: anytype, compt
             s.previous = value;
         }
     };
-    return Effect.init(owner, State{ .context = context, .rt = owner.rt, .immediate = immediate }, State.run, true);
+    return Effect.init(owner, State{ .context = context, .rt = owner.rt, .immediate = immediate }, State.run, true, Task.unordered);
 }

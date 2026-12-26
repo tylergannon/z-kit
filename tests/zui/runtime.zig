@@ -623,3 +623,110 @@ test "reporting hooks deliver subsequent input and still settle effects" {
     try assert(f.doc.failure == null);
     try f.close();
 }
+
+test "closing a conditional arm wins over an earlier queued child read" {
+    var f: Fixture = undefined;
+    try f.init(a);
+    defer f.deinit();
+    const Model = struct {
+        selected: g.RwSignal(?usize),
+        count: g.RwSignal(usize),
+        reads: usize = 0,
+
+        fn select(self: *@This()) !?usize {
+            return if (try self.selected.get() != null) 0 else null;
+        }
+
+        fn render(self: *@This(), _: usize, at: z.Mount) !void {
+            _ = try g.RenderEffect.new(at.owner, self, read);
+        }
+
+        fn read(self: *@This()) !void {
+            _ = try self.count.get();
+            _ = try self.selected.get() orelse return error.StaleOptional;
+            self.reads += 1;
+        }
+    };
+    var model = Model{ .selected = try .new(f.owner, 1), .count = try .new(f.owner, 0) };
+    try z.IfBlock.mount(f.at(), &model, Model.select, Model.render);
+    try model.count.set(1);
+    try model.selected.set(null);
+    // Even a bounded host turn must dispose the arm before its queued read.
+    try f.rt.executor.runFor(1);
+    try eq(1, f.rt.stats.effects);
+    try f.rt.executor.runUntilIdle();
+    try eq(1, model.reads);
+    try model.selected.set(2);
+    try f.rt.executor.runUntilIdle();
+    try eq(2, model.reads);
+    try f.close();
+}
+
+test "nested keyed rows settle before their own branches in reverse enqueue order" {
+    var f: Fixture = undefined;
+    try f.init(a);
+    defer f.deinit();
+    const Model = struct {
+        entries: g.RwSignal([]const List.Entry),
+        count: g.RwSignal(usize),
+        reads: usize = 0,
+        selects: usize = 0,
+
+        fn collect(self: *@This(), _: std.mem.Allocator) ![]const List.Entry {
+            return self.entries.get();
+        }
+
+        fn row(self: *@This(), _: List.Row, at: z.Mount) !void {
+            try z.IfBlock.mount(at, self, select, render);
+        }
+
+        fn select(self: *@This()) !?usize {
+            _ = try self.count.get();
+            if ((try self.entries.get()).len == 0) return error.RemovedRow;
+            self.selects += 1;
+            return 0;
+        }
+
+        fn render(self: *@This(), _: usize, at: z.Mount) !void {
+            _ = try g.RenderEffect.new(at.owner, self, read);
+        }
+
+        fn read(self: *@This()) !void {
+            _ = try self.count.get();
+            if ((try self.entries.get()).len == 0) return error.RemovedRow;
+            self.reads += 1;
+        }
+    };
+    const rows = &[_]List.Entry{.{ .key = 1, .value = 1 }};
+    var model = Model{ .entries = try .new(f.owner, rows), .count = try .new(f.owner, 0) };
+    try List.mount(f.at(), &model, Model.collect, Model.row, null);
+    try model.count.set(1);
+    try model.entries.set(&.{});
+    try model.entries.set(rows);
+    try f.rt.executor.runUntilIdle();
+    try eq(2, model.selects);
+    try eq(2, model.reads);
+    try model.count.set(2);
+    try model.entries.set(&.{});
+    try f.rt.executor.runUntilIdle();
+    try eq(2, model.selects);
+    try eq(2, model.reads);
+    try f.close();
+}
+
+test "a void callback can capture a view pointer" {
+    var f: Fixture = undefined;
+    try f.init(a);
+    defer f.deinit();
+    const View = struct {
+        closed: bool = false,
+        fn close(self: *@This(), _: void) !void {
+            self.closed = true;
+        }
+    };
+    var view = View{};
+    const cb = try z.Callback(void).init(f.owner, &view, View.close);
+    try cb.call({});
+    try assert(view.closed);
+    try f.close();
+}
