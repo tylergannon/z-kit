@@ -1,24 +1,20 @@
-//! The window owns the header bar. Its children and menus belong to Header.zui.
+//! What the header's buttons show and do. Its buttons and menus belong to Header.zui.
 const std = @import("std");
-const c = @import("c");
+const g = @import("reactive_graph");
 const prefs = @import("../prefs.zig");
 const App = @import("../state.zig").App;
-const Bridge = @import("../bridge.zig").Bridge;
-const Embedded = @import("../zui_embed.zig").Embedded;
+const PrefsDialog = @import("prefs_dialog.zig").PrefsDialog;
+const Window = @import("window.zig").Window;
 const View = @import("shell/Header.zui");
 
 pub const Header = struct {
     app: *App,
-    bar: *c.GtkWidget = undefined,
-    embedded: Embedded = .{},
-    on_prefs: *const fn (ctx: *anyopaque) void,
-    ctx: *anyopaque,
+    window: *Window,
+    prefs: *PrefsDialog,
 
-    /// Keep the header at this address until the shell closes its documents.
-    pub fn build(self: *Header, app: *App, ctx: *anyopaque, on_prefs: *const fn (ctx: *anyopaque) void) !void {
-        self.* = .{ .app = app, .on_prefs = on_prefs, .ctx = ctx };
-        const owner = app.owner;
-        self.bar = try self.embedded.openWithRoot(owner, Bridge.fromWorker(app.worker), .header, View, .{
+    pub fn props(self: *Header, owner: g.Owner) !View.Props {
+        const app = self.app;
+        return .{
             .width = app.layout.width.split()[0],
             .sidebar = try .new(owner, app, sidebarOn),
             .directions = app.trips.show,
@@ -26,10 +22,10 @@ pub const Header = struct {
             .overview = app.layout.overview,
             .readout = app.layout.readout,
             .regions = app.layout.regions,
-            .style = try .new(owner, app, mapStyle),
+            .map_style = try .new(owner, app, mapStyle),
             .theme = try .new(owner, app, appearance),
             .action = try .init(owner, self, act),
-        }, &.{});
+        };
     }
 
     fn sidebarOn(app: *App) !bool {
@@ -57,7 +53,7 @@ pub const Header = struct {
             .theme => |theme| switch (theme) {
                 inline else => |value| try prefs.Prefs.choose(self.app.prefs.theme, @field(prefs.Theme, @tagName(value))),
             },
-            .preferences => self.on_prefs(self.ctx),
+            .preferences => try self.prefs.open(),
             .copy => |what| try self.copy(what),
         }
     }
@@ -85,7 +81,7 @@ pub const Header = struct {
             .link => try linkText(&buf, at.lat, at.lon, at.level),
             .coordinates => try std.mem.printSentinel(&buf, "{d:.5}, {d:.5}", .{ at.lat, at.lon }, 0),
         };
-        c.gdk_clipboard_set_text(c.gtk_widget_get_clipboard(self.bar), text.ptr);
+        self.window.copy(text.ptr);
     }
 };
 

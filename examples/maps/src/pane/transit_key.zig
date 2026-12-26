@@ -6,14 +6,14 @@ const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
 const native = @import("z_kit").native;
-const SurfaceBinding = @import("../zui_embed.zig").SurfaceBinding;
+const Surface = @import("../shell/window.zig").Surface;
 const component = @import("pane/TransitKey.zui");
 const carto = @import("../ground/carto.zig");
 const transit = @import("../ground/transit.zig");
 const ui = @import("../ui.zig");
 const Look = @import("../prefs.zig").Look;
 
-/// The pane keeps these swatches at a stable address until its host closes.
+/// The pane keeps these swatches at a stable address until they are out of the window.
 pub const TransitKey = struct {
     lines: [transit.Mode.all.len]component.Line,
     rows: [transit.Mode.all.len]Row,
@@ -29,11 +29,8 @@ pub const TransitKey = struct {
         return key;
     }
 
-    pub fn surface(self: *TransitKey) SurfaceBinding {
-        return .{
-            .kind = "transit-swatch",
-            .surface = .{ .context = self, .create = createSample, .destroy = dropSample },
-        };
+    pub fn surface(self: *TransitKey) Surface {
+        return .{ .context = self, .create = createSample, .destroy = dropSample };
     }
 
     // bind:this records the actual nodes before the host receives the batch.

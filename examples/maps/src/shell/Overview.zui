@@ -1,7 +1,7 @@
 <script lang="zig">
-const rt = @import("zui_rt");
+const g = @import("reactive_graph");
 
-pub const Props = struct { on_close: rt.Callback(void) };
+pub const Props = struct { showing: g.RwSignal(bool) };
 </script>
 
 <overlay class="card overview">
@@ -10,6 +10,6 @@ pub const Props = struct { on_close: rt.Callback(void) };
     <row class="card" justify="end" align="start">
         <label class="readout" align="center">Overview</label>
         <button tooltip="Close the overview" a11y_label="Close overview"
-                onclick={try props.on_close.call({})}>✕</button>
+                onclick={try props.showing.set(false)}>✕</button>
     </row>
 </overlay>

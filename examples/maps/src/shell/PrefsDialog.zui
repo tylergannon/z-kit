@@ -21,9 +21,9 @@ pub const Action = union(enum) {
     clear, manage, close,
 };
 pub const Props = struct {
-    dark: g.ReadSignal(bool),
+    dark: g.Memo(bool),
     theme: Choice,
-    style: Choice,
+    map_style: Choice,
     units: Choice,
     wheel: Choice,
     reduced_motion: g.ReadSignal(bool),
@@ -129,8 +129,8 @@ fn areasNote(self: *Self) ![]const u8 {
                 </row>
                 <row class="row" gap="16">
                     <label class="row-title" grow align="center">Map style</label>
-                    <select a11y_label="Map style" align="center" choices={style.names}
-                            selected_index={try style.index.get()} onchange={try action.call(.{ .style = event.data.change.index })} />
+                    <select a11y_label="Map style" align="center" choices={map_style.names}
+                            selected_index={try map_style.index.get()} onchange={try action.call(.{ .style = event.data.change.index })} />
                 </row>
             </column>
 

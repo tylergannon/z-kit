@@ -1,11 +1,13 @@
-//! Owns the Maps window: which parts it is made of, where they stand and which are open.
+//! Owns the Maps window: it makes what each part of `Shell.zui` is given, and
+//! does what only GTK's own window can be asked for.
 //!
-//! Each part owns its widgets and follows the app's signals through its own
-//! effects. Handlers only call `state.App` input methods.
+//! Which parts there are and where they stand is `Shell.zui`'s. Handlers only
+//! call `state.App` input methods.
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("c");
 const g = @import("reactive_graph");
+const native = @import("z_kit").native;
 const geo = @import("../geo.zig");
 const render = @import("../portland/render.zig");
 const state = @import("../state.zig");
@@ -16,7 +18,6 @@ const prefs = @import("../prefs.zig");
 const Header = @import("header.zig").Header;
 const PrefsDialog = @import("prefs_dialog.zig").PrefsDialog;
 const areas_ui = @import("../offline/areas_ui.zig");
-const trip = @import("../trips/trip.zig");
 const world_ui = @import("../places/world_ui.zig");
 const tools_ui = @import("../points/tools_ui.zig");
 const tools_mod = @import("../points/tools.zig");
@@ -25,7 +26,12 @@ const SaveNotice = @import("save_notice.zig").SaveNotice;
 const Bridge = @import("../bridge.zig").Bridge;
 const Sidebar = @import("sidebar.zig").Sidebar;
 const Details = @import("../portland/place_card.zig").Details;
+const Window = @import("window.zig").Window;
+const shortcuts = @import("shortcuts.zig");
+const View = @import("shell/Shell.zui");
 const App = state.App;
+
+extern fn zv_gtk_style([*:0]const u8) void;
 
 /// Every view's styles, read as one sheet. The order is the cascade: where two
 /// rules weigh the same the later one wins, so the shared theme comes first.
@@ -39,208 +45,194 @@ const stylesheet = @embedFile("../theme.css") ++
     @embedFile("../points/points.css") ++
     @embedFile("../guides/guides.css");
 
+/// Keep it at one address: the document and GTK are given pointers into it.
 pub const Shell = struct {
     gpa: std.mem.Allocator,
     app: *App,
     fonts: render.Fonts,
-    window: *c.GtkWidget,
-    paned: *c.GtkWidget,
-    main: *MapPane,
-    compare: ?*MapPane = null,
-    overview: ?*Overview = null,
+    window: Window = undefined,
+    /// Holds the document's component, then what it is given to show.
+    owner: g.Owner = undefined,
+    open: g.RwSignal(bool) = undefined,
+    main: *MapPane = undefined,
+    comparison: ?*MapPane = null,
+    /// A comparison map that is closed but may still be in the document. See `onRetired`.
+    retired: ?*MapPane = null,
+    retire_later: c.guint = 0,
+    open_maps: [state.pane_count]View.Map = undefined,
+    maps: g.RwSignal([]const View.Map) = undefined,
+    divider: g.RwSignal(u32) = undefined,
     /// Whether the app, not the desktop, is setting GTK's colour scheme just now. See `readSystem`.
     scheme_held: bool = false,
+    reading: bool = false,
     /// The pending call to `onDress`, if a change of look is waiting for the next frame.
     dress_tick: c.guint = 0,
-    reading: bool = false,
-    trip: ?*TripPanel = null,
-    body: *c.GtkWidget,
-    header: Header = undefined,
-    prefs_dialog: PrefsDialog = undefined,
     /// The handler on the window's surface that reports its size.
     surface_layout: c.gulong = 0,
-    /// The Offline Areas button and list, and the card for framing a new one over the main map.
-    areas: areas_ui.Panel = undefined,
-    frame_card: areas_ui.FrameCard = undefined,
-    sidebar: Sidebar = undefined,
-    details: Details = undefined,
-    /// The card for a place anywhere in the world. It stands where `details` does; only one is open.
-    world_card: world_ui.Card = undefined,
-    /// The card for a dropped pin, the bar shown while measuring, and the short notice with Undo.
-    pin_card: tools_ui.PinCard = undefined,
-    measure_bar: tools_ui.MeasureBar = undefined,
-    toast: tools_ui.Toast = undefined,
-    save_notice: SaveNotice = .{},
     /// A pending handing of the keyboard to the search box.
     focus_later: c.guint = 0,
+
+    header: Header,
+    prefs_dialog: PrefsDialog,
+    areas: areas_ui.Panel,
+    frame_card: areas_ui.FrameCard,
+    sidebar: Sidebar = undefined,
+    details: Details,
+    world_card: world_ui.Card,
+    pin_card: tools_ui.PinCard,
+    toast: tools_ui.Toast,
+    trip: TripPanel = undefined,
+    save_notice: SaveNotice = .{},
 
     pub fn create(gpa: std.mem.Allocator, app: *App, camera: geo.Camera) !*Shell {
         const self = try gpa.create(Shell);
         errdefer gpa.destroy(self);
+        const window = &self.window;
         self.* = .{
             .gpa = gpa,
             .app = app,
             .fonts = .init(),
-            .window = ui.widget(c.gtk_window_new()),
-            .paned = ui.widget(c.gtk_paned_new(c.GTK_ORIENTATION_HORIZONTAL)),
-            .main = undefined,
-            .body = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 0),
+            .header = .{ .app = app, .window = window, .prefs = &self.prefs_dialog },
+            .prefs_dialog = .{ .app = app, .window = window },
+            .areas = .init(app, window),
+            .frame_card = .{ .app = app, .window = window },
+            .details = .{ .app = app, .window = window },
+            .world_card = .{ .app = app, .window = window },
+            .pin_card = .{ .app = app, .window = window },
+            .toast = .{ .app = app },
         };
         errdefer self.fonts.deinit();
-        errdefer c.gtk_window_destroy(@ptrCast(self.window));
-        errdefer Bridge.fromWorker(app.worker).closeDocuments();
-        loadStyle();
-
-        const window: *c.GtkWindow = @ptrCast(self.window);
-        c.gtk_window_set_title(window, "Maps");
-        c.gtk_window_set_default_size(window, 1280, 800);
-        try self.header.build(app, self, openPrefs);
-        c.gtk_window_set_titlebar(window, self.header.bar);
-
-        const body = self.body;
-        // The window may be made narrow in one step (a tile, a snap): narrower than
-        // the sidebar, map and directions ask for together. This lets it go there;
-        // the new width then hides the sidebar, and what is left fits.
-        const frame = c.gtk_scrolled_window_new();
-        c.gtk_scrolled_window_set_policy(@ptrCast(frame), c.GTK_POLICY_EXTERNAL, c.GTK_POLICY_NEVER);
-        c.gtk_scrolled_window_set_kinetic_scrolling(@ptrCast(frame), 0);
-        c.gtk_scrolled_window_set_min_content_width(@ptrCast(frame), 360);
-        c.gtk_scrolled_window_set_propagate_natural_width(@ptrCast(frame), 1);
-        c.gtk_scrolled_window_set_propagate_natural_height(@ptrCast(frame), 1);
-        // Above everything else, for as long as it is so: what you save is not being kept.
-        const column = ui.box(c.GTK_ORIENTATION_VERTICAL, 0);
-        self.prefs_dialog = .init(app, column);
-        c.gtk_widget_set_vexpand(body, 1);
-        ui.append(column, body);
-        c.gtk_scrolled_window_set_child(@ptrCast(frame), column);
-        c.gtk_window_set_child(window, frame);
-        const notice = try self.save_notice.open(app);
-        errdefer self.save_notice.close();
-        c.gtk_box_prepend(@ptrCast(column), notice);
-        try self.sidebar.build(gpa, app, .{ .ctx = self, .call = closeCard });
-        errdefer self.sidebar.deinit(gpa);
-        ui.append(body, self.sidebar.root);
-
-        self.main = try MapPane.create(gpa, app, 0, camera, &self.fonts);
-        // Also closes an overview or comparison that a show-effect below already opened.
+        try window.open(app.rt);
+        {
+            errdefer window.close();
+            self.owner = try app.owner.child();
+            errdefer self.owner.deinit();
+            self.main = try MapPane.create(gpa, app, window, 0, camera, &self.fonts);
+        }
+        self.sidebar.init(gpa, app, window);
+        self.trip.init(gpa, app, window);
         errdefer self.closeViews();
-        c.gtk_paned_set_start_child(@ptrCast(self.paned), self.main.root);
-        c.gtk_paned_set_resize_start_child(@ptrCast(self.paned), 1);
-        c.gtk_paned_set_shrink_start_child(@ptrCast(self.paned), 0);
-        c.gtk_paned_set_shrink_end_child(@ptrCast(self.paned), 0);
-        c.gtk_widget_set_hexpand(self.paned, 1);
-        ui.append(body, self.paned);
+        try self.mount();
+        return self;
+    }
 
-        self.details.build(app, self.window);
-        c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.details.root);
-        self.world_card.build(app, self.window);
-        c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.world_card.root);
-        self.pin_card.build(app, self.window);
-        c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.pin_card.root);
-        self.measure_bar.build(app);
-        c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.measure_bar.root);
-        self.toast.build(app);
-        c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.toast.root);
+    fn mount(self: *Shell) !void {
+        const app = self.app;
+        // One plain theme everywhere, so the window looks the same on every desktop;
+        // light or dark is chosen in `readSystem`.
+        c.g_object_set(c.gtk_settings_get_default(), "gtk-theme-name", "Default", @as(?*anyopaque, null));
+        zv_gtk_style(stylesheet);
+        self.window.register("overview-canvas", Overview.surface(app));
         self.main.motion.covered_left = Details.width + 24;
         self.main.motion.card_cover = world_ui.Card.width + 24;
 
-        const keys = c.gtk_event_controller_key_new();
-        ui.connect(keys, "key-pressed", onKey, self);
-        c.gtk_widget_add_controller(self.window, keys);
-        ui.connect(self.window, "realize", onRealize, self);
-
-        const owner = app.owner;
-        _ = try g.RenderEffect.new(owner, self, showSidebar);
-        _ = try g.RenderEffect.new(owner, self, showDark);
+        const owner = self.owner;
+        self.open = try .new(owner, true);
+        self.divider = try .new(owner, 0);
+        self.open_maps[0] = .{ .id = 0, .chrome = self.main.chrome };
+        self.maps = try .new(owner, self.open_maps[0..1]);
+        _ = try g.RenderEffect.new(owner, self, makeRoom);
+        _ = try g.RenderEffect.new(owner, self, showLook);
         _ = try g.watch(owner, self, themeOf, applyTheme, true);
         const settings = c.gtk_settings_get_default();
         ui.connect(settings, "notify::gtk-interface-color-scheme", onSystemChanged, self);
         ui.connect(settings, "notify::gtk-enable-animations", onSystemChanged, self);
         self.readSystem();
-        _ = try g.RenderEffect.new(owner, self, showOverview);
         _ = try g.RenderEffect.new(owner, self, showCompare);
-        _ = try g.RenderEffect.new(owner, self, showTrip);
-        try self.sidebar.watch();
-        try self.details.watch();
-        _ = try g.RenderEffect.new(owner, self, placeWorldCard);
-        try self.world_card.watch();
-        _ = try g.RenderEffect.new(owner, self, placePinCard);
-        try self.pin_card.watch();
-        try self.measure_bar.watch();
-        try self.toast.watch();
-        _ = try g.watch(owner, self, askedNearby, focusSearch, false);
-        try self.areas.build(owner, app);
-        c.gtk_header_bar_pack_end(@ptrCast(self.header.bar), self.areas.button);
-        try self.frame_card.build(owner, app);
-        c.gtk_overlay_add_overlay(@ptrCast(self.main.root), self.frame_card.root);
-        _ = try g.RenderEffect.new(owner, self, showAreasButton);
-        return self;
-    }
 
-    /// Closes every map view: each disposes its own owner, then drops its widgets.
-    /// Call before `App.deinit`, which owns the scopes these views were created under.
-    pub fn closeViews(self: *Shell) void {
-        if (c.g_getenv("ZKIT_MAPS_STATS") != null) {
-            self.main.printStats("main map");
-            if (self.compare) |compare| compare.printStats("comparison map");
-        }
-        if (self.focus_later != 0) _ = c.g_source_remove(self.focus_later);
-        self.focus_later = 0;
-        self.prefs_dialog.close();
-        if (self.surface_layout != 0) if (c.gtk_native_get_surface(@ptrCast(self.window))) |surface| {
-            c.g_signal_handler_disconnect(surface, self.surface_layout);
+        const framing: g.Memo(bool) = try .new(owner, app, areas_ui.FrameCard.shown);
+        const props: View.Props = .{
+            .open = self.open,
+            .dark = try .new(owner, app, PrefsDialog.darkShown),
+            .on_key = try .init(owner, self, onKey),
+            .areas = try self.areas.props(owner),
+            .header = try self.header.props(owner),
+            .notice = try self.save_notice.props(owner, app),
+            .sidebar_width = Sidebar.width,
+            .sidebar = try self.sidebar.props(owner),
+            .maps = self.maps.split()[0],
+            .divider = self.divider,
+            .place_card = try self.details.props(owner),
+            .world_card_over = try .new(owner, self, worldCardOver),
+            .world_card = try self.world_card.props(owner),
+            .pin_card_over = try .new(owner, self, pinCardOver),
+            .pin_card = try self.pin_card.props(owner),
+            .measure = try tools_ui.MeasureBar.props(owner, app),
+            .toast = try self.toast.props(owner),
+            .framing = framing,
+            .frame_card = try self.frame_card.props(owner),
+            .trip = try self.trip.props(owner),
+            // Made before it is read here: `showing` is one of its own.
+            .prefs = try self.prefs_dialog.props(owner),
+            .prefs_open = self.prefs_dialog.showing,
         };
-        self.surface_layout = 0;
-        if (self.dress_tick != 0) c.gtk_widget_remove_tick_callback(self.window, self.dress_tick);
-        self.dress_tick = 0;
-        const settings = c.gtk_settings_get_default();
-        _ = c.g_signal_handlers_disconnect_matched(settings, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
-        self.details.deinit();
-        self.world_card.deinit();
-        self.toast.deinit();
-        self.sidebar.stop();
-        if (self.trip) |panel| {
-            c.gtk_box_remove(@ptrCast(self.body), panel.root);
-            panel.destroy();
-        }
-        self.trip = null;
-        if (self.overview) |overview| overview.destroy();
-        self.overview = null;
-        if (self.compare) |compare| {
-            c.gtk_paned_set_end_child(@ptrCast(self.paned), null);
-            compare.destroy();
-        }
-        self.compare = null;
-        c.gtk_paned_set_start_child(@ptrCast(self.paned), null);
-        self.main.destroy();
-        if (c.gtk_widget_get_realized(self.window) != 0) c.gtk_widget_unrealize(self.window);
-        Bridge.fromWorker(self.app.worker).closeDocuments();
-        self.save_notice.close();
+        const doc = &self.window.doc;
+        try View.mountRoot(try owner.child(), doc, props);
+        try doc.commit();
+        Bridge.fromWorker(app.worker).document = doc;
+
+        // These ask for something of elements that are there by now.
+        try self.sidebar.watch(owner);
+        _ = try g.RenderEffect.new(owner, &self.details, Details.show);
+        try self.frame_card.watch(owner, framing);
+        _ = try g.watch(owner, self, openCard, cardChanged, false);
+        _ = try g.watch(owner, self, askedNearby, focusSearch, false);
+        ui.connect(self.window.gtk().?, "realize", onRealize, self);
     }
 
-    /// Destroys the window and frees the shell. The app owner, which holds the
-    /// shell's own effects, must already be disposed.
+    /// Shows the window and stays until it is closed.
+    pub fn run(self: *Shell) !void {
+        // Keys go to the map first, so + and the arrows work straight away. Named before the
+        // window shows, so no text box is focused, and its text selected, even for a moment.
+        c.gtk_window_set_focus(self.window.gtk().?, self.main.area);
+        self.window.present();
+        _ = c.gtk_widget_grab_focus(self.main.area);
+        self.window.run();
+        if (self.window.doc.failure) |err| return err;
+    }
+
+    /// Takes the window down and everything in it. Call before `App.deinit`,
+    /// which owns the scope these views were created under.
     pub fn destroy(self: *Shell) void {
-        self.save_notice.close();
-        c.gtk_window_destroy(@ptrCast(self.window));
-        self.sidebar.deinit(self.gpa);
+        self.closeViews();
         self.fonts.deinit();
         self.gpa.destroy(self);
     }
 
-    fn loadStyle() void {
-        // One plain theme everywhere, so the window looks the same on every desktop;
-        // light or dark is chosen in `readSystem`.
-        c.g_object_set(c.gtk_settings_get_default(), "gtk-theme-name", "Default", @as(?*anyopaque, null));
-        const provider = c.gtk_css_provider_new();
-        defer c.g_object_unref(provider);
-        c.gtk_css_provider_load_from_string(provider, stylesheet);
-        c.gtk_style_context_add_provider_for_display(c.gdk_display_get_default(), @ptrCast(provider), c.GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    }
+    fn closeViews(self: *Shell) void {
+        if (c.g_getenv("ZKIT_MAPS_STATS") != null) {
+            self.main.printStats("main map");
+            if (self.comparison) |comparison| comparison.printStats("comparison map");
+        }
+        // First, while every container the keyboard's place is remembered in still stands.
+        self.window.dropFocus();
+        for ([_]*c.guint{ &self.focus_later, &self.retire_later }) |source| {
+            if (source.* != 0) _ = c.g_source_remove(source.*);
+            source.* = 0;
+        }
+        if (self.window.gtk()) |window| {
+            if (self.surface_layout != 0) if (c.gtk_native_get_surface(@ptrCast(window))) |surface| {
+                c.g_signal_handler_disconnect(surface, self.surface_layout);
+            };
+            if (self.dress_tick != 0) c.gtk_widget_remove_tick_callback(@ptrCast(window), self.dress_tick);
+            _ = c.g_signal_handlers_disconnect_matched(window, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
+        }
+        self.surface_layout = 0;
+        self.dress_tick = 0;
+        _ = c.g_signal_handlers_disconnect_matched(c.gtk_settings_get_default(), c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
 
-    fn openPrefs(ctx: *anyopaque) void {
-        const self: *Shell = @ptrCast(@alignCast(ctx));
-        ui.report(self.prefs_dialog.open());
+        // The scopes that write to the document, the document, and then what it showed.
+        self.owner.deinit();
+        Bridge.fromWorker(self.app.worker).document = null;
+        self.window.close();
+        self.prefs_dialog.deinit();
+        self.details.deinit();
+        self.world_card.deinit();
+        self.toast.deinit();
+        self.trip.deinit();
+        self.sidebar.deinit();
+        self.save_notice.close();
+        for ([_]?*MapPane{ self.retired, self.comparison, self.main }) |pane| if (pane) |open| open.destroy();
     }
 
     // ---- the desktop's own settings ----
@@ -302,7 +294,7 @@ pub const Shell = struct {
     /// The sidebar shows when it is switched on and the window has room for it
     /// beside a usable map and whatever else is open. A half-width tiled
     /// window keeps the map, the header's buttons and the directions in reach.
-    fn showSidebar(self: *Shell) anyerror!void {
+    fn makeRoom(self: *Shell) anyerror!void {
         const app = self.app;
         const width = try app.layout.width.get();
         const directions = try app.trips.show.get();
@@ -313,39 +305,39 @@ pub const Shell = struct {
         try state.Prefs.choose(app.layout.room, room);
         // Insisting lasts while the window is narrow, and gives way to directions opened after it.
         if (try app.layout.forced.get() and (room or directions)) try app.layout.forced.set(false);
-        c.gtk_widget_set_visible(self.sidebar.root, @intFromBool(try app.layout.sidebarOn()));
     }
 
     /// The least width of map worth keeping a sidebar open beside.
     const comfortable_map = 350;
 
     /// The window's surface exists from here on; it reports every change of size.
-    fn onRealize(_: ?*c.GtkWidget, data: ?*anyopaque) callconv(.c) void {
-        const self: *Shell = @ptrCast(@alignCast(data.?));
-        const surface = c.gtk_native_get_surface(@ptrCast(self.window)) orelse return;
+    fn onRealize(window: ?*c.GtkWidget, data: ?*anyopaque) callconv(.c) void {
+        const self = of(data);
+        const surface = c.gtk_native_get_surface(@ptrCast(window)) orelse return;
         self.surface_layout = c.g_signal_connect_data(surface, "layout", @ptrCast(&onLayout), self, null, 0);
     }
 
     fn onLayout(_: ?*c.GdkSurface, width: c_int, _: c_int, data: ?*anyopaque) callconv(.c) void {
-        const self: *Shell = @ptrCast(@alignCast(data.?));
+        const self = of(data);
         // The surface is wider than the window by the room its shadow takes on each side.
         var left: f64 = 0;
         var top: f64 = 0;
-        c.gtk_native_get_surface_transform(@ptrCast(self.window), &left, &top);
+        c.gtk_native_get_surface_transform(@ptrCast(self.window.gtk() orelse return), &left, &top);
         const inside = @as(f64, @floatFromInt(width)) - 2 * left;
         ui.report(state.Prefs.choose(self.app.layout.width, @as(u16, @intFromFloat(std.math.clamp(inside, 0, 65535)))));
     }
 
-    /// The window's own colours follow the map's: `theme.css` keys them on this class.
+    /// The window's own colours follow the map's: `theme.css` keys them on a class.
     ///
     /// The look on show changed. The maps draw it in the main window's next
     /// frame, so the colours change at the start of that same frame, not here:
     /// changed here, another window of the app (Preferences, which has its own
     /// frames) could repaint in the new colours before the map has.
-    fn showDark(self: *Shell) anyerror!void {
+    fn showLook(self: *Shell) anyerror!void {
         _ = try self.app.looks.due.get();
-        if (c.gtk_widget_get_mapped(self.window) == 0) return self.dress();
-        if (self.dress_tick == 0) self.dress_tick = c.gtk_widget_add_tick_callback(self.window, onDress, self, null);
+        const window = ui.widget(self.window.gtk() orelse return self.dress());
+        if (c.gtk_widget_get_mapped(window) == 0) return self.dress();
+        if (self.dress_tick == 0) self.dress_tick = c.gtk_widget_add_tick_callback(window, onDress, self, null);
     }
 
     /// At the start of a frame of the main window, before it is laid out and painted.
@@ -353,122 +345,93 @@ pub const Shell = struct {
         const self = of(data);
         self.dress_tick = 0;
         self.dress();
+        // The document's own colours have to be in this frame too, not a turn later.
+        ui.report(self.window.flush(self.app.rt));
         return 0;
     }
 
-    /// Puts the look on show on everything GTK draws: its own widgets' colour
-    /// scheme, this window's colours, and the Preferences window's.
+    /// The one write of the look on show. The maps read it when they paint, so
+    /// they are asked to paint; the document takes its class from it, and GTK
+    /// is told which colours its own widgets wear.
     fn dress(self: *Shell) void {
-        // The one write of the look on show. The maps read it when they paint,
-        // later in this same frame, so they are asked to paint in it.
         const due = self.app.looks.due.getUntracked() catch return;
         const was = self.app.looks.shown.getUntracked() catch return;
         if (!std.meta.eql(due, was)) ui.report(self.app.looks.shown.set(due));
         self.readSystem();
-        const dark = due.dark;
-        if (dark) c.gtk_widget_add_css_class(self.window, "dark") else c.gtk_widget_remove_css_class(self.window, "dark");
-        self.prefs_dialog.dress(dark);
     }
 
-    /// The button is there when asked for in the menu, and whenever there is an area to look after.
-    fn showAreasButton(self: *Shell) anyerror!void {
-        const wanted = try self.app.layout.regions.get();
-        const any = (try self.app.areas.list()).len != 0;
-        c.gtk_widget_set_visible(self.areas.button, @intFromBool(wanted or any or try self.app.areas.panel_open.get()));
-    }
-
-    /// Mounts the trip panel while its switch is on. The trip itself lives in
-    /// the app state, so closing the panel loses nothing.
-    fn showTrip(self: *Shell) anyerror!void {
-        const wanted = try self.app.trips.show.get();
-        if (wanted and self.trip == null) {
-            const panel = try TripPanel.create(self.gpa, self.app, self.window);
-            self.trip = panel;
-            ui.append(self.body, panel.root);
-        } else if (!wanted) if (self.trip) |panel| {
-            self.trip = null;
-            c.gtk_box_remove(@ptrCast(self.body), panel.root);
-            panel.destroy();
-        };
-    }
-
-    /// Mounts the overview while its switch is on; closing it disposes its whole scope.
-    fn showOverview(self: *Shell) anyerror!void {
-        const wanted = try self.app.layout.overview.get();
-        if (wanted and self.overview == null) {
-            self.overview = try Overview.create(self.gpa, self.app, self.sidebar.root);
-        } else if (!wanted) if (self.overview) |overview| {
-            self.overview = null;
-            overview.destroy();
-        };
-    }
-
-    /// Mounts the comparison map while its switch is on, starting from the main view.
+    /// Opens the comparison map while its switch is on, starting from the main view.
     fn showCompare(self: *Shell) anyerror!void {
         const wanted = try self.app.layout.compare.get();
-        if (wanted and self.compare == null) {
+        if (wanted and self.comparison == null) {
+            // One closed just now goes first; `onRetired` comes back here.
+            if (self.retired != null) return;
             const from = try self.main.state.camera.getUntracked();
-            const pane = try MapPane.create(self.gpa, self.app, 1, .{ .x = from.x, .y = from.y, .zoom = from.zoom * 0.5 }, &self.fonts);
-            self.compare = pane;
+            const pane = try MapPane.create(self.gpa, self.app, &self.window, 1, .{ .x = from.x, .y = from.y, .zoom = from.zoom * 0.5 }, &self.fonts);
+            self.comparison = pane;
             pane.motion.card_cover = world_ui.Card.width + 24;
-            const title = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
-            ui.addClass(title, "card");
-            ui.addClass(title, "pane-title");
-            c.gtk_widget_set_halign(title, c.GTK_ALIGN_START);
-            c.gtk_widget_set_valign(title, c.GTK_ALIGN_START);
-            ui.append(title, ui.label("Comparison", null));
-            const close = ui.widget(c.gtk_button_new_with_label("\u{2715}"));
-            c.gtk_widget_set_tooltip_text(close, "Close the comparison map");
-            ui.a11yName(close, "Close comparison map");
-            ui.connect(close, "clicked", onCloseCompare, self);
-            ui.append(title, close);
-            c.gtk_overlay_add_overlay(@ptrCast(pane.root), title);
-            c.gtk_paned_set_end_child(@ptrCast(self.paned), pane.root);
-            c.gtk_paned_set_position(@ptrCast(self.paned), @divTrunc(c.gtk_widget_get_width(self.paned), 2));
-        } else if (!wanted) if (self.compare) |pane| {
-            self.compare = null;
-            // The card goes home first: it is closing with this map, not being destroyed with it.
-            self.moveCard(self.world_card.root, self.main.root);
-            self.moveCard(self.pin_card.root, self.main.root);
-            c.gtk_paned_set_end_child(@ptrCast(self.paned), null);
-            pane.destroy();
-            giveBack();
+            // Half of what the one map has now.
+            try self.divider.set(@intFromFloat((try self.main.state.size.getUntracked()).w / 2));
+            self.open_maps[1] = .{ .id = 1, .chrome = pane.chrome };
+            try self.maps.set(self.open_maps[0..2]);
+        } else if (!wanted) if (self.comparison) |pane| {
+            self.comparison = null;
+            self.retired = pane;
+            // The keyboard may be in what is about to go: on the map, its card or the button that closed it.
+            if (self.window.focusOnSide(pane.area)) _ = c.gtk_widget_grab_focus(self.main.area);
+            try self.maps.set(self.open_maps[0..1]);
+            self.retire_later = c.g_idle_add_full(c.G_PRIORITY_LOW, onRetired, self, null);
         };
+    }
+
+    /// The document has let go of the closed map: nothing is this idle until
+    /// every effect has run and its changes are sent.
+    fn onRetired(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = of(data);
+        self.retire_later = 0;
+        // A document that has failed lets go of nothing until it is closed.
+        if (self.window.doc.failure != null) return 0;
+        self.retired.?.destroy();
+        self.retired = null;
+        giveBack();
+        ui.report(self.showCompare());
+        return 0;
     }
 
     /// The card for a place of the world sits over the map it was opened from,
     /// so the click, the marker and the card read together.
-    fn placeWorldCard(self: *Shell) anyerror!void {
-        const card = try self.app.world.card.get() orelse return self.leaveCard(self.world_card.root);
-        const compare = if (card.pane == 1) self.compare else null;
-        self.moveCard(self.world_card.root, if (compare) |pane| pane.root else self.main.root);
+    fn worldCardOver(self: *Shell) anyerror!?u8 {
+        const card = try self.app.world.card.get() orelse return null;
+        return try self.standing(card.pane);
     }
 
     /// The same for a dropped pin's card.
-    fn placePinCard(self: *Shell) anyerror!void {
-        const card = try self.app.tools.card.get() orelse return self.leaveCard(self.pin_card.root);
-        const compare = if (card.pane == 1) self.compare else null;
-        self.moveCard(self.pin_card.root, if (compare) |pane| pane.root else self.main.root);
+    fn pinCardOver(self: *Shell) anyerror!?u8 {
+        const card = try self.app.tools.card.get() orelse return null;
+        return try self.standing(card.pane);
+    }
+
+    /// A card outlives the comparison map it was opened from, over the main one.
+    fn standing(self: *Shell, pane: u8) !u8 {
+        return if (pane < (try self.maps.get()).len) pane else 0;
+    }
+
+    const OpenCard = struct { kind: enum { place, world, pin }, over: u8 };
+
+    fn openCard(self: *Shell) anyerror!?OpenCard {
+        if (try self.worldCardOver()) |pane| return .{ .kind = .world, .over = pane };
+        if (try self.pinCardOver()) |pane| return .{ .kind = .pin, .over = pane };
+        return if (try self.app.browse.selected.get() != null) .{ .kind = .place, .over = 0 } else null;
     }
 
     /// A card has closed. If the keyboard was on one of its buttons it goes to
-    /// the map the card was over, not into the air, so the next key still means something.
-    fn leaveCard(self: *Shell, root: *c.GtkWidget) void {
-        const focus = c.gtk_window_get_focus(@ptrCast(self.window));
-        if (focus == null or c.gtk_widget_is_ancestor(focus, root) == 0) return;
-        const over_compare = if (self.compare) |pane| c.gtk_widget_get_parent(root) == pane.root else false;
-        _ = c.gtk_widget_grab_focus(if (over_compare) self.compare.?.area else self.main.area);
-    }
-
-    fn moveCard(self: *Shell, card: *c.GtkWidget, to: *c.GtkWidget) void {
-        const from = c.gtk_widget_get_parent(card);
-        if (from == to) return;
-        _ = c.g_object_ref(card);
-        if (from != null) c.gtk_overlay_remove_overlay(@ptrCast(from), card);
-        c.gtk_overlay_add_overlay(@ptrCast(to), card);
-        c.g_object_unref(card);
-        // Below the comparison map's own title, not on top of it.
-        if (to == self.main.root) c.gtk_widget_remove_css_class(card, "under-title") else c.gtk_widget_add_css_class(card, "under-title");
+    /// the map the card was over, not into the air, so the next key still means
+    /// something. What has been closed is still on screen: this turn's changes are not sent yet.
+    fn cardChanged(self: *Shell, now: ?OpenCard, before: ?(?OpenCard)) anyerror!void {
+        const closed = (before orelse return) orelse return;
+        if (std.meta.eql(now, closed) or !self.window.focusIn("details")) return;
+        const pane = if (closed.over == 1) self.comparison orelse self.main else self.main;
+        _ = c.gtk_widget_grab_focus(pane.area);
     }
 
     /// "Search Nearby" was chosen from a map's menu: the keyboard goes to the search box.
@@ -486,7 +449,7 @@ pub const Shell = struct {
     }
 
     fn focusSearchNow(data: ?*anyopaque) callconv(.c) c.gboolean {
-        const self: *Shell = @ptrCast(@alignCast(data.?));
+        const self = of(data);
         self.focus_later = 0;
         self.sidebar.focusSearch();
         return 0;
@@ -501,72 +464,44 @@ pub const Shell = struct {
 
     extern "c" fn malloc_trim(pad: usize) c_int;
 
-    /// Closes the card on show, Portland's or the world's. False when none was open.
-    fn closeCard(ctx: *anyopaque) bool {
-        const self = of(ctx);
-        if ((self.app.browse.selected.getUntracked() catch null) != null) {
-            ui.report(self.app.select(null));
-            return true;
-        }
-        if ((self.app.world.card.getUntracked() catch null) != null) {
-            ui.report(self.app.world.close());
-            return true;
-        }
-        const tools = &self.app.tools;
-        if (tools.card.getUntracked() catch null) |card| {
-            // A move not yet made is given up first; the card stays.
-            ui.report(if (card.moving) tools.setMoving(false) else tools.closeCard());
-            return true;
-        }
-        if ((tools.measure.getUntracked() catch tools_mod.Measure{}).on) {
-            ui.report(tools.endMeasure());
-            return true;
-        }
-        return false;
-    }
+    // ---- keys ----
 
-    // ---- handlers ----
-
-    fn onCloseCompare(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        ui.report(of(data).app.layout.compare.set(false));
-    }
-
-    fn onKey(_: ?*c.GtkEventControllerKey, keyval: c.guint, _: c.guint, mods: c.GdkModifierType, data: ?*anyopaque) callconv(.c) c.gboolean {
-        const self = of(data);
-        const ctrl = mods & c.GDK_CONTROL_MASK != 0;
-        if ((ctrl and keyval == c.GDK_KEY_f) or (!ctrl and keyval == c.GDK_KEY_slash)) {
-            self.sidebar.focusSearch();
-            return 1;
-        }
-        if (ctrl and keyval == c.GDK_KEY_comma) {
-            ui.report(self.prefs_dialog.open());
-            return 1;
-        }
-        // Ctrl+Z on the Guides tab puts back what was last taken out of a guide.
-        // A text box that has the keyboard has taken the key for its own typing before it gets here.
-        if (ctrl and keyval == c.GDK_KEY_z and (self.app.browse.list_mode.getUntracked() catch .in_view) == .guides) {
-            if (self.app.guides.undo() catch false) return 1;
-        }
-        if (ctrl and keyval == c.GDK_KEY_q) {
-            c.gtk_window_close(@ptrCast(self.window));
-            return 1;
-        }
-        if (keyval == c.GDK_KEY_Menu or (keyval == c.GDK_KEY_F10 and mods & c.GDK_SHIFT_MASK != 0)) {
+    fn onKey(self: *Shell, event: native.Event) anyerror!void {
+        const app = self.app;
+        switch (try shortcuts.of(&self.window.doc, event) orelse return) {
+            .search => self.sidebar.focusSearch(),
+            .preferences => try self.prefs_dialog.open(),
+            // On the Guides tab: puts back what was last taken out of a guide.
+            .undo => if (try app.browse.list_mode.getUntracked() != .guides or !try app.guides.undo()) return,
+            .quit => try self.open.set(false),
             // Wherever the keyboard is: the menu for the map last touched.
-            const active = self.app.active_pane.getUntracked() catch 0;
-            (if (active == 1) self.compare orelse self.main else self.main).gestures.openMenuByKey();
-            return 1;
-        }
-        if (keyval == c.GDK_KEY_Escape) {
+            .map_menu => {
+                const active = try app.active_pane.getUntracked();
+                (if (active == 1) self.comparison orelse self.main else self.main).gestures.openMenuByKey();
+            },
             // First Esc puts out a lit turn; then it closes the card that is open; with none open it clears the search.
-            if ((self.app.trips.turn.getUntracked() catch null) != null) {
-                ui.report(self.app.trips.showTurn(null));
-                return 1;
-            }
-            if (!closeCard(self)) self.sidebar.clearSearch();
-            return 1;
+            .escape => if (try app.trips.turn.getUntracked() != null) {
+                try app.trips.showTurn(null);
+            } else if (!try self.closeCard()) self.sidebar.clearSearch(),
         }
-        return 0;
+        event.preventDefault();
+    }
+
+    /// Closes the card on show, Portland's or the world's. False when none was open.
+    fn closeCard(self: *Shell) !bool {
+        const app = self.app;
+        const tools = &app.tools;
+        if (try app.browse.selected.getUntracked() != null) {
+            try app.select(null);
+        } else if (try app.world.card.getUntracked() != null) {
+            try app.world.close();
+        } else if (try tools.card.getUntracked()) |card| {
+            // A move not yet made is given up first; the card stays.
+            try if (card.moving) tools.setMoving(false) else tools.closeCard();
+        } else if ((try tools.measure.getUntracked()).on) {
+            try tools.endMeasure();
+        } else return false;
+        return true;
     }
 };
 

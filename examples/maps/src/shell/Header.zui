@@ -15,7 +15,7 @@ pub const Props = struct {
     overview: g.RwSignal(bool),
     readout: g.RwSignal(bool),
     regions: g.RwSignal(bool),
-    style: g.Memo(Style),
+    map_style: g.Memo(Style),
     theme: g.Memo(Theme),
     action: rt.Callback(Action),
 };
@@ -81,11 +81,11 @@ fn preferences(self: *Self) !void {
         <column class="menu" min_width="250">
             <label class="section" justify="start">MAP STYLE</label>
             <row class="style-cards" gap="6" equal>
-                <toggle group="style" checked={try style.get() == .explore}
+                <toggle group="style" checked={try map_style.get() == .explore}
                         ontoggle={if (event.data.toggle) try action.call(.{ .style = .explore })}>Explore</toggle>
-                <toggle group="style" checked={try style.get() == .muted}
+                <toggle group="style" checked={try map_style.get() == .muted}
                         ontoggle={if (event.data.toggle) try action.call(.{ .style = .muted })}>Muted</toggle>
-                <toggle group="style" checked={try style.get() == .transit}
+                <toggle group="style" checked={try map_style.get() == .transit}
                         ontoggle={if (event.data.toggle) try action.call(.{ .style = .transit })}>Transit</toggle>
             </row>
             <separator />

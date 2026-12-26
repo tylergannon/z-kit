@@ -1888,3 +1888,50 @@ test "Title bar: a document whose root is a header leaves a window that is on sc
     try equal(@as(?*Widget, null), gtk_window_get_titlebar(window));
     try settle(window);
 }
+
+test "A scroll given a least width can be made that narrow whatever is in it, and no other can" {
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    const doc = &stage.doc;
+    const scroll = try stage.add(stage.root, .scroll);
+    const wide = try stage.add(scroll, .column);
+    try doc.setAttribute(wide, .min_width, 700);
+    try doc.commit();
+    const measure = struct {
+        fn across(widget: *Widget) [2]c_int {
+            var least: c_int = 0;
+            var natural: c_int = 0;
+            gtk_widget_measure(widget, 0, -1, &least, &natural, null, null);
+            return .{ least, natural };
+        }
+    }.across;
+    try expect(measure(stage.widget(scroll))[0] >= 700);
+    try doc.setAttribute(scroll, .min_width, 360);
+    try doc.commit();
+    try equal([2]c_int{ 360, 700 }, measure(stage.widget(scroll)));
+    try doc.removeAttribute(scroll, .min_width);
+    try doc.commit();
+    try expect(measure(stage.widget(scroll))[0] >= 700);
+}
+
+test "Split: a side can go with what has the keyboard in it, and the keyboard can go on" {
+    var stage: Stage = undefined;
+    try stage.open(false);
+    defer stage.close();
+    const doc = &stage.doc;
+    const split = try stage.add(stage.root, .split);
+    _ = try stage.add(split, .column);
+    const side = try stage.add(split, .column);
+    const field = try stage.add(side, .field);
+    try doc.commit();
+    try settle(stage.widget(field));
+    try expect(gtk_widget_grab_focus(stage.widget(field)) != 0);
+    // GTK complains of a split whose focus is not inside it, and here a complaint is fatal.
+    try doc.destroyTree(side);
+    try doc.commit();
+    turn();
+    _ = stage.take();
+    try expect(gtk_widget_grab_focus(stage.widget(stage.first)) != 0);
+    try std.testing.expect(stage.take().len > 0);
+}

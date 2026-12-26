@@ -784,6 +784,19 @@ static void apply_max_width(Node *node) {
     gtk_label_set_max_width_chars(GTK_LABEL(node->widget), chars);
 }
 
+/*
+ * A scroll is as wide as what is in it, unless it says how narrow it can be
+ * made. What then does not fit is out of sight. It is not for dragging into
+ * view, so a finger on what is inside is left to that.
+ */
+static void apply_narrowest(Node *node) {
+    GtkScrolledWindow *scroll = GTK_SCROLLED_WINDOW(node->widget);
+    const bool given = node->min_width >= 0;
+    gtk_scrolled_window_set_policy(scroll, given ? GTK_POLICY_EXTERNAL : GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_width(scroll, given);
+    gtk_scrolled_window_set_kinetic_scrolling(scroll, !given);
+}
+
 /* Its style, and so the size of its letters, is known by now. */
 static void label_mapped(GtkWidget *label, Node *node) {
     (void)label;
@@ -1191,6 +1204,10 @@ static void unparent(GtkWidget *widget) {
         if (gtk_overlay_get_child(GTK_OVERLAY(parent)) == widget) gtk_overlay_set_child(GTK_OVERLAY(parent), NULL);
         else gtk_overlay_remove_overlay(GTK_OVERLAY(parent), widget);
     } else if (GTK_IS_PANED(parent)) {
+        /* What had the keyboard may be gone from here already and still be named; a split looks for it inside itself. */
+        GtkRoot *root = gtk_widget_get_root(parent);
+        GtkWidget *focus = root ? gtk_root_get_focus(root) : NULL;
+        if (focus && gtk_widget_get_root(focus) != root) gtk_root_set_focus(root, NULL);
         if (gtk_paned_get_start_child(GTK_PANED(parent)) == widget) gtk_paned_set_start_child(GTK_PANED(parent), NULL);
         else gtk_paned_set_end_child(GTK_PANED(parent), NULL);
     } else if (GTK_IS_SCROLLED_WINDOW(parent)) gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(parent), NULL);
@@ -1757,6 +1774,7 @@ static bool apply_attribute(ZvGtk *host, Node *node, const ZvOp *op, char *text)
         case ZV_ATTR_MIN_HEIGHT:
             *(op->detail == ZV_ATTR_MIN_WIDTH ? &node->min_width : &node->min_height) = op->present ? (int)number : -1;
             gtk_widget_set_size_request(widget, node->min_width, node->min_height);
+            if (node->kind == ZV_SCROLL && op->detail == ZV_ATTR_MIN_WIDTH) apply_narrowest(node);
             break;
         case ZV_ATTR_PLACEHOLDER:
             if (node->kind == ZV_SEARCH) gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(widget), text);

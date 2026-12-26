@@ -66,6 +66,8 @@ cat zig-out/zui/tests/zui/props/reactive/input.map
   options and `selected_index="0"` for the first choice. A number accepts
   signed, finite `min`, `max` and `amount` values and a positive `step`.
   Use `fraction` for progress and `max_bytes` to limit field or search input.
+- A `scroll` is at least as wide as its content. Give it a `min_width` to let
+  it, and the window around it, become that narrow whatever is inside.
 - A leaf `<surface kind="canvas" />` selects a registered drawing surface.
   The compiler maps `kind` to `surface_kind` and accepts that spelling too.
   Put controls and status labels in siblings inside an overlay.

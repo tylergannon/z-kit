@@ -25,6 +25,8 @@ pub const Address = union(enum) { none, offline, loading, ready: [161]u8, nothin
 pub const Action = union(enum) { close, name: []const u8, note: []const u8, save, move, remove, copy, to, from, retry };
 
 pub const Props = struct {
+    /// Over the comparison map, whose own title stands above the card.
+    under_title: bool = false,
     keeper: Keeper.Model,
     pin: g.Memo(?View),
     edit: g.Memo(Edit),
@@ -136,7 +138,7 @@ fn addressText(self: *Self, status: Address) []const u8 {
 }
 </script>
 
-<column class="card details world-card pin-card" gap="3" min_width="324" hidden={try pin.get() == null}>
+<column class="card details world-card pin-card" class:under-title={props.under_title} justify="start" align="start" gap="3" min_width="324" hidden={try pin.get() == null}>
     <row gap="8">
         <field max_bytes="80" class="pin-name" grow placeholder="Name this pin" a11y_label="Pin name"
                class:error={try name_full.get()} onreject={try name_full.set(true)} onblur={try name_full.set(false)}

@@ -8,23 +8,13 @@ const guides_mod = @import("../guides/guides.zig");
 const ui = @import("../ui.zig");
 const tools = @import("tools.zig");
 const App = state.App;
-const Embedded = @import("../zui_embed.zig").Embedded;
-const zui = @import("zui_rt");
+const Window = @import("../shell/window.zig").Window;
 const PinView = @import("points/PinCard.zui");
 const MeasureView = @import("points/MeasureBar.zui");
 const ToastView = @import("points/Toast.zui");
 
 fn coordinates(buf: []u8, lat: f64, lon: f64) [:0]const u8 {
     return std.fmt.bufPrintSentinel(buf, "{d:.5}, {d:.5}", .{ lat, lon }, 0) catch "";
-}
-
-// Shell positions these containers over its native map. The content belongs
-// to a Document and stays at the same address when the card changes panes.
-fn overlayBox(horizontal: c.GtkAlign, vertical: c.GtkAlign) *c.GtkWidget {
-    const root = ui.box(c.GTK_ORIENTATION_VERTICAL, 0);
-    c.gtk_widget_set_halign(root, horizontal);
-    c.gtk_widget_set_valign(root, vertical);
-    return root;
 }
 
 const AppAction = struct { app: *App };
@@ -34,31 +24,16 @@ pub const PinCard = struct {
     pub const width = 300;
 
     app: *App,
-    window: *c.GtkWidget,
-    root: *c.GtkWidget,
-    embedded: Embedded = .{},
+    window: *Window,
 
-    pub fn build(self: *PinCard, app: *App, window: *c.GtkWidget) void {
-        self.* = .{
-            .app = app,
-            .window = window,
-            .root = overlayBox(c.GTK_ALIGN_START, c.GTK_ALIGN_START),
-        };
-    }
-
-    pub fn watch(self: *PinCard) !void {
-        const owner = try self.app.owner.child();
-        errdefer owner.deinit();
-        const root = try self.embedded.open(self.app, PinView, .{
+    pub fn props(self: *PinCard, owner: g.Owner) !PinView.Props {
+        return .{
             .keeper = try guides_ui.keeperModel(owner, self.app, self, subject),
-            .pin = try g.Memo(?PinView.View).new(owner, self.app, view),
-            .edit = try g.Memo(PinView.Edit).newWithCompare(owner, self.app, edit, samePin),
-            .address = try g.Memo(PinView.Address).new(owner, self.app.tools.pin_here, address),
-            .action = try zui.Callback(PinView.Action).init(owner, PinAction{ .card = self }, act),
-        });
-        errdefer self.embedded.close();
-        try self.embedded.owner.onCleanup(owner, g.Owner.deinit);
-        ui.append(self.root, root);
+            .pin = try .new(owner, self.app, view),
+            .edit = try .newWithCompare(owner, self.app, edit, samePin),
+            .address = try .new(owner, self.app.tools.pin_here, address),
+            .action = try .init(owner, PinAction{ .card = self }, act),
+        };
     }
 
     fn subject(self: *PinCard) anyerror!guides_mod.Subject {
@@ -140,7 +115,7 @@ pub const PinCard = struct {
                     .save => try model.setSaved(card.id, !pin.saved or pin.brought),
                     .copy => {
                         var buf: [64]u8 = undefined;
-                        c.gdk_clipboard_set_text(c.gtk_widget_get_clipboard(self.window), coordinates(&buf, pin.lat, pin.lon).ptr);
+                        self.window.copy(coordinates(&buf, pin.lat, pin.lon).ptr);
                         try model.tell(.copied);
                     },
                     .to => try self.app.directions(.end, pin.lat, pin.lon, pin.title()),
@@ -154,24 +129,11 @@ pub const PinCard = struct {
 
 /// Shown over the map while measuring: the total, and the ways out.
 pub const MeasureBar = struct {
-    app: *App,
-    root: *c.GtkWidget,
-    embedded: Embedded = .{},
-
-    pub fn build(self: *MeasureBar, app: *App) void {
-        self.* = .{ .app = app, .root = overlayBox(c.GTK_ALIGN_CENTER, c.GTK_ALIGN_END) };
-    }
-
-    pub fn watch(self: *MeasureBar) !void {
-        const owner = try self.app.owner.child();
-        errdefer owner.deinit();
-        const root = try self.embedded.open(self.app, MeasureView, .{
-            .measure = try g.Memo(MeasureView.Measurement).new(owner, self.app, measure),
-            .action = try zui.Callback(MeasureView.Action).init(owner, AppAction{ .app = self.app }, act),
-        });
-        errdefer self.embedded.close();
-        try self.embedded.owner.onCleanup(owner, g.Owner.deinit);
-        ui.append(self.root, root);
+    pub fn props(owner: g.Owner, app: *App) !MeasureView.Props {
+        return .{
+            .measure = try .new(owner, app, measure),
+            .action = try .init(owner, AppAction{ .app = app }, act),
+        };
     }
 
     fn measure(app: *App) !MeasureView.Measurement {
@@ -197,30 +159,18 @@ pub const MeasureBar = struct {
 /// A short word after something was done, at the foot of the map, with Undo.
 pub const Toast = struct {
     app: *App,
-    root: *c.GtkWidget,
-    embedded: Embedded = .{},
     timer: c.guint = 0,
 
-    pub fn build(self: *Toast, app: *App) void {
-        self.* = .{ .app = app, .root = overlayBox(c.GTK_ALIGN_CENTER, c.GTK_ALIGN_END) };
-    }
-
-    pub fn watch(self: *Toast) !void {
-        const owner = try self.app.owner.child();
-        errdefer owner.deinit();
-        const root = try self.embedded.open(self.app, ToastView, .{
-            .notice = try g.Memo(?ToastView.Kind).new(owner, self.app.tools.toast.split()[0], notice),
-            .undo = try zui.Callback(void).init(owner, AppAction{ .app = self.app }, undo),
-        });
-        errdefer self.embedded.close();
-        try self.embedded.owner.onCleanup(owner, g.Owner.deinit);
-        try self.embedded.owner.onCleanup(self, cancelTimer);
-        _ = try g.RenderEffect.new(self.embedded.owner, self, schedule);
-        ui.append(self.root, root);
+    pub fn props(self: *Toast, owner: g.Owner) !ToastView.Props {
+        _ = try g.RenderEffect.new(owner, self, schedule);
+        return .{
+            .notice = try .new(owner, self.app.tools.toast.split()[0], notice),
+            .undo = try .init(owner, AppAction{ .app = self.app }, undo),
+        };
     }
 
     pub fn deinit(self: *Toast) void {
-        self.embedded.close();
+        self.cancelTimer();
     }
 
     fn notice(source: g.ReadSignal(?tools.Toast)) !?ToastView.Kind {

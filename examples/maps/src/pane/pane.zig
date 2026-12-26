@@ -24,9 +24,8 @@ const Motion = @import("motion.zig").Motion;
 const Gestures = @import("gestures.zig").Gestures;
 const TransitKey = @import("transit_key.zig").TransitKey;
 const sdk = @import("z_kit").native.sdk;
-const zui = @import("zui_rt");
-const Bridge = @import("../bridge.zig").Bridge;
-const Embedded = @import("../zui_embed.zig").Embedded;
+const window_mod = @import("../shell/window.zig");
+const Window = window_mod.Window;
 const Chrome = @import("pane/PaneChrome.zui");
 const PointMenu = @import("pane/PointMenu.zui");
 const tools_mod = @import("../points/tools.zig");
@@ -38,12 +37,12 @@ pub const MapPane = struct {
     app: *state.App,
     state: state.Pane,
     fonts: *const render.Fonts,
-    /// What the shell places. It holds the map with its controls, and the shell's own cards over them.
-    root: *c.GtkWidget,
+    window: *Window,
     area: *c.GtkWidget,
     scale_area: *c.GtkWidget,
-    key: TransitKey = undefined,
-    chrome: Embedded = .{},
+    key: TransitKey,
+    /// What `PaneChrome.zui` is given to show this map.
+    chrome: Chrome.Props = undefined,
 
     draws: u64 = 0,
     draw_micros: i64 = 0,
@@ -74,7 +73,7 @@ pub const MapPane = struct {
     last_frame: i64 = 0,
     const stat_samples = 8192;
 
-    pub fn create(gpa: std.mem.Allocator, app: *state.App, index: u8, camera: Camera, fonts: *const render.Fonts) !*MapPane {
+    pub fn create(gpa: std.mem.Allocator, app: *state.App, window: *Window, index: u8, camera: Camera, fonts: *const render.Fonts) !*MapPane {
         const self = try gpa.create(MapPane);
         errdefer gpa.destroy(self);
         self.* = .{
@@ -82,7 +81,7 @@ pub const MapPane = struct {
             .app = app,
             .state = undefined,
             .fonts = fonts,
-            .root = ui.widget(c.gtk_overlay_new()),
+            .window = window,
             .area = undefined,
             .scale_area = ui.widget(c.gtk_drawing_area_new()),
             .key = .init(app.looks.shown.split()[0]),
@@ -94,7 +93,7 @@ pub const MapPane = struct {
         // ZKIT_MAPS_SPRITES=off draws every label and pin afresh each frame, for comparing speed.
         const sprites_wanted = c.g_getenv("ZKIT_MAPS_SPRITES");
         self.use_sprites = sprites_wanted == null or !std.mem.eql(u8, std.mem.span(sprites_wanted), "off");
-        for ([_]*c.GtkWidget{ self.root, self.area, self.scale_area }) |widget| _ = c.g_object_ref_sink(widget);
+        for ([_]*c.GtkWidget{ self.area, self.scale_area }) |widget| _ = c.g_object_ref_sink(widget);
         errdefer self.releaseWidgets();
         self.marks = .{ .app = app, .area = self.area, .index = index };
         self.pick = .{ .app = app, .view = &self.state, .marks = &self.marks };
@@ -123,13 +122,13 @@ pub const MapPane = struct {
         _ = try g.watch(owner, self, arrivals, onArrival, false);
         _ = try g.watch(owner, self, chosenLook, onChosen, true);
         _ = try g.RenderEffect.new(owner, self, repaintScale);
-        try self.openChrome(owner);
+        self.chrome = try self.chromeProps(owner);
         try self.motion.watch(owner);
         return self;
     }
 
     /// Stops the pane's effects, cuts every callback into it, then releases its
-    /// widgets and frees it. The caller has already taken `root` out of its parent.
+    /// widgets and frees it. The document has already let go of its chrome and surfaces.
     pub fn destroy(self: *MapPane) void {
         self.motion.deinit();
         self.state.deinit();
@@ -145,13 +144,24 @@ pub const MapPane = struct {
     }
 
     fn releaseWidgets(self: *MapPane) void {
-        for ([_]*c.GtkWidget{ self.scale_area, self.area, self.root }) |widget| c.g_object_unref(widget);
+        for ([_]*c.GtkWidget{ self.scale_area, self.area }) |widget| c.g_object_unref(widget);
     }
 
-    /// Puts the map and what floats over it into `root`. The pane's owner closes it again.
-    fn openChrome(self: *MapPane, owner: g.Owner) !void {
+    /// The surfaces of one map are its own, as two can be open.
+    const Kinds = struct { map: [:0]const u8, scale: [:0]const u8, swatch: [:0]const u8 };
+    const kinds = [state.pane_count]Kinds{
+        .{ .map = "map-canvas", .scale = "map-scale", .swatch = "transit-swatch" },
+        .{ .map = "comparison-canvas", .scale = "comparison-scale", .swatch = "comparison-swatch" },
+    };
+
+    fn chromeProps(self: *MapPane, owner: g.Owner) !Chrome.Props {
         const app = self.app;
-        const chrome = try self.chrome.openWithSurfaces(owner, Bridge.fromWorker(app.worker), Chrome, .{
+        const kind = kinds[self.state.index];
+        self.window.register(kind.map, .of(self.area));
+        self.window.register(kind.scale, .of(self.scale_area));
+        self.window.register(kind.swatch, self.key.surface());
+        return .{
+            .surfaces = .{ .map = kind.map, .scale = kind.scale },
             .name = if (self.state.index == 0) "Map" else "Comparison map",
             .second = self.state.index != 0,
             .cursor = try .new(owner, self, cursorNow),
@@ -160,6 +170,7 @@ pub const MapPane = struct {
             .busy = try .new(owner, self.busy, g.Suspense.pending),
             .room = try .new(owner, self, roomNow),
             .transit_key = .{
+                .swatch = kind.swatch,
                 .lines = &self.key.lines,
                 .visible = try .new(owner, app, transitShown),
             },
@@ -170,17 +181,7 @@ pub const MapPane = struct {
             .address = try .new(owner, self, addressNow),
             .on_choose = try .init(owner, self, choose),
             .on_dismiss = try .init(owner, self, dismiss),
-        }, &.{
-            .{ .kind = "map-canvas", .surface = .{ .context = self.area, .create = hand } },
-            .{ .kind = "scale-bar", .surface = .{ .context = self.scale_area, .create = hand } },
-            self.key.surface(),
-        });
-        c.gtk_overlay_set_child(@ptrCast(self.root), chrome);
-    }
-
-    /// The pane makes these widgets itself, as its own parts draw on them. Here each is given its place.
-    fn hand(widget: ?*anyopaque, _: sdk.Ref, _: [*:0]const u8, _: *?*anyopaque) callconv(.c) ?*c.GtkWidget {
-        return @ptrCast(@alignCast(widget));
+        };
     }
 
     // ---- effects: they ask for a new picture, and nothing else ----
@@ -658,7 +659,7 @@ pub const MapPane = struct {
             // Latitude first, to five places: what this app's search box and other maps take.
             var buf: [64]u8 = undefined;
             const text = try std.fmt.bufPrintSentinel(&buf, "{d:.5}, {d:.5}", .{ menu.lat, menu.lon }, 0);
-            c.gdk_clipboard_set_text(c.gtk_widget_get_clipboard(self.area), text.ptr);
+            self.window.copy(text.ptr);
         }
         ui.report(tools.act(command));
     }
