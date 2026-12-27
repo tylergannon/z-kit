@@ -1,0 +1,14 @@
+.{
+    .name = .maps,
+    .fingerprint = 0x472e08a57f72744b,
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .reactive_graph = .{ .path = "../../packages/reactive_graph" },
+        .reactive_stores = .{ .path = "../../packages/reactive_stores" },
+        .maps_routing = .{ .path = "../../packages/maps_routing" },
+        .world_tiles = .{ .path = "../../packages/world_tiles" },
+        .world_services = .{ .path = "../../packages/world_services" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "data", "tools", "README.md" },
+}

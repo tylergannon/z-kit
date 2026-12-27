@@ -1,0 +1,322 @@
+/* A fixed icon palette: without it GTK recomputes one from settings and keeps the colours. */
+
+/* A change of look lands whole, in one frame, with the map: nothing in the
+   window fades from the old colours to the new while the map is already there. */
+* {
+  transition: none;
+}
+
+/* Every colour that differs between light and dark is one of these. */
+window { --ink: black; --paper: white; --ground: #f6f5f2; --side: #f7f6f3; --text: #1d1d1f; --good: #1f8a3b; --bad: #c0392b;
+  background: var(--ground); color: var(--text); -gtk-icon-palette: success #2ec27e, warning #e5a50a, error #e01b24; }
+window.dark { --ink: white; --paper: #2c2c2e; --ground: #1c1c1e; --side: #232325; --text: #f2f2f7; --good: #4cd964; --bad: #ff6b5e; }
+label { color: inherit; }
+headerbar { min-height: 44px; }
+.sidebar { background: var(--side); border-right: 1px solid alpha(var(--ink), 0.10); }
+.sidebar entry { margin: 12px 12px 8px 12px; min-height: 34px; border-radius: 9px; }
+.chips { margin: 0 12px 10px 12px; }
+.chips button.category { min-height: 26px; padding: 0 2px; border-radius: 13px; font-size: 12px; font-weight: 500;
+  background: var(--paper); border: 1px solid alpha(var(--ink), 0.12); box-shadow: none; }
+.chips.resting button.category { opacity: 0.45; }
+.chips button.category:hover { background: alpha(var(--ink), 0.04); }
+.chips button.category:checked { background: var(--text); color: var(--ground); border-color: var(--text); }
+.mode-switch { margin: 0 12px 8px 12px; }
+.mode-switch button { min-height: 26px; padding: 0 10px; font-size: 12.5px; }
+/* The chosen one of a row of choices stands out from the rest, in light and in dark. */
+.linked button:checked { background: alpha(var(--ink), 0.16); color: var(--text); font-weight: 700; }
+window.dark .linked button { background: alpha(white, 0.05); color: alpha(white, 0.72); }
+window.dark .linked button:checked { background: alpha(white, 0.3); color: white; }
+window.dark switch { background: alpha(white, 0.22); }
+window.dark switch:checked { background: #0a84ff; }
+.count { margin: 2px 16px 6px 16px; font-size: 12px; font-weight: 600; color: alpha(var(--ink), 0.5); }
+.place-list { background: transparent; }
+.place-list row { padding: 8px 12px 8px 12px; border-radius: 9px; margin: 1px 6px; }
+.place-list row:hover, .place-list row.hovered { background: alpha(var(--ink), 0.055); }
+.place-list row:selected { background: #0a84ff; color: white; }
+.place-list row:selected .dim, .place-list row:selected .star { color: alpha(white, 0.85); }
+.row-name { font-weight: 600; font-size: 14px; }
+.dim { color: alpha(var(--ink), 0.55); font-size: 12.5px; }
+.star { color: #d6336c; font-size: 15px; }
+.row-dot { font-size: 11px; margin-top: 3px; }
+.row-status { font-size: 12px; font-weight: 600; }
+.row-status.open { color: var(--good); }
+.row-status.closed { color: var(--bad); }
+.place-list row:selected .row-status { color: alpha(white, 0.92); }
+.row-dist { font-size: 11.5px; font-weight: 600; color: alpha(var(--ink), 0.5); font-feature-settings: "tnum"; }
+.place-list row:selected .row-dist { color: alpha(white, 0.85); }
+.sort-note { margin: -4px 16px 6px 16px; font-size: 11.5px; color: alpha(var(--ink), 0.45); }
+.place-list row:selected .row-dot { opacity: 0.9; }
+.empty { margin: 36px 24px; color: alpha(var(--ink), 0.5); font-size: 14px; }
+.empty-title { font-weight: 700; font-size: 15px; color: alpha(var(--ink), 0.65); }
+
+.card { background: var(--paper); border-radius: 12px; border: 1px solid alpha(var(--ink), 0.10);
+  box-shadow: 0 2px 10px alpha(var(--ink), 0.16); }
+.zoom-box { margin: 12px; }
+.zoom-box button { min-width: 34px; min-height: 34px; padding: 0; border: none; box-shadow: none;
+  background: transparent; font-size: 19px; font-weight: 500; border-radius: 12px; }
+.zoom-box button:hover { background: alpha(var(--ink), 0.07); }
+.zoom-box separator { margin: 0 6px; }
+.map-corner { margin: 0 0 12px 12px; }
+.map-corner.narrow { margin-bottom: 26px; }
+.map-corner.slim { margin-bottom: 42px; }
+.transit-key { padding: 7px 10px 7px 9px; font-size: 11.5px; font-weight: 600; color: alpha(var(--ink), 0.8); }
+.transit-key-note { font-size: 10.5px; font-weight: 400; color: alpha(var(--ink), 0.66); margin-top: 3px; }
+.readout { padding: 5px 11px; font-size: 12px; font-feature-settings: "tnum"; color: alpha(var(--ink), 0.72); }
+.scale-label { font-size: 11px; font-weight: 600; color: alpha(var(--ink), 0.7);
+  text-shadow: 0 0 2px var(--paper), 0 0 2px var(--paper), 0 0 3px var(--paper); }
+.attribution { margin: 0 6px 4px 0; padding: 1px 6px; font-size: 10.5px; color: alpha(var(--ink), 0.62);
+  background: alpha(var(--paper), 0.92); border-radius: 5px; }
+.pane-title { margin: 12px; padding: 4px 4px 4px 12px; font-size: 12.5px; font-weight: 600; }
+.pane-title button, .overview button, .details .close { min-width: 24px; min-height: 24px; padding: 0;
+  border-radius: 12px; border: none; box-shadow: none; background: alpha(var(--ink), 0.07); font-size: 13px; }
+.pane-title button:hover, .overview button:hover, .details .close:hover { background: alpha(var(--ink), 0.14); }
+
+.details { margin: 12px; padding: 16px 16px 14px 16px; }
+.details .title { font-size: 19px; font-weight: 700; }
+.details .kind { font-size: 13px; font-weight: 600; }
+.details .status { font-size: 14px; font-weight: 700; }
+.details .status.open { color: var(--good); }
+.details .status.closed { color: var(--bad); }
+.details .missing { color: alpha(var(--ink), 0.5); font-style: italic; }
+.details .section { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.45); margin-top: 10px; }
+.details .body { font-size: 14px; }
+.details .osm { font-size: 11px; color: alpha(var(--ink), 0.45); margin-top: 10px; }
+.details .link { padding: 0; min-height: 0; border: none; box-shadow: none; background: none; }
+.streets { margin: 0 6px 6px 6px; }
+.streets .section { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.45); margin: 4px 10px 2px 10px; }
+.streets button.street { border: none; box-shadow: none; background: none; padding: 5px 10px; border-radius: 8px; min-height: 0; }
+.streets button.street:hover { background: alpha(var(--ink), 0.06); }
+.areas { padding: 6px 4px 4px 4px; }
+.areas-title { font-size: 15px; font-weight: 700; margin: 2px 8px 6px 8px; }
+.areas-note { margin: 2px 8px 8px 8px; }
+.area { padding: 9px 8px; border-top: 1px solid alpha(var(--ink), 0.08); }
+.area .row-name { font-weight: 700; font-size: 13.5px; }
+.area progressbar { margin: 4px 0 2px 0; }
+.area progressbar trough, .area progressbar progress { min-height: 4px; min-width: 20px; }
+.area button { min-height: 24px; padding: 1px 9px; font-size: 12px; margin-top: 3px; }
+.area-confirm { margin-top: 4px; font-size: 12.5px; }
+.areas-foot { padding: 8px; border-top: 1px solid alpha(var(--ink), 0.08); }
+.areas .dim { font-size: 12px; color: alpha(var(--ink), 0.6); }
+.areas .problem, .frame-card .problem { color: var(--bad); font-size: 12.5px; }
+.frame-card { margin: 14px; padding: 13px 14px 12px 14px; font-size: 12.5px; }
+.frame-card.low { margin-bottom: 40px; }
+.frame-title { font-size: 15px; font-weight: 700; }
+.frame-cost { font-size: 14px; font-weight: 700; font-feature-settings: "tnum"; margin-top: 2px; }
+.frame-section { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.5); margin-top: 6px; }
+.frame-card .dim { font-size: 12px; color: alpha(var(--ink), 0.62); }
+.trip-spinner { margin-right: 12px; }
+.route-choice { margin: 2px 12px 8px 12px; }
+.route-choice button { font-size: 12.5px; min-height: 26px; padding: 0 4px; }
+.steps-head { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.45); margin: 12px 14px 2px 14px; }
+.steps { margin: 0 6px 8px 6px; }
+button.step-row { border: none; box-shadow: none; background: none; padding: 5px 8px; border-radius: 8px; min-height: 0; font-weight: 400; }
+button.step-row:hover { background: alpha(var(--ink), 0.06); }
+.step-glyph { font-size: 14px; font-weight: 700; color: #2F7BF5; min-width: 16px; }
+button.step-row.arrive .step-glyph { color: var(--text); }
+button.step-row.arrive .step-text { font-weight: 600; }
+.step-text { font-size: 12.5px; }
+.busy-pill { margin-top: 12px; padding: 6px 14px 6px 10px; font-size: 12.5px; font-weight: 600; border-radius: 16px; }
+.trail { margin: 4px 12px 0 12px; padding: 8px 0 4px 0; border-top: 1px solid alpha(var(--ink), 0.08); }
+.trail-title { font-size: 12.5px; font-weight: 700; }
+.trail button { font-size: 12.5px; min-height: 26px; padding: 0 9px; }
+.chip { background: alpha(var(--ink), 0.065); border-radius: 10px; padding: 2px 9px; font-size: 12px; font-weight: 500; }
+.details .actions { margin-top: 12px; }
+.details .actions button { min-height: 30px; border-radius: 9px; font-weight: 600; }
+.details .save.saved { background: #d6336c; color: white; border-color: #a81f50; }
+.details .copies { margin-top: 6px; }
+.details .copies button { font-weight: 500; font-size: 12.5px; min-height: 28px; }
+
+.overview { margin: 6px 12px 12px 12px; padding: 0; }
+.overview button { margin: 4px; background: alpha(var(--paper), 0.85); }
+
+.trip-panel { background: var(--side); border-left: 1px solid alpha(var(--ink), 0.10); }
+.trip-panel .trip-name { margin: 12px 12px 8px 12px; min-height: 34px; border-radius: 9px; font-weight: 600; font-size: 15px; }
+.trip-panel .trip-option { margin: 0 12px 6px 12px; font-size: 12.5px; }
+.trip-source { margin: -4px 16px 8px 16px; font-size: 11.5px; color: alpha(var(--ink), 0.5); }
+.trip-trouble { margin: 0 12px 8px 12px; padding: 9px 11px; border-radius: 9px; background: alpha(#ff9f0a, 0.16); font-size: 12.5px; }
+button.step-row.lit { background: alpha(#0a84ff, 0.16); }
+button.trip-reverse { margin: 2px 0 0 14px; padding: 2px 8px; min-height: 22px; font-size: 12px; font-weight: 500; border: none; box-shadow: none; background: none; color: #2F7BF5; }
+button.trip-reverse:hover { background: alpha(var(--ink), 0.06); }
+.visit:drop(active), .trip-reorder:drop(active) { box-shadow: inset 0 2px 0 0 #0a84ff; }
+.visit { background: var(--side); border-radius: 9px; }
+.step-length { font-size: 11.5px; color: alpha(var(--ink), 0.5); margin-left: 4px; }
+.route-choice button { padding: 3px 2px; font-size: 12px; }
+.trip-summary { margin: 2px 16px 8px 16px; font-size: 12.5px; font-weight: 600; color: alpha(var(--ink), 0.6); }
+.trip-list { margin: 0 6px; }
+.visit .visit-line { padding: 7px 6px 7px 8px; border-radius: 9px; }
+.visit .visit-line:hover { background: alpha(var(--ink), 0.055); }
+.visit.inspected .visit-line { background: alpha(#0a84ff, 0.14); }
+.visit-number { min-width: 20px; min-height: 20px; border-radius: 10px; background: #1d2b4f; color: white;
+  font-size: 11.5px; font-weight: 700; margin-top: 1px; }
+.visit-number.start { background: #21a14a; }
+.visit-number.end { background: #d93b30; }
+.visit.inspected .visit-number { background: #0a84ff; }
+.route-choice.stale { opacity: 0.45; }
+.route-choice.stale button, .route-choice.stale button:checked, window.dark .route-choice.stale button:checked { font-weight: 400; }
+.visit .leg { margin: 1px 0 1px 36px; font-size: 11.5px; color: #4a8cf0; font-weight: 600; }
+.visit-tool { min-width: 24px; min-height: 24px; padding: 0; border-radius: 12px; border: none; box-shadow: none;
+  background: transparent; font-size: 13px; }
+.visit-tool:hover { background: alpha(var(--ink), 0.10); }
+.inspector { margin: 6px 12px 4px 12px; padding: 10px 12px 12px 12px; background: var(--paper); border-radius: 12px;
+  border: 1px solid alpha(var(--ink), 0.10); }
+.inspector .section { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.45); }
+.inspector .insp-title { font-size: 15px; font-weight: 700; margin-bottom: 4px; }
+.inspector entry { min-height: 30px; border-radius: 8px; font-size: 13px; }
+.inspector .arrival-time { font-size: 13px; font-weight: 600; font-feature-settings: "tnum"; }
+.inspector .step { min-width: 28px; min-height: 28px; padding: 0; border-radius: 8px; font-size: 15px; }
+.trip-notice { margin: 4px 16px 0 16px; font-size: 12px; font-weight: 600; color: var(--good); }
+.trip-notice.problem { color: var(--bad); }
+.trip-files { margin: 8px 12px 12px 12px; }
+.trip-files button { min-height: 28px; padding: 0 4px; border-radius: 8px; font-size: 12.5px; }
+.details .add-to-trip { margin-top: 6px; min-height: 30px; border-radius: 9px; font-weight: 600;
+  background: #0a84ff; color: white; border-color: #0a6fd6; }
+.details .add-to-trip:hover { background: #2a94ff; }
+.details .add-to-trip:disabled { background: alpha(var(--ink), 0.08); color: alpha(var(--ink), 0.4); border-color: transparent; }
+
+/* ---- header and menus ---- */
+headerbar .title { font-weight: 700; font-size: 14px; }
+headerbar button.flat-tool { min-width: 34px; min-height: 30px; padding: 0 8px; border-radius: 8px; font-weight: 500; }
+.menu { padding: 6px; }
+.menu .section { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.45); margin: 6px 8px 2px 8px; }
+.menu checkbutton { padding: 5px 8px; border-radius: 7px; font-size: 14px; }
+.menu checkbutton:hover { background: alpha(var(--ink), 0.06); }
+.menu button.item { border: none; box-shadow: none; background: none; padding: 6px 8px; border-radius: 7px; min-height: 0; font-weight: 400; font-size: 14px; }
+.menu button.item:hover { background: alpha(var(--ink), 0.06); }
+.menu .keys { color: alpha(var(--ink), 0.45); font-size: 12px; }
+.menu separator { margin: 5px 4px; }
+.style-cards { margin: 4px 6px 6px 6px; }
+.style-cards button { padding: 6px 12px; border-radius: 9px; font-size: 13px; font-weight: 600; min-height: 30px; }
+.style-cards button:checked { background: #0a84ff; color: white; border-color: #0a6fd6; }
+
+/* ---- preferences ---- */
+.prefs { padding: 18px 22px 20px 22px; }
+.prefs .group { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.45); margin: 14px 0 4px 2px; }
+.prefs .rows { background: var(--paper); border-radius: 12px; border: 1px solid alpha(var(--ink), 0.10); }
+.prefs .row { padding: 9px 12px; min-height: 30px; }
+.prefs .row + .row { border-top: 1px solid alpha(var(--ink), 0.08); }
+.prefs .row-title { font-size: 14px; font-weight: 500; }
+.prefs .row-note { font-size: 12px; color: alpha(var(--ink), 0.55); }
+.prefs .service { font-weight: 600; font-size: 13px; }
+.jump-row { margin: 0 6px 4px 6px; }
+.jump-row button { border: none; box-shadow: none; background: none; padding: 7px 10px; border-radius: 9px; min-height: 0; }
+.jump-row button:hover { background: alpha(var(--ink), 0.06); }
+.jump-title { font-weight: 600; font-size: 14px; }
+.map-notice { margin: 0 8px 50px 8px; padding: 6px 8px 6px 14px; font-size: 12.5px; font-weight: 600; }
+.map-notice button { min-height: 24px; padding: 0 10px; border-radius: 8px; font-size: 12.5px; }
+
+/* Places around the world: the rows under the search box, and their card. */
+.world { margin: 0 6px 4px 6px; }
+.world button.world-row { border: none; box-shadow: none; background: none; padding: 6px 10px; border-radius: 9px; min-height: 0; }
+.world button.world-row:hover { background: alpha(var(--ink), 0.055); }
+/* The row the arrow keys are on. Solid, so it reads in light and in dark. */
+.world button.world-row.cursor { background: #0a84ff; color: white; }
+.world button.world-row.cursor .dim, .world button.world-row.cursor .row-dist { color: alpha(white, 0.88); }
+.world button.world-row:focus-visible { outline: 2px solid #0a84ff; outline-offset: -2px; }
+.world-status-row { margin: 2px 10px 6px 10px; }
+.world-status { font-size: 12.5px; color: alpha(var(--ink), 0.62); }
+.world-tools { margin: 2px 8px 6px 8px; }
+button.world-tool { min-height: 24px; padding: 0 10px; border-radius: 12px; font-size: 12px; font-weight: 600;
+  background: var(--paper); border: 1px solid alpha(var(--ink), 0.14); box-shadow: none; }
+button.world-tool:hover { background: alpha(var(--ink), 0.06); }
+.world-head { margin: 4px 10px 2px 10px; }
+.world .section { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.45); }
+.world button.world-remove { min-width: 22px; min-height: 22px; padding: 0; margin-right: 6px; border-radius: 11px; border: none;
+  box-shadow: none; background: none; font-size: 11px; color: alpha(var(--ink), 0.5); }
+.world button.world-remove:hover { background: alpha(var(--ink), 0.10); }
+.world-star { color: #f59f0a; font-size: 14px; }
+.world-card .world-actions { margin-top: 10px; }
+.world-card .world-actions + .world-actions { margin-top: 6px; }
+.world-card .world-actions button { padding: 4px 2px; font-size: 12px; min-height: 40px; }
+.world-card .world-note { font-size: 12.5px; color: alpha(var(--ink), 0.7); margin-top: 8px; }
+.world-card .world-more { font-size: 12.5px; color: alpha(var(--ink), 0.55); }
+.world-card .world-more-row { margin-top: 10px; }
+
+.world-card.under-title { margin-top: 52px; }
+.world-card .world-where { margin-top: 10px; }
+.world-card .world-more { margin-top: 8px; }
+
+/* ---- the menu at a point, dropped pins, measuring ---- */
+.point-menu > contents { padding: 0; border-radius: 12px; }
+.point-menu .point-coords { font-size: 13px; font-weight: 700; margin: 6px 10px 0 10px; }
+.point-menu .point-here { font-size: 12px; color: alpha(var(--ink), 0.6); margin: 0 10px; }
+.point-menu .point-here-box { margin: 0 0 2px 0; background: none; border: none; }
+.point-menu button.item .why { font-size: 11px; color: alpha(var(--ink), 0.55); }
+.point-menu button.item:disabled { opacity: 1; }
+.point-menu button.item:disabled > box > label:first-child { color: alpha(var(--ink), 0.4); }
+.point-menu button.item:focus-visible { background: alpha(#0a84ff, 0.16); }
+.pin-card entry.pin-name { font-size: 17px; font-weight: 700; min-height: 34px; }
+.pin-card entry { margin-top: 2px; }
+.measure-bar { margin-bottom: 36px; padding: 7px 8px 7px 14px; border-radius: 14px; }
+.measure-bar .measure-total { font-size: 15px; font-weight: 700; }
+.measure-bar .measure-detail { font-size: 11.5px; color: alpha(var(--ink), 0.6); }
+.measure-bar button { min-height: 26px; padding: 0 10px; border-radius: 8px; font-size: 12.5px; }
+.tool-toast { margin-bottom: 96px; }
+.world-pin-dot { color: #c2216f; font-size: 13px; }
+/* One line is one height in every script, so the buttons under a name stay put. */
+.world-card .title { line-height: 26px; }
+.world-card .kind { line-height: 18px; }
+/* The menu must not change size when the address arrives, in any script: a popup that resizes is taken down. */
+.point-menu .point-coords { line-height: 18px; }
+.point-menu .point-here { line-height: 16px; }
+/* Where the keyboard is, on every card: unmistakable in light and in dark. */
+.card button:focus-visible, .card entry:focus-within { outline: 2px solid #0a84ff; outline-offset: 1px; }
+.measure-bar button:focus-visible, .tool-toast button:focus-visible { outline: 2px solid #0a84ff; outline-offset: 1px; }
+
+/* What you save is not being kept: said across the top for as long as it is so. */
+.save-notice { padding: 8px 14px; background: #ffe9a8; color: #3a2a00; border-bottom: 1px solid #d9b64a; font-size: 13px; }
+.save-notice-title { font-weight: 700; }
+.save-notice-file { font-size: 12px; opacity: 0.85; }
+window.dark .save-notice { background: #4a3a08; color: #ffe9a8; border-bottom-color: #7a6214; }
+
+/* ---- Home and Work, guides ---- */
+.spots { margin: 8px 12px 4px 12px; }
+.spots .linked { margin-right: 8px; }
+.spots .linked:last-child { margin-right: 0; }
+.spots button.spot { min-height: 28px; padding: 0 9px; font-size: 13px; font-weight: 600; }
+.spots button.spot.unset { font-weight: 400; color: alpha(var(--ink), 0.6); }
+.spots button.spot-more { min-height: 28px; min-width: 22px; padding: 0 4px; color: alpha(var(--ink), 0.6); }
+.spot-hint { margin: 4px 8px 4px 8px; font-size: 12px; }
+.keeper { margin-top: 6px; }
+button.keeper-button { min-height: 28px; font-size: 13px; }
+.keeper-line { font-size: 12.5px; color: alpha(var(--ink), 0.7); margin: 2px 2px 0 2px; }
+.keeper-tick { min-width: 16px; font-weight: 700; color: #0a84ff; }
+.guides { margin: 0 6px; }
+.guides button.guide-row, .guides button.world-row { border: none; box-shadow: none; background: none; padding: 7px 10px; border-radius: 9px; min-height: 0; }
+.guides button.guide-row:hover, .guides button.world-row:hover { background: alpha(var(--ink), 0.055); }
+.guides button.guide-row:focus-visible { outline: 2px solid #0a84ff; outline-offset: -2px; }
+.guide-mark { font-size: 15px; min-width: 20px; }
+.guide-count { font-size: 12.5px; font-weight: 600; color: alpha(var(--ink), 0.55); margin-left: 8px; }
+.guide-head { margin: 0 4px 4px 4px; }
+button.guide-back { border: none; box-shadow: none; background: none; padding: 2px 6px; min-height: 24px; font-size: 13px; color: #0a84ff; }
+.guide-title { font-weight: 700; font-size: 15px; margin: 0 6px 0 10px; }
+.guide-entry { padding: 6px 4px 8px 4px; border-bottom: 1px solid alpha(var(--ink), 0.08); }
+button.guide-go { border: none; box-shadow: none; background: none; padding: 2px 6px; border-radius: 7px; min-height: 0; }
+button.guide-go:hover { background: alpha(var(--ink), 0.055); }
+button.guide-out { min-width: 22px; min-height: 22px; padding: 0; border-radius: 11px; border: none; box-shadow: none; background: none; font-size: 12px; color: alpha(var(--ink), 0.5); }
+button.guide-out:hover { background: alpha(var(--ink), 0.10); }
+entry.guide-note { min-height: 26px; font-size: 12.5px; margin: 2px 6px 0 6px; }
+button.guide-note-read { border: none; box-shadow: none; background: none; padding: 3px 6px; margin: 0; border-radius: 7px; min-height: 0; font-size: 12.5px; font-weight: 400; }
+button.guide-note-read:hover { background: alpha(var(--ink), 0.055); }
+button.guide-note-read:focus-visible { outline: 2px solid #0a84ff; outline-offset: -2px; }
+button.guide-note-read.unset { color: alpha(var(--ink), 0.5); }
+entry.error { outline: 2px solid #e5484d; outline-offset: -2px; }
+.guides-empty { margin: 18px 14px; color: alpha(var(--ink), 0.6); }
+.guides-notice { margin: 4px 10px; font-size: 12.5px; color: alpha(var(--ink), 0.7); }
+button.danger { color: var(--bad); font-weight: 700; }
+.trip-ends { margin: 0 12px 8px 12px; }
+.trip-end-word { font-size: 12.5px; font-weight: 600; }
+.trip-ends button.trip-end { min-height: 24px; padding: 0 8px; font-size: 12px; }
+
+.guides-undo { margin: 2px 8px 6px 8px; padding: 6px 10px; border-radius: 9px; background: alpha(var(--ink), 0.07); font-size: 13px; }
+.guides-ask { margin: 2px 8px 8px 8px; padding: 8px 10px; border-radius: 9px; background: alpha(#f59f0a, 0.16); font-size: 13px; }
+.guides-tools { margin: 8px 6px 6px 10px; }
+button.guide-look { border: none; box-shadow: none; background: none; padding: 2px 4px; min-height: 26px; min-width: 26px; border-radius: 8px; }
+button.guide-look:hover { background: alpha(var(--ink), 0.08); }
+.guide-sets { padding: 6px; }
+button.guide-pick { border: 2px solid transparent; box-shadow: none; background: none; min-width: 30px; min-height: 30px; padding: 0; border-radius: 9px; font-size: 16px; }
+button.guide-pick:hover { background: alpha(var(--ink), 0.08); }
+button.guide-pick.chosen { border-color: #0a84ff; }
+.guide-entry:drop(active), .guide-tail:drop(active) { box-shadow: inset 0 2px 0 0 #0a84ff; }
+.local-note { margin: 2px 14px 4px 14px; padding: 6px 9px; border-radius: 8px; background: alpha(var(--ink), 0.05); }
+.local-note-title { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.6); }
+.local-note .dim { font-size: 11.5px; }

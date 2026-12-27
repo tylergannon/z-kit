@@ -1,0 +1,8 @@
+.{
+    .fingerprint = 0x3dcb16972aae94fc,
+    .name = .reactive_graph,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+}
