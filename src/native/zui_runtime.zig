@@ -791,9 +791,13 @@ fn targetType(comptime T: type) type {
     };
 }
 
+fn hasBindingGetters(comptime Target: type) bool {
+    return @hasDecl(Target, "get") and @hasDecl(Target, "getUntracked");
+}
+
 fn bindingValue(comptime T: type) type {
     const Target = targetType(T);
-    if (@hasDecl(Target, "get")) {
+    if (comptime hasBindingGetters(Target)) {
         return @typeInfo(@typeInfo(@TypeOf(Target.get)).@"fn".return_type.?).error_union.payload;
     }
     const Result = @typeInfo(@TypeOf(Target.read)).@"fn".return_type.?;
@@ -802,7 +806,7 @@ fn bindingValue(comptime T: type) type {
 }
 
 fn readBinding(comptime V: type, target: anytype, comptime tracked: bool) anyerror!V {
-    if (@hasDecl(targetType(@TypeOf(target)), "get")) {
+    if (comptime hasBindingGetters(targetType(@TypeOf(target)))) {
         return if (tracked) target.get() else target.getUntracked();
     }
     var guard = try if (tracked) target.read() else target.readUntracked();
@@ -1242,7 +1246,7 @@ test "scalar bindings project both ways and restore validated amounts" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseScalars, .{});
 }
 
-test "bindChecked still supports read guards and releases them before setting" {
+test "bindChecked uses complete read guard pairs and releases them before setting" {
     const Guarded = struct {
         signal: g.RwSignal(bool),
 
@@ -1254,10 +1258,15 @@ test "bindChecked still supports read guards and releases them before setting" {
             return self.signal.readUntracked();
         }
 
+        pub fn get(self: @This()) !bool {
+            return self.signal.get();
+        }
+
         pub fn set(self: @This(), checked: bool) !void {
             try self.signal.set(checked);
         }
     };
+    try std.testing.expect(!comptime groupTargetHasPointers(Guarded));
     var f: BindingFixture = undefined;
     try f.init(std.testing.allocator, .column);
     defer f.deinit();
@@ -1339,6 +1348,13 @@ fn exerciseGroup(allocator: std.mem.Allocator) !void {
     try f.send(other_dark, .{ .toggle = false });
     try std.testing.expectEqual(true, (try f.doc.getAttribute(other_dark, .checked)).?);
     try std.testing.expectEqual(.dark, try other.getUntracked());
+
+    // The model can choose a different option before the old widget turns off.
+    try model.value.set(.light);
+    try f.send(dark, .{ .toggle = false });
+    try std.testing.expectEqual(.light, try model.getUntracked());
+    try std.testing.expectEqual(false, (try f.doc.getAttribute(dark, .checked)).?);
+    try std.testing.expectEqual(2, model.writes);
     try f.close();
 }
 
