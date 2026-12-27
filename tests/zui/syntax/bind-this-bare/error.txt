@@ -1,0 +1,3 @@
+tests/zui/syntax/bind-this-bare/input.zui:1:13: error: 'bind:this' requires a braced target
+<field bind:this />
+            ^

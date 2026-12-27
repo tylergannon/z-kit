@@ -1,0 +1,3 @@
+tests/zui/syntax/shorthand-bind-duplicate/input.zui:4:17: error: duplicate component prop 'x'
+<Child {x} bind:x />
+                ^

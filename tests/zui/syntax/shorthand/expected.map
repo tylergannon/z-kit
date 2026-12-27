@@ -1,0 +1,15 @@
+zui-map 1
+tests/zui/syntax/shorthand/input.zui
+5:1-13:1 1:20 exact
+23:53-23:73 10:13 start
+23:73-23:75 10:13 exact
+18:1-25:1 10:13 start
+33:1-35:1 10:2 start
+35:1-36:1 10:13 start
+41:73-41:93 10:23 start
+41:93-41:100 10:23 exact
+36:1-43:1 10:23 start
+43:1-45:1 11:2 start
+50:68-50:88 11:13 start
+50:88-50:93 11:13 exact
+45:1-52:1 11:13 start

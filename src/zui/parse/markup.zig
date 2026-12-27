@@ -46,11 +46,15 @@ const Parser = struct {
         return true;
     }
 
-    fn name(p: *Parser) src.Error!src.Span {
+    fn takeName(p: *Parser) ?src.Span {
         const start = p.i;
-        if (!std.ascii.isAlphabetic(p.bytes[p.i]) and p.bytes[p.i] != '_') return p.s.fail(p.i, "expected name", .{});
+        if (!std.ascii.isAlphabetic(p.bytes[p.i]) and p.bytes[p.i] != '_') return null;
         while (std.ascii.isAlphanumeric(p.bytes[p.i]) or p.bytes[p.i] == '_' or p.bytes[p.i] == '-') p.i += 1;
         return .{ .start = start, .end = p.i };
+    }
+
+    fn name(p: *Parser) src.Error!src.Span {
+        return p.takeName() orelse p.s.fail(p.i, "expected name", .{});
     }
 
     fn expr(p: *Parser, opener: usize) src.Error!src.Span {
@@ -60,10 +64,34 @@ const Parser = struct {
         return span;
     }
 
+    const invalid_shorthand = "shorthand attribute requires a plain identifier";
+
+    fn shorthand(p: *Parser, ident: src.Span, directive: @FieldType(ast.Attribute, "directive")) src.Error!ast.Attribute {
+        const text = ident.text(p.s);
+        if (!std.zig.isValidId(text) or std.zig.primitives.isPrimitive(text) or std.mem.eql(u8, text, "_"))
+            return p.s.fail(ident.start, invalid_shorthand, .{});
+        return .{ .name = ident, .directive = directive, .value = .{ .expr = ident } };
+    }
+
     fn attr(p: *Parser) src.Error!ast.Attribute {
-        const key = try p.name();
-        var a: ast.Attribute = .{ .name = key, .value = .flag };
+        const braced = p.take("{");
+        const key = if (braced) blk: {
+            const opener = p.i - 1;
+            p.space();
+            if (p.take("...")) {
+                const dots: src.Span = .{ .start = p.i - 3, .end = p.i };
+                p.space();
+                if (p.bytes[p.i] == '}') return p.s.fail(p.i, "expected expression after '...'", .{});
+                return .{ .name = dots, .spread = true, .value = .{ .expr = try p.expr(opener) } };
+            }
+            const ident = p.takeName() orelse return p.s.fail(p.i, invalid_shorthand, .{});
+            p.space();
+            if (!p.take("}")) return p.s.fail(ident.start, invalid_shorthand, .{});
+            break :blk ident;
+        } else try p.name();
         if (std.mem.eql(u8, key.text(p.s), "style")) return p.s.fail(key.start, "inline styles are unsupported, use class", .{});
+        if (braced) return p.shorthand(key, .plain);
+        var a: ast.Attribute = .{ .name = key, .value = .flag };
         if (p.take(":")) {
             const prefix = key.text(p.s);
             if (std.mem.eql(u8, prefix, "bind")) {
@@ -71,13 +99,15 @@ const Parser = struct {
             } else if (std.mem.eql(u8, prefix, "class")) {
                 a.directive = .class;
             } else return p.s.fail(key.start, "unknown directive '{s}:'", .{prefix});
-            if (!std.ascii.isAlphabetic(p.bytes[p.i]) and p.bytes[p.i] != '_')
-                return p.s.fail(p.i, "expected name after '{s}:'", .{prefix});
-            a.name = try p.name();
+            a.name = p.takeName() orelse return p.s.fail(p.i, "expected name after '{s}:'", .{prefix});
             if (p.bytes[p.i] == ':') return p.s.fail(p.i, "unexpected ':' in directive", .{});
         }
         p.space();
-        if (!p.take("=")) return a;
+        if (!p.take("=")) {
+            if (a.directive != .bind) return a;
+            if (std.mem.eql(u8, a.name.text(p.s), "this")) return p.s.fail(a.name.start, "'bind:this' requires a braced target", .{});
+            return p.shorthand(a.name, .bind);
+        }
         p.space();
         if (p.take("\"")) {
             const end = std.mem.indexOfScalarPos(u8, p.bytes, p.i, '"') orelse return p.s.fail(p.i - 1, "unclosed attribute string", .{});
@@ -99,10 +129,11 @@ const Parser = struct {
             if (p.take("/>")) return .{ .name = key, .attrs = attrs.items, .children = &.{} };
             if (p.take(">")) break;
             const a = try p.attr();
-            for (attrs.items) |prev| {
-                if (prev.directive == a.directive and std.mem.eql(u8, prev.name.text(p.s), a.name.text(p.s)))
+            // Lowering resolves collisions across directives (e.g. value and bind:value).
+            if (!a.spread) for (attrs.items) |prev| {
+                if (!prev.spread and prev.directive == a.directive and std.mem.eql(u8, prev.name.text(p.s), a.name.text(p.s)))
                     return p.s.fail(a.name.start, "duplicate attribute '{s}'", .{a.name.text(p.s)});
-            }
+            };
             try attrs.append(p.s.arena, a);
         }
         return .{ .name = key, .attrs = attrs.items, .children = try p.body(.{ .tag = key }, depth + 1) };
