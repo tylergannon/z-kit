@@ -6,7 +6,8 @@ Read [`README.md`](README.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [
 
 - **Zig version:** `0.17.1` (pinned in `.zigversion` and `build.zig.zon`).
 - **Cross-platform hygiene:** Do not assume macOS-only development or hardcode machine-local paths (e.g., `/Users/...`). Keep platform-specific host code isolated behind `zvelte_sdk.h` / build target guards so `zig build test` passes on both Linux and macOS.
-- **Required gate:** Every change must pass `zig build test` cleanly with zero warnings and zero memory leaks under `std.testing.allocator`.
+- **Required gate:** Every change must pass `zig build test` cleanly with zero warnings and zero memory leaks under `std.testing.allocator` (necessary baseline hygiene, never sufficient proof of done for user-facing features).
+- **Landing on `main`:** Always push the feature branch, open a GitHub PR, squash-merge into `origin/main` (deleting the branch), and fast-forward local `main`. Never leave "merged" work sitting unpushed in a local checkout.
 
 ## 2. Repository Scope Boundaries
 
