@@ -112,21 +112,95 @@ cat zig-out/zui/tests/zui/props/reactive/input.map
 | `onchange` on `checkbox`, `switch` or `toggle` | `event.data.toggle` gives the checked state. |
 | `ontoggle` on `popover` or `window` | `event.data.toggle` gives the open state. |
 
-When handling a window or popover closing, check
-`event.target == event.currentTarget` so a child control's bubbling
-toggle cannot close its parent.
+For a manual `ontoggle` close handler on a window or popover, check
+`event.target == event.currentTarget` so a child's bubbling toggle cannot
+close its parent. [Using `bind:open`](../tests/zui/bindings/bind-open/input.zui)
+does this check for you.
+
+### Two-way element bindings
+
+Pass a writable handle to `bind:attribute={target}`. The control follows
+the model and writes user changes back to it without echoing unchanged
+values. Each binding handles only events targeting its own node. Setting
+the same attribute twice, as in `open="true" bind:open`, is an error.
+
+| Binding | Elements | Model value |
+| --- | --- | --- |
+| `bind:value` | `field`, `search` | UTF-8 text |
+| `bind:checked` | `checkbox`, `toggle`, `switch` | `bool` |
+| `bind:open` | `window`, `popover` | `bool` |
+| `bind:position` | `split` | `u32` divider position |
+| `bind:selected_index` | `select` | `u32` zero-based index |
+| `bind:amount` | `number` | `f64` |
+| `bind:group` | `toggle`, `checkbox` | One choice shared by the controls |
+
+When the handle has the same name as the attribute, omit the assignment.
+For example, `bind:position` means `bind:position={position}` in these
+[bound controls](../tests/zui/bindings/bind-controls/input.zui).
+
+```svelte
+<split bind:position>
+    <select choices={"Miles\nKilometres"} bind:selected_index />
+    <number bind:amount />
+</split>
+```
+
+For scalar and group bindings, use a writable signal or store field with
+`get() !T`, `getUntracked() !T` and `set(T) !void`. The runtime also accepts
+`read()` and `readUntracked()` guards in place of the two getters.
+
+[Text bindings](../tests/zui/bindings/bind-value/input.zui) use guards
+whose value exposes `slice()`. A custom text target supplies `read()`,
+`readUntracked()` and `setSlice(bytes)`. Copy any input bytes you keep.
+
+**Bind a value. Call back an intent.** To edit a derived value, pair a
+`ReadSignal(T)` or `Memo(T)` with a `zui_rt.Callback(T)` that updates the
+underlying model. Use `zui_rt.Bound(T).fromSignal(signal, sink)` or
+`zui_rt.Bound(T).fromMemo(memo, sink)` as the writable handle. The
+[amount setter](../tests/zui/bindings/bind-controls/run.zig) rejects
+negative input with `error.BindingRejected` and caps large values at 10.
+The control rereads the model after a write. If the callback's Owner
+closes while the source remains readable, edits snap back to the current
+value. For an action such as deleting a row, use an explicit callback.
+
+[`bind:this={props.node.*}`](../tests/zui/bindings/bind-this/input.zui)
+assigns the Document node at mount. It requires a braced destination
+and works only on native elements.
+
+### Choosing one value
+
+Give each option the same writable handle and one braced `value={choice}`.
+Here the `theme` handle stores an enum.
+
+```svelte
+<toggle bind:group={theme} value={.light}>Light</toggle>
+<toggle bind:group={theme} value={.dark}>Dark</toggle>
+```
+
+Selecting an option writes its choice. Turning it off leaves the model
+unchanged. Each option is checked when its choice equals the model, so
+two options with equal choices are both checked. This is single choice
+only. There is no Svelte-style array form for checkboxes.
+
+The [choice expression](../tests/zui/bindings/bind-group/input.zui)
+is reactive and runs again on selection, even in a reused keyed row.
+Its value type must contain no pointers or slices, including in nested
+fields. On these controls `value` belongs to `bind:group`. Do not combine
+the binding with `checked`, `bind:checked` or a native `group` attribute.
+GTK exposes a bound `<checkbox>` to assistive technology as a checkbox.
+For radio button semantics, use `group="name"` with explicit handlers
+instead of `bind:group`.
 
 ## Composition and lifetime contract
 
 - Declare `pub const Props` in the script or omit it for an empty struct.
   The compiler reserves the `zui_` prefix, `State`, `mount` and, for a
   single window, `mountRoot`. The instance state contains `props`.
-- A capitalized call such as `<SaveNotice saving={saving} />` resolves an
+- A capitalized call such as `<SaveNotice {...props.notice} />` resolves an
   import. Component props receive explicit values or typed handles such
   as `ReadSignal`, `Memo` or `Field`. No implicit memo is created.
   Callback props carry component events. `bind:prop` opts into a writable
-  child prop. `bind:value` and `bind:checked` synchronize editable elements
-  without echoing native changes. `bind:this` exposes a Document node.
+  child prop.
 - Script initialization can call `owner.provideContext(value)` and
   `owner.useContext(T)` by exact Zig type. Instance fields, `props` and
   lexical row or snippet parameters are visible in markup. Free-name
@@ -157,6 +231,43 @@ toggle cannot close its parent.
 - Merge `class="a b"`, `class={expr}` and `class:name={condition}` into a
   single class string. Keep GTK stylesheets in the host. Inline `style`,
   `style:` directives and `<style>` are diagnosed.
+
+### Forwarding props
+
+On components and native elements, [`{name}`](../tests/zui/syntax/shorthand/input.zui)
+means `name={name}` and `bind:name` means `bind:name={name}`. Shorthand
+requires a single plain Zig identifier. For a member access, write the
+assignment explicitly, as in `title={props.card.title}`.
+
+Use `{...expr}` to spread a struct into a component. Native elements
+reject spreads. The struct can be the child's full `Props` or a subset
+of its fields. Here `full` supplies [all props](../tests/zui/props/spread/input.zui).
+The remaining arguments replace the ID, writable handle and callback.
+
+```svelte
+<Child {...full} id="preview" bind:selected {on_click} />
+```
+
+- Props apply from left to right. A later spread or named prop wins.
+  Each explicit name may appear only once, including shorthand and
+  bindings. A spread that would overwrite an earlier `bind:prop` is an
+  error. Put the binding last to keep it.
+- A component body supplies `children` last, overriding any spread
+  `children`. Passing explicit `children` together with a body is an error.
+  Spread `on_*` fields must already hold typed callbacks.
+- Zig checks every spread field at compile time, even one later overridden.
+  An [unknown field](../tests/zui/props/spread-unknown/zig-error.txt) error maps
+  to the spread expression. After applying defaults, Zig reports
+  [all missing required props](../tests/zui/props/spread-missing/zig-error.txt)
+  at the component tag. Use the [source map](#build-and-diagnostics)
+  to resolve the generated location.
+
+**Each spread expression runs once at mount.** In a keyed `{#each}`,
+replacing a row with the same key keeps the child mounted. A copied
+title stays at its original value and borrowed slices can expire.
+Spread stable handles so the child can read current values as the row
+changes. The [row example](../tests/zui/props/spread/run.zig) shows
+how a copied prop and a live body behave after replacement.
 
 ### Mounting from Zig
 
