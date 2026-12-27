@@ -1,0 +1,21 @@
+/* The menu at a point, dropped pins, measuring. */
+.point-menu > contents { padding: 0; border-radius: 12px; }
+.point-menu .point-coords { font-size: 13px; font-weight: 700; margin: 6px 10px 0 10px; }
+.point-menu .point-here { font-size: 12px; color: alpha(var(--ink), 0.6); margin: 0 10px; }
+.point-menu .point-here-box { margin: 0 0 2px 0; background: none; border: none; }
+.point-menu button.item .why { font-size: 11px; color: alpha(var(--ink), 0.55); }
+.point-menu button.item:disabled { opacity: 1; }
+.point-menu button.item:disabled > box > label:first-child { color: alpha(var(--ink), 0.4); }
+.point-menu button.item:focus-visible { background: alpha(#0a84ff, 0.16); }
+.pin-card entry.pin-name { font-size: 17px; font-weight: 700; min-height: 34px; }
+.pin-card entry { margin-top: 2px; }
+.measure-bar { margin-bottom: 36px; padding: 7px 8px 7px 14px; border-radius: 14px; }
+.measure-bar .measure-total { font-size: 15px; font-weight: 700; }
+.measure-bar .measure-detail { font-size: 11.5px; color: alpha(var(--ink), 0.6); }
+.measure-bar button { min-height: 26px; padding: 0 10px; border-radius: 8px; font-size: 12.5px; }
+.tool-toast { margin-bottom: 96px; }
+
+/* The menu must not change size when the address arrives, in any script: a popup that resizes is taken down. */
+.point-menu .point-coords { line-height: 18px; }
+.point-menu .point-here { line-height: 16px; }
+.measure-bar button:focus-visible, .tool-toast button:focus-visible { outline: 2px solid #0a84ff; outline-offset: 1px; }

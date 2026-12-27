@@ -6,23 +6,16 @@ pub fn build(b: *std.Build) void {
         .target = b.standardTargetOptions(.{}),
         .optimize = b.standardOptimizeOption(.{}),
     });
+    addTests(b, b.step("test", "Run world services tests without network access"), b.path("."), services);
+}
+
+pub fn addTests(b: *std.Build, gate: *std.Build.Step, base: std.Build.LazyPath, services: *std.Build.Module) void {
+    gate.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = services })).step);
     const fixtures = b.createModule(.{
-        .root_source_file = b.path("src/tests.zig"),
+        .root_source_file = base.path(b, "testdata/tests.zig"),
         .target = services.resolved_target,
         .optimize = services.optimize,
     });
     fixtures.addImport("world_services", services);
-    for ([_][]const u8{
-        "photon_tokyo",           "photon_shibuya",        "photon_austin_reverse",
-        "osrm_paris",             "osrm_paris_walk",       "osrm_paris_cycle",
-        "osrm_paris_multistop",   "osrm_no_route",         "overpass_paris",
-        "overpass_austin_nearby", "photon_paris_bakeries", "photon_tokyo_cafes",
-    }) |fixture| {
-        fixtures.addAnonymousImport(fixture, .{
-            .root_source_file = b.path(b.fmt("testdata/{s}.json", .{fixture})),
-        });
-    }
-    const test_step = b.step("test", "Run world services tests without network access");
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = services })).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fixtures })).step);
+    gate.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fixtures })).step);
 }

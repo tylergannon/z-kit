@@ -10,5 +10,5 @@
         .world_tiles = .{ .path = "../../packages/world_tiles" },
         .world_services = .{ .path = "../../packages/world_services" },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "data", "tools", "README.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "build_steps.zig", "src", "data", "tools", "README.md" },
 }

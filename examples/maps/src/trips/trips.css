@@ -1,0 +1,57 @@
+/* The trip panel, its visits, inspector, steps and trail. */
+.trip-spinner { margin-right: 12px; }
+.route-choice { margin: 2px 12px 8px 12px; }
+.route-choice button { font-size: 12.5px; min-height: 26px; padding: 0 4px; }
+.steps-head { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.45); margin: 12px 14px 2px 14px; }
+.steps { margin: 0 6px 8px 6px; }
+button.step-row { border: none; box-shadow: none; background: none; padding: 5px 8px; border-radius: 8px; min-height: 0; font-weight: 400; }
+button.step-row:hover { background: alpha(var(--ink), 0.06); }
+.step-glyph { font-size: 14px; font-weight: 700; color: #2F7BF5; min-width: 16px; }
+button.step-row.arrive .step-glyph { color: var(--text); }
+button.step-row.arrive .step-text { font-weight: 600; }
+.step-text { font-size: 12.5px; }
+.trail { margin: 4px 12px 0 12px; padding: 8px 0 4px 0; border-top: 1px solid alpha(var(--ink), 0.08); }
+.trail-title { font-size: 12.5px; font-weight: 700; }
+.trail button { font-size: 12.5px; min-height: 26px; padding: 0 9px; }
+.trip-panel { background: var(--side); border-left: 1px solid alpha(var(--ink), 0.10); }
+.trip-panel .trip-name { margin: 12px 12px 8px 12px; min-height: 34px; border-radius: 9px; font-weight: 600; font-size: 15px; }
+.trip-panel .trip-option { margin: 0 12px 6px 12px; font-size: 12.5px; }
+.trip-source { margin: -4px 16px 8px 16px; font-size: 11.5px; color: alpha(var(--ink), 0.5); }
+.trip-trouble { margin: 0 12px 8px 12px; padding: 9px 11px; border-radius: 9px; background: alpha(#ff9f0a, 0.16); font-size: 12.5px; }
+button.step-row.lit { background: alpha(#0a84ff, 0.16); }
+button.trip-reverse { margin: 2px 0 0 14px; padding: 2px 8px; min-height: 22px; font-size: 12px; font-weight: 500; border: none; box-shadow: none; background: none; color: #2F7BF5; }
+button.trip-reverse:hover { background: alpha(var(--ink), 0.06); }
+.visit:drop(active), .trip-reorder:drop(active) { box-shadow: inset 0 2px 0 0 #0a84ff; }
+.visit { background: var(--side); border-radius: 9px; }
+.step-length { font-size: 11.5px; color: alpha(var(--ink), 0.5); margin-left: 4px; }
+.route-choice button { padding: 3px 2px; font-size: 12px; }
+.trip-summary { margin: 2px 16px 8px 16px; font-size: 12.5px; font-weight: 600; color: alpha(var(--ink), 0.6); }
+.trip-list { margin: 0 6px; }
+.visit .visit-line { padding: 7px 6px 7px 8px; border-radius: 9px; }
+.visit .visit-line:hover { background: alpha(var(--ink), 0.055); }
+.visit.inspected .visit-line { background: alpha(#0a84ff, 0.14); }
+.visit-number { min-width: 20px; min-height: 20px; border-radius: 10px; background: #1d2b4f; color: white;
+  font-size: 11.5px; font-weight: 700; margin-top: 1px; }
+.visit-number.start { background: #21a14a; }
+.visit-number.end { background: #d93b30; }
+.visit.inspected .visit-number { background: #0a84ff; }
+.route-choice.stale { opacity: 0.45; }
+.route-choice.stale button, .route-choice.stale button:checked, window.dark .route-choice.stale button:checked { font-weight: 400; }
+.visit .leg { margin: 1px 0 1px 36px; font-size: 11.5px; color: #4a8cf0; font-weight: 600; }
+.visit-tool { min-width: 24px; min-height: 24px; padding: 0; border-radius: 12px; border: none; box-shadow: none;
+  background: transparent; font-size: 13px; }
+.visit-tool:hover { background: alpha(var(--ink), 0.10); }
+.inspector { margin: 6px 12px 4px 12px; padding: 10px 12px 12px 12px; background: var(--paper); border-radius: 12px;
+  border: 1px solid alpha(var(--ink), 0.10); }
+.inspector .section { font-size: 11px; font-weight: 700; color: alpha(var(--ink), 0.45); }
+.inspector .insp-title { font-size: 15px; font-weight: 700; margin-bottom: 4px; }
+.inspector entry { min-height: 30px; border-radius: 8px; font-size: 13px; }
+.inspector .arrival-time { font-size: 13px; font-weight: 600; font-feature-settings: "tnum"; }
+.inspector .step { min-width: 28px; min-height: 28px; padding: 0; border-radius: 8px; font-size: 15px; }
+.trip-notice { margin: 4px 16px 0 16px; font-size: 12px; font-weight: 600; color: var(--good); }
+.trip-notice.problem { color: var(--bad); }
+.trip-files { margin: 8px 12px 12px 12px; }
+.trip-files button { min-height: 28px; padding: 0 4px; border-radius: 8px; font-size: 12.5px; }
+.trip-ends { margin: 0 12px 8px 12px; }
+.trip-end-word { font-size: 12.5px; font-weight: 600; }
+.trip-ends button.trip-end { min-height: 24px; padding: 0 8px; font-size: 12px; }

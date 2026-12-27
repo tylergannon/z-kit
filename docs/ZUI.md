@@ -274,5 +274,17 @@ module used by the run. Mark any unexecuted check explicitly.
 Automatic dependency tracking, signals, reactive proxies, automatic
 recomputation, keyed reconciliation, two-way binding, cross-file component
 composition, CSS, additional platform hosts and hot reload can wait.
+
+**When reactivity arrives, it uses the runtime that already exists.**
+[`packages/reactive_graph`](../packages/reactive_graph/README.md) and
+[`packages/reactive_stores`](../packages/reactive_stores/README.md) are the
+official Z-Kit Native reactive runtime. Generated code will call their public
+APIs. State lives in a caller-owned `Runtime` with no garbage collector.
+Each component instance, conditional branch and repeated row gets an `Owner`
+scope, and closing that scope stops its effects and releases what it owns in
+a fixed order. Repeated rows reuse the keyed semantics of `reactive_stores`.
+Do not add a separate signal store to the compiler or the document.
+The compiler's file layout and parallel lanes are in
+[PARTITIONING.md](PARTITIONING.md#day-1-for-examplessheets-and-srczui).
 The first release earns its keep if authors can write the full application
 in one readable ZUI file and predict every document change from its handlers.

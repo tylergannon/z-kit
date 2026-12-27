@@ -1,4 +1,4 @@
-//! A single-threaded, allocator-explicit reactive graph.
+//! Exposes the single-threaded, allocator-explicit graph API with a fixed test roster.
 pub const Runtime = @import("runtime.zig").Runtime;
 pub const Stats = @import("runtime.zig").Stats;
 pub const Owner = @import("owner.zig").Owner;
@@ -46,7 +46,14 @@ pub const transition = @import("async_derived.zig").transition;
 pub const Stream = @import("stream.zig").Stream;
 
 test {
-    _ = @import("worker_tests.zig");
-    _ = @import("async_tests.zig");
-    _ = @import("tests.zig");
+    _ = @import("tests/subscribers.zig");
+    _ = @import("tests/push.zig");
+    _ = @import("tests/retracking.zig");
+    _ = @import("tests/owner.zig");
+    _ = @import("tests/selector.zig");
+    _ = @import("tests/worker.zig");
+    _ = @import("tests/actions.zig");
+    _ = @import("tests/async_derived.zig");
+    _ = @import("tests/stream.zig");
+    _ = @import("tests/integration.zig");
 }

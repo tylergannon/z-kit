@@ -445,14 +445,15 @@ pub fn decodeForMap(gpa: Allocator, data: Bytes, language: ?Bytes) !Tile {
     return .{ .layers = try layers.toOwnedSlice(gpa), .gpa = gpa, .refs = refs };
 }
 
+const tile_fixtures = @import("tile_fixtures");
 const testing = std.testing;
 test "OpenFreeMap gzip and raw captures" {
     inline for (.{ "world", "tokyo", "paris", "portland" }) |city| {
-        var tile = try decode(testing.allocator, @embedFile(city ++ ".pbf"));
+        var tile = try decode(testing.allocator, tile_fixtures.bytes(city ++ ".pbf"));
         defer tile.deinit();
         try testing.expect(tile.layer("water") != null);
         try testing.expect(tile.layer("place") != null);
-        const bytes = try unpack(testing.allocator, @embedFile(city ++ ".pbf"));
+        const bytes = try unpack(testing.allocator, tile_fixtures.bytes(city ++ ".pbf"));
         defer testing.allocator.free(bytes);
         var raw = try decodeForMap(testing.allocator, bytes, "fr");
         defer raw.deinit();
@@ -476,7 +477,7 @@ test "OpenFreeMap gzip and raw captures" {
 }
 
 test "real geometry and OpenMapTiles names, ranks, heights, street classes" {
-    var tile = try decode(testing.allocator, @embedFile("tokyo.pbf"));
+    var tile = try decode(testing.allocator, tile_fixtures.bytes("tokyo.pbf"));
     defer tile.deinit();
     const poi = tile.layer("poi").?;
     try testing.expectEqual(4096, poi.extent);
@@ -523,7 +524,7 @@ test "allocation failure and malformed protobuf cleanup" {
 }
 
 test "reject corrupted gzip CRC and truncated geometry" {
-    const bytes = try testing.allocator.dupe(u8, @embedFile("portland.pbf"));
+    const bytes = try testing.allocator.dupe(u8, tile_fixtures.bytes("portland.pbf"));
     defer testing.allocator.free(bytes);
     bytes[bytes.len - 8] ^= 1;
     try testing.expectError(error.InvalidGzip, decode(testing.allocator, bytes));
