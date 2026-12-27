@@ -1,0 +1,13 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+const z = @import("zui_rt");
+pub const Props = struct {
+    position: g.RwSignal(u32),
+    selected_index: g.RwSignal(u32),
+    amount: z.Bound(f64),
+};
+</script>
+<split id="split" bind:position>
+    <select id="select" bind:selected_index />
+    <number id="number" bind:amount />
+</split>

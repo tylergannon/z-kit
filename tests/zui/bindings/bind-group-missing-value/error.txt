@@ -1,0 +1,3 @@
+tests/zui/bindings/bind-group-missing-value/input.zui:1:14: error: 'bind:group' requires a braced value={choice}
+<toggle bind:group={theme} />
+             ^

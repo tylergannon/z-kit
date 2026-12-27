@@ -22,8 +22,8 @@ pub const Header = struct {
             .overview = app.layout.overview,
             .readout = app.layout.readout,
             .regions = app.layout.regions,
-            .map_style = try .new(owner, app, mapStyle),
-            .theme = try .new(owner, app, appearance),
+            .map_style = .fromMemo(try .new(owner, app, mapStyle), try .init(owner, app, chooseStyle)),
+            .theme = .fromMemo(try .new(owner, app, appearance), try .init(owner, app, chooseTheme)),
             .action = try .init(owner, self, act),
         };
     }
@@ -44,15 +44,21 @@ pub const Header = struct {
         };
     }
 
+    fn chooseStyle(app: *App, style: View.Style) !void {
+        switch (style) {
+            inline else => |value| try prefs.Prefs.choose(app.prefs.style, @field(prefs.MapStyle, @tagName(value))),
+        }
+    }
+
+    fn chooseTheme(app: *App, theme: View.Theme) !void {
+        switch (theme) {
+            inline else => |value| try prefs.Prefs.choose(app.prefs.theme, @field(prefs.Theme, @tagName(value))),
+        }
+    }
+
     fn act(self: *Header, action: View.Action) !void {
         switch (action) {
             .sidebar => try self.app.toggleSidebar(),
-            .style => |style| switch (style) {
-                inline else => |value| try prefs.Prefs.choose(self.app.prefs.style, @field(prefs.MapStyle, @tagName(value))),
-            },
-            .theme => |theme| switch (theme) {
-                inline else => |value| try prefs.Prefs.choose(self.app.prefs.theme, @field(prefs.Theme, @tagName(value))),
-            },
             .preferences => try self.prefs.open(),
             .copy => |what| try self.copy(what),
         }
@@ -89,4 +95,61 @@ test "a shared link opens the same view in a browser" {
     var buf: [96]u8 = undefined;
     try std.testing.expectEqualStrings("https://www.openstreetmap.org/#map=13/48.85660/2.35220", try Header.linkText(&buf, 48.8566, 2.3522, 12.2));
     try std.testing.expectEqualStrings("https://www.openstreetmap.org/#map=19/-33.86880/151.20930", try Header.linkText(&buf, -33.8688, 151.2093, 19));
+}
+
+test "the header and Preferences follow each other's theme and map style" {
+    const t = std.testing;
+    const native = @import("z_kit").native;
+    const Dialog = @import("shell/PrefsDialog.zui");
+    const Find = struct {
+        fn labelled(doc: *native.Document, node: native.Node, label: []const u8) !?native.Node {
+            if (try doc.getNodeType(node) != .element) return null;
+            if (try doc.getAttribute(node, .a11y_label)) |found| if (std.mem.eql(u8, found, label)) return node;
+            var child = try doc.getFirstChild(node);
+            while (child) |next| : (child = try doc.getNextSibling(next)) if (try labelled(doc, next, label)) |found| return found;
+            return null;
+        }
+    };
+    var map = try @import("../portland/mapdata.zig").Map.load(t.allocator, @import("../portland/mapdata.zig").Map.embedded);
+    defer map.deinit();
+    var box: @import("../trips/route.zig").Box = .{};
+    defer box.deinit();
+    var host: @import("../testing.zig").Host = undefined;
+    host.init();
+    defer host.deinit();
+    var app: App = undefined;
+    try app.init(&host.rt, &map, &host.worker, &box, .{});
+    defer app.deinit();
+    var doc = native.Document.init(t.allocator);
+    defer doc.deinit();
+    doc.hooks = @import("zui_rt").hooks(&host.rt);
+    const owner = try app.owner.child();
+    defer owner.deinit();
+    var dialog: PrefsDialog = .{ .app = &app, .window = undefined };
+    defer dialog.deinit();
+    var header: Header = .{ .app = &app, .window = undefined, .prefs = &dialog };
+    const root = try doc.createElement(.column);
+    try doc.mount(root);
+    try View.mount(try owner.child(), &doc, root, null, try header.props(owner));
+    try Dialog.mount(try owner.child(), &doc, root, null, try dialog.props(owner));
+    try doc.commit();
+
+    const light = (try Find.labelled(&doc, root, "Light")).?;
+    const dark = (try Find.labelled(&doc, root, "Dark")).?;
+    const theme = (try Find.labelled(&doc, root, "Theme")).?;
+    try doc.dispatch(try doc.inputFor(dark, .{ .toggle = true }));
+    try t.expectEqual(.dark, try app.prefs.theme.get());
+    try t.expectEqual(@backingInt(prefs.Theme.dark), (try doc.getAttribute(theme, .selected_index)).?);
+    try doc.dispatch(try doc.inputFor(theme, .{ .change = .{ .index = @backingInt(prefs.Theme.light) } }));
+    try t.expect((try doc.getAttribute(light, .checked)).? and !(try doc.getAttribute(dark, .checked)).?);
+
+    const muted = doc.getElementById("style-muted").?;
+    const style = (try Find.labelled(&doc, root, "Map style")).?;
+    try doc.dispatch(try doc.inputFor(muted, .{ .toggle = true }));
+    try t.expectEqual(@backingInt(prefs.MapStyle.muted), (try doc.getAttribute(style, .selected_index)).?);
+    try doc.dispatch(try doc.inputFor(style, .{ .change = .{ .index = @backingInt(prefs.MapStyle.explore) } }));
+    try t.expect(!(try doc.getAttribute(muted, .checked)).?);
+    // Pressing the chosen one again leaves it chosen.
+    try doc.dispatch(try doc.inputFor(light, .{ .toggle = false }));
+    try t.expect((try doc.getAttribute(light, .checked)).?);
 }

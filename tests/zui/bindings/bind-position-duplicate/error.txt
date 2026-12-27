@@ -1,0 +1,3 @@
+tests/zui/bindings/bind-position-duplicate/input.zui:1:22: error: duplicate attribute 'position'
+<split bind:position position="10" />
+                     ^

@@ -138,7 +138,8 @@ fn addressText(self: *Self, status: Address) []const u8 {
 }
 </script>
 
-<column class="card details world-card pin-card" class:under-title={props.under_title} justify="start" align="start" gap="3" min_width="324" hidden={try pin.get() == null}>
+{@const pin = try props.pin.get()}
+<column class="card details world-card pin-card" class:under-title={props.under_title} justify="start" align="start" gap="3" min_width="324" hidden={pin == null}>
     <row gap="8">
         <field max_bytes="80" class="pin-name" grow placeholder="Name this pin" a11y_label="Pin name"
                class:error={try name_full.get()} onreject={try name_full.set(true)} onblur={try name_full.set(false)}
@@ -147,13 +148,13 @@ fn addressText(self: *Self, status: Address) []const u8 {
         <button class="close" align="center" tooltip="Close (Esc)" a11y_label="Close pin details"
                 onclick={try action.call(.close)}>✕</button>
     </row>
-    <label max_width="80" class="kind" wrap="word" justify="fill">{statusText(try pin.get())}</label>
+    <label max_width="80" class="kind" wrap="word" justify="fill">{statusText(pin)}</label>
     <row equal class="actions world-actions" gap="6">
-        <button class="save" class:saved={isSaved(try pin.get())} tooltip={saveTip(try pin.get())} a11y_label={saveText(try pin.get())}
-                onclick={try action.call(.save)}>{saveText(try pin.get())}</button>
-        <button a11y_label={if (moving(try pin.get())) "Cancel Move" else "Move"} onclick={try action.call(.move)}>{if (moving(try pin.get())) "Cancel Move" else "Move"}</button>
-        <button class:danger={confirming(try pin.get())} a11y_label={if (confirming(try pin.get())) "Confirm" else "Remove"} tooltip="Take this pin off the map. It can be put back."
-                onclick={try action.call(.remove)}>{if (confirming(try pin.get())) "Confirm" else "Remove"}</button>
+        <button class="save" class:saved={isSaved(pin)} tooltip={saveTip(pin)} a11y_label={saveText(pin)}
+                onclick={try action.call(.save)}>{saveText(pin)}</button>
+        <button a11y_label={if (moving(pin)) "Cancel Move" else "Move"} onclick={try action.call(.move)}>{if (moving(pin)) "Cancel Move" else "Move"}</button>
+        <button class:danger={confirming(pin)} a11y_label={if (confirming(pin)) "Confirm" else "Remove"} tooltip="Take this pin off the map. It can be put back."
+                onclick={try action.call(.remove)}>{if (confirming(pin)) "Confirm" else "Remove"}</button>
     </row>
     <Keeper model={keeper} />
     <row class="actions world-actions" gap="6">
@@ -164,9 +165,9 @@ fn addressText(self: *Self, status: Address) []const u8 {
         <button tooltip="Make this pin the first visit of the trip" onclick={try action.call(.from)}>Directions From</button>
     </row>
     <label max_width="80" class="world-note" justify="fill" wrap="word_char"
-           hidden={!moving(try pin.get()) and !confirming(try pin.get())}>{hint(try pin.get())}</label>
+           hidden={!moving(pin) and !confirming(pin)}>{hint(pin)}</label>
     <label class="section" justify="start">WHERE</label>
-    <label class="body" justify="start" selectable>{coordinates(try pin.get())}</label>
+    <label class="body" justify="start" selectable>{coordinates(pin)}</label>
     <row gap="6">
         <label max_width="80" class="body" grow justify="fill" wrap="word_char" selectable>{addressText(try address.get())}</label>
         <button class="world-tool" align="center" hidden={try address.get() != .unavailable}

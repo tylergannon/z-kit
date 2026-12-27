@@ -29,13 +29,13 @@ pub const Props = struct {
     action: Callback(Action),
 };
 
-visit: g.Memo(Visit) = undefined,
+found: g.Memo(Visit) = undefined,
 drag_buf: [drag_prefix.len + 10]u8 = undefined,
 number_buf: [8]u8 = undefined,
 detail_buf: [192]u8 = undefined,
 
 fn init(self: *Self, owner: g.Owner) !void {
-    self.visit = try .new(owner, self.props, find);
+    self.found = try .new(owner, self.props, find);
 }
 
 fn find(p: Props) !Visit {
@@ -62,11 +62,11 @@ pub fn drop(action: Callback(Action), payload: []const u8, before: ?u32) !void {
 }
 
 fn number(self: *Self) ![]const u8 {
-    return std.fmt.bufPrint(&self.number_buf, "{d}", .{(try self.visit.get()).number});
+    return std.fmt.bufPrint(&self.number_buf, "{d}", .{(try self.found.get()).number});
 }
 
 fn detail(self: *Self) ![]const u8 {
-    const v = try self.visit.get();
+    const v = try self.found.get();
     var n: usize = 0;
     for ([_][]const u8{ v.kind, std.mem.sliceTo(&v.arrival, 0), v.note.slice() }) |part| {
         if (part.len == 0) continue;
@@ -75,19 +75,20 @@ fn detail(self: *Self) ![]const u8 {
     return self.detail_buf[0..n];
 }
 </script>
+{@const visit = try found.get()}
 <column class="visit" class:inspected={try inspected.get() == id}
         draggable={try dragPayload()} ondrop={try drop(action, event.data.drop.payload, id)}>
-    {#if (try visit.get()).number > 1}
-        <label class="leg" ellipsize="end" max_width="64">{std.mem.sliceTo(&(try visit.get()).leg, 0)}</label>
+    {#if visit.number > 1}
+        <label class="leg" ellipsize="end" max_width="64">{std.mem.sliceTo(&visit.leg, 0)}</label>
     {/if}
     <row class="visit-line" gap="8">
         <button class="visit-details" grow onclick={try action.call(.{ .inspect = id })}>
             <row gap="8">
                 <label class="visit-number" align="start" justify="center" tooltip="Drag to change the order"
-                       class:start={(try visit.get()).number == 1 and !(try visit.get()).last}
-                       class:end={(try visit.get()).number > 1 and (try visit.get()).last}>{try number()}</label>
+                       class:start={visit.number == 1 and !visit.last}
+                       class:end={visit.number > 1 and visit.last}>{try number()}</label>
                 <column gap="1" grow>
-                    <label class="row-name" ellipsize="end" max_width="64">{(try visit.get()).place orelse if ((try visit.get()).label.len != 0) (try visit.get()).label.slice() else "A place not on this map"}</label>
+                    <label class="row-name" ellipsize="end" max_width="64">{visit.place orelse if (visit.label.len != 0) visit.label.slice() else "A place not on this map"}</label>
                     {#if (try detail()).len != 0}
                         <label class="dim" ellipsize="end" max_width="64">{try detail()}</label>
                     {/if}
@@ -95,9 +96,9 @@ fn detail(self: *Self) ![]const u8 {
             </row>
         </button>
         <button class="visit-tool" align="center" tooltip="Visit earlier" a11y_label="Visit earlier"
-                disabled={(try visit.get()).number <= 1} onclick={try action.call(.{ .earlier = id })}>↑</button>
+                disabled={visit.number <= 1} onclick={try action.call(.{ .earlier = id })}>↑</button>
         <button class="visit-tool" align="center" tooltip="Visit later" a11y_label="Visit later"
-                disabled={(try visit.get()).last} onclick={try action.call(.{ .later = id })}>↓</button>
+                disabled={visit.last} onclick={try action.call(.{ .later = id })}>↓</button>
         <button class="visit-tool" align="center" tooltip="Remove this visit" a11y_label="Remove this visit"
                 onclick={try action.call(.{ .remove = id })}>✕</button>
     </row>

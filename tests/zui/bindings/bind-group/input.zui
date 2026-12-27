@@ -1,0 +1,23 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+const z = @import("zui_rt");
+pub const Theme = enum { dark, light, system, sepia };
+pub const Row = struct { id: []const u8, theme: Theme };
+pub const Props = struct {
+    theme: z.Bound(Theme),
+    rows: g.ReadSignal([]const Row),
+    override: g.ReadSignal(?Theme),
+};
+</script>
+<toggle id="dark" bind:group={props.theme} value={.dark} />
+<checkbox id="light" value={.light} bind:group={props.theme} />
+{#each try rows.get() as row, i (row.id)}
+    {@const model = props.theme}
+    {@const group = model}
+    {@const themeChoice = row.theme}
+    {@const choice = if (i == 0) themeChoice else Theme.sepia}
+    {#snippet option(id, forced)}
+        <toggle id={id} bind:group value={forced orelse choice} />
+    {/snippet}
+    {@render option(row.id, try props.override.get())}
+{/each}

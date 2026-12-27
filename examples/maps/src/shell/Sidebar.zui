@@ -16,7 +16,7 @@ pub const Line = struct {
     note: Text = @splat(0),
 };
 pub const Chip = struct { id: u3, name: []const u8, badge: []const u8, tip: []const u8 };
-pub const Header = struct { mode: Mode, chips: u8, typing: bool };
+pub const Header = struct { chips: u8, typing: bool };
 pub const Order = struct { entries: [2048]u16 = @splat(0), len: u16 = 0 };
 pub const Summary = struct {
     count: Text = @splat(0),
@@ -43,7 +43,6 @@ pub const Action = union(enum) {
     key: native.Event,
     focus: bool,
     chip: struct { id: u3, checked: bool },
-    mode: Mode,
     jump: usize,
     street: usize,
     retry,
@@ -60,6 +59,7 @@ pub const Props = struct {
     search: g.ReadSignal(Text),
     chips: []const Chip,
     header: g.Memo(Header),
+    mode: zui.Bound(Mode),
     summary: g.Memo(Summary),
     order: g.Memo(Order),
     places: []const PlaceRow.Place,
@@ -101,8 +101,11 @@ fn ordered(self: *Self) ![]const u16 {
 }
 </script>
 
+{@const world_status = try props.world_status.get()}
+{@const header = try props.header.get()}
+{@const summary = try props.summary.get()}
 <column grow>
-    <Spots home={spots.home} work={spots.work} action={spots.action} />
+    <Spots {...spots} />
     <search id="sidebar-search" placeholder="Search places, cities or coordinates" a11y_label="Search places"
             value={text(try search.get())} oninput={try action.call(.{ .input = event.data.edit })}
             onkeydown={try action.call(.{ .key = event })}
@@ -121,12 +124,12 @@ fn ordered(self: *Self) ![]const u16 {
         {/each}
     </column>
     <column class="world">
-        <row class="world-status-row" gap="8" hidden={(try world_status.get()).text[0] == 0}>
-            <spinner hidden={!(try world_status.get()).busy} />
-            <label class="world-status" wrap="word_char" max_width="80" grow justify="fill">{status(try world_status.get())}</label>
-            <button class="world-tool" align="center" focusable="false" hidden={!(try world_status.get()).retry} onclick={try action.call(.retry)}>Retry</button>
+        <row class="world-status-row" gap="8" hidden={world_status.text[0] == 0}>
+            <spinner hidden={!world_status.busy} />
+            <label class="world-status" wrap="word_char" max_width="80" grow justify="fill">{status(world_status)}</label>
+            <button class="world-tool" align="center" focusable="false" hidden={!world_status.retry} onclick={try action.call(.retry)}>Retry</button>
         </row>
-        <column class="local-note" gap="1" hidden={!(try world_status.get()).local}>
+        <column class="local-note" gap="1" hidden={!world_status.local}>
             <label class="local-note-title" justify="start">From downloaded maps</label>
             <label class="dim" justify="fill" wrap="word_char" max_width="80">Search names on the downloaded map. Street locations are approximate. House numbers and some businesses won’t appear.</label>
         </column>
@@ -135,13 +138,13 @@ fn ordered(self: *Self) ![]const u16 {
                 <WorldRow key={row.key} rows={world_rows} cursor={world_cursor} activate={open_world} />
             {/each}
         </column>
-        <row class="world-tools" gap="6" hidden={!(try world_status.get()).moved and !(try world_status.get()).many}>
-            <button class="world-tool" focusable="false" hidden={!(try world_status.get()).moved}
+        <row class="world-tools" gap="6" hidden={!world_status.moved and !world_status.many}>
+            <button class="world-tool" focusable="false" hidden={!world_status.moved}
                     tooltip="Search again for the part of the world the map shows now" onclick={try action.call(.search_here)}>Search This Area</button>
-            <button class="world-tool" focusable="false" hidden={!(try world_status.get()).many}
+            <button class="world-tool" focusable="false" hidden={!world_status.many}
                     tooltip="Fit every result into the map, clear of the panels" onclick={try action.call(.frame_all)}>Show All on Map</button>
         </row>
-        <column hidden={!(try world_status.get()).recents}>
+        <column hidden={!world_status.recents}>
             <row class="world-head" gap="6">
                 <label class="section" grow justify="start">RECENT SEARCHES</label>
                 <button class="world-tool" focusable="false" onclick={try action.call(.forget_all)}>Clear All</button>
@@ -161,10 +164,10 @@ fn ordered(self: *Self) ![]const u16 {
             {/each}
         </column>
     </column>
-    <grid columns="4" equal gap="5" class="chips" class:resting={(try header.get()).typing}
-          tooltip={if ((try header.get()).typing and (try header.get()).chips != 0) "A typed search looks in every category" else ""}>
+    <grid columns="4" equal gap="5" class="chips" class:resting={header.typing}
+          tooltip={if (header.typing and header.chips != 0) "A typed search looks in every category" else ""}>
         {#each chips as chip (chip.id)}
-            <toggle class="category" checked={(try header.get()).chips & (@as(u8, 1) << chip.id) != 0}
+            <toggle class="category" checked={header.chips & (@as(u8, 1) << chip.id) != 0}
                     tooltip={chip.tip} a11y_label={chip.name}
                     onchange={try action.call(.{ .chip = .{ .id = chip.id, .checked = event.data.toggle } })}>
                 <row gap="4" justify="center">
@@ -175,22 +178,15 @@ fn ordered(self: *Self) ![]const u16 {
         {/each}
     </grid>
     <row equal class="linked mode-switch">
-        <toggle group="sidebar-mode" tooltip="Places inside the map view" checked={(try header.get()).mode == .in_view}
-                onchange={if (event.data.toggle) try action.call(.{ .mode = .in_view })}>On the map</toggle>
-        <toggle group="sidebar-mode" tooltip="Places you saved" checked={(try header.get()).mode == .saved}
-                onchange={if (event.data.toggle) try action.call(.{ .mode = .saved })}>Saved</toggle>
-        <toggle group="sidebar-mode" tooltip="Lists of places you made, each with your notes" checked={(try header.get()).mode == .guides}
-                onchange={if (event.data.toggle) try action.call(.{ .mode = .guides })}>Guides</toggle>
+        <toggle bind:group={mode} value={.in_view} tooltip="Places inside the map view">On the map</toggle>
+        <toggle bind:group={mode} value={.saved} tooltip="Places you saved">Saved</toggle>
+        <toggle bind:group={mode} value={.guides} tooltip="Lists of places you made, each with your notes">Guides</toggle>
     </row>
-    <column grow hidden={(try header.get()).mode != .guides}>
-        <GuidesPanel index={guides.index} head={guides.head} entries={guides.entries}
-                     open={guides.open} palette={guides.palette} notice={guides.notice}
-                     said={guides.said} question={guides.question} undo={guides.undo}
-                     offline={guides.offline} confirmation={guides.confirmation}
-                     drop={guides.drop} action={guides.action} />
+    <column grow hidden={try mode.get() != .guides}>
+        <GuidesPanel {...guides} />
     </column>
-    <column grow hidden={(try header.get()).mode == .guides}>
-        <column class="world" hidden={(try header.get()).mode != .saved or (try world_saved.get()).len == 0}>
+    <column grow hidden={try mode.get() == .guides}>
+        <column class="world" hidden={try mode.get() != .saved or (try world_saved.get()).len == 0}>
             <label class="section world-head" justify="start">SAVED AROUND THE WORLD</label>
             <scroll max_height="230">
                 <column>
@@ -200,9 +196,9 @@ fn ordered(self: *Self) ![]const u16 {
                 </column>
             </scroll>
         </column>
-        <label class="count" justify="start" hidden={(try summary.get()).listed == 0}>{text((try summary.get()).count)}</label>
-        <label class="sort-note" justify="fill" max_width="80" ellipsize="end" hidden={(try summary.get()).listed <= 1}
-               tooltip="How the list is ordered. Distances are straight lines, not walking routes.">{text((try summary.get()).sort)}</label>
+        <label class="count" justify="start" hidden={summary.listed == 0}>{text(summary.count)}</label>
+        <label class="sort-note" justify="fill" max_width="80" ellipsize="end" hidden={summary.listed <= 1}
+               tooltip="How the list is ordered. Distances are straight lines, not walking routes.">{text(summary.sort)}</label>
         <column class="streets" hidden={(try streets.get()).len == 0}>
             <label class="section" justify="start">STREETS</label>
             {#each try streets.get() as street (street.id)}
@@ -211,21 +207,21 @@ fn ordered(self: *Self) ![]const u16 {
                 </button>
             {/each}
         </column>
-        <scroll grow hidden={(try summary.get()).listed == 0}>
+        <scroll grow hidden={summary.listed == 0}>
             <column>
                 <column id="sidebar-list-top" />
                 <list class="place-list" a11y_label="Places">
                     {#each try ordered() as index (index)}
-                        <PlaceRow place={places[index]} origin={origin} statuses={statuses} selected={selected}
-                                  hovered={hovered} hover={hover_place} saved={saved} activate={open_place} />
+                        <PlaceRow place={places[index]} {origin} {statuses} {selected} {hovered} {saved}
+                                  hover={hover_place} activate={open_place} />
                     {/each}
                 </list>
             </column>
         </scroll>
-        <column class="empty" gap="6" grow hidden={!(try summary.get()).empty}>
-            <spinner hidden={!(try summary.get()).searching} />
-            <label class="empty-title" max_width="208" wrap="word" justify="start">{text((try summary.get()).title)}</label>
-            <label max_width="208" wrap="word" justify="start">{text((try summary.get()).hint)}</label>
+        <column class="empty" gap="6" grow hidden={!summary.empty}>
+            <spinner hidden={!summary.searching} />
+            <label class="empty-title" max_width="208" wrap="word" justify="start">{text(summary.title)}</label>
+            <label max_width="208" wrap="word" justify="start">{text(summary.hint)}</label>
         </column>
     </column>
 </column>

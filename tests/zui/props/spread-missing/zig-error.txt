@@ -1,0 +1,1 @@
+tests/zui/props/spread-missing/input.zui:4:2: error: missing props on <Child> 'title, id'

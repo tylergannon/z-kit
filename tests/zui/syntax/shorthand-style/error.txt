@@ -1,0 +1,3 @@
+tests/zui/syntax/shorthand-style/input.zui:1:10: error: inline styles are unsupported, use class
+<column {style} />
+         ^

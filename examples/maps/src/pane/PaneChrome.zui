@@ -99,7 +99,7 @@ fn scaleText(self: *Self, scale: Scale) ![]const u8 {
 
     <column class="map-corner" class:narrow={try props.room.get() != .wide} class:slim={try props.room.get() == .slim}
             gap="6" justify="start" align="end" passthrough>
-        <TransitKey swatch={props.transit_key.swatch} lines={props.transit_key.lines} visible={props.transit_key.visible} />
+        <TransitKey {...props.transit_key} />
         <label class="card readout" justify="start" hidden={try props.readout.get() == null}>
             {try readoutText(try props.readout.get())}
         </label>
@@ -113,5 +113,5 @@ fn scaleText(self: *Self, scale: Scale) ![]const u8 {
         © OpenStreetMap contributors · OpenFreeMap · OpenMapTiles
     </label>
 
-    <PointMenu menu={props.menu} address={props.address} on_choose={props.on_choose} on_dismiss={props.on_dismiss} />
+    <PointMenu {menu} {address} {on_choose} {on_dismiss} />
 </overlay>

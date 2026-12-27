@@ -56,6 +56,7 @@ pub const TripPanel = struct {
         return .{
             .name = try .new(owner, self, currentName),
             .travel = try .new(owner, self, travel),
+            .travel_mode = .fromMemo(try .new(owner, self, travelMode), try .init(owner, self, chooseTravelMode)),
             .ends = try .new(owner, self, ends),
             .saved = try .new(owner, self, savedCount),
             .summary = try .new(owner, self, summary),
@@ -99,7 +100,6 @@ pub const TripPanel = struct {
     fn travel(self: *TripPanel) !Panel.Travel {
         const mode = try (try self.current()).store.field(.mode).get();
         return .{
-            .mode = @fromBackingInt(@intCast(@backingInt(mode))),
             .option = switch (mode) {
                 .walking => |o| o.quiet_streets,
                 .cycling => |o| o.prefer_greenways,
@@ -107,6 +107,18 @@ pub const TripPanel = struct {
             },
             .far = (try self.trips.sequence.get()).far,
         };
+    }
+
+    fn travelMode(self: *TripPanel) !Panel.Mode {
+        return switch (try (try self.current()).store.field(.mode).get()) {
+            inline else => |_, tag| @field(Panel.Mode, @tagName(tag)),
+        };
+    }
+
+    fn chooseTravelMode(self: *TripPanel, mode: Panel.Mode) !void {
+        try self.trips.setMode(switch (mode) {
+            inline else => |tag| @field(trip.Mode.Tag, @tagName(tag)),
+        });
     }
 
     fn ends(self: *TripPanel) !Panel.Ends {
@@ -403,7 +415,6 @@ pub const TripPanel = struct {
     fn act(self: *TripPanel, action: Panel.Action) !void {
         switch (action) {
             .name => |value| try self.trips.setName(value),
-            .mode => |mode| try self.trips.setMode(@fromBackingInt(@intCast(@backingInt(mode)))),
             .option => |on| {
                 const mode = (try self.trips.active()).store.field(.mode);
                 switch (try mode.getUntracked()) {
@@ -790,6 +801,20 @@ test "mounted trip keeps a visit through reorder, retires its editor on removal 
     try doc.dispatch(try doc.inputFor(name, .{ .edit = "Library walk" }));
     try doc.dispatch(try doc.inputFor(name, .reject));
     try t.expectEqualStrings("trip-name error", (try doc.getAttribute(name, .class)).?);
+
+    // One way of travelling is always chosen, and pressing the chosen one keeps it.
+    const walk = doc.getElementById("travel-walking").?;
+    const drive = doc.getElementById("travel-driving").?;
+    try doc.dispatch(try doc.inputFor(drive, .{ .toggle = true }));
+    try t.expectEqual(.driving, try model.travel_mode.get());
+    try t.expect((try doc.getAttribute(drive, .checked)).? and !(try doc.getAttribute(walk, .checked)).?);
+    try doc.dispatch(try doc.inputFor(drive, .{ .toggle = false }));
+    try t.expect((try doc.getAttribute(drive, .checked)).?);
+    try model.travel_mode.set(.walking);
+    try host.settle();
+    try doc.commitPending();
+    try t.expect((try doc.getAttribute(walk, .checked)).? and !(try doc.getAttribute(drive, .checked)).?);
+
     const first = try app.trips.addSpot(.{ .lat = 45.5201, .lon = -122.6802 }, "Library", .end);
     const second = try app.trips.addSpot(.{ .lat = 45.5183, .lon = -122.6765 }, "Square", .end);
     try host.settle();

@@ -4,7 +4,7 @@ const g = @import("reactive_graph");
 const rt = @import("zui_rt");
 const Event = @import("z_kit").native.Event;
 
-pub const Choice = struct { names: []const u8, index: g.Memo(u32) };
+pub const Choice = struct { names: []const u8, index: rt.Bound(u32) };
 pub const Availability = enum { open, none, in_use, broken };
 pub const Storage = struct {
     browsed: [32]u8 = @splat(0),
@@ -16,7 +16,6 @@ pub const Storage = struct {
     in_force_mb: u32,
 };
 pub const Action = union(enum) {
-    theme: u32, style: u32, units: u32, wheel: u32,
     motion: bool, offline: bool, cap: u32,
     clear, manage, close,
 };
@@ -125,12 +124,12 @@ fn areasNote(self: *Self) ![]const u8 {
                 <row class="row" gap="16">
                     <label class="row-title" grow align="center">Theme</label>
                     <select a11y_label="Theme" align="center" choices={theme.names}
-                            selected_index={try theme.index.get()} onchange={try action.call(.{ .theme = event.data.change.index })} />
+                            bind:selected_index={theme.index} />
                 </row>
                 <row class="row" gap="16">
                     <label class="row-title" grow align="center">Map style</label>
                     <select a11y_label="Map style" align="center" choices={map_style.names}
-                            selected_index={try map_style.index.get()} onchange={try action.call(.{ .style = event.data.change.index })} />
+                            bind:selected_index={map_style.index} />
                 </row>
             </column>
 
@@ -139,12 +138,12 @@ fn areasNote(self: *Self) ![]const u8 {
                 <row class="row" gap="16">
                     <label class="row-title" grow align="center">Distances</label>
                     <select id="units" a11y_label="Distances" align="center" choices={units.names}
-                            selected_index={try units.index.get()} onchange={try action.call(.{ .units = event.data.change.index })} />
+                            bind:selected_index={units.index} />
                 </row>
                 <row class="row" gap="16">
                     {@render caption("Mouse wheel", "A trackpad always moves the map with two fingers and zooms with a pinch.")}
                     <select a11y_label="Mouse wheel" align="center" choices={wheel.names}
-                            selected_index={try wheel.index.get()} onchange={try action.call(.{ .wheel = event.data.change.index })} />
+                            bind:selected_index={wheel.index} />
                 </row>
                 <row class="row" gap="16">
                     <column grow align="center" gap="2">

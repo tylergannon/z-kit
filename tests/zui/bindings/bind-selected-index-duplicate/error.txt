@@ -1,0 +1,3 @@
+tests/zui/bindings/bind-selected-index-duplicate/input.zui:1:33: error: duplicate attribute 'selected_index'
+<select selected_index="1" bind:selected_index />
+                                ^

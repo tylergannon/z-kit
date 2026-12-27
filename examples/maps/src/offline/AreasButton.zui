@@ -2,7 +2,6 @@
 // The header's button for the areas kept on this computer, and the list it opens.
 const std = @import("std");
 const g = @import("reactive_graph");
-const ui = @import("z_kit").native;
 const OfflinePanel = @import("OfflinePanel.zui");
 
 pub const Props = struct {
@@ -20,25 +19,17 @@ fn caption(self: *Self) ![]const u8 {
     if (busy == 0) return "Offline Areas";
     return std.fmt.bufPrint(&self.caption_buffer, "Downloading {d} {s}", .{ busy, if (busy == 1) "area" else "areas" });
 }
-
-fn closed(self: *Self, event: ui.Event) !void {
-    // The rows' own switches send toggles up through here too.
-    if (event.target == event.currentTarget) try self.props.open.set(false);
-}
 </script>
 
 <row justify="end" align="center" class="flat-tool" grow="false" hidden={!try props.shown.get()}>
-    <toggle checked={try props.open.get()} ontoggle={try props.open.set(event.data.toggle)}
-            tooltip="Keep parts of the map on this computer">
+    <toggle bind:checked={open} tooltip="Keep parts of the map on this computer">
         <row gap="6">
             <spinner hidden={try props.busy.get() == 0} />
             <label>{try caption()}</label>
             <icon name="pan-down-symbolic" icon_fallback="⌄" />
         </row>
     </toggle>
-    <popover open={try props.open.get()} ontoggle={closed}>
-        <OfflinePanel availability={props.panel.availability} loaded={props.panel.loaded} records={props.panel.records}
-                      usage={props.panel.usage} refusal={props.panel.refusal} offline_only={props.panel.offline_only}
-                      action={props.panel.action} />
+    <popover bind:open>
+        <OfflinePanel {...props.panel} />
     </popover>
 </row>

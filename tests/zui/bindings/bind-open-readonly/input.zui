@@ -1,0 +1,5 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+pub const Props = struct { visible: g.ReadSignal(bool) };
+</script>
+<popover bind:open={props.visible} />

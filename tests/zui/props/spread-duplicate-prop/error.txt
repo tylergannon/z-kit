@@ -1,0 +1,3 @@
+tests/zui/props/spread-duplicate-prop/input.zui:4:27: error: duplicate attribute 'title'
+<Child {title} {...props} title="again" />
+                          ^

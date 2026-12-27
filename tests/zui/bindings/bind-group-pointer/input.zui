@@ -1,0 +1,5 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+pub const Props = struct { selected: g.RwSignal([]const u8) };
+</script>
+<toggle bind:group={props.selected} value={"dark"} />

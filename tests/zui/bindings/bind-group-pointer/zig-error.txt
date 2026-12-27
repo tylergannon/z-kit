@@ -1,0 +1,1 @@
+tests/zui/bindings/bind-group-pointer/input.zui:5:21: error: bind:group requires a value type without pointers

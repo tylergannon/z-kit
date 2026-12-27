@@ -1,0 +1,1 @@
+<checkbox bind:checked bind:group={theme} value={.dark} />

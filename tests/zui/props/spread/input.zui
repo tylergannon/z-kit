@@ -1,0 +1,37 @@
+<script lang="zig">
+const Child = @import("Child.zui");
+pub const Row = struct { id: []const u8, title: []const u8 };
+pub const Props = struct {
+    full: Child.Props,
+    selected: zui_g.RwSignal(bool),
+    rows: zui_g.ReadSignal([]const Row),
+    order: *usize,
+    clicked: *bool,
+    changed: *?[]const u8,
+};
+fn record(self: *Self, step: usize, value: anytype) @TypeOf(value) {
+    self.props.order.* = self.props.order.* * 10 + step;
+    return value;
+}
+fn on_click(self: *Self, next: bool) !void {
+    self.props.clicked.* = next;
+}
+fn change(self: *Self, name: []const u8, next: bool) !void {
+    self.props.changed.* = if (next) name else null;
+}
+</script>
+<Child {...full} />
+{@const target = selected}
+<Child {...record(1, full)} id={record(2, "mixed")} under_title bind:selected={target} {on_click} />
+<Child {...record(3, .{ .id = "partial", .title = "first" })} bind:selected
+       title={record(4, "middle")}
+       {...record(5, .{ .title = "last", .on_click = full.on_click })} />
+{#each try rows.get() as row (row.id)}
+    {@const defaults = full}
+    {@const extras = .{ .children = defaults.children }}
+    {@const title = row.title}
+    {@const on_click = defaults.on_click}
+    <Child {...row} {...extras} {selected} {on_click} on_change={try change(title, event)}>
+        <label id="body">{title}</label>
+    </Child>
+{/each}

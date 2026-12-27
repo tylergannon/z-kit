@@ -6,7 +6,7 @@ const ui = @import("z_kit").native;
 pub const Style = enum { explore, muted, transit };
 pub const Theme = enum { system, light, dark };
 pub const Share = enum { link, coordinates };
-pub const Action = union(enum) { sidebar, style: Style, theme: Theme, preferences, copy: Share };
+pub const Action = union(enum) { sidebar, preferences, copy: Share };
 pub const Props = struct {
     width: g.ReadSignal(u16),
     sidebar: g.Memo(bool),
@@ -15,8 +15,8 @@ pub const Props = struct {
     overview: g.RwSignal(bool),
     readout: g.RwSignal(bool),
     regions: g.RwSignal(bool),
-    map_style: g.Memo(Style),
-    theme: g.Memo(Theme),
+    map_style: rt.Bound(Style),
+    theme: rt.Bound(Theme),
     action: rt.Callback(Action),
 };
 
@@ -47,7 +47,7 @@ fn setMenu(self: *Self, which: Menu, open: bool) !void {
 }
 
 fn closed(self: *Self, which: Menu, event: ui.Event) !void {
-    // Group choices inside the popover also send bubbling toggle events.
+    // Choices inside the popover also send bubbling toggle events.
     if (event.target == event.currentTarget) try setMenu(self, which, false);
 }
 
@@ -81,25 +81,19 @@ fn preferences(self: *Self) !void {
         <column class="menu" min_width="250">
             <label class="section" justify="start">MAP STYLE</label>
             <row class="style-cards" gap="6" equal>
-                <toggle group="style" checked={try map_style.get() == .explore}
-                        ontoggle={if (event.data.toggle) try action.call(.{ .style = .explore })}>Explore</toggle>
-                <toggle group="style" checked={try map_style.get() == .muted}
-                        ontoggle={if (event.data.toggle) try action.call(.{ .style = .muted })}>Muted</toggle>
-                <toggle group="style" checked={try map_style.get() == .transit}
-                        ontoggle={if (event.data.toggle) try action.call(.{ .style = .transit })}>Transit</toggle>
+                <toggle bind:group={map_style} value={.explore}>Explore</toggle>
+                <toggle id="style-muted" bind:group={map_style} value={.muted}>Muted</toggle>
+                <toggle bind:group={map_style} value={.transit}>Transit</toggle>
             </row>
             <separator />
             <label class="section" justify="start">APPEARANCE</label>
-            <toggle class="item choice" group="theme" a11y_label="Match the System" checked={try theme.get() == .system}
-                    ontoggle={if (event.data.toggle) try action.call(.{ .theme = .system })}>
+            <toggle class="item choice" bind:group={theme} value={.system} a11y_label="Match the System">
                 <row gap="4"><label class="radio" align="center" /><label>Match the System</label></row>
             </toggle>
-            <toggle class="item choice" group="theme" a11y_label="Light" checked={try theme.get() == .light}
-                    ontoggle={if (event.data.toggle) try action.call(.{ .theme = .light })}>
+            <toggle class="item choice" bind:group={theme} value={.light} a11y_label="Light">
                 <row gap="4"><label class="radio" align="center" /><label>Light</label></row>
             </toggle>
-            <toggle class="item choice" group="theme" a11y_label="Dark" checked={try theme.get() == .dark}
-                    ontoggle={if (event.data.toggle) try action.call(.{ .theme = .dark })}>
+            <toggle class="item choice" bind:group={theme} value={.dark} a11y_label="Dark">
                 <row gap="4"><label class="radio" align="center" /><label>Dark</label></row>
             </toggle>
         </column>

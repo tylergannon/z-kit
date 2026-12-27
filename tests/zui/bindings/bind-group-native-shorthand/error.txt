@@ -1,0 +1,3 @@
+tests/zui/bindings/bind-group-native-shorthand/input.zui:1:45: error: 'group' cannot be combined with 'bind:group'
+<checkbox bind:group={theme} value={.dark} {group} />
+                                            ^

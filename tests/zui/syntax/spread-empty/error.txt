@@ -1,0 +1,3 @@
+tests/zui/syntax/spread-empty/input.zui:1:12: error: expected expression after '...'
+<Child {...} />
+           ^

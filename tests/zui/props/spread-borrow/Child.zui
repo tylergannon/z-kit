@@ -1,0 +1,26 @@
+<script lang="zig">
+pub const Selection = struct {
+    bytes: *const [4]u8,
+    pub fn get(self: Selection) !u8 {
+        return self.bytes[0];
+    }
+    pub fn set(_: Selection, _: u8) !void {
+        return error.BindingRejected;
+    }
+};
+pub const Props = struct {
+    data: [4]u8,
+    address: usize,
+    title: []const u8,
+    explicit: []const u8,
+    selected: Selection,
+};
+pub fn init(self: *Self, _: zui_g.Owner) !void {
+    // Compare addresses during mount while even a temporary would be live.
+    const p = self.props;
+    if (@intFromPtr(p.title.ptr) != p.address) return error.TemporarySpread;
+    if (@intFromPtr(p.explicit.ptr) != p.address) return error.TemporaryProp;
+    if (@intFromPtr(p.selected.bytes) != p.address) return error.TemporaryBinding;
+}
+</script>
+<label />

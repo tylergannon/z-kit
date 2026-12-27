@@ -6,7 +6,40 @@ const syntax = @import("../syntax.zig");
 const plan = @import("../plan.zig");
 const script = @import("../analyze/script.zig");
 
+// The parser already rejects duplicate plain attributes. Pair the choice
+// before lowering so only bind:group occupies a slot in listener order.
+fn groupChoice(s: *src.Source, kind: ui.Element, attrs: []const syntax.Attribute) src.Error!?src.Span {
+    var group: ?src.Span = null;
+    var value: ?syntax.Attribute = null;
+    var native: ?src.Span = null;
+    for (attrs) |attr| {
+        const name = attr.name.text(s);
+        switch (attr.directive) {
+            .bind => if (std.mem.eql(u8, name, "group")) {
+                if (kind != .toggle and kind != .checkbox)
+                    return s.fail(attr.name.start, "invalid binding 'bind:group' on <{s}>", .{@tagName(kind)});
+                group = attr.name;
+            },
+            .plain => if (std.mem.eql(u8, name, "value")) {
+                value = attr;
+            } else if (std.mem.eql(u8, name, "group")) {
+                native = attr.name;
+            },
+            .class => {},
+        }
+    }
+    const binding = group orelse {
+        if (value != null and (kind == .toggle or kind == .checkbox))
+            return s.fail(value.?.name.start, "'value' on <{s}> requires bind:group", .{@tagName(kind)});
+        return null;
+    };
+    if (native) |span| return s.fail(@max(binding.start, span.start), "'group' cannot be combined with 'bind:group'", .{});
+    if (value) |v| if (v.value == .expr) return v.value.expr;
+    return s.fail(if (value) |v| v.name.start else binding.start, "'bind:group' requires a braced value={{choice}}", .{});
+}
+
 pub fn lower(s: *src.Source, scope: plan.Scope, kind: ui.Element, attrs: []const syntax.Attribute) src.Error![]const plan.ElementArg {
+    const choice = try groupChoice(s, kind, attrs);
     const args = try s.arena.alloc(plan.ElementArg, attrs.len);
     var seen = std.EnumSet(ui.Attribute).empty;
     var count: usize = 0;
@@ -16,20 +49,27 @@ pub fn lower(s: *src.Source, scope: plan.Scope, kind: ui.Element, attrs: []const
         const name = attr.name.text(s);
         const at = attr.name.start;
         if (attr.directive == .bind) {
-            const target = std.meta.stringToEnum(enum { value, checked, this }, name) orelse
+            const target = std.meta.stringToEnum(enum { value, checked, group, open, position, selected_index, amount, this }, name) orelse
                 return s.fail(at, "unknown element binding 'bind:{s}'", .{name});
             if (target != .this) {
-                const key: ui.Attribute = if (target == .value) .value else .checked;
+                const key: ui.Attribute = if (target == .group) .checked else attr.key(s, kind).?;
                 if (!ui.supports(kind, key)) return s.fail(at, "invalid binding 'bind:{s}' on <{s}>", .{ name, @tagName(kind) });
-                if (seen.contains(key)) return s.fail(at, "duplicate attribute '{s}'", .{name});
+                if (seen.contains(key)) return s.fail(at, "duplicate attribute '{s}'", .{@tagName(key)});
                 seen.insert(key);
             }
             if (attr.value != .expr) return s.fail(at, "'bind:{s}' requires a braced target", .{name});
-            const binding: plan.Binding = .{ .name = attr.name, .target = try script.expression(s, scope, attr.value.expr) };
+            const binding: plan.Binding = .{
+                .name = attr.name,
+                // bind:this assigns immediately. Retained targets can borrow
+                // from props, so resolve them against pinned component state.
+                .target = if (target == .this)
+                    try script.expression(s, scope, attr.value.expr)
+                else
+                    try script.initializer(s, scope, attr.value.expr),
+                .choice = if (target == .group) try script.expression(s, scope, choice.?) else null,
+            };
             args[count] = switch (target) {
-                .value => .{ .bind_value = binding },
-                .checked => .{ .bind_checked = binding },
-                .this => .{ .bind_this = binding },
+                inline else => |tag| @unionInit(plan.ElementArg, "bind_" ++ @tagName(tag), binding),
             };
             count += 1;
             continue;
@@ -99,6 +139,7 @@ pub fn lower(s: *src.Source, scope: plan.Scope, kind: ui.Element, attrs: []const
             continue;
         }
         const key = attr.key(s, kind) orelse return s.fail(at, "unknown attribute '{s}'", .{name});
+        if (choice != null and key == .value) continue;
         if (!ui.supports(kind, key)) return s.fail(at, "invalid attribute '{s}' on <{s}>", .{ name, @tagName(kind) });
         if (seen.contains(key)) return s.fail(at, "duplicate attribute '{s}'", .{name});
         seen.insert(key);

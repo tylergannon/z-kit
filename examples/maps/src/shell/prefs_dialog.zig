@@ -72,8 +72,16 @@ pub const PrefsDialog = struct {
             fn read(value: g.ReadSignal(E)) !u32 {
                 return @backingInt(try value.get());
             }
+
+            fn write(target: g.RwSignal(E), index: u32) !void {
+                if (index < @typeInfo(E).@"enum".field_names.len)
+                    try prefs.Prefs.choose(target, @as(E, @fromBackingInt(@intCast(index))));
+            }
         };
-        return .{ .names = names, .index = try .new(owner, signal.split()[0], Index.read) };
+        return .{ .names = names, .index = .fromMemo(
+            try .new(owner, signal.split()[0], Index.read),
+            try .init(owner, signal, Index.write),
+        ) };
     }
 
     fn storage(app: *App) !View.Storage {
@@ -100,19 +108,10 @@ pub const PrefsDialog = struct {
         return result;
     }
 
-    fn pick(comptime E: type, signal: g.RwSignal(E), index: u32) !void {
-        if (index < @typeInfo(E).@"enum".field_names.len)
-            try prefs.Prefs.choose(signal, @as(E, @fromBackingInt(@intCast(index))));
-    }
-
     fn act(self: *PrefsDialog, action: View.Action) !void {
         const app = self.app;
         const p = &app.prefs;
         switch (action) {
-            .theme => |index| try pick(prefs.Theme, p.theme, index),
-            .style => |index| try pick(prefs.MapStyle, p.style, index),
-            .units => |index| try pick(prefs.Units, p.units, index),
-            .wheel => |index| try pick(prefs.Wheel, p.wheel, index),
             .motion => |calm| try prefs.Prefs.choose(p.reduced_motion, calm),
             .offline => |on| {
                 // Stop network work before notifying any other observers.
@@ -233,7 +232,10 @@ test "Preferences confirms the current cache usage and distinguishes switch and 
     const units = doc.getElementById("units").?;
     try t.expectEqualStrings("Kilometres\nMiles", (try doc.getAttribute(units, .choices)).?);
     try doc.dispatch(try doc.inputFor(units, .{ .change = .{ .index = 1 } }));
-    try t.expectEqual(1, probe.last.?.units);
+    try t.expectEqual(.mi, try p.units.get());
+    try p.units.set(.km);
+    try rt.executor.runUntilIdle();
+    try t.expectEqual(0, (try doc.getAttribute(units, .selected_index)).?);
 
     const offline = doc.getElementById("offline").?;
     try doc.dispatch(try doc.inputFor(offline, .{ .toggle = true }));

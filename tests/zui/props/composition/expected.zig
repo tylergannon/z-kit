@@ -61,7 +61,7 @@ pub fn mount(zui_owner: zui_g.Owner, zui_doc: *zui_ui.Document, zui_parent: zui_
         errdefer zui_child.deinit();
         const zui_args = Child.Props{
             .title = zui_pin.get().props.title,
-            .selected = props.selected,
+            .selected = zui_pin.get().props.selected,
             .on_click = try zui_Callback_root_Child_1_on_click.init(zui_child, zui_Capture_root_Child_1{ .state = zui_state }, zui_call_root_Child_1_on_click),
             .on_change = try zui_Callback_root_Child_1_on_change.init(zui_child, zui_Capture_root_Child_1{ .state = zui_state }, zui_call_root_Child_1_on_change),
             .id = "save",

@@ -1,0 +1,3 @@
+tests/zui/bindings/bind-invalid-open/input.zui:1:14: error: invalid binding 'bind:open' on <button>
+<button bind:open />
+             ^

@@ -1,0 +1,3 @@
+tests/zui/props/spread-duplicate-bind/input.zui:4:35: error: duplicate component prop 'selected'
+<Child {selected} {...props} bind:selected />
+                                  ^

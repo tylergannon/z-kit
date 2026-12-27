@@ -75,8 +75,11 @@ pub const Op = struct {
 };
 pub const Element = struct { kind: ui.Element, tag: Span, args: []const ElementArg, children: Body };
 pub const Component = struct { tag: Span, args: []const ChildArg, children: Body };
-pub const Property = struct { name: Span, value: Value };
-pub const Binding = struct { name: Span, target: Expr };
+// Spreads stay in source order among ChildArg entries. The name marks the
+// ellipsis for diagnostics and value.expr holds the resolved operand.
+pub const Property = struct { name: Span, value: Value, spread: bool = false };
+// Only bind_group consumes a choice from the element's value expression.
+pub const Binding = struct { name: Span, target: Expr, choice: ?Expr = null };
 pub const Handler = union(enum) { named: Span, deferred: Expr };
 pub const Callback = struct { name: Span, handler: Handler };
 pub const Event = struct {
@@ -93,6 +96,11 @@ pub const ElementArg = union(enum) {
     event: Event,
     bind_value: Binding,
     bind_checked: Binding,
+    bind_group: Binding,
+    bind_open: Binding,
+    bind_position: Binding,
+    bind_selected_index: Binding,
+    bind_amount: Binding,
     bind_this: Binding,
 };
 pub const ChildArg = union(enum) { prop: Property, bind_prop: Binding, callback: Callback, bind_this: Binding };

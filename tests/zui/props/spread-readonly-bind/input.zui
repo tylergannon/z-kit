@@ -1,0 +1,5 @@
+<script lang="zig">
+const Child = @import("Child.zui");
+pub const Props = struct { selected: zui_g.ReadSignal(bool) };
+</script>
+<Child {...props} bind:selected={selected} />
