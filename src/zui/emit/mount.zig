@@ -126,7 +126,15 @@ fn contents(w: *Writer, pass: out.Pass, site: plan.Site, e: plan.Element) src.Er
         .effect_attr => |prop| try effect(w, pass, site, .{ .attr = prop }),
         .class => |classes| try effect(w, pass, site, .{ .classes = classes }),
         .event => |ev| try listeners.event(w, pass, site, ev),
-        .bind_checked, .bind_value, .bind_this => |binding| try listeners.binding(w, pass, site, binding),
+        .bind_value,
+        .bind_checked,
+        .bind_group,
+        .bind_open,
+        .bind_position,
+        .bind_selected_index,
+        .bind_amount,
+        .bind_this,
+        => |binding| try listeners.binding(w, pass, site, binding),
     };
     const name = try std.fmt.allocPrint(w.source.arena, "zui_{s}", .{site.name});
     try body(w, pass, e.children, name, "null");

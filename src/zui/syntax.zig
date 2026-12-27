@@ -30,7 +30,10 @@ pub const Tag = struct {
     }
 };
 pub const Attribute = struct {
+    // Shorthand reuses the identifier span for both name and value.expr.
     name: Span,
+    // A spread is plain with name spanning "..." and value.expr spanning the operand.
+    spread: bool = false,
     directive: enum { plain, bind, class } = .plain,
     value: union(enum) { flag, literal: Span, expr: Span },
 

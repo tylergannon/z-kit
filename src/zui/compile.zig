@@ -68,6 +68,9 @@ fn lowerBody(s: *Source, scope: plan.Scope, nodes: syntax.Body) src.Error!plan.B
 
 fn element(s: *Source, scope: plan.Scope, tag: syntax.Tag) src.Error!plan.Element {
     const kind = tag.element(s) orelse return s.fail(tag.name.start, "unknown element <{s}>", .{tag.name.text(s)});
+    for (tag.attrs) |attr| {
+        if (attr.spread) return s.fail(attr.name.start, "prop spreads require a component", .{});
+    }
     const limit: ?usize = switch (kind) {
         .field, .checkbox, .separator, .spinner, .icon, .surface, .@"switch", .select, .number, .search, .progress => 0,
         .heading, .button, .toggle, .link, .scroll, .popover, .window, .list_item => 1,
