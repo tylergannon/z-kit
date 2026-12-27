@@ -1,0 +1,3 @@
+tests/zui/bindings/bind-group-with-group/input.zui:1:28: error: 'group' cannot be combined with 'bind:group'
+<toggle group="theme" bind:group={theme} value={.dark} />
+                           ^

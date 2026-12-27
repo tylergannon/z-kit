@@ -95,8 +95,54 @@ fn deferred(w: *Writer, expr: plan.Expr, defs: plan.Constants, captures: []const
     try w.write(";\n");
 }
 
+// Only handles cross the mount boundary. In particular, a keyed row can
+// publish another choice without remounting its listener.
+fn choiceEvaluator(w: *Writer, site: plan.Site, choice: plan.Expr, defs: plan.Constants, captures: []const plan.Reference) src.Error!void {
+    const first = w.pos;
+    try w.print("const zui_Choice_{s} = struct {{ state: zui_Slot", .{site.name});
+    for (captures, 0..) |ref, i| {
+        try w.print(", v{d}: @TypeOf(@as({s}, undefined).get(\"{f}\"))", .{ i, ref.symbol.frame orelse w.locals.?, std.zig.fmtString(ref.symbol.name.text(w.source)) });
+    }
+    try w.write(" };\n");
+    try w.print("fn zui_choice_{s}(zui_ctx: zui_Choice_{s}, comptime zui_Value: type, comptime zui_tracked: bool) anyerror!zui_Value {{\n", .{ site.name, site.name });
+    try w.write(
+        \\    const zui_pin = (zui_ctx.state.get() orelse return error.Disposed).clone();
+        \\    defer zui_pin.deinit();
+        \\    const props = zui_pin.get().props;
+        \\    _ = &props;
+        \\    const zui_runtime = zui_ctx.state.rt;
+        \\    const zui_observer = zui_runtime.observer;
+        \\    if (!zui_tracked) zui_runtime.observer = null;
+        \\    defer if (!zui_tracked) { zui_runtime.observer = zui_observer; };
+        \\
+    );
+    for (captures, 0..) |ref, i| {
+        const start = w.pos;
+        try w.print("    const zui_local_{d} = ", .{i});
+        if (ref.symbol.kind == .parameter) {
+            try w.print("zui_ctx.v{d};\n", .{i});
+        } else {
+            try w.print("try if (zui_tracked) zui_ctx.v{d}.get() else zui_ctx.v{d}.getUntracked();\n", .{ i, i });
+        }
+        try w.mark(start, ref.token.start, .start);
+    }
+    try state.constants(w, defs.ordered.items, "    ", .{ .captures = captures });
+    try w.write("    return @as(zui_Value, ");
+    try state.emitExpression(w, choice, .{ .captures = captures });
+    try w.write(");\n}\n");
+    try w.mark(first, choice.span.start, .start);
+}
+
 pub fn binding(w: *Writer, pass: output.Pass, site: plan.Site, bind: plan.Binding) src.Error!void {
-    if (pass != .mount) return;
+    var choices: plan.Constants = .{};
+    const captures: []const plan.Reference = if (bind.choice) |choice| blk: {
+        try choices.add(w.source.arena, choice);
+        break :blk try locals(w, choice, choices);
+    } else &.{};
+    if (pass == .declarations) {
+        if (bind.choice) |choice| try choiceEvaluator(w, site, choice, choices, captures);
+        return;
+    }
     const first = w.pos;
     try w.write(
         \\    {
@@ -114,8 +160,29 @@ pub fn binding(w: *Writer, pass: output.Pass, site: plan.Site, bind: plan.Bindin
         try w.write("        ");
         try state.expression(w, bind.target);
         try w.print(" = zui_{s};\n", .{site.name});
+    } else if (bind.choice != null) {
+        try w.write("        const zui_target = ");
+        try state.expression(w, bind.target);
+        try w.write(";\n");
+        const check = w.pos;
+        try w.write("        if (comptime zui_rt.groupTargetHasPointers(@TypeOf(zui_target))) @compileError(\"bind:group requires a value type without pointers\");\n");
+        try w.mark(check, bind.target.span.start, .start);
+        try w.print("        const zui_choice_ctx = zui_Choice_{s}{{ .state = zui_state", .{site.name});
+        for (captures, 0..) |ref, i| {
+            try w.print(", .v{d} = ", .{i});
+            try state.local(w, ref.symbol, "zui_locals");
+        }
+        try w.write(" };\n");
+        try w.print("        try zui_rt.bindGroup(zui_owner, zui_doc, zui_{s}, zui_target, zui_choice_ctx, zui_choice_{s});\n", .{ site.name, site.name });
     } else {
-        const helper = if (std.mem.eql(u8, name, "value")) "bindValue" else "bindChecked";
+        const helper = switch (std.meta.stringToEnum(enum { value, checked, open, position, selected_index, amount }, name).?) {
+            .value => "bindValue",
+            .checked => "bindChecked",
+            .open => "bindOpen",
+            .position => "bindPosition",
+            .selected_index => "bindSelectedIndex",
+            .amount => "bindAmount",
+        };
         try w.print("        try zui_rt.{s}(zui_owner, zui_doc, zui_{s}, ", .{ helper, site.name });
         try state.expression(w, bind.target);
         try w.write(");\n");

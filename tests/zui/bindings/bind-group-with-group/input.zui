@@ -1,0 +1,1 @@
+<toggle group="theme" bind:group={theme} value={.dark} />

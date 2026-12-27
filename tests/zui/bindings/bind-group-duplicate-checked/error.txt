@@ -1,0 +1,3 @@
+tests/zui/bindings/bind-group-duplicate-checked/input.zui:1:43: error: duplicate attribute 'checked'
+<toggle bind:group={theme} value={.dark} {checked} />
+                                          ^

@@ -1,0 +1,3 @@
+tests/zui/bindings/bind-group-literal-value/input.zui:1:11: error: 'bind:group' requires a braced value={choice}
+<checkbox value="dark" bind:group={theme} />
+          ^

@@ -1,0 +1,3 @@
+tests/zui/bindings/bind-group-invalid-element/input.zui:1:28: error: invalid binding 'bind:group' on <button>
+<button value={.dark} bind:group={theme} />
+                           ^
