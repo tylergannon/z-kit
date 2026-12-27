@@ -1,0 +1,3 @@
+tests/zui/bindings/bind-open-duplicate/input.zui:1:26: error: duplicate attribute 'open'
+<window open="true" bind:open />
+                         ^

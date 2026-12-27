@@ -1,0 +1,13 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+pub const Props = struct { open: g.RwSignal(bool), menu: g.RwSignal(bool) };
+</script>
+<window id="window" bind:open>
+    <column>
+        <toggle id="button" bind:checked={menu} />
+        {#if try menu.get()}
+            {@const visible = props.menu}
+            <popover id="menu" bind:open={visible} />
+        {/if}
+    </column>
+</window>

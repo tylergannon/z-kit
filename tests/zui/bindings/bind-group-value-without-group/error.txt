@@ -1,0 +1,3 @@
+tests/zui/bindings/bind-group-value-without-group/input.zui:1:11: error: 'value' on <checkbox> requires bind:group
+<checkbox value={.dark} />
+          ^
