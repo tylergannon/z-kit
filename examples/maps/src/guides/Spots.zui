@@ -40,16 +40,17 @@ fn offer(self: *Self, spot: Spot, info: Info) ![]const u8 {
 </script>
 
 {#snippet menu(spot, word, info)}
+    {@const current = try info.get()}
     <popover open={try opened.get() == spot} onclick={event.stopPropagation()}
              ontoggle={if (!event.data.toggle and try opened.getUntracked() == spot) try opened.set(null)}>
         <column class="menu" min_width="250">
-            {#if (try info.get()).offer}
+            {#if current.offer}
                 <button class="item" onclick={try choose(.{ .spot = spot, .request = .use_open })}>
-                    <label ellipsize="end" max_width="48">{try offer(spot, try info.get())}</label>
+                    <label ellipsize="end" max_width="48">{try offer(spot, current)}</label>
                 </button>
             {/if}
             <button class="item" onclick={try choose(.{ .spot = spot, .request = .middle })}><label>Use the Middle of the Map</label></button>
-            {#if (try info.get()).set}
+            {#if current.set}
                 <button class="item" onclick={try choose(.{ .spot = spot, .request = .clear })}><label>Clear {word}</label></button>
             {/if}
             <label class="dim spot-hint" wrap="word_char" max_width="80">Or open any place or pin, or right-click the map, and choose Set as {word}.</label>
@@ -57,19 +58,20 @@ fn offer(self: *Self, spot: Spot, info: Info) ![]const u8 {
     </popover>
 {/snippet}
 {#snippet pair(spot, word, unset, change, kind, info)}
+    {@const current = try info.get()}
     <row class="linked">
-        <button class="spot" class:unset={!(try info.get()).set} grow
-                tooltip={try tip(spot, word, try info.get())} a11y_label={if ((try info.get()).set) word else unset}
-                onclick={if ((try info.get()).set) try choose(.{ .spot = spot, .request = .go }) else try opened.set(spot)}>
+        <button class="spot" class:unset={!current.set} grow
+                tooltip={try tip(spot, word, current)} a11y_label={if (current.set) word else unset}
+                onclick={if (current.set) try choose(.{ .spot = spot, .request = .go }) else try opened.set(spot)}>
             <row gap="6">
                 <surface kind={kind} min_width="16" min_height="16" align="center" passthrough />
-                <label ellipsize="end" max_width="48" grow>{if ((try info.get()).set) word else unset}</label>
-                {#if !(try info.get()).set}
+                <label ellipsize="end" max_width="48" grow>{if (current.set) word else unset}</label>
+                {#if !current.set}
                     {@render menu(spot, word, info)}
                 {/if}
             </row>
         </button>
-        {#if (try info.get()).set}
+        {#if current.set}
             <button class="spot-more" tooltip={change} a11y_label={change} onclick={try opened.set(spot)}>
                 <row justify="center">
                     <label>⋯</label>

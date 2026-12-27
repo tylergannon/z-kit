@@ -75,19 +75,20 @@ fn detail(self: *Self) ![]const u8 {
     return self.detail_buf[0..n];
 }
 </script>
+{@const stop = try visit.get()}
 <column class="visit" class:inspected={try inspected.get() == id}
         draggable={try dragPayload()} ondrop={try drop(action, event.data.drop.payload, id)}>
-    {#if (try visit.get()).number > 1}
-        <label class="leg" ellipsize="end" max_width="64">{std.mem.sliceTo(&(try visit.get()).leg, 0)}</label>
+    {#if stop.number > 1}
+        <label class="leg" ellipsize="end" max_width="64">{std.mem.sliceTo(&stop.leg, 0)}</label>
     {/if}
     <row class="visit-line" gap="8">
         <button class="visit-details" grow onclick={try action.call(.{ .inspect = id })}>
             <row gap="8">
                 <label class="visit-number" align="start" justify="center" tooltip="Drag to change the order"
-                       class:start={(try visit.get()).number == 1 and !(try visit.get()).last}
-                       class:end={(try visit.get()).number > 1 and (try visit.get()).last}>{try number()}</label>
+                       class:start={stop.number == 1 and !stop.last}
+                       class:end={stop.number > 1 and stop.last}>{try number()}</label>
                 <column gap="1" grow>
-                    <label class="row-name" ellipsize="end" max_width="64">{(try visit.get()).place orelse if ((try visit.get()).label.len != 0) (try visit.get()).label.slice() else "A place not on this map"}</label>
+                    <label class="row-name" ellipsize="end" max_width="64">{stop.place orelse if (stop.label.len != 0) stop.label.slice() else "A place not on this map"}</label>
                     {#if (try detail()).len != 0}
                         <label class="dim" ellipsize="end" max_width="64">{try detail()}</label>
                     {/if}
@@ -95,9 +96,9 @@ fn detail(self: *Self) ![]const u8 {
             </row>
         </button>
         <button class="visit-tool" align="center" tooltip="Visit earlier" a11y_label="Visit earlier"
-                disabled={(try visit.get()).number <= 1} onclick={try action.call(.{ .earlier = id })}>↑</button>
+                disabled={stop.number <= 1} onclick={try action.call(.{ .earlier = id })}>↑</button>
         <button class="visit-tool" align="center" tooltip="Visit later" a11y_label="Visit later"
-                disabled={(try visit.get()).last} onclick={try action.call(.{ .later = id })}>↓</button>
+                disabled={stop.last} onclick={try action.call(.{ .later = id })}>↓</button>
         <button class="visit-tool" align="center" tooltip="Remove this visit" a11y_label="Remove this visit"
                 onclick={try action.call(.{ .remove = id })}>✕</button>
     </row>
