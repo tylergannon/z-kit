@@ -6,18 +6,23 @@ const ui = @import("z_kit").native;
 pub const Document = ui.Document;
 pub const Node = ui.Node;
 
-/// Complete the typed arguments after the caller has assigned supplied props.
-/// The caller owns the diagnostic so it can point to the component tag.
+/// Fill defaults after the caller assigns supplied props. Return missing
+/// required names in declaration order for a diagnostic at the component tag.
 pub inline fn finishProps(comptime P: type, args: *P, comptime sources: []const type) ?[]const u8 {
     const fields = @typeInfo(P).@"struct";
+    comptime var missing: ?[]const u8 = null;
     inline for (fields.field_names, fields.field_attrs, fields.field_types) |name, attrs, T| {
         inline for (sources) |S| {
             if (@hasField(S, name)) break;
         } else {
-            @field(args.*, name) = attrs.defaultValue(T) orelse return name;
+            if (comptime attrs.defaultValue(T)) |value| {
+                @field(args.*, name) = value;
+            } else {
+                missing = if (missing) |names| names ++ ", " ++ name else name;
+            }
         }
     }
-    return null;
+    return missing;
 }
 
 /// Hold instance storage until both its Owner and any executing handler release it.
@@ -751,9 +756,14 @@ pub fn bindAmount(owner: g.Owner, doc: *Document, node: Node, target: anytype) !
 
 /// The model selects every option whose live choice equals its value.
 pub fn bindGroup(owner: g.Owner, doc: *Document, node: Node, target: anytype, context: anytype, comptime eval_choice: anytype) !void {
-    comptime if (containsPointer(bindingValue(@TypeOf(target))))
+    comptime if (groupTargetHasPointers(@TypeOf(target)))
         @compileError("bind:group requires a value type without pointers");
     try bindCopy(.checked, owner, doc, node, target, context, eval_choice);
+}
+
+/// Generated callers use this check to anchor the diagnostic at the binding.
+pub fn groupTargetHasPointers(comptime Target: type) bool {
+    return containsPointer(bindingValue(Target));
 }
 
 fn containsPointer(comptime T: type) bool {
@@ -974,7 +984,7 @@ pub fn bindValue(owner: g.Owner, doc: *Document, node: Node, target: anytype) !v
     _ = try g.RenderEffect.new(binding, context, Context.render);
 }
 
-test "finishProps fills only absent defaults and returns the first required field" {
+test "finishProps fills only absent defaults and lists all missing required fields" {
     const Props = struct {
         title: []const u8,
         count: u32 = 3,
@@ -993,12 +1003,12 @@ test "finishProps fills only absent defaults and returns the first required fiel
     try std.testing.expectEqual(Props{ .title = "from spread", .count = 13, .id = 6 }, args);
 
     args = undefined;
-    try std.testing.expectEqualStrings("title", finishProps(Props, &args, &.{}).?);
-    args.title = "supplied";
-    try std.testing.expectEqualStrings("id", finishProps(Props, &args, &.{@TypeOf(.{ .title = {} })}).?);
+    try std.testing.expectEqualStrings("title, id", finishProps(Props, &args, &.{}).?);
     try std.testing.expectEqual(@as(u32, 3), args.count);
     try std.testing.expectEqual(null, args.omitted);
     try std.testing.expectEqual(@as(?u32, 5), args.fallback);
+    args.title = "supplied";
+    try std.testing.expectEqualStrings("id", finishProps(Props, &args, &.{@TypeOf(.{ .title = {} })}).?);
 
     args = .{ .title = "full spread", .id = 17, .fallback = null };
     try std.testing.expectEqual(null, finishProps(Props, &args, &.{Props}));
@@ -1462,6 +1472,6 @@ test "bindOpen skips projection when a write closes its Owner synchronously" {
 test "group choice pointer detection traverses nested value types" {
     const NestedPointer = struct { choice: [1]?union(enum) { value: u32, bytes: []const u8 } };
     const NestedValue = struct { choice: [1]?union(enum) { value: u32, empty: void } };
-    try std.testing.expect(comptime containsPointer(NestedPointer));
-    try std.testing.expect(!comptime containsPointer(NestedValue));
+    try std.testing.expect(comptime groupTargetHasPointers(g.RwSignal(NestedPointer)));
+    try std.testing.expect(!comptime groupTargetHasPointers(*g.RwSignal(NestedValue)));
 }
