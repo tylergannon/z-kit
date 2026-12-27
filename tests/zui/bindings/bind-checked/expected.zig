@@ -25,7 +25,7 @@ pub fn mount(zui_owner: zui_g.Owner, zui_doc: *zui_ui.Document, zui_parent: zui_
         defer zui_pin.deinit();
         const props = zui_pin.get().props;
         _ = &props;
-        try zui_rt.bindChecked(zui_owner, zui_doc, zui_root_checkbox_1, props.enabled);
+        try zui_rt.bindChecked(zui_owner, zui_doc, zui_root_checkbox_1, zui_pin.get().props.enabled);
     }
     try zui_doc.insert(zui_parent, zui_fragment, zui_before);
 }

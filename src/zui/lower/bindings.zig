@@ -60,7 +60,12 @@ pub fn lower(s: *src.Source, scope: plan.Scope, kind: ui.Element, attrs: []const
             if (attr.value != .expr) return s.fail(at, "'bind:{s}' requires a braced target", .{name});
             const binding: plan.Binding = .{
                 .name = attr.name,
-                .target = try script.expression(s, scope, attr.value.expr),
+                // bind:this assigns immediately. Retained targets can borrow
+                // from props, so resolve them against pinned component state.
+                .target = if (target == .this)
+                    try script.expression(s, scope, attr.value.expr)
+                else
+                    try script.initializer(s, scope, attr.value.expr),
                 .choice = if (target == .group) try script.expression(s, scope, choice.?) else null,
             };
             args[count] = switch (target) {

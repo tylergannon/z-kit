@@ -48,7 +48,7 @@ pub fn mount(zui_owner: zui_g.Owner, zui_doc: *zui_ui.Document, zui_parent: zui_
         defer zui_pin.deinit();
         const props = zui_pin.get().props;
         _ = &props;
-        try zui_rt.bindChecked(zui_owner, zui_doc, zui_root_toggle_1, props.checked);
+        try zui_rt.bindChecked(zui_owner, zui_doc, zui_root_toggle_1, zui_pin.get().props.checked);
     }
     try zui_rt.listen(zui_owner, zui_doc, zui_root_toggle_1, .toggle, zui_state, zui_onchange_root_toggle_1);
     const zui_root_toggle_1_text_1 = try zui_doc.createText("Tools");
