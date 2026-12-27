@@ -204,12 +204,12 @@ fn noticeText(self: *Self, n: Notice) ![]const u8 {
 }
 </script>
 
-{@const journey = try travel.get()}
-{@const visit_ids = try ids.get()}
-{@const totals = try summary.get()}
-{@const routes = try choices.get()}
-{@const visit = try inspection.get()}
-{@const track = try trail.get()}
+{@const travel = try props.travel.get()}
+{@const ids = try props.ids.get()}
+{@const summary = try props.summary.get()}
+{@const choices = try props.choices.get()}
+{@const inspection = try props.inspection.get()}
+{@const trail = try props.trail.get()}
 <column class="trip-panel" min_width={width} grow="false">
     <field id="trip-name" class="trip-name" placeholder="Name this trip" a11y_label="Trip name" max_bytes="40"
            value={(try name.get()).slice()} oninput={try editName(event.data.edit)}
@@ -237,51 +237,51 @@ fn noticeText(self: *Self, n: Notice) ![]const u8 {
         </row>
     {/if}
     <row class="linked mode-switch" equal>
-        <toggle group="travel" checked={journey.mode == .walking} onchange={if (event.data.toggle) try action.call(.{ .mode = .walking })}>Walk</toggle>
-        <toggle group="travel" checked={journey.mode == .cycling} onchange={if (event.data.toggle) try action.call(.{ .mode = .cycling })}>Cycle</toggle>
-        <toggle group="travel" checked={journey.mode == .driving} onchange={if (event.data.toggle) try action.call(.{ .mode = .driving })}>Drive</toggle>
+        <toggle group="travel" checked={travel.mode == .walking} onchange={if (event.data.toggle) try action.call(.{ .mode = .walking })}>Walk</toggle>
+        <toggle group="travel" checked={travel.mode == .cycling} onchange={if (event.data.toggle) try action.call(.{ .mode = .cycling })}>Cycle</toggle>
+        <toggle group="travel" checked={travel.mode == .driving} onchange={if (event.data.toggle) try action.call(.{ .mode = .driving })}>Drive</toggle>
     </row>
-    {#if !journey.far}
+    {#if !travel.far}
         <row class="trip-option">
-            <checkbox a11y_label={optionText(journey.mode)} checked={journey.option}
+            <checkbox a11y_label={optionText(travel.mode)} checked={travel.option}
                       onchange={try action.call(.{ .option = event.data.toggle })} />
-            <button class="check-caption" focusable="false" onclick={try action.call(.{ .option = !journey.option })}>{optionText(journey.mode)}</button>
+            <button class="check-caption" focusable="false" onclick={try action.call(.{ .option = !travel.option })}>{optionText(travel.mode)}</button>
         </row>
     {/if}
     <row gap="6">
-        <label class="trip-summary" grow justify="start" wrap="word" max_width="120" hidden={visit_ids.len == 0}>{try summaryText(totals)}</label>
+        <label class="trip-summary" grow justify="start" wrap="word" max_width="120" hidden={ids.len == 0}>{try summaryText(summary)}</label>
         {#if try busy.get()}
             <spinner class="trip-spinner" align="center" tooltip="Working out directions" />
         {/if}
-        <button class="show-all" align="center" tooltip="Fit the whole trip on the map" hidden={visit_ids.len == 0}
+        <button class="show-all" align="center" tooltip="Fit the whole trip on the map" hidden={ids.len == 0}
                 onclick={try action.call(.show_all)}>Show All</button>
     </row>
-    {#if totals.count >= 2 and totals.status == .ready}
-        <label class="trip-source" wrap="word" max_width="144">{if (totals.service) "From the routing service · times are without traffic" else "Worked out on this computer · no connection used"}{if (totals.choice_gone) "\nThe route you chose before is not offered now. This is the one suggested." else ""}</label>
-    {:else if totals.status == .failed}
+    {#if summary.count >= 2 and summary.status == .ready}
+        <label class="trip-source" wrap="word" max_width="144">{if (summary.service) "From the routing service · times are without traffic" else "Worked out on this computer · no connection used"}{if (summary.choice_gone) "\nThe route you chose before is not offered now. This is the one suggested." else ""}</label>
+    {:else if summary.status == .failed}
         <column class="trip-trouble" gap="6">
-            <label wrap="word" max_width="144">{std.mem.sliceTo(&totals.trouble, 0)}</label>
-            {#if totals.retry}
+            <label wrap="word" max_width="144">{std.mem.sliceTo(&summary.trouble, 0)}</label>
+            {#if summary.retry}
                 <button justify="start" tooltip="Ask the routing service for these directions again" onclick={try action.call(.retry)}>Try Again</button>
             {/if}
         </column>
     {/if}
-    {#if routes.shown}
-        <row class="linked route-choice" equal class:stale={routes.stale} disabled={routes.stale}>
-            <toggle group="route" checked={!routes.alternate} tooltip={routeTip(!routes.alternate)}
+    {#if choices.shown}
+        <row class="linked route-choice" equal class:stale={choices.stale} disabled={choices.stale}>
+            <toggle group="route" checked={!choices.alternate} tooltip={routeTip(!choices.alternate)}
                     onchange={if (event.data.toggle) try action.call(.{ .alternate = false })}>
                 <column align="center">
-                    <label justify="center" ellipsize="end" max_width="192">Route A · {std.mem.sliceTo(&routes.duration[0], 0)}</label>
-                    <label justify="center" ellipsize="end" max_width="192">{std.mem.sliceTo(&routes.distance[0], 0)}</label>
+                    <label justify="center" ellipsize="end" max_width="192">Route A · {std.mem.sliceTo(&choices.duration[0], 0)}</label>
+                    <label justify="center" ellipsize="end" max_width="192">{std.mem.sliceTo(&choices.distance[0], 0)}</label>
                 </column>
             </toggle>
-            <toggle group="route" checked={routes.alternate} disabled={!routes.has_alternate}
-                    tooltip={routeTip(routes.alternate)} onchange={if (event.data.toggle) try action.call(.{ .alternate = true })}>
+            <toggle group="route" checked={choices.alternate} disabled={!choices.has_alternate}
+                    tooltip={routeTip(choices.alternate)} onchange={if (event.data.toggle) try action.call(.{ .alternate = true })}>
                 <column align="center">
-                    {#if routes.has_alternate}
-                        <label justify="center" ellipsize="end" max_width="192">Route B · {std.mem.sliceTo(&routes.duration[1], 0)}</label>
-                        <label justify="center" ellipsize="end" max_width="192">{std.mem.sliceTo(&routes.distance[1], 0)}</label>
-                        <label class="comparison-text" justify="center" ellipsize="end" max_width="208">{std.mem.sliceTo(&routes.comparison, 0)}</label>
+                    {#if choices.has_alternate}
+                        <label justify="center" ellipsize="end" max_width="192">Route B · {std.mem.sliceTo(&choices.duration[1], 0)}</label>
+                        <label justify="center" ellipsize="end" max_width="192">{std.mem.sliceTo(&choices.distance[1], 0)}</label>
+                        <label class="comparison-text" justify="center" ellipsize="end" max_width="208">{std.mem.sliceTo(&choices.comparison, 0)}</label>
                     {:else}
                         <label justify="center">No other route</label>
                     {/if}
@@ -289,21 +289,21 @@ fn noticeText(self: *Self, n: Notice) ![]const u8 {
             </toggle>
         </row>
     {/if}
-    {#if visit_ids.len != 0}
+    {#if ids.len != 0}
         <scroll grow>
             <column>
                 <column class="trip-list" id="trip-visits">
-                    {#each visit_ids as visit_id (visit_id)}
+                    {#each ids as visit_id (visit_id)}
                         <VisitRow id={visit_id} visits={visits} inspected={inspected} action={visit_action} />
                     {/each}
                 </column>
                 <row class="trip-reorder" id="trip-reorder" ondrop={try VisitRow.drop(visit_action, event.data.drop.payload, null)}>
-                    <button class="trip-reverse" hidden={visit_ids.len < 2} tooltip="Make the trip the other way round: the last visit first" onclick={try action.call(.reverse)}>⇅ Reverse</button>
-                    <button class="trip-reverse" hidden={visit_ids.len < 3} tooltip="The first visit and the last change places. The visits between stay in order." onclick={try action.call(.swap)}>Swap Start and End</button>
+                    <button class="trip-reverse" hidden={ids.len < 2} tooltip="Make the trip the other way round: the last visit first" onclick={try action.call(.reverse)}>⇅ Reverse</button>
+                    <button class="trip-reverse" hidden={ids.len < 3} tooltip="The first visit and the last change places. The visits between stay in order." onclick={try action.call(.swap)}>Swap Start and End</button>
                 </row>
                 {#if (try directions.get()).steps.len != 0}
-                    <label class="section steps-head" disabled={routes.stale}>DIRECTIONS</label>
-                    <column id="trip-steps" class="steps" disabled={routes.stale}>
+                    <label class="section steps-head" disabled={choices.stale}>DIRECTIONS</label>
+                    <column id="trip-steps" class="steps" disabled={choices.stale}>
                         {#each (try directions.get()).steps as turn (turn.index)}
                             <StepRow index={turn.index} directions={directions} lit={lit} show={show_turn} />
                         {/each}
@@ -325,25 +325,25 @@ fn noticeText(self: *Self, n: Notice) ![]const u8 {
     {/if}
     {#if try inspected.get() != null}
         <column class="inspector" gap="4">
-            {#if visit.number == 0}
+            {#if inspection.number == 0}
                 <label class="section">VISIT REMOVED</label>
                 <label class="dim" wrap="word" max_width="240">{try removed()}</label>
             {:else}
                 <label class="section">{try heading()}</label>
-                <label class="insp-title" ellipsize="end" max_width="64">{visit.place orelse if (visit.label.len > 0) visit.label.slice() else "A place not on this map"}</label>
+                <label class="insp-title" ellipsize="end" max_width="64">{inspection.place orelse if (inspection.label.len > 0) inspection.label.slice() else "A place not on this map"}</label>
                 <column gap="6">
                     <field id="trip-note" placeholder="Add a note for this visit" a11y_label="Note for this visit" max_bytes="72"
-                           value={visit.note.slice()} oninput={try editNote(event.data.edit)}
+                           value={inspection.note.slice()} oninput={try editNote(event.data.edit)}
                            onreject={try note_error.set(try inspected.get())} class:error={try note_error.get() == try inspected.get()}
                            tooltip={if (try note_error.get() == try inspected.get()) rejected else ""} />
                     <row gap="6">
                         <row>
-                            <checkbox a11y_label="Arrive by" checked={visit.time[0] != 0} onchange={try action.call(.{ .arrive = event.data.toggle })} />
-                            <button class="check-caption" focusable="false" onclick={try action.call(.{ .arrive = visit.time[0] == 0 })}>Arrive by</button>
+                            <checkbox a11y_label="Arrive by" checked={inspection.time[0] != 0} onchange={try action.call(.{ .arrive = event.data.toggle })} />
+                            <button class="check-caption" focusable="false" onclick={try action.call(.{ .arrive = inspection.time[0] == 0 })}>Arrive by</button>
                         </row>
-                        <label class="arrival-time" grow>{if (visit.time[0] == 0) "any time" else std.mem.sliceTo(&visit.time, 0)}</label>
-                        <button class="step" a11y_label="Arrive 15 minutes earlier" tooltip="15 minutes earlier" disabled={visit.time[0] == 0} onclick={try action.call(.earlier)}>−</button>
-                        <button class="step" a11y_label="Arrive 15 minutes later" tooltip="15 minutes later" disabled={visit.time[0] == 0} onclick={try action.call(.later)}>+</button>
+                        <label class="arrival-time" grow>{if (inspection.time[0] == 0) "any time" else std.mem.sliceTo(&inspection.time, 0)}</label>
+                        <button class="step" a11y_label="Arrive 15 minutes earlier" tooltip="15 minutes earlier" disabled={inspection.time[0] == 0} onclick={try action.call(.earlier)}>−</button>
+                        <button class="step" a11y_label="Arrive 15 minutes later" tooltip="15 minutes later" disabled={inspection.time[0] == 0} onclick={try action.call(.later)}>+</button>
                     </row>
                 </column>
             {/if}
@@ -356,12 +356,12 @@ fn noticeText(self: *Self, n: Notice) ![]const u8 {
     <row class="trail" gap="6">
         <column gap="1" grow align="center">
             <label class="trail-title">Simulated GPS trail</label>
-            <label class="dim" ellipsize="end" max_width="64">{try statusText(track)}</label>
+            <label class="dim" ellipsize="end" max_width="64">{try statusText(trail)}</label>
         </column>
-        <button align="center" disabled={track.status != .recording and !track.routed}
-                tooltip={if (track.status == .recording) "Stop recording" else "Walk the route on show and record where the simulated GPS goes"}
-                onclick={try action.call(.record)}>{if (track.status == .recording) "Stop" else "Record"}</button>
-        <button align="center" disabled={track.status != .finished or track.count <= 1 or track.stale}
+        <button align="center" disabled={trail.status != .recording and !trail.routed}
+                tooltip={if (trail.status == .recording) "Stop recording" else "Walk the route on show and record where the simulated GPS goes"}
+                onclick={try action.call(.record)}>{if (trail.status == .recording) "Stop" else "Record"}</button>
+        <button align="center" disabled={trail.status != .finished or trail.count <= 1 or trail.stale}
                 tooltip="Save the recorded trail as a GPX file" onclick={try action.call(.export_trail)}>Export…</button>
     </row>
     <row class="trip-files" gap="6" equal>

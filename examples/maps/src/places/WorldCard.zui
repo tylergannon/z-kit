@@ -107,15 +107,15 @@ fn noteText(status: Note) []const u8 {
 }
 </script>
 
-{@const spot = try place.get()}
-{@const facts = try details.get()}
+{@const place = try props.place.get()}
+{@const details = try props.details.get()}
 <column class="card details world-card" class:under-title={props.under_title} gap="3" justify="start" align="start" min_width="324">
     <row class="world-heading" gap="8">
-        <label class="title" max_width="80" grow wrap="word_char">{spot.name.slice()}</label>
+        <label class="title" max_width="80" grow wrap="word_char">{place.name.slice()}</label>
         <button class="close" align="start" tooltip="Close (Esc)" a11y_label="Close details"
                 onclick={try on_action.call(.close)}><label justify="center">✕</label></button>
     </row>
-    <label class="kind" max_width="160" ellipsize="end" tooltip={try summary()}>{if (spot.kind.len + spot.near.len == 0) "Place" else try summary()}</label>
+    <label class="kind" max_width="160" ellipsize="end" tooltip={try summary()}>{if (place.kind.len + place.near.len == 0) "Place" else try summary()}</label>
     <row equal gap="6" class="actions world-actions">
         <button class="save" class:saved={try saved.get()}
                 tooltip={if (try saved.get()) (try save_text.get()).tip else "Keep this place in Saved, on this computer"}
@@ -138,8 +138,8 @@ fn noteText(status: Note) []const u8 {
                 onclick={try on_action.call(.copy_address)}>
             <label justify="center">{"Copy\nAddress"}</label>
         </button>
-        <button disabled={facts.website.len == 0}
-                tooltip={if (facts.website.len == 0) (try why()).site else facts.website.slice()}
+        <button disabled={details.website.len == 0}
+                tooltip={if (details.website.len == 0) (try why()).site else details.website.slice()}
                 onclick={try on_action.call(.website)}>
             <label justify="center">Website</label>
         </button>
@@ -153,39 +153,39 @@ fn noteText(status: Note) []const u8 {
             {#if (try why()).line.len != 0}
                 <label class="world-more" wrap="word_char">{(try why()).line}</label>
             {/if}
-            {#if !spot.coordinates_only}
+            {#if !place.coordinates_only}
                 <label class="body world-where" wrap="word_char" selectable>{try location()}</label>
             {/if}
-            {#if facts.status == .loading}
+            {#if details.status == .loading}
                 <row class="world-more-row" gap="6">
                     <spinner align="center" />
                     <label class="world-more" grow wrap="word_char">Loading more details…</label>
                 </row>
-            {:else if facts.status == .unavailable}
+            {:else if details.status == .unavailable}
                 <row class="world-more-row" gap="6">
                     <label class="world-more" grow wrap="word_char">More details unavailable</label>
                     <button class="world-tool" align="center" onclick={try on_action.call(.retry)}>Retry</button>
                 </row>
-            {:else if facts.status == .ready}
-                {#if facts.hours.len != 0}
+            {:else if details.status == .ready}
+                {#if details.hours.len != 0}
                     <label class="section">HOURS</label>
-                    <label class="body" selectable wrap="word_char">{facts.hours.slice()}</label>
+                    <label class="body" selectable wrap="word_char">{details.hours.slice()}</label>
                 {/if}
-                {#if facts.phone.len != 0}
+                {#if details.phone.len != 0}
                     <label class="section">PHONE</label>
-                    <label class="body" selectable wrap="word_char">{facts.phone.slice()}</label>
+                    <label class="body" selectable wrap="word_char">{details.phone.slice()}</label>
                 {/if}
-                {#if facts.cuisine.len != 0}
+                {#if details.cuisine.len != 0}
                     <label class="section">FOOD</label>
-                    <label class="body" selectable wrap="word_char">{facts.cuisine.slice()}</label>
+                    <label class="body" selectable wrap="word_char">{details.cuisine.slice()}</label>
                 {/if}
-                {#if facts.wheelchair.len != 0}
+                {#if details.wheelchair.len != 0}
                     <label class="section">ACCESS</label>
-                    <label class="body" selectable wrap="word_char">{facts.wheelchair.slice()}</label>
+                    <label class="body" selectable wrap="word_char">{details.wheelchair.slice()}</label>
                 {/if}
-                {#if !spot.has_address and (try details.get()).address.len != 0}
+                {#if !place.has_address and (try props.details.get()).address.len != 0}
                     <label class="section">ADDRESS</label>
-                    <label class="body" selectable wrap="word_char">{facts.address.slice()}</label>
+                    <label class="body" selectable wrap="word_char">{details.address.slice()}</label>
                 {/if}
             {/if}
         </column>
