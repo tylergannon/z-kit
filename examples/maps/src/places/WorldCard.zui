@@ -183,7 +183,7 @@ fn noteText(status: Note) []const u8 {
                     <label class="section">ACCESS</label>
                     <label class="body" selectable wrap="word_char">{details.wheelchair.slice()}</label>
                 {/if}
-                {#if !place.has_address and (try props.details.get()).address.len != 0}
+                {#if !place.has_address and details.address.len != 0}
                     <label class="section">ADDRESS</label>
                     <label class="body" selectable wrap="word_char">{details.address.slice()}</label>
                 {/if}

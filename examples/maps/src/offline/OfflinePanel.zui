@@ -48,7 +48,7 @@ fn totals(self: *Self) ![]const u8 {
     <scroll max_height="440" hidden={(try records.get()).items.count() == 0}>
         <column>
             {#each (try records.get()).items.keys() as area_id (area_id)}
-                <OfflineRow id={area_id} records={records} offline_only={offline_only} action={action} />
+                <OfflineRow id={area_id} {records} {offline_only} {action} />
             {/each}
         </column>
     </scroll>

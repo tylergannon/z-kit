@@ -3,6 +3,7 @@
 const std = @import("std");
 const g = @import("reactive_graph");
 const Vec = @import("reactive_stores").Vec;
+const Bound = @import("zui_rt").Bound;
 const Callback = @import("zui_rt").Callback;
 const VisitRow = @import("VisitRow.zui");
 const StepRow = @import("StepRow.zui");
@@ -10,7 +11,7 @@ const StepRow = @import("StepRow.zui");
 pub const width = 316;
 pub const Name = Vec(u8, 40);
 pub const Mode = enum { walking, cycling, driving };
-pub const Travel = struct { mode: Mode, option: bool, far: bool };
+pub const Travel = struct { option: bool, far: bool };
 pub const Ends = struct { home: bool, work: bool };
 pub const Summary = struct {
     count: u8,
@@ -56,7 +57,7 @@ pub const Notice = union(enum) {
     confirm_new: u8,
 };
 pub const Action = union(enum) {
-    name: []const u8, mode: Mode, option: bool, alternate: bool,
+    name: []const u8, option: bool, alternate: bool,
     home_from, home_to, work_from, work_to, show_all, retry, from_saved, reverse, swap,
     note: []const u8, arrive: bool, earlier, later,
     record, export_trail, new, save, reopen, merge,
@@ -64,6 +65,7 @@ pub const Action = union(enum) {
 pub const Props = struct {
     name: g.Memo(Name),
     travel: g.Memo(Travel),
+    travel_mode: Bound(Mode),
     ends: g.Memo(Ends),
     saved: g.Memo(usize),
     summary: g.Memo(Summary),
@@ -237,15 +239,15 @@ fn noticeText(self: *Self, n: Notice) ![]const u8 {
         </row>
     {/if}
     <row class="linked mode-switch" equal>
-        <toggle group="travel" checked={travel.mode == .walking} onchange={if (event.data.toggle) try action.call(.{ .mode = .walking })}>Walk</toggle>
-        <toggle group="travel" checked={travel.mode == .cycling} onchange={if (event.data.toggle) try action.call(.{ .mode = .cycling })}>Cycle</toggle>
-        <toggle group="travel" checked={travel.mode == .driving} onchange={if (event.data.toggle) try action.call(.{ .mode = .driving })}>Drive</toggle>
+        <toggle id="travel-walking" bind:group={travel_mode} value={.walking}>Walk</toggle>
+        <toggle bind:group={travel_mode} value={.cycling}>Cycle</toggle>
+        <toggle id="travel-driving" bind:group={travel_mode} value={.driving}>Drive</toggle>
     </row>
     {#if !travel.far}
         <row class="trip-option">
-            <checkbox a11y_label={optionText(travel.mode)} checked={travel.option}
+            <checkbox a11y_label={optionText(try travel_mode.get())} checked={travel.option}
                       onchange={try action.call(.{ .option = event.data.toggle })} />
-            <button class="check-caption" focusable="false" onclick={try action.call(.{ .option = !travel.option })}>{optionText(travel.mode)}</button>
+            <button class="check-caption" focusable="false" onclick={try action.call(.{ .option = !travel.option })}>{optionText(try travel_mode.get())}</button>
         </row>
     {/if}
     <row gap="6">
@@ -294,7 +296,7 @@ fn noticeText(self: *Self, n: Notice) ![]const u8 {
             <column>
                 <column class="trip-list" id="trip-visits">
                     {#each ids as visit_id (visit_id)}
-                        <VisitRow id={visit_id} visits={visits} inspected={inspected} action={visit_action} />
+                        <VisitRow id={visit_id} {visits} {inspected} action={visit_action} />
                     {/each}
                 </column>
                 <row class="trip-reorder" id="trip-reorder" ondrop={try VisitRow.drop(visit_action, event.data.drop.payload, null)}>
@@ -305,7 +307,7 @@ fn noticeText(self: *Self, n: Notice) ![]const u8 {
                     <label class="section steps-head" disabled={choices.stale}>DIRECTIONS</label>
                     <column id="trip-steps" class="steps" disabled={choices.stale}>
                         {#each (try directions.get()).steps as turn (turn.index)}
-                            <StepRow index={turn.index} directions={directions} lit={lit} show={show_turn} />
+                            <StepRow index={turn.index} {directions} {lit} show={show_turn} />
                         {/each}
                         {#if (try directions.get()).left_out != 0}
                             <label class="dim more-steps" wrap="word" max_width="144">{try moreText()}</label>

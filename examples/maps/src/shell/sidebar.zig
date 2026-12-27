@@ -88,6 +88,7 @@ pub const Sidebar = struct {
             .search = self.search_text.split()[0],
             .chips = &chips,
             .header = try .new(owner, self.app, header),
+            .mode = .fromMemo(try .new(owner, self.app, listMode), try .init(owner, self.app, chooseListMode)),
             .summary = try .new(owner, self.app, summary),
             .order = try .new(owner, self, order),
             .places = self.rows,
@@ -279,12 +280,21 @@ pub const Sidebar = struct {
             if (selected.contains(category)) mask |= @as(u8, 1) << @as(u3, @intCast(@backingInt(category)));
         }
         return .{
-            .mode = switch (try model.list_mode.get()) {
-                inline else => |mode| @field(sidebar.Mode, @tagName(mode)),
-            },
             .chips = mask,
             .typing = (try model.query.get()).len != 0,
         };
+    }
+
+    fn listMode(app: *App) !sidebar.Mode {
+        return switch (try app.browse.list_mode.get()) {
+            inline else => |tag| @field(sidebar.Mode, @tagName(tag)),
+        };
+    }
+
+    fn chooseListMode(app: *App, chosen: sidebar.Mode) !void {
+        try app.browse.list_mode.set(switch (chosen) {
+            inline else => |tag| @field(browse.ListMode, @tagName(tag)),
+        });
     }
 
     fn jumps(self: *Sidebar) ![]const sidebar.Line {
@@ -365,9 +375,6 @@ pub const Sidebar = struct {
             .key => |event| try self.searchKey(event),
             .focus => |focused| try w.focused.set(focused),
             .chip => |chip| try app.browse.setCategory(@fromBackingInt(@intCast(chip.id)), chip.checked),
-            .mode => |mode| try app.browse.list_mode.set(switch (mode) {
-                inline else => |tag| @field(browse.ListMode, @tagName(tag)),
-            }),
             .jump => |index| _ = try self.goJump(index),
             .street => |line| {
                 const found = try app.browse.streets.getUntracked();
