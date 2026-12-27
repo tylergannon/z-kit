@@ -9,7 +9,7 @@ Coordinate Claude (`claude-fable-5-2`, `claude-opus-5-6`) and Codex (`gpt-6.3-as
 
 ## Core Principles
 
-1. **Unit tests are never proof of done.** Builders use unit/fixture tests while iterating, never to state requirements or declare completion. Proof of done is driving the real app (`z-kit-maps`, `z-kit-sheets`) as a human user in Sway/GTK4 (`G_DEBUG=fatal-warnings`), viewing real `grim` screenshots, and verifying clean `owners=0 effects=0 guards=0 nodes=0 tasks=0` exits with zero regressions.
+1. **Automated and unit tests are necessary, never sufficient.** Builders use unit/fixture tests while iterating, and clean builds/leak checks are baseline hygiene — never a way to communicate requirements, never a release gate on their own, and never proof of done. No verification agent should ever treat passing automation as sufficient. Proof of done is driving the real app (`z-kit-maps`, `z-kit-sheets`) as a human user in Sway/GTK4 (`G_DEBUG=fatal-warnings`), viewing real `grim` screenshots, and verifying clean `owners=0 effects=0 guards=0 nodes=0 tasks=0` exits with zero usability regressions.
 2. **Continuous validation, not a 45-minute serial gate.** Run critics, cops, and live QA concurrently with builders so authors receive defects directly (`--to <dev> --cc coordinator`) while code is still warm. Cover surfaces methodically across passes rather than pausing every lane for an exhaustive gate on every commit.
 3. **Plan user promises, not technical specs.** Avoid premature implementation checklists that calcify into fake requirements. Avoid goal displacement. Keep `ZV_ABI_VERSION` stable (no pre-release version bumps) and enforce zero file-size or line-count caps (`docs/PARTITIONING.md`).
 4. **Contract first, then strictly file-disjoint lanes.** One integrator lands shared types/IR/rosters first, verified green, before parallel lanes open. Stage upstream lanes (e.g. parser + runtime) before downstream consumers (lowering + emitters) so every worktree runs real end-to-end fixtures without mocks. Skate ahead with independent lanes (e.g. template cleanups) while earlier waves run.
@@ -28,7 +28,7 @@ Give reviewers `--access full` so they can build and run scratch probes (`--acce
 - **Correctness & Seams Cop (`gpt-6.3-astra`):** Runs live scratch probes for edge cases, host echo/bubbling bugs, and boundary leaks (no app hacks in shared `src/zui/` or `src/native/`).
 - **Memory, Lifetime & Proof-Integrity Cop (`claude-opus-5-6`):** Audits `Owner` teardown order, OOM sweeps, pointer lifetimes, mutation-tests assertions, and verifies Rule 13 (every test actually compiles and exercises what it claims).
 - **Compiler Academic / Zcu Auditor (`gpt-6.3-astra`):** Empirically tests Zig `0.17.1` comptime idioms, source-map resolution (`zui --resolve`), and `Zcu` per-declaration hash stability.
-- **Continuous Build & Smoke Shepherd (`gpt-6.2-sol`):** Runs the full portable + GTK gate matrix on merged milestones (`PKG_CONFIG=false zig build test`, `test-zui`, `test-maps`, `test-sheets`, standalone builds, `tests/gtk/keyboard.py --native`).
+- **Continuous Build & Smoke Shepherd (`gpt-6.2-sol`):** Continuously runs baseline build, leak, and smoke hygiene on merged milestones (`PKG_CONFIG=false zig build test`, `test-zui`, `test-maps`, `test-sheets`, standalone builds, `tests/gtk/keyboard.py --native`) so regressions surface fast. Necessary hygiene, never sufficient for sign-off on its own.
 
 ## Operating `agent board`
 
