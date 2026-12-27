@@ -200,6 +200,8 @@ fn contains(names: []const String, name: String) bool {
 }
 
 pub fn addTests(b: *Build, gate: *Step, compiler: Compiler) void {
+    // Zig discovers inline tests only when the runtime is itself a test root.
+    gate.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "zui-runtime-unit", .root_module = compiler.runtime })).step);
     const runtime_tests = compiler.module(b.path("tests/zui/runtime.zig"));
     gate.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "zui-runtime", .root_module = runtime_tests })).step);
     discover(b, gate, compiler) catch |err| {
