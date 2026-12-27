@@ -4,6 +4,7 @@
 
 pub const Task = struct {
     run: *const fn (*Task) anyerror!void,
+    prev: ?*Task = null,
     next: ?*Task = null,
     queued: bool = false,
 };
@@ -37,9 +38,9 @@ pub const Executor = struct {
         if (task.queued) return;
         task.queued = true;
         self.pending += 1;
-        const tail = self.tail;
+        task.prev = self.tail;
         self.tail = task;
-        if (tail) |last| {
+        if (task.prev) |last| {
             last.next = task;
         } else {
             self.head = task;
@@ -51,22 +52,15 @@ pub const Executor = struct {
         if (self.on_wake) |wake| wake(self.context);
     }
 
+    /// Unlink a task in constant time. A queued task must belong to self.
     pub fn cancel(self: *Executor, task: *Task) void {
         if (!task.queued) return;
-        var prev: ?*Task = null;
-        var cursor = self.head;
-        while (cursor) |item| : (cursor = item.next) {
-            if (item == task) {
-                if (prev) |p| p.next = item.next else self.head = item.next;
-                if (self.tail == task) self.tail = prev;
-                task.next = null;
-                task.queued = false;
-                self.pending -= 1;
-                return;
-            }
-            prev = item;
-        }
-        unreachable;
+        if (task.prev) |prev| prev.next = task.next else self.head = task.next;
+        if (task.next) |next| next.prev = task.prev else self.tail = task.prev;
+        task.prev = null;
+        task.next = null;
+        task.queued = false;
+        self.pending -= 1;
     }
 
     /// Bound a turn to the initial queue length, including on self-wake.

@@ -1,6 +1,7 @@
 const std = @import("std");
 const native = @import("tests/native/build_steps.zig");
 const todo = @import("examples/todo/build_steps.zig");
+const sheets = @import("examples/sheets/build_steps.zig");
 const maps = @import("examples/maps/build_steps.zig");
 
 pub fn build(b: *std.Build) void {
@@ -55,14 +56,26 @@ pub fn build(b: *std.Build) void {
     );
 
     const gtk = maps.gtkPrerequisite(b, target);
+    const modules = if (gtk) |step| maps.gtkModules(b, b.path("hosts/gtk_support"), target, optimize, step) else null;
     todo.addGtk(b, root_mod, todo_app, gtk);
     maps.addSteps(b, .{
         .base = b.path("examples/maps"),
         .target = target,
         .optimize = optimize,
         .gtk = gtk,
+        .modules = modules,
         .run = b.step("run-maps", "Open the interactive GTK 4 Portland Maps window"),
         .tests = b.step("test-maps", "Run the GTK 4 Maps unit tests (no display needed)"),
+    });
+    sheets.addSteps(b, .{
+        .target = target,
+        .optimize = optimize,
+        .graph = graph.module("reactive_graph"),
+        .c = if (modules) |m| m.c else null,
+        .bridge = if (modules) |m| m.bridge else null,
+        .core = suite(b, portable, "sheets-core"),
+        .run = b.step("run-sheets", "Open Z-Kit Sheets in GTK 4"),
+        .tests = b.step("test-sheets", "Build Sheets and run its tests (no display needed)"),
     });
 }
 

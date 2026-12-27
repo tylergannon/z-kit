@@ -28,9 +28,14 @@ eight categories:
   concurrently in separate worktrees and merged cleanly with 0 overlapping
   files, fields, CSS, tests, build edits, or new `pub`s.
 
-Day-1 lanes for `examples/sheets` and `src/zui` open once each area lands its
-initial contract commit and passes the
-[two-worktree acceptance test](#the-two-worktree-acceptance-test).
+- **`examples/sheets`:** Formula syntax (`formula/{lexer,parser,syntax_tests}.zig`)
+  and Formula evaluation & SIMD reduce (`formula/{eval,reduce,eval_tests}.zig`)
+  ran concurrently in separate worktrees and merged cleanly via octopus merge
+  with 0 overlapping files, fields, `init`, teardown, CSS, tests, build edits,
+  or new `pub`s.
+
+Day-1 lanes for `src/zui` open once it lands its initial contract commit and
+passes the [two-worktree acceptance test](#the-two-worktree-acceptance-test).
 
 ## The diagnosis: rosters and shared invariants
 

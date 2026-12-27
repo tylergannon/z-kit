@@ -190,6 +190,21 @@ fn Handle(comptime T: type, comptime kind: Kind, comptime shared: bool) type {
             try Node.track(h);
         }
 
+        /// Includes staged subscriptions and skips stopped subscribers. The
+        /// cursor prunes expired edges it encounters before the first live edge.
+        /// Call outside subscriber traversal. This neither tracks nor publishes.
+        pub fn hasLiveSubscribers(self: Self) bool {
+            if (kind != .trigger or !shared) @compileError("requires an ArcTrigger");
+            const n = self.ref.get();
+            std.debug.assert(n.traversal.parent == null);
+            var cursor = n.subscribers.cursor();
+            while (cursor.next()) |subscriber| {
+                defer subscriber.deinit();
+                if (!subscriber.get().stopped) return true;
+            }
+            return false;
+        }
+
         fn borrow(self: Self, tracked: bool) !ReadGuard(T) {
             if (kind == .write or kind == .trigger) @compileError("not readable");
             const h = (try self.resolve()).clone();
