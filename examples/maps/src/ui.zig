@@ -47,44 +47,6 @@ pub fn ConnectionsOf(comptime capacity: usize) type {
     };
 }
 
-pub fn addClass(w: *c.GtkWidget, name: [*:0]const u8) void {
-    c.gtk_widget_add_css_class(w, name);
-}
-
-pub fn label(text: [*:0]const u8, class: ?[*:0]const u8) *c.GtkWidget {
-    const w = widget(c.gtk_label_new(text));
-    c.gtk_label_set_xalign(@ptrCast(w), 0);
-    c.gtk_widget_set_halign(w, c.GTK_ALIGN_START);
-    if (class) |name| addClass(w, name);
-    return w;
-}
-
-pub fn box(orientation: c.GtkOrientation, spacing: c_int) *c.GtkWidget {
-    return widget(c.gtk_box_new(orientation, spacing));
-}
-
-pub fn append(parent: *c.GtkWidget, child: *c.GtkWidget) void {
-    c.gtk_box_append(@ptrCast(parent), child);
-}
-
-pub fn setText(w: *c.GtkWidget, text: []const u8) void {
-    var buf: [1024]u8 = undefined;
-    const n = @min(text.len, buf.len - 1);
-    @memcpy(buf[0..n], text[0..n]);
-    buf[n] = 0;
-    c.gtk_label_set_text(@ptrCast(w), &buf);
-}
-
-pub fn setTextFmt(w: *c.GtkWidget, comptime fmt: []const u8, args: anytype) void {
-    var buf: [1024]u8 = undefined;
-    const text = std.mem.printSentinel(&buf, fmt, args, 0) catch return;
-    c.gtk_label_set_text(@ptrCast(w), text.ptr);
-}
-
-pub fn a11yName(w: *c.GtkWidget, text: [*:0]const u8) void {
-    c.gtk_accessible_update_property(@ptrCast(w), c.GTK_ACCESSIBLE_PROPERTY_LABEL, text, @as(c_int, -1));
-}
-
 /// GTK callbacks cannot return errors; a failed reactive write is logged, not hidden.
 pub fn report(result: anyerror!void) void {
     result catch |err| std.log.err("maps: {t}", .{err});
@@ -93,35 +55,6 @@ pub fn report(result: anyerror!void) void {
 /// Whether `adding` more bytes fit beside the `have` already there.
 pub fn roomFor(have: usize, adding: usize, capacity: usize) bool {
     return have + adding <= capacity;
-}
-
-/// Holds a text field to what is kept of it, counted the way it is kept: in
-/// bytes, not characters. Typing or pasting that would not fit whole is turned
-/// away, with the field marked, so that nothing is ever cut off behind the user's back.
-pub fn limitBytes(field: *c.GtkWidget, comptime capacity: usize) void {
-    const Limit = struct {
-        fn onInsert(editable: *c.GtkEditable, _: [*c]const u8, length: c_int, _: *c_int, _: ?*anyopaque) callconv(.c) void {
-            const text = c.gtk_editable_get_text(editable);
-            const have = std.mem.len(@as([*:0]const u8, text));
-            const owner = c.gtk_widget_get_parent(widget(editable)) orelse widget(editable);
-            if (roomFor(have, @intCast(@max(length, 0)), capacity)) {
-                c.gtk_widget_remove_css_class(owner, "error");
-                return;
-            }
-            c.g_signal_stop_emission_by_name(@ptrCast(editable), "insert-text");
-            c.gtk_widget_add_css_class(owner, "error");
-            c.gtk_widget_set_tooltip_text(owner, "No room for that: it would not fit whole, so nothing was added.");
-            c.gtk_widget_error_bell(owner);
-        }
-        fn onDelete(editable: *c.GtkEditable, _: c_int, _: c_int, _: ?*anyopaque) callconv(.c) void {
-            const owner = c.gtk_widget_get_parent(widget(editable)) orelse widget(editable);
-            c.gtk_widget_remove_css_class(owner, "error");
-            c.gtk_widget_set_tooltip_text(owner, null);
-        }
-    };
-    const inner = c.gtk_editable_get_delegate(@ptrCast(@alignCast(field))) orelse return;
-    connect(inner, "insert-text", Limit.onInsert, null);
-    connect(inner, "delete-text", Limit.onDelete, null);
 }
 
 test "text fits by its bytes, so a short-looking paste into a full field is turned away" {

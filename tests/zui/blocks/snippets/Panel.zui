@@ -1,0 +1,7 @@
+<script lang="zig">
+const rt = @import("zui_rt");
+pub const Props = struct { children: ?rt.Snippet = null };
+</script>
+<column>
+    {@render children()}
+</column>

@@ -1,204 +1,64 @@
-//! Owns the details card for one of Portland's places.
+//! Projects Portland's place data into the details card.
 const std = @import("std");
 const c = @import("c");
 const g = @import("reactive_graph");
-const guides_mod = @import("../guides/guides.zig");
+const guides = @import("../guides/guides.zig");
 const guides_ui = @import("../guides/guides_ui.zig");
 const hours = @import("hours.zig");
 const mapdata = @import("mapdata.zig");
-const render = @import("render.zig");
 const browse = @import("browse.zig");
-const state = @import("../state.zig");
 const trip = @import("../trips/trip.zig");
 const ui = @import("../ui.zig");
-const world_mod = @import("../places/world.zig");
-const App = state.App;
+const World = @import("../places/world.zig").World;
+const App = @import("../state.zig").App;
+const Window = @import("../shell/window.zig").Window;
+const Card = @import("portland/PlaceCard.zui");
 
-/// The card for one of Portland's places.
 pub const Details = struct {
     pub const width = 300;
 
     app: *App,
-    display: *c.GtkWidget,
-    root: *c.GtkWidget,
-    title: *c.GtkWidget,
-    kind: *c.GtkWidget,
-    chips: *c.GtkWidget,
-    chip: [5]*c.GtkWidget,
-    address_head: *c.GtkWidget,
-    address: *c.GtkWidget,
-    hours_head: *c.GtkWidget,
-    status: *c.GtkWidget,
-    hours: *c.GtkWidget,
-    contact_head: *c.GtkWidget,
-    phone: *c.GtkWidget,
-    website: *c.GtkWidget,
-    osm: *c.GtkWidget,
-    save: *c.GtkWidget,
-    copy_address: *c.GtkWidget,
-    copy_coords: *c.GtkWidget,
-    add_to_trip: *c.GtkWidget,
+    window: *Window,
     notice_timer: c.guint = 0,
-    keeper: guides_ui.Keeper = undefined,
 
-    fn subject(ctx: *anyopaque) anyerror!guides_mod.Subject {
-        const self: *Details = @ptrCast(@alignCast(ctx));
-        const index = try self.app.browse.selected.get() orelse return .none;
-        return .{ .place = world_mod.World.fromBundled(self.app.map, index) };
-    }
+    // The map owns the raw strings. These formatted slices live as long as
+    // the card, and are only rewritten when a different place is selected.
+    kind: [200]u8 = undefined,
+    schedule: [512]u8 = undefined,
+    osm: [64]u8 = undefined,
+    chips: [5][]const u8 = undefined,
 
-    pub fn build(self: *Details, app: *App, window: *c.GtkWidget) void {
-        self.* = .{
-            .app = app,
-            .display = window,
-            .root = ui.box(c.GTK_ORIENTATION_VERTICAL, 3),
-            .title = ui.label("", "title"),
-            .kind = ui.label("", "kind"),
-            .chips = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 5),
-            .chip = undefined,
-            .address_head = ui.label("ADDRESS", "section"),
-            .address = ui.label("", "body"),
-            .hours_head = ui.label("HOURS", "section"),
-            .status = ui.label("", "status"),
-            .hours = ui.label("", "body"),
-            .contact_head = ui.label("CONTACT", "section"),
-            .phone = ui.label("", "body"),
-            .website = ui.widget(c.gtk_link_button_new("")),
-            .osm = ui.label("", "osm"),
-            .save = ui.widget(c.gtk_button_new_with_label("Save")),
-            .copy_address = ui.widget(c.gtk_button_new_with_label("Copy Address")),
-            .copy_coords = ui.widget(c.gtk_button_new_with_label("Copy Coordinates")),
-            .add_to_trip = ui.widget(c.gtk_button_new_with_label("Add to Trip")),
+    pub fn props(self: *Details, owner: g.Owner) !Card.Props {
+        return .{
+            .keeper = try guides_ui.keeperModel(owner, self.app, self, subject),
+            .place = try .new(owner, self, placeOf),
+            .status = try .new(owner, self.app, statusOf),
+            .saved = try .new(owner, self.app, savedOf),
+            .trip = try .new(owner, self.app, tripOf),
+            .notice = try .new(owner, self.app, noticeOf),
+            .action = try .init(owner, Actions{ .view = self }, act),
         };
-        const root = self.root;
-        ui.addClass(root, "card");
-        ui.addClass(root, "details");
-        c.gtk_widget_set_halign(root, c.GTK_ALIGN_START);
-        c.gtk_widget_set_valign(root, c.GTK_ALIGN_START);
-        c.gtk_widget_set_size_request(root, width, -1);
-        c.gtk_widget_set_visible(root, 0);
-
-        const head = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
-        c.gtk_label_set_wrap(@ptrCast(self.title), 1);
-        c.gtk_label_set_max_width_chars(@ptrCast(self.title), 22);
-        c.gtk_widget_set_hexpand(self.title, 1);
-        ui.append(head, self.title);
-        const close = ui.widget(c.gtk_button_new_with_label("\u{2715}"));
-        ui.addClass(close, "close");
-        c.gtk_widget_set_valign(close, c.GTK_ALIGN_START);
-        c.gtk_widget_set_tooltip_text(close, "Close (Esc)");
-        ui.a11yName(close, "Close details");
-        ui.connect(close, "clicked", onClose, self);
-        ui.append(head, close);
-        ui.append(root, head);
-        c.gtk_label_set_wrap(@ptrCast(self.kind), 1);
-        c.gtk_label_set_max_width_chars(@ptrCast(self.kind), 34);
-        ui.append(root, self.kind);
-
-        c.gtk_widget_set_margin_top(self.chips, 8);
-        for (&self.chip) |*chip| {
-            chip.* = ui.label("", "chip");
-            ui.append(self.chips, chip.*);
-        }
-        ui.append(root, self.chips);
-
-        inline for (.{ "address", "hours", "phone" }) |field| {
-            c.gtk_label_set_wrap(@ptrCast(@field(self, field)), 1);
-            c.gtk_label_set_max_width_chars(@ptrCast(@field(self, field)), 34);
-            c.gtk_label_set_selectable(@ptrCast(@field(self, field)), 1);
-        }
-        ui.append(root, self.hours_head);
-        ui.append(root, self.status);
-        ui.append(root, self.hours);
-        ui.append(root, self.address_head);
-        ui.append(root, self.address);
-        ui.append(root, self.contact_head);
-        ui.append(root, self.phone);
-        ui.addClass(self.website, "link");
-        c.gtk_widget_set_halign(self.website, c.GTK_ALIGN_START);
-        ui.append(root, self.website);
-
-        const actions = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
-        ui.addClass(actions, "actions");
-        c.gtk_box_set_homogeneous(@ptrCast(actions), 1);
-        ui.addClass(self.save, "save");
-        ui.connect(self.save, "clicked", onSave, self);
-        ui.append(actions, self.save);
-        const reveal = ui.widget(c.gtk_button_new_with_label("Show on Map"));
-        c.gtk_widget_set_tooltip_text(reveal, "Bring this place back into view");
-        ui.connect(reveal, "clicked", onShow, self);
-        ui.append(actions, reveal);
-        ui.append(root, actions);
-
-        ui.addClass(self.add_to_trip, "add-to-trip");
-        ui.connect(self.add_to_trip, "clicked", onAddToTrip, self);
-        ui.append(root, self.add_to_trip);
-        self.keeper.build(app, self, subject);
-        ui.append(root, self.keeper.root);
-
-        const copies = ui.box(c.GTK_ORIENTATION_HORIZONTAL, 8);
-        ui.addClass(copies, "actions");
-        ui.addClass(copies, "copies");
-        c.gtk_box_set_homogeneous(@ptrCast(copies), 1);
-        c.gtk_widget_set_tooltip_text(self.copy_address, "Copy the street address to the clipboard");
-        c.gtk_widget_set_tooltip_text(self.copy_coords, "Copy latitude and longitude to the clipboard");
-        ui.connect(self.copy_address, "clicked", onCopyAddress, self);
-        ui.connect(self.copy_coords, "clicked", onCopyCoords, self);
-        ui.append(copies, self.copy_address);
-        ui.append(copies, self.copy_coords);
-        ui.append(root, copies);
-        ui.append(root, self.osm);
     }
 
-    /// Stops the pending "copied" timer. Call before the app's signals are disposed.
     pub fn deinit(self: *Details) void {
         if (self.notice_timer != 0) _ = c.g_source_remove(self.notice_timer);
         self.notice_timer = 0;
     }
 
-    pub fn watch(self: *Details) !void {
-        _ = try g.RenderEffect.new(self.app.owner, self, show);
-        _ = try g.RenderEffect.new(self.app.owner, self, showHours);
-        _ = try g.RenderEffect.new(self.app.owner, self, showNotice);
-        _ = try g.RenderEffect.new(self.app.owner, self, showTripButton);
-        try self.keeper.watch(self.app.owner);
+    /// Another place starts at the top of the card, however far down the last one was read.
+    pub fn show(self: *Details) !void {
+        if (try self.app.browse.selected.get() != null) try self.window.perform("place-title", .scroll_into_view);
     }
 
-    /// Says whether this place is already a visit, and stops at a full trip.
-    fn showTripButton(self: *Details) anyerror!void {
-        const index = try self.app.browse.selected.get() orelse return;
-        const seq = try self.app.trips.sequence.get();
-        var visits: usize = 0;
-        for (seq.place[0..seq.len]) |place| {
-            if (place == index) visits += 1;
-        }
-        const full = seq.len == trip.max_stops;
-        c.gtk_widget_set_sensitive(self.add_to_trip, @intFromBool(!full));
-        c.gtk_button_set_label(@ptrCast(self.add_to_trip), if (full) "Trip Is Full" else if (visits == 0) "+ Add to Trip" else "+ Add Another Visit");
-        c.gtk_widget_set_tooltip_text(self.add_to_trip, if (full) "A trip holds 24 visits" else if (visits == 0) "Add a visit to this place at the end of the trip" else "This place is already in the trip. Add one more visit to it.");
+    fn subject(self: *Details) anyerror!guides.Subject {
+        const index = try self.app.browse.selected.get() orelse return .none;
+        return .{ .place = World.fromBundled(self.app.map, index) };
     }
 
-    fn of(data: ?*anyopaque) *Details {
-        return @ptrCast(@alignCast(data.?));
-    }
-
-    fn show(self: *Details) anyerror!void {
-        const selected = try self.app.browse.selected.get();
-        c.gtk_widget_set_visible(self.root, @intFromBool(selected != null));
-        const index = selected orelse return;
+    fn placeOf(self: *Details) !Card.Place {
+        const index = try self.app.browse.selected.get() orelse return .{};
         const place = self.app.map.places[index];
-        const saved = (try self.app.browse.saved.get()).isSet(index);
-        var buf: [512]u8 = undefined;
-
-        ui.setText(self.title, place.name);
-        var kind_buf: [200]u8 = undefined;
-        var escaped: [400]u8 = undefined;
-        const markup = try std.mem.printSentinel(&buf, "<span foreground=\"{s}\">{s}</span>", .{
-            render.categoryTextHex(place.category), escapeMarkup(&escaped, kindLine(&kind_buf, place, true)),
-        }, 0);
-        c.gtk_label_set_markup(@ptrCast(self.kind), markup.ptr);
-
-        const chips = [_]struct { bool, []const u8 }{
+        const amenities = [_]struct { bool, []const u8 }{
             .{ place.wifi, if (place.wifi_free) "Free Wi-Fi" else "Wi-Fi" },
             .{ place.outdoor, "Outdoor seating" },
             .{ place.takeaway, "Takeaway" },
@@ -207,141 +67,103 @@ pub const Details = struct {
         };
         var shown: usize = 0;
         var used: usize = 0;
-        for (chips, self.chip) |chip, widget| {
-            // Keep the row inside the card: stop adding chips once it would overflow.
-            const fits = chip[0] and used + chip[1].len <= 30;
-            c.gtk_widget_set_visible(widget, @intFromBool(fits));
-            if (!fits) continue;
-            ui.setText(widget, chip[1]);
+        for (amenities) |chip| {
+            if (!chip[0] or used + chip[1].len > 30) continue;
+            self.chips[shown] = chip[1];
             used += chip[1].len + 3;
             shown += 1;
         }
-        c.gtk_widget_set_visible(self.chips, @intFromBool(shown != 0));
-
-        const has_address = place.street.len != 0 or place.city.len != 0;
-        c.gtk_widget_set_visible(self.address_head, @intFromBool(has_address));
-        c.gtk_widget_set_visible(self.address, @intFromBool(has_address));
-        c.gtk_widget_set_sensitive(self.copy_address, @intFromBool(place.street.len != 0));
-        if (place.street.len != 0 and place.city.len != 0)
-            ui.setTextFmt(self.address, "{s}\n{s}", .{ place.street, place.city })
-        else
-            ui.setTextFmt(self.address, "{s}{s}", .{ place.street, place.city });
-
-        const has_contact = place.phone.len != 0 or place.website.len != 0;
-        c.gtk_widget_set_visible(self.contact_head, @intFromBool(has_contact));
-        c.gtk_widget_set_visible(self.phone, @intFromBool(place.phone.len != 0));
-        ui.setText(self.phone, place.phone);
-        c.gtk_widget_set_visible(self.website, @intFromBool(place.website.len != 0));
-        if (place.website.len != 0) {
-            const uri = try std.mem.printSentinel(&buf, "{s}", .{place.website}, 0);
-            c.gtk_link_button_set_uri(@ptrCast(self.website), uri.ptr);
-            var shown_uri: []const u8 = place.website;
-            inline for (.{ "https://", "http://", "www." }) |prefix| {
-                if (std.mem.startsWith(u8, shown_uri, prefix)) shown_uri = shown_uri[prefix.len..];
-            }
-            const text = try std.mem.printSentinel(&buf, "{s}", .{std.mem.trimEnd(u8, shown_uri, "/")}, 0);
-            c.gtk_button_set_label(@ptrCast(self.website), text.ptr);
-            // A long address ends in an ellipsis instead of running out of the card.
-            const link_text = c.gtk_button_get_child(@ptrCast(self.website));
-            c.gtk_label_set_ellipsize(@ptrCast(link_text), c.PANGO_ELLIPSIZE_END);
-            c.gtk_label_set_max_width_chars(@ptrCast(link_text), 30);
-        }
-
-        const saving = try self.app.saving.now.get();
-        const in_file = (try self.app.saving.in_file.get()).saved.isSet(index);
-        c.gtk_button_set_label(@ptrCast(self.save), if (saved) saving.savedLabel(in_file) else "\u{2606} Save");
-        c.gtk_widget_set_tooltip_text(self.save, if (!saved) "Keep this place in Saved" else saving.tip(in_file, "Remove from your saved places"));
-        if (saved) c.gtk_widget_add_css_class(self.save, "saved") else c.gtk_widget_remove_css_class(self.save, "saved");
-        ui.setTextFmt(self.osm, "OpenStreetMap {t} {d}", .{ place.key.kind, place.key.id });
+        return .{
+            .index = index,
+            .name = place.name,
+            .kind = kindLine(&self.kind, place, true),
+            .category = switch (place.category) {
+                inline else => |category| "kind " ++ @tagName(category),
+            },
+            .chips = self.chips[0..shown],
+            .expects_hours = place.category != .transit and place.category != .parks,
+            .hours = formatHours(&self.schedule, place.hours),
+            .street = place.street,
+            .city = place.city,
+            .phone = place.phone,
+            .website = place.website,
+            .osm = try std.mem.print(&self.osm, "OpenStreetMap {t} {d}", .{ place.key.kind, place.key.id }),
+        };
     }
 
-    /// The open-or-closed line. It reads the clock signal, so it turns over by
-    /// itself at closing time while the card stays open.
-    fn showHours(self: *Details) anyerror!void {
-        const index = try self.app.browse.selected.get() orelse return;
-        const place = self.app.map.places[index];
-        var buf: [512]u8 = undefined;
-        // A bus stop or a park with no hours mapped simply has no hours section.
-        const expects_hours = place.category != .transit and place.category != .parks;
-        const has_section = place.hours.len != 0 or expects_hours;
-        c.gtk_widget_set_visible(self.hours_head, @intFromBool(has_section));
-        c.gtk_widget_set_visible(self.hours, @intFromBool(has_section));
-        c.gtk_widget_remove_css_class(self.hours, "missing");
-        if (place.hours.len == 0) {
-            c.gtk_widget_set_visible(self.status, 0);
-            c.gtk_widget_add_css_class(self.hours, "missing");
-            ui.setText(self.hours, "Hours not listed");
-            return;
-        }
-        ui.setText(self.hours, formatHours(&buf, place.hours));
-        // Only hours this app fully understands get an open/closed line. Anything
-        // else (holidays, seasons, "by appointment") is shown as written above.
-        const now = try self.app.browse.now.get();
-        const status = if (now) |moment| hours.describe(&buf, place.hours, moment) else null;
-        c.gtk_widget_set_visible(self.status, @intFromBool(status != null));
-        if (status) |line| {
-            ui.setText(self.status, line.text);
-            c.gtk_widget_remove_css_class(self.status, if (line.open) "closed" else "open");
-            c.gtk_widget_add_css_class(self.status, if (line.open) "open" else "closed");
-        }
-    }
-
-    /// A copy button says "Copied" for a moment.
-    fn showNotice(self: *Details) anyerror!void {
-        const notice = try self.app.browse.notice.get();
-        c.gtk_button_set_label(@ptrCast(self.copy_address), if (notice == .address) "\u{2713} Copied" else "Copy Address");
-        c.gtk_button_set_label(@ptrCast(self.copy_coords), if (notice == .coordinates) "\u{2713} Copied" else "Copy Coordinates");
-    }
-
-    fn onClose(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        ui.report(of(data).app.select(null));
-    }
-
-    fn onSave(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        const app = of(data).app;
-        if (app.browse.selected.getUntracked() catch null) |place| ui.report(app.browse.toggleSaved(place));
-    }
-
-    fn onShow(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        const app = of(data).app;
-        if (app.browse.selected.getUntracked() catch null) |place| ui.report(app.showOnMap(place));
-    }
-
-    fn onAddToTrip(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        const app = of(data).app;
-        if (app.browse.selected.getUntracked() catch null) |place| ui.report(app.addToTrip(place));
-    }
-
-    fn onCopyAddress(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        const index = (self.app.browse.selected.getUntracked() catch null) orelse return;
-        const place = self.app.map.places[index];
-        var buf: [400]u8 = undefined;
-        const sep: []const u8 = if (place.street.len != 0 and place.city.len != 0) ", " else "";
-        const text = std.mem.printSentinel(&buf, "{s}{s}{s}", .{ place.street, sep, place.city }, 0) catch return;
-        self.copy(text, .address);
-    }
-
-    fn onCopyCoords(_: ?*c.GtkButton, data: ?*anyopaque) callconv(.c) void {
-        const self = of(data);
-        const index = (self.app.browse.selected.getUntracked() catch null) orelse return;
-        const at = self.app.map.latLon(self.app.map.places[index].at);
+    fn statusOf(app: *App) !Card.Status {
+        const index = try app.browse.selected.get() orelse return .{};
+        const raw = app.map.places[index].hours;
+        if (raw.len == 0) return .{};
+        const now = try app.browse.now.get() orelse return .{};
         var buf: [64]u8 = undefined;
-        const text = std.mem.printSentinel(&buf, "{d:.5}, {d:.5}", .{ at.lat, at.lon }, 0) catch return;
-        self.copy(text, .coordinates);
+        const status = hours.describe(&buf, raw, now) orelse return .{};
+        var result: Card.Status = .{ .open = status.open };
+        @memcpy(result.line[0..status.text.len], status.text);
+        return result;
     }
 
-    /// Puts text on the system clipboard and writes the notice input; the buttons
-    /// follow that signal.
-    fn copy(self: *Details, text: [:0]const u8, notice: browse.Notice) void {
-        c.gdk_clipboard_set_text(c.gtk_widget_get_clipboard(self.display), text.ptr);
-        ui.report(self.app.browse.notice.set(notice));
+    fn savedOf(app: *App) !Card.Saved {
+        const index = try app.browse.selected.get() orelse return .{};
+        if (!(try app.browse.saved.get()).isSet(index)) return .{};
+        const saving = try app.saving.now.get();
+        const in_file = (try app.saving.in_file.get()).saved.isSet(index);
+        return .{
+            .active = true,
+            .label = std.mem.span(saving.savedLabel(in_file)),
+            .tip = std.mem.span(saving.tip(in_file, "Remove from your saved places")),
+        };
+    }
+
+    fn tripOf(app: *App) !Card.Trip {
+        const index = try app.browse.selected.get() orelse return .first;
+        const seq = try app.trips.sequence.get();
+        if (seq.len == trip.max_stops) return .full;
+        return if (std.mem.indexOfScalar(?mapdata.PlaceIndex, seq.place[0..seq.len], index) != null) .another else .first;
+    }
+
+    fn noticeOf(app: *App) !Card.Notice {
+        return switch (try app.browse.notice.get()) {
+            .none => .none,
+            .address => .address,
+            .coordinates => .coordinates,
+        };
+    }
+
+    const Actions = struct { view: *Details };
+
+    fn act(ctx: Actions, action: Card.Action) anyerror!void {
+        const self = ctx.view;
+        const app = self.app;
+        const index = try app.browse.selected.getUntracked() orelse return;
+        const place = app.map.places[index];
+        switch (action) {
+            .close => try app.select(null),
+            .save => try app.browse.toggleSaved(index),
+            .show => try app.showOnMap(index),
+            .add => try app.addToTrip(index),
+            .copy_address => {
+                var buf: [400]u8 = undefined;
+                const sep: []const u8 = if (place.street.len != 0 and place.city.len != 0) ", " else "";
+                try self.copy(try std.mem.printSentinel(&buf, "{s}{s}{s}", .{ place.street, sep, place.city }, 0), .address);
+            },
+            .copy_coords => {
+                const at = app.map.latLon(place.at);
+                var buf: [64]u8 = undefined;
+                try self.copy(try std.mem.printSentinel(&buf, "{d:.5}, {d:.5}", .{ at.lat, at.lon }, 0), .coordinates);
+            },
+        }
+    }
+
+    fn copy(self: *Details, text: [:0]const u8, notice: browse.Notice) !void {
+        self.window.copy(text.ptr);
+        try self.app.browse.notice.set(notice);
         if (self.notice_timer != 0) _ = c.g_source_remove(self.notice_timer);
         self.notice_timer = c.g_timeout_add(1600, onNoticeDone, self);
     }
 
-    fn onNoticeDone(data: ?*anyopaque) callconv(.c) c.gboolean {
-        const self = of(data);
+    fn onNoticeDone(data: c.gpointer) callconv(.c) c.gboolean {
+        const self: *Details = @ptrCast(@alignCast(data.?));
         self.notice_timer = 0;
         ui.report(self.app.browse.notice.set(.none));
         return 0;
@@ -362,23 +184,6 @@ pub fn kindLine(buf: []u8, place: mapdata.Place, with_branch: bool) []const u8 {
         const text = std.mem.print(buf[len..], "{s}{s}", .{ sep, part }) catch break;
         len += text.len;
         buf[start] = std.ascii.toUpper(buf[start]);
-    }
-    return buf[0..len];
-}
-
-/// Makes text safe inside Pango markup.
-fn escapeMarkup(buf: []u8, text: []const u8) []const u8 {
-    var len: usize = 0;
-    for (text) |ch| {
-        const piece: []const u8 = switch (ch) {
-            '&' => "&amp;",
-            '<' => "&lt;",
-            '>' => "&gt;",
-            else => &.{ch},
-        };
-        if (len + piece.len > buf.len) break;
-        @memcpy(buf[len..][0..piece.len], piece);
-        len += piece.len;
     }
     return buf[0..len];
 }

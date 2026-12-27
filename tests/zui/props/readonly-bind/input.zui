@@ -1,0 +1,8 @@
+<script lang="zig">
+const Child = @import("Child.zui");
+selected: zui_g.ReadSignal(bool) = undefined,
+pub fn init(self: *Self, owner: zui_g.Owner) !void {
+    self.selected = (try zui_g.RwSignal(bool).new(owner, false)).split()[0];
+}
+</script>
+<Child bind:selected={selected} />

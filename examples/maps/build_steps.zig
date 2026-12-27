@@ -23,7 +23,8 @@ const Options = struct {
 // `all`, then one tag per directory under src/.
 const Lane = enum { all, ground, pane, shell, portland, places, points, guides, trips, offline, session };
 
-pub fn addSteps(b: *std.Build, options: Options) void {
+/// Both build roots supply the same ZUI compiler and graph module instances.
+pub fn addSteps(b: *std.Build, compiler: anytype, options: Options) void {
     const lane = b.option(Lane, "lane", "Maps test directory under src/ (default all)") orelse .all;
     const require_gtk = options.gtk orelse {
         const missing = b.addFail("GTK targets require Linux and GTK 4 development files (pkg-config gtk4)");
@@ -35,7 +36,9 @@ pub fn addSteps(b: *std.Build, options: Options) void {
     // The standalone Maps build has its own graph.
     const modules = options.modules orelse gtkModules(b, b.path("../../hosts/gtk_support"), options.target, options.optimize, require_gtk);
 
-    const maps_exe = b.addExecutable(.{ .name = "z-kit-maps", .root_module = appModule(b, options, modules) });
+    const app = appModule(b, options, modules);
+    compiler.addImports(app);
+    const maps_exe = b.addExecutable(.{ .name = "z-kit-maps", .root_module = app });
     b.installArtifact(maps_exe);
     const run = b.addRunArtifact(maps_exe);
     run.has_side_effects = true;
@@ -44,6 +47,7 @@ pub fn addSteps(b: *std.Build, options: Options) void {
     // Compile all GTK handlers even for a filtered test run.
     options.tests.dependOn(&maps_exe.step);
     const test_mod = appModule(b, options, modules);
+    compiler.addImports(test_mod);
     const tiles = b.dependency("world_tiles", .{ .target = options.target, .optimize = options.optimize });
     test_mod.addImport("tile_fixtures", tiles.module("tile_fixtures"));
     const config = b.addOptions();
@@ -53,6 +57,7 @@ pub fn addSteps(b: *std.Build, options: Options) void {
         .root_module = test_mod,
         .filters = if (lane == .all) &.{} else &.{b.fmt("{s}.", .{@tagName(lane)})},
     });
+    compiler.addDirectory(options.base.path(b, "src"), "examples/maps/src", &.{ maps_exe, unit });
     const tests = b.addRunArtifact(unit);
     // Discovery inspects the source tree, including files outside the import graph.
     tests.setCwd(options.base);
@@ -92,8 +97,14 @@ fn appModule(b: *std.Build, options: Options, modules: GtkModules) *std.Build.Mo
     });
     app.addImport("c", modules.c);
     app.addImport("gtk_support", modules.bridge);
+    // Paths are relative to the Maps package in both build entry points.
+    app.addIncludePath(options.base.path(b, "../../include"));
+    app.addCSourceFile(.{
+        .file = options.base.path(b, "../../hosts/gtk/host.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
     // Identical options reuse the package instances shared with the portable suites.
-    inline for (.{ "reactive_graph", "reactive_stores", "maps_routing", "world_tiles", "world_services" }) |name| {
+    inline for (.{ "maps_routing", "world_tiles", "world_services" }) |name| {
         const dep = b.dependency(name, .{ .target = options.target, .optimize = options.optimize });
         app.addImport(name, dep.module(name));
     }

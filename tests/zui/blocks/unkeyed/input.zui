@@ -1,0 +1,5 @@
+<column>
+    {#each items as item}
+        <label>{item.title}</label>
+    {/each}
+</column>

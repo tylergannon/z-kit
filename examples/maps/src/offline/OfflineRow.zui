@@ -1,0 +1,144 @@
+<script lang="zig">
+// One area owns its draft and confirmation for as long as its key survives.
+const std = @import("std");
+const g = @import("reactive_graph");
+const ui = @import("z_kit").native;
+const rt = @import("zui_rt");
+const Name = @import("FrameCard.zui").Name;
+
+pub const Phase = enum { downloading, paused, failed, ready };
+pub const Area = struct {
+    title: Name = .{ .buffer = @splat(0) },
+    phase: Phase = .paused,
+    updating: bool = false,
+    fault: ?[]const u8 = null,
+    detail: [144]u8 = @splat(0),
+    size: [32]u8 = @splat(0),
+    done: [16]u8 = @splat(0),
+    total: [16]u8 = @splat(0),
+    fraction: f64 = 0,
+};
+pub const Records = std.AutoArrayHashMapUnmanaged(u64, Area);
+pub const Snapshot = struct { items: *const Records, revision: u32 };
+pub const Action = union(enum) {
+    add,
+    go: u64,
+    pause: u64,
+    download: u64,
+    update: u64,
+    cancel: u64,
+    delete: u64,
+    focus_name: ui.Node,
+    rename: struct { id: u64, name: Name },
+};
+pub const Props = struct {
+    id: u64,
+    records: g.Memo(Snapshot),
+    offline_only: g.ReadSignal(bool),
+    action: rt.Callback(Action),
+};
+
+area: g.Memo(Area) = undefined,
+draft: g.RwSignal(Name) = undefined,
+editing: g.RwSignal(bool) = undefined,
+confirming: g.RwSignal(bool) = undefined,
+too_long: g.RwSignal(bool) = undefined,
+entry: ui.Node = undefined,
+focus_request: g.RwSignal(?ui.Node) = undefined,
+message: [512]u8 = undefined,
+
+fn readArea(p: Props) !Area {
+    // A queued effect can still run during the turn in which this id retires.
+    return (try p.records.get()).items.get(p.id) orelse .{};
+}
+
+fn init(self: *Self, owner: g.Owner) !void {
+    self.area = try .new(owner, self.props, readArea);
+    self.draft = try .new(owner, .{});
+    self.editing = try .new(owner, false);
+    self.confirming = try .new(owner, false);
+    self.too_long = try .new(owner, false);
+    self.focus_request = try .new(owner, null);
+    _ = try g.RenderEffect.new(owner, self, focusName);
+}
+
+fn focusName(self: *Self) !void {
+    if (try self.focus_request.get()) |node| try self.props.action.call(.{ .focus_name = node });
+}
+
+fn status(self: *Self) ![]const u8 {
+    const a = try self.area.get();
+    const done = std.mem.sliceTo(&a.done, 0);
+    const total = std.mem.sliceTo(&a.total, 0);
+    const kept: []const u8 = if (a.updating) " The copy you have stays in use until the new one is whole." else "";
+    switch (a.phase) {
+        .ready => return "Ready: the map here works without a connection.",
+        .downloading => return std.fmt.bufPrint(&self.message, "{s} · {s} of {s} tiles.{s}", .{ if (a.updating) "Updating" else "Downloading", done, total, kept }),
+        .paused => {
+            const why = a.fault orelse if (try self.props.offline_only.get()) "Offline Only is on. Switch it off in Preferences, then Resume." else "Nothing is lost; Resume carries on from here.";
+            return std.fmt.bufPrint(&self.message, "Paused at {s} of {s} tiles. {s}{s}", .{ done, total, why, kept });
+        },
+        .failed => return std.fmt.bufPrint(&self.message, "Stopped at {s} of {s} tiles. {s}{s}", .{ done, total, a.fault orelse "A tile could not be fetched. What was saved is kept.", kept }),
+    }
+}
+
+fn confirmation(self: *Self) ![]const u8 {
+    const a = try self.area.get();
+    if ((try self.props.records.get()).items.count() < 2)
+        return std.fmt.bufPrint(&self.message, "Delete “{s}”? Its {s} of map comes off this computer and the map here will need a connection again.", .{ a.title.slice(), std.mem.sliceTo(&a.size, 0) });
+    return std.fmt.bufPrint(&self.message, "Delete “{s}”? Only the tiles no other offline area covers come off this computer; the rest stay with those areas. Where the map goes, it will need a connection again.", .{a.title.slice()});
+}
+
+const Control = struct { label: []const u8, tip: []const u8, request: Action };
+fn control(self: *Self) !Control {
+    const key = self.props.id;
+    return switch ((try self.area.get()).phase) {
+        .downloading => .{ .label = "Pause", .tip = "Stop after the tile now coming in; everything so far is kept", .request = .{ .pause = key } },
+        .paused => .{ .label = "Resume", .tip = "Carry on from where it stopped", .request = .{ .download = key } },
+        .failed => .{ .label = "Retry", .tip = "Try again from where it stopped", .request = .{ .download = key } },
+        .ready => .{ .label = "Update", .tip = "Download this area afresh. The copy you have stays in use until the new one is whole.", .request = .{ .update = key } },
+    };
+}
+
+fn rename(self: *Self) !void {
+    if (try self.editing.getUntracked()) {
+        try self.editing.set(false);
+        return self.props.action.call(.{ .rename = .{ .id = self.props.id, .name = try self.draft.getUntracked() } });
+    }
+    const title = (try self.area.getUntracked()).title;
+    try self.draft.set(title);
+    try self.too_long.set(false);
+    try self.editing.set(true);
+    // Queue this row's focus effect after the bound value and visibility.
+    try self.focus_request.set(self.entry);
+}
+</script>
+
+<column class="area" gap="3">
+    <label class="row-name" max_width="352" ellipsize="end" hidden={try editing.get()}>{(try area.get()).title.slice()}</label>
+    <field a11y_label="Area name" bind:this={entry} hidden={!try editing.get()} bind:value={draft}
+           max_bytes={@sizeOf(@FieldType(Name, "buffer"))} onreject={try too_long.set(true)} oninput={try too_long.set(false)}
+           class:error={try too_long.get()} tooltip={if (try too_long.get()) "No room for that: it would not fit whole, so nothing was added." else ""}
+           onactivate={try rename()} />
+    <label class="dim">{std.mem.sliceTo(&(try area.get()).detail, 0)}</label>
+    <progress fraction={(try area.get()).fraction} hidden={(try area.get()).phase == .ready} />
+    <label class="dim" max_width="390" wrap="word" class:problem={(try area.get()).phase == .failed}>{try status()}</label>
+    {#if try confirming.get()}
+        <column class="area-confirm" gap="6">
+            <label max_width="390" wrap="word_char">{try confirmation()}</label>
+            <row gap="6">
+                <button onclick={try confirming.set(false)}>Keep</button>
+                <button class="destructive-action" onclick={try action.call(.{ .delete = id })}>Delete Area</button>
+            </row>
+        </column>
+    {:else}
+        <row gap="6">
+            <button tooltip="Show this area on the map" onclick={try action.call(.{ .go = id })}>Go To</button>
+            <button tooltip={(try control()).tip} onclick={try action.call((try control()).request)}>{(try control()).label}</button>
+            <button hidden={(try area.get()).phase == .ready} onclick={try action.call(.{ .cancel = id })}
+                    tooltip={if ((try area.get()).updating) "Throw away the unfinished update. The copy you have stays." else "Stop, throw away what was downloaded of this area, and take it off the list"}>{if ((try area.get()).updating) "Cancel Update" else "Cancel"}</button>
+            <button tooltip="Give this area another name" onclick={try rename()}>{if (try editing.get()) "Done" else "Rename"}</button>
+            <button tooltip="Take this area off this computer" onclick={try confirming.set(true)}>Delete…</button>
+        </row>
+    {/if}
+</column>

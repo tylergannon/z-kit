@@ -1,0 +1,3 @@
+tests/zui/blocks/const-duplicate-row/input.zui:2:13: error: duplicate binding 'row'
+    {@const row = "again"}
+            ^

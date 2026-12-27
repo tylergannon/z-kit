@@ -42,28 +42,32 @@ pub const App = struct {
 
     pub fn mount(self: *App, doc: *Document) !void {
         const root = try doc.createElement(.column);
-        const toolbar = try element(doc, root, .row);
+        try doc.setAttribute(root, .class, "todo");
+        try doc.setAttribute(root, .gap, 10);
+        const toolbar = try bar(doc, root);
         self.field = try element(doc, toolbar, .field);
+        try doc.setAttribute(self.field, .grow, true);
         try self.listen(doc, self.field, .edit, edit);
-        try self.listen(doc, self.field, .click, add);
+        try self.listen(doc, self.field, .activate, add);
         _ = try self.button(doc, toolbar, "Add", add);
 
-        const actions = try element(doc, root, .row);
+        const actions = try bar(doc, root);
         self.undo_button = try self.button(doc, actions, "Undo", undo);
         self.clear_button = try self.button(doc, actions, "Clear completed", clear);
         self.remaining = try label(doc, actions, "");
 
         const scroll = try element(doc, root, .scroll);
-        const list = try element(doc, scroll, .column);
+        try doc.setAttribute(scroll, .grow, true);
+        const list = try section(doc, scroll);
         const active_heading = try element(doc, list, .heading);
         _ = try label(doc, active_heading, "Active");
-        self.active = try element(doc, list, .column);
+        self.active = try section(doc, list);
         self.active_end = try doc.createComment("end active");
         try doc.insert(self.active, self.active_end, null);
 
         const completed_heading = try element(doc, list, .heading);
         _ = try label(doc, completed_heading, "Completed");
-        self.completed = try element(doc, list, .column);
+        self.completed = try section(doc, list);
         self.completed_end = try doc.createComment("end completed");
         try doc.insert(self.completed, self.completed_end, null);
 
@@ -76,6 +80,18 @@ pub const App = struct {
     fn element(doc: *Document, parent: Node, kind: ui.Element) !Node {
         const node = try doc.createElement(kind);
         try doc.insert(parent, node, null);
+        return node;
+    }
+
+    fn section(doc: *Document, parent: Node) !Node {
+        const node = try element(doc, parent, .column);
+        try doc.setAttribute(node, .gap, 10);
+        return node;
+    }
+
+    fn bar(doc: *Document, parent: Node) !Node {
+        const node = try element(doc, parent, .row);
+        try doc.setAttribute(node, .gap, 8);
         return node;
     }
 
@@ -96,20 +112,22 @@ pub const App = struct {
         return node;
     }
 
-    fn seed(self: *App, doc: *Document, section: Node, end: Node, titles: []const []const u8, checked: bool) !void {
+    fn seed(self: *App, doc: *Document, into: Node, end: Node, titles: []const []const u8, checked: bool) !void {
         const fragment = try doc.createFragment();
         for (titles) |title| try doc.insert(fragment, try self.makeRow(doc, title, checked), null);
-        try doc.insert(section, fragment, end);
+        try doc.insert(into, fragment, end);
         try doc.destroyTree(fragment);
     }
 
     pub fn makeRow(self: *App, doc: *Document, title: []const u8, checked: bool) !Node {
         const row = try doc.createElement(.row);
+        try doc.setAttribute(row, .gap, 8);
         const checkbox = try element(doc, row, .checkbox);
         try doc.setAttribute(checkbox, .checked, checked);
         try self.listen(doc, checkbox, .toggle, toggle);
         const field = try element(doc, row, .field);
         try doc.setAttribute(field, .value, title);
+        try doc.setAttribute(field, .grow, true);
         try self.listen(doc, field, .edit, edit);
         _ = try self.button(doc, row, "Up", up);
         _ = try self.button(doc, row, "Down", down);
@@ -121,8 +139,8 @@ pub const App = struct {
         return @ptrCast(@alignCast(context.?));
     }
 
-    fn edit(context: ?*anyopaque, doc: *Document, event: Event) !void {
-        try doc.setAttribute(event.target, .value, event.data.edit);
+    /// The document already holds what was typed.
+    fn edit(context: ?*anyopaque, _: *Document, event: Event) !void {
         const self = app(context);
         self.accepted_edits += 1;
         self.last_edit = event.target;
@@ -163,9 +181,9 @@ pub const App = struct {
         return null;
     }
 
-    fn refreshSection(doc: *Document, section: Node) !usize {
+    fn refreshSection(doc: *Document, list: Node) !usize {
         var count: usize = 0;
-        var cursor = try nextRow(doc, try doc.getFirstChild(section));
+        var cursor = try nextRow(doc, try doc.getFirstChild(list));
         while (cursor) |row| {
             const parts = try Row.get(doc, row);
             cursor = try nextRow(doc, try doc.getNextSibling(row));
@@ -187,23 +205,23 @@ pub const App = struct {
 
     fn up(_: ?*anyopaque, doc: *Document, event: Event) !void {
         const row = (try doc.getParent(event.target)).?;
-        const section = (try doc.getParent(row)).?;
+        const list = (try doc.getParent(row)).?;
         var previous: ?Node = null;
-        var cursor = try nextRow(doc, try doc.getFirstChild(section));
+        var cursor = try nextRow(doc, try doc.getFirstChild(list));
         while (cursor) |node| : (cursor = try nextRow(doc, try doc.getNextSibling(node))) {
             if (node == row) break;
             previous = node;
         }
-        if (previous) |anchor| try doc.insert(section, row, anchor);
-        _ = try refreshSection(doc, section);
+        if (previous) |anchor| try doc.insert(list, row, anchor);
+        _ = try refreshSection(doc, list);
     }
 
     fn down(_: ?*anyopaque, doc: *Document, event: Event) !void {
         const row = (try doc.getParent(event.target)).?;
-        const section = (try doc.getParent(row)).?;
+        const list = (try doc.getParent(row)).?;
         if (try nextRow(doc, try doc.getNextSibling(row))) |next| {
-            try doc.insert(section, row, try doc.getNextSibling(next));
-            _ = try refreshSection(doc, section);
+            try doc.insert(list, row, try doc.getNextSibling(next));
+            _ = try refreshSection(doc, list);
         }
     }
 
@@ -211,23 +229,22 @@ pub const App = struct {
         const self = app(context);
         const row = (try doc.getParent(event.target)).?;
         const checked = event.data.toggle;
-        try doc.setAttribute(event.target, .checked, checked);
-        const section, const end = if (checked)
+        const into, const end = if (checked)
             .{ self.completed, self.completed_end }
         else
             .{ self.active, self.active_end };
-        if (try doc.getParent(row) != section) try doc.insert(section, row, end);
+        if (try doc.getParent(row) != into) try doc.insert(into, row, end);
         try self.refresh(doc);
     }
 
     fn delete(context: ?*anyopaque, doc: *Document, event: Event) !void {
         const self = app(context);
         const row = (try doc.getParent(event.target)).?;
-        const section = (try doc.getParent(row)).?;
+        const list = (try doc.getParent(row)).?;
         const successor = try doc.getNextSibling(row);
         if (self.pending) |old| try doc.destroyTree(old.row);
         try doc.remove(row);
-        self.pending = .{ .row = row, .section = section, .successor = successor };
+        self.pending = .{ .row = row, .section = list, .successor = successor };
         try self.refresh(doc);
     }
 

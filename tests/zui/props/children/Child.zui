@@ -1,0 +1,8 @@
+<script lang="zig">
+const rt = @import("zui_rt");
+pub const Props = struct { children: rt.Snippet, content: *?rt.Snippet };
+pub fn init(self: *Self, _: zui_g.Owner) !void {
+    self.props.content.* = self.props.children;
+}
+</script>
+<column />

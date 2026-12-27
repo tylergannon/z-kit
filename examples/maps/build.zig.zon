@@ -4,6 +4,7 @@
     .version = "0.0.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
+        .z_kit = .{ .path = "../../src" },
         .reactive_graph = .{ .path = "../../packages/reactive_graph" },
         .reactive_stores = .{ .path = "../../packages/reactive_stores" },
         .maps_routing = .{ .path = "../../packages/maps_routing" },

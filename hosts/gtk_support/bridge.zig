@@ -20,9 +20,16 @@ const g = @import("reactive_graph");
 const max_tasks_per_turn = 2048;
 
 pub const Bridge = struct {
+    pub const AfterTurn = struct {
+        context: *anyopaque,
+        run: *const fn (*anyopaque) anyerror!void,
+    };
+
     rt: *g.Runtime,
     worker: *g.Worker,
     source: *c.GSource,
+    /// Optional hook run at the end of each dispatch turn (e.g. flushing a UI Document).
+    after_turn: ?AfterTurn = null,
     dispatches: u64 = 0,
     /// Time spent running effects, for the stats line.
     micros: i64 = 0,
@@ -54,6 +61,32 @@ pub const Bridge = struct {
         c.g_source_set_can_recurse(source, 0);
         _ = c.g_source_attach(source, null);
         rt.executor.setWake(self, wake);
+    }
+
+    /// Maps installs this bridge as its worker's wake context.
+    pub fn fromWorker(worker: *g.Worker) *Bridge {
+        std.debug.assert(worker.wake == &wakeFromPool);
+        return @ptrCast(@alignCast(worker.host));
+    }
+
+    /// Registers a typed callback invoked after each executor turn.
+    pub fn setAfterTurn(self: *Bridge, context: anytype, comptime run: fn (@TypeOf(context)) anyerror!void) void {
+        self.after_turn = .{
+            .context = context,
+            .run = struct {
+                fn call(ptr: *anyopaque) anyerror!void {
+                    return run(@ptrCast(@alignCast(ptr)));
+                }
+            }.call,
+        };
+    }
+
+    pub fn clearAfterTurn(self: *Bridge) void {
+        self.after_turn = null;
+    }
+
+    pub fn runAfterTurn(self: *Bridge) !void {
+        if (self.after_turn) |hook| try hook.run(hook.context);
     }
 
     pub fn detach(self: *Bridge) void {
@@ -97,6 +130,7 @@ pub const Bridge = struct {
         self.worker.pump();
         // A fixed ceiling per turn; whatever is left keeps the source ready at the yielding priority.
         self.rt.executor.runFor(max_tasks_per_turn) catch |err| std.log.err("reactive effect failed: {t}", .{err});
+        self.runAfterTurn() catch |err| std.log.err("after-turn hook failed: {t}", .{err});
         self.micros += c.g_get_monotonic_time() - began;
         // A job can finish while the turn runs, so the worker counts as a backlog too.
         const wanted: c.gint = if (self.hasWork()) yielding else eager;
@@ -104,3 +138,29 @@ pub const Bridge = struct {
         return 1;
     }
 };
+
+test "after-turn hook runs when set and is skipped when cleared" {
+    const t = std.testing;
+    const State = struct {
+        calls: usize = 0,
+        fail: bool = false,
+        fn run(self: *@This()) !void {
+            self.calls += 1;
+            if (self.fail) return error.HookFailed;
+        }
+    };
+    var rt = g.Runtime.init(t.allocator);
+    defer rt.deinit();
+    var bridge: Bridge = .{ .rt = &rt, .worker = undefined, .source = undefined };
+    try bridge.runAfterTurn();
+    var state: State = .{};
+    bridge.setAfterTurn(&state, State.run);
+    try bridge.runAfterTurn();
+    try t.expectEqual(1, state.calls);
+    state.fail = true;
+    try t.expectError(error.HookFailed, bridge.runAfterTurn());
+    try t.expectEqual(2, state.calls);
+    bridge.clearAfterTurn();
+    try bridge.runAfterTurn();
+    try t.expectEqual(2, state.calls);
+}

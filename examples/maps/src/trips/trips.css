@@ -10,7 +10,8 @@ button.step-row:hover { background: alpha(var(--ink), 0.06); }
 button.step-row.arrive .step-glyph { color: var(--text); }
 button.step-row.arrive .step-text { font-weight: 600; }
 .step-text { font-size: 12.5px; }
-.trail { margin: 4px 12px 0 12px; padding: 8px 0 4px 0; border-top: 1px solid alpha(var(--ink), 0.08); }
+.trail-divider { margin: 4px 12px 0 12px; background: alpha(var(--ink), 0.08); }
+.trail { margin: 0 12px; padding: 8px 0 4px 0; }
 .trail-title { font-size: 12.5px; font-weight: 700; }
 .trail button { font-size: 12.5px; min-height: 26px; padding: 0 9px; }
 .trip-panel { background: var(--side); border-left: 1px solid alpha(var(--ink), 0.10); }
@@ -55,3 +56,14 @@ button.trip-reverse:hover { background: alpha(var(--ink), 0.06); }
 .trip-ends { margin: 0 12px 8px 12px; }
 .trip-end-word { font-size: 12.5px; font-weight: 600; }
 .trip-ends button.trip-end { min-height: 24px; padding: 0 8px; font-size: 12px; }
+
+/* The visit body and the checkbox captions are also click targets. */
+.trip-panel button.visit-details, .trip-panel button.check-caption {
+  background: none; border: none; box-shadow: none; padding: 0; min-height: 0;
+  font-weight: 400; font-size: inherit;
+}
+.trip-panel button.show-all { margin-right: 12px; }
+.trip-panel .from-saved { margin-top: 6px; }
+.trip-panel .more-steps { margin-left: 8px; }
+.trip-panel .comparison-text { font-size: 10px; }
+.trip-panel checkbutton { margin: 4px; }

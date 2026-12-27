@@ -1,0 +1,39 @@
+<script lang="zig">
+const std = @import("std");
+const ui = @import("z_kit").native;
+const g = @import("reactive_graph");
+
+pub const Trace = struct {
+    hovered: ?ui.Node = null,
+    transitions: usize = 0,
+    dropped: ?u32 = null,
+    receivers: [2]?ui.Node = .{ null, null },
+    drops: usize = 0,
+};
+pub const Props = struct { payload: g.ReadSignal([]const u8), trace: *Trace };
+
+fn hover(self: *Self, event: ui.Event) !void {
+    if (event.target != event.currentTarget) return error.UnexpectedBubble;
+    self.props.trace.hovered = switch (event.data) {
+        .pointerenter => event.target,
+        .pointerleave => null,
+        else => return error.UnexpectedEvent,
+    };
+    self.props.trace.transitions += 1;
+}
+
+fn receive(self: *Self, node: ui.Node, text: []const u8) !void {
+    const trace = self.props.trace;
+    if (trace.drops == trace.receivers.len) return error.ExtraDrop;
+    trace.dropped = try std.fmt.parseInt(u32, text, 10);
+    trace.receivers[trace.drops] = node;
+    trace.drops += 1;
+}
+</script>
+<list>
+    <list_item id="item" draggable={try payload.get()} onpointerenter={hover} onpointerleave={hover}
+               ondrop={try receive(event.currentTarget, event.data.drop.payload)}>
+        <field id="editor" draggable="17" onpointerenter={hover} onpointerleave={hover}
+               ondrop={try receive(event.currentTarget, event.data.drop.payload)} />
+    </list_item>
+</list>

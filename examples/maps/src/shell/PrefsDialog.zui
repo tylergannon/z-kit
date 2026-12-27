@@ -1,0 +1,209 @@
+<script lang="zig">
+const std = @import("std");
+const g = @import("reactive_graph");
+const rt = @import("zui_rt");
+const Event = @import("z_kit").native.Event;
+
+pub const Choice = struct { names: []const u8, index: g.Memo(u32) };
+pub const Availability = enum { open, none, in_use, broken };
+pub const Storage = struct {
+    browsed: [32]u8 = @splat(0),
+    kept: [32]u8 = @splat(0),
+    count: usize,
+    empty: bool,
+    problem: bool,
+    refused_mb: ?u32,
+    in_force_mb: u32,
+};
+pub const Action = union(enum) {
+    theme: u32, style: u32, units: u32, wheel: u32,
+    motion: bool, offline: bool, cap: u32,
+    clear, manage, close,
+};
+pub const Props = struct {
+    dark: g.Memo(bool),
+    theme: Choice,
+    map_style: Choice,
+    units: Choice,
+    wheel: Choice,
+    reduced_motion: g.ReadSignal(bool),
+    system_calm: g.ReadSignal(bool),
+    offline: g.ReadSignal(bool),
+    cap_mb: g.ReadSignal(u32),
+    min_mb: f64,
+    max_mb: f64,
+    has_store: bool,
+    availability: Availability,
+    storage: g.Memo(Storage),
+    action: rt.Callback(Action),
+};
+
+armed: g.RwSignal(bool) = undefined,
+usage_buf: [256]u8 = undefined,
+areas_buf: [96]u8 = undefined,
+
+pub fn init(self: *Self, owner: g.Owner) !void {
+    self.armed = try .new(owner, false);
+}
+
+fn key(self: *Self, event: Event) !void {
+    const k = event.data.keydown;
+    if (k.key == .escape or (k.modifiers.ctrl and k.character == 'w')) {
+        event.preventDefault();
+        try self.props.action.call(.close);
+    }
+}
+
+fn closed(self: *Self, event: Event) !void {
+    // Switches also send toggle events up to the window.
+    if (event.target.eql(event.currentTarget) and !event.data.toggle)
+        try self.props.action.call(.close);
+}
+
+fn clear(self: *Self) !void {
+    const confirmed = try self.armed.getUntracked();
+    try self.armed.set(!confirmed);
+    if (confirmed) try self.props.action.call(.clear);
+}
+
+fn usage(self: *Self) ![]const u8 {
+    const p = self.props;
+    if (!p.has_store) return if (p.availability == .in_use)
+        "Another Maps window is using the map folder; this one keeps no map on disk."
+    else
+        "No cache folder is open; the map is not kept on disk.";
+    const s = try p.storage.get();
+    const mb = std.mem.sliceTo(&s.browsed, 0);
+    if (try self.armed.get()) return std.fmt.bufPrint(&self.usage_buf,
+        "Remove the {s} of map you have only looked at? Your offline areas ({s}) are not touched.",
+        .{ mb, std.mem.sliceTo(&s.kept, 0) });
+    if (s.problem) {
+        if (s.refused_mb != null and s.in_force_mb != 0) return std.fmt.bufPrint(&self.usage_buf,
+            "A limit of {d} MB could not be set; {d} MB still applies. Using {s}.",
+            .{ s.refused_mb.?, s.in_force_mb, mb });
+        return std.fmt.bufPrint(&self.usage_buf,
+            "The cache could not be changed; the limit is not in force. Using {s}.", .{mb});
+    }
+    return std.fmt.bufPrint(&self.usage_buf,
+        "Using {s} of {d} MB for map you have looked at. Offline areas are kept apart and are not cleared from here.",
+        .{ mb, try p.cap_mb.get() });
+}
+
+fn areasNote(self: *Self) ![]const u8 {
+    const s = try self.props.storage.get();
+    return switch (self.props.availability) {
+        .open => if (s.count == 0)
+            "None yet. Frame a part of the map to keep it, and the names on it, on this computer."
+        else
+            std.fmt.bufPrint(&self.areas_buf, "{d} {s}, {s}. Kept until you delete them.",
+                .{ s.count, if (s.count == 1) "area" else "areas", std.mem.sliceTo(&s.kept, 0) }),
+        .in_use => "Another Maps window is using the map folder, so this one can't show or change offline areas. Close the other, then start Maps again.",
+        .none, .broken => "No cache folder is open, so no area can be kept.",
+    };
+}
+</script>
+
+{#snippet caption(title, words)}
+    <column grow align="center" gap="2">
+        <label class="row-title" wrap="word">{title}</label>
+        <label class="row-note" wrap="word">{words}</label>
+    </column>
+{/snippet}
+{#snippet service(name, description)}
+    <column class="row" gap="2">
+        <label class="service" wrap="word">{name}</label>
+        <label class="row-note" wrap="word">{description}</label>
+    </column>
+{/snippet}
+
+<window id="preferences" open title="Preferences" width="500" height="660"
+        class:dark={try dark.get()} ontoggle={closed} onkeydown={key}>
+    <scroll>
+        <column class="prefs">
+            <label class="group">APPEARANCE</label>
+            <column class="rows">
+                <row class="row" gap="16">
+                    <label class="row-title" grow align="center">Theme</label>
+                    <select a11y_label="Theme" align="center" choices={theme.names}
+                            selected_index={try theme.index.get()} onchange={try action.call(.{ .theme = event.data.change.index })} />
+                </row>
+                <row class="row" gap="16">
+                    <label class="row-title" grow align="center">Map style</label>
+                    <select a11y_label="Map style" align="center" choices={map_style.names}
+                            selected_index={try map_style.index.get()} onchange={try action.call(.{ .style = event.data.change.index })} />
+                </row>
+            </column>
+
+            <label class="group">MAP</label>
+            <column class="rows">
+                <row class="row" gap="16">
+                    <label class="row-title" grow align="center">Distances</label>
+                    <select id="units" a11y_label="Distances" align="center" choices={units.names}
+                            selected_index={try units.index.get()} onchange={try action.call(.{ .units = event.data.change.index })} />
+                </row>
+                <row class="row" gap="16">
+                    {@render caption("Mouse wheel", "A trackpad always moves the map with two fingers and zooms with a pinch.")}
+                    <select a11y_label="Mouse wheel" align="center" choices={wheel.names}
+                            selected_index={try wheel.index.get()} onchange={try action.call(.{ .wheel = event.data.change.index })} />
+                </row>
+                <row class="row" gap="16">
+                    <column grow align="center" gap="2">
+                        <label class="row-title" wrap="word">Reduce motion</label>
+                        <label class="row-note" wrap="word">{if (try system_calm.get()) "The map moves without animation. Your desktop already asks for this." else "The map goes straight to where it is sent, with no flying or gliding."}</label>
+                    </column>
+                    <switch a11y_label="Reduce motion" checked={try reduced_motion.get()}
+                            onchange={try action.call(.{ .motion = event.data.toggle })} />
+                </row>
+            </column>
+
+            <label class="group">OFFLINE AND STORAGE</label>
+            <column class="rows">
+                <row class="row" gap="16">
+                    {@render caption("Offline only", "Nothing is fetched from the network. The map shows what is already on this computer.")}
+                    <switch id="offline" a11y_label="Offline only" checked={try offline.get()}
+                            onchange={try action.call(.{ .offline = event.data.toggle })} />
+                </row>
+                <row class="row" gap="16">
+                    {@render caption("Map cache limit (MB)", "Map tiles you have looked at are kept on disk up to this size, oldest dropped first.")}
+                    <number a11y_label="Map cache limit (MB)" align="center" disabled={!has_store}
+                            min={min_mb} max={max_mb} step="32" amount={@floatFromInt(try cap_mb.get())}
+                            onchange={try action.call(.{ .cap = @intFromFloat(@round(event.data.change.amount)) })} />
+                </row>
+                <row class="row" gap="16">
+                    <column grow align="center" gap="2">
+                        <label class="row-title" wrap="word">Map cache</label>
+                        <label id="usage" class="row-note" wrap="word">{try usage()}</label>
+                    </column>
+                    <row gap="6" align="center" a11y_label="Map cache">
+                        <button id="keep" hidden={!try armed.get()} onclick={try armed.set(false)}>Keep</button>
+                        <button id="clear" disabled={!has_store or (try storage.get()).empty} class:destructive-action={try armed.get()}
+                                tooltip="Removes map you have only looked at. Offline areas are not touched."
+                                onclick={try clear()}>{if (try armed.get()) "Clear Browsed Map" else "Clear Cache"}</button>
+                    </row>
+                </row>
+                <row class="row" gap="16">
+                    <column grow align="center" gap="2">
+                        <label class="row-title" wrap="word">Offline areas</label>
+                        <label class="row-note" wrap="word">{try areasNote()}</label>
+                    </column>
+                    <button align="center" a11y_label="Offline areas" disabled={!has_store and availability != .in_use}
+                            onclick={try action.call(.manage)}>Manage…</button>
+                </row>
+            </column>
+
+            <label class="group">OPEN DATA SERVICES</label>
+            <column class="rows">
+                {@render service("OpenFreeMap", "Map tiles, from tiles.openfreemap.org. No key, no account.")}
+                {@render service("OpenStreetMap", "The map data itself. \u{00A9} OpenStreetMap contributors, ODbL.")}
+                {@render service("OpenMapTiles", "The layout of the tiles. \u{00A9} OpenMapTiles, CC-BY.")}
+                {@render service("Photon", "Place search, at photon.komoot.io. Sent: the text you type once you pause, with the middle of the map so nearby places come first, and the part of the map on show when you search for a kind of place or press Search This Area. Also the address of a point: sent then is the point you right-click, drop a pin on, or the place whose name you click. No key, no account.")}
+                {@render service("Overpass", "A place's hours, phone and website, at overpass-api.de. Sent: the OpenStreetMap number of the place whose card you open. No key, no account.")}
+                {@render service("OSRM", "Directions for a trip with a visit outside downtown Portland, from three routing servers: router.project-osrm.org by car, and routing.openstreetmap.de on foot and by bike. Sent: the latitude and longitude of every visit in the trip, in order, each time the visits or the way of travelling change. Names and notes are not sent. Times come without traffic. A trip that stays in downtown Portland is worked out on this computer and sends nothing. No key, no account.")}
+            </column>
+            <column gap="4">
+                <separator />
+                <label class="row-note" wrap="word">No account, no tracking, no advertising. With Offline only on, none of these is contacted.</label>
+            </column>
+        </column>
+    </scroll>
+</window>

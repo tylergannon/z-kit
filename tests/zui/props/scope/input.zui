@@ -1,0 +1,45 @@
+<script lang="zig">
+    pub const Props = struct { title: []const u8 = "prop" };
+    const Label = struct { name: []const u8 };
+    name: []const u8 = "state",
+    optional: ?[]const u8 = null,
+    fn caption(self: *Self, text: []const u8) []const u8 {
+        return if (self.optional != null) text else "missing";
+    }
+    pub fn init(self: *Self, _: zui_g.Owner) !void {
+        self.optional = self.props.title;
+    }
+    fn identity(text: []const u8) []const u8 { return text; }
+</script>
+<column>
+    <label>{name: {
+        const name = Label{ .name = name };
+        const tag: enum { name, title } = .name;
+        break :name if (tag == .name) name.name else "name";
+    }}</label>
+    <label>{if (optional) |name| caption(identity(name)) else name}</label>
+    <label>{title}</label>
+    <label>{@"name"}</label>
+    <label>{block: {
+        const @"name", const title = .{ title, name };
+        break :block if (name.len == 4) title else name;
+    }}</label>
+    <label>{struct {
+        fn get(name: []const u8) []const u8 { return name; }
+    }.get(title)}</label>
+    <label>{for ([_][]const u8{title}, 0..) |name, title| {
+        if (title == 0) break name;
+    } else name}</label>
+    <label>{switch (union(enum) { name: []const u8, none }{ .name = title }) {
+        .none => name,
+        .name => |name| name,
+    }}</label>
+    <label>{@as(error{Missing}![]const u8, error.Missing) catch |title|
+        if (title == error.Missing) name else "title"}</label>
+    <label>{block: {
+        var left = optional;
+        break :block while (left) |name| : (left = if (name.len != 0) null else left) {
+            if (name.len == 0) break name;
+        } else name;
+    }}</label>
+</column>

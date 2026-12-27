@@ -1,0 +1,3 @@
+tests/zui/syntax/directive-unknown/input.zui:1:9: error: unknown directive 'on:'
+<button on:click={save} />
+        ^

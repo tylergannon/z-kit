@@ -1,4 +1,7 @@
 /* What floats over a map: zoom buttons, readout, scale, transit key, credit. */
+/* With two maps open, the one the sidebar follows, in that map's own colour. */
+.map-frame { border: 3px solid alpha(#0a84ff, 0.9); }
+.map-frame.second { border-color: alpha(#af52de, 0.9); }
 .zoom-box { margin: 12px; }
 .zoom-box button { min-width: 34px; min-height: 34px; padding: 0; border: none; box-shadow: none;
   background: transparent; font-size: 19px; font-weight: 500; border-radius: 12px; }

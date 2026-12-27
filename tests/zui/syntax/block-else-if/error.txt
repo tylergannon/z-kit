@@ -1,0 +1,3 @@
+tests/zui/syntax/block-else-if/input.zui:2:29: error: expected ']' to close '[' at 2:27, found ')'
+{:else if check("}", flags[0)}
+                            ^

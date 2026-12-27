@@ -1,17 +1,17 @@
 commit
 create 0 column
-create 1 label "one"
-create 2 label "two"
+create 1 text "one"
+create 2 text "two"
 create 5 field
 place 1 in 0 after -
 place 2 in 0 after 1
 place 5 in 0 after 1
 place 2 in 0 after -
 text 1 "ONE"
-value 5 "typed"
-disabled 5 false
-disabled 5 false
-value 5 ""
+attr 5 value "typed"
+attr 5 disabled 0
+attr 5 disabled unset
+attr 5 value unset
 mount 0
 commit
 remove 5

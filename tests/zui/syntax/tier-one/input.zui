@@ -1,0 +1,26 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+const ui = @import("z_kit").native;
+pub const Props = struct { active: g.RwSignal(bool) };
+fn activate(self: *State, _: ui.Event) !void {
+    try self.props.active.set(true);
+}
+</script>
+<column gap="2" class="editor" class:active={try props.active.get()} min_width="300">
+    <header gap={4}>
+        <button id="add" tooltip="Add a row" a11y_label="Add" onclick={activate}>Add {if (try props.active.get()) "more" else "one"}</button>
+        <toggle checked={try props.active.get()}><icon name="edit-symbolic" /></toggle>
+    </header>
+    <separator />
+    <split min_height="240">
+        <row align="start" justify={.center} grow>
+            <field placeholder="Find" focusable="true" />
+            <spinner hidden={try props.active.get()} />
+            <popover open="false"><label>Options</label></popover>
+        </row>
+        <overlay>
+            <surface kind="canvas" />
+            <label selectable wrap="word_char" ellipsize="end" focusable={false}>Cells {if (try props.active.get()) "ready" else "pending"}</label>
+        </overlay>
+    </split>
+</column>

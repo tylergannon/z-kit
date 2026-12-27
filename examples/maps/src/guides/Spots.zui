@@ -1,0 +1,85 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+const std = @import("std");
+const rt = @import("zui_rt");
+pub const Spot = enum { home, work };
+pub const Info = struct {
+    set: bool = false,
+    name: [161]u8 = @splat(0),
+    offer: bool = false,
+    subject: [161]u8 = @splat(0),
+};
+pub const Action = struct { spot: Spot, request: enum { go, use_open, middle, clear } };
+pub const Props = struct {
+    home: g.Memo(Info),
+    work: g.Memo(Info),
+    action: rt.Callback(Action),
+};
+opened: g.RwSignal(?Spot) = undefined,
+tips: [2][230]u8 = undefined,
+offers: [2][190]u8 = undefined,
+
+fn init(self: *Self, owner: g.Owner) !void {
+    self.opened = try .new(owner, null);
+}
+
+fn choose(self: *Self, action: Action) !void {
+    try self.opened.set(null);
+    try self.props.action.call(action);
+}
+
+fn tip(self: *Self, spot: Spot, word: []const u8, info: Info) ![]const u8 {
+    return if (info.set)
+        std.fmt.bufPrint(&self.tips[@backingInt(spot)], "Show {s} on the map: {s}", .{ word, std.mem.sliceTo(&info.name, 0) })
+    else std.fmt.bufPrint(&self.tips[@backingInt(spot)], "Choose the place that is {s}", .{word});
+}
+
+fn offer(self: *Self, spot: Spot, info: Info) ![]const u8 {
+    return std.fmt.bufPrint(&self.offers[@backingInt(spot)], "Use “{s}”", .{std.mem.sliceTo(&info.subject, 0)});
+}
+</script>
+
+{#snippet menu(spot, word, info)}
+    <popover open={try opened.get() == spot} onclick={event.stopPropagation()}
+             ontoggle={if (!event.data.toggle and try opened.getUntracked() == spot) try opened.set(null)}>
+        <column class="menu" min_width="250">
+            {#if (try info.get()).offer}
+                <button class="item" onclick={try choose(.{ .spot = spot, .request = .use_open })}>
+                    <label ellipsize="end" max_width="48">{try offer(spot, try info.get())}</label>
+                </button>
+            {/if}
+            <button class="item" onclick={try choose(.{ .spot = spot, .request = .middle })}><label>Use the Middle of the Map</label></button>
+            {#if (try info.get()).set}
+                <button class="item" onclick={try choose(.{ .spot = spot, .request = .clear })}><label>Clear {word}</label></button>
+            {/if}
+            <label class="dim spot-hint" wrap="word_char" max_width="80">Or open any place or pin, or right-click the map, and choose Set as {word}.</label>
+        </column>
+    </popover>
+{/snippet}
+{#snippet pair(spot, word, unset, change, kind, info)}
+    <row class="linked">
+        <button class="spot" class:unset={!(try info.get()).set} grow
+                tooltip={try tip(spot, word, try info.get())} a11y_label={if ((try info.get()).set) word else unset}
+                onclick={if ((try info.get()).set) try choose(.{ .spot = spot, .request = .go }) else try opened.set(spot)}>
+            <row gap="6">
+                <surface kind={kind} min_width="16" min_height="16" align="center" passthrough />
+                <label ellipsize="end" max_width="48" grow>{if ((try info.get()).set) word else unset}</label>
+                {#if !(try info.get()).set}
+                    {@render menu(spot, word, info)}
+                {/if}
+            </row>
+        </button>
+        {#if (try info.get()).set}
+            <button class="spot-more" tooltip={change} a11y_label={change} onclick={try opened.set(spot)}>
+                <row justify="center">
+                    <label>⋯</label>
+                    {@render menu(spot, word, info)}
+                </row>
+            </button>
+        {/if}
+    </row>
+{/snippet}
+<row class="spots" equal gap="6" grow="false">
+    {@render pair(Spot.home, "Home", "Set Home", "Change or clear Home", "home", home)}
+    {@render pair(Spot.work, "Work", "Set Work", "Change or clear Work", "work", work)}
+</row>

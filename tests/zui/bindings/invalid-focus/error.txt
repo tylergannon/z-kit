@@ -1,0 +1,3 @@
+tests/zui/bindings/invalid-focus/input.zui:1:9: error: 'onfocus' cannot fire on <column>
+<column onfocus={enter} />
+        ^
