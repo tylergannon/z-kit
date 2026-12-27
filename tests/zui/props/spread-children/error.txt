@@ -1,0 +1,3 @@
+tests/zui/props/spread-children/input.zui:4:20: error: cannot pass both children and a component body
+<Child {...props} {children}><label /></Child>
+                   ^

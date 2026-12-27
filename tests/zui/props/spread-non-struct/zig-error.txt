@@ -1,0 +1,1 @@
+tests/zui/props/spread-non-struct/input.zui:4:23: error: spread requires a struct

@@ -1,0 +1,4 @@
+<script lang="zig">
+const Child = @import("Child.zui");
+</script>
+<Child {... .{ .enabled = false }} />

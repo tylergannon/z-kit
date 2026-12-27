@@ -1,0 +1,20 @@
+<script lang="zig">
+const rt = @import("zui_rt");
+pub const Props = struct {
+    id: []const u8,
+    title: []const u8,
+    under_title: bool = false,
+    selected: zui_g.RwSignal(bool),
+    on_click: rt.Callback(bool),
+    on_change: ?rt.Callback(bool) = null,
+    children: ?rt.Snippet = null,
+};
+fn click(self: *Self, _: zui_ui.Event) !void {
+    const next = !try self.props.selected.getUntracked();
+    try self.props.selected.set(next);
+    try self.props.on_click.call(next);
+    if (self.props.on_change) |change| try change.call(next);
+}
+</script>
+<button id={id} onclick={click}>{if (under_title) "under" else title}</button>
+{@render children()}

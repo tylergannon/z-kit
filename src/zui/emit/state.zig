@@ -206,23 +206,7 @@ pub fn component(w: *Writer, pass: output.Pass, site: plan.Site, child: plan.Com
             \\        errdefer zui_child.deinit();
             \\
         );
-        var defs: plan.Constants = .{};
-        for (child.args) |arg| switch (arg) {
-            .prop => |prop| if (prop.value == .expr) try defs.add(w.source.arena, prop.value.expr),
-            .bind_prop => |bind| try defs.add(w.source.arena, bind.target),
-            .callback, .bind_this => {},
-        };
-        try constants(w, defs.ordered.items, "        ", .{});
-        try w.write("        const zui_args = ");
-        try w.copy(child.tag);
-        try w.write(".Props{\n");
-        for (child.args) |arg| try argument(w, site, arg);
-        if (child.children.len != 0) {
-            try w.write("            .children = try zui_rt.Snippet.init(zui_child, ");
-            try context(w, site);
-            try w.print(", zui_children_{s}),\n", .{site.name});
-        }
-        try w.write("        };\n");
+        try arguments(w, site, child);
         for (child.args) |arg| if (arg == .bind_prop) {
             const at = w.pos;
             try w.write("        comptime {\n            const zui_T = @TypeOf(zui_args.");
@@ -261,12 +245,92 @@ fn context(w: *Writer, site: plan.Site) src.Error!void {
     try w.write(" }");
 }
 
-fn argument(w: *Writer, site: plan.Site, arg: plan.ChildArg) src.Error!void {
-    const name = switch (arg) {
+fn arguments(w: *Writer, site: plan.Site, child: plan.Component) src.Error!void {
+    var defs: plan.Constants = .{};
+    var has_spreads = false;
+    for (child.args) |arg| switch (arg) {
+        .prop => |prop| {
+            has_spreads = has_spreads or prop.spread;
+            if (prop.value == .expr) try defs.add(w.source.arena, prop.value.expr);
+        },
+        .bind_prop => |bind| try defs.add(w.source.arena, bind.target),
+        .callback, .bind_this => {},
+    };
+    try constants(w, defs.ordered.items, "        ", .{});
+    try w.write(if (has_spreads) "        const zui_Props = " else "        const zui_args = ");
+    try w.copy(child.tag);
+    try w.write(if (has_spreads) ".Props;\n        var zui_args: zui_Props = undefined;\n" else ".Props{\n");
+    const prefix = if (has_spreads) "        zui_args." else "            .";
+    const suffix = if (has_spreads) ";\n" else ",\n";
+    var spreads: usize = 0;
+    for (child.args, 0..) |arg, i| {
+        if (arg == .prop and arg.prop.spread) {
+            try spread(w, child.tag, arg.prop.value.expr, spreads, child.args[0..i]);
+            spreads += 1;
+            continue;
+        }
+        const first = w.pos;
+        try w.write(prefix);
+        try argument(w, site, arg);
+        try w.write(suffix);
+        try w.mark(first, argumentName(arg).start, .start);
+    }
+    if (child.children.len != 0) {
+        try w.write(prefix);
+        try w.write("children = try zui_rt.Snippet.init(zui_child, ");
+        try context(w, site);
+        try w.print(", zui_children_{s})", .{site.name});
+        try w.write(suffix);
+    }
+    if (has_spreads) try finishProps(w, child, spreads) else try w.write("        };\n");
+}
+
+fn spread(w: *Writer, tag: src.Span, expr: plan.Expr, index: usize, earlier: []const plan.ChildArg) src.Error!void {
+    const first = w.pos;
+    try w.print("        const zui_spread_{d} = ", .{index});
+    try expression(w, expr);
+    try w.print(";\n        if (comptime @typeInfo(@TypeOf(zui_spread_{d})) != .@\"struct\") @compileError(\"spread requires a struct\");\n", .{index});
+    for (earlier) |arg| if (arg == .bind_prop) {
+        const name = std.zig.fmtString(arg.bind_prop.name.text(w.source));
+        try w.print("        if (comptime @hasField(@TypeOf(zui_spread_{d}), \"{f}\")) @compileError(\"spread overrides 'bind:{f}'\");\n", .{ index, name, name });
+    };
+    try w.print(
+        \\        inline for (@typeInfo(@TypeOf(zui_spread_{d})).@"struct".field_names) |zui_field| {{
+        \\            if (!@hasField(zui_Props, zui_field)) @compileError("spread field '" ++ zui_field ++ "' is not a prop of <{f}>");
+        \\            @field(zui_args, zui_field) = @field(zui_spread_{d}, zui_field);
+        \\        }}
+        \\
+    , .{ index, std.zig.fmtString(tag.text(w.source)), index });
+    try w.mark(first, expr.span.start, .start);
+}
+
+// The marker records only names. Values were already evaluated once, in
+// order, with the destination field supplying their result type.
+fn finishProps(w: *Writer, child: plan.Component, spreads: usize) src.Error!void {
+    const first = w.pos;
+    try w.write("        if (zui_rt.finishProps(zui_Props, &zui_args, &.{ ");
+    for (0..spreads) |i| try w.print("@TypeOf(zui_spread_{d}), ", .{i});
+    try w.write("@TypeOf(.{");
+    for (child.args) |arg| {
+        if (arg == .prop and arg.prop.spread) continue;
+        try w.write(" .");
+        try fieldName(w, argumentName(arg));
+        try w.write(" = {},");
+    }
+    if (child.children.len != 0) try w.write(" .children = {},");
+    try w.write(" }) })) |zui_missing|\n");
+    try w.print("            @compileError(\"missing props on <{f}> '\" ++ zui_missing ++ \"'\");\n", .{std.zig.fmtString(child.tag.text(w.source))});
+    try w.mark(first, child.tag.start, .start);
+}
+
+fn argumentName(arg: plan.ChildArg) src.Span {
+    return switch (arg) {
         inline else => |a| a.name,
     };
-    const first = w.pos;
-    try w.write("            .");
+}
+
+fn argument(w: *Writer, site: plan.Site, arg: plan.ChildArg) src.Error!void {
+    const name = argumentName(arg);
     try fieldName(w, name);
     try w.write(" = ");
     switch (arg) {
@@ -288,8 +352,6 @@ fn argument(w: *Writer, site: plan.Site, arg: plan.ChildArg) src.Error!void {
         },
         .bind_this => unreachable, // The component contract returns no Document node.
     }
-    try w.write(",\n");
-    try w.mark(first, name.start, .start);
 }
 
 fn callbackId(w: *Writer, site: plan.Site, name: src.Span) src.Error![]const u8 {

@@ -1,0 +1,4 @@
+<script lang="zig">
+pub const Props = struct { title: []const u8, enabled: bool = true, id: []const u8 };
+</script>
+<label id={id}>{title}</label>

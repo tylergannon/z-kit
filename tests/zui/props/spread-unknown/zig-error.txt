@@ -1,0 +1,1 @@
+tests/zui/props/spread-unknown/input.zui:5:13: error: spread field 'wrong' is not a prop of <Child>

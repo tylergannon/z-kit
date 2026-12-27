@@ -1,4 +1,4 @@
-//! Resolves component calls into explicit values, writable handles and callbacks.
+//! Resolves component arguments in source order, including prop spreads.
 const std = @import("std");
 const src = @import("../source.zig");
 const syntax = @import("../syntax.zig");
@@ -14,6 +14,14 @@ pub fn lower(s: *src.Source, scope: plan.Scope, tag: syntax.Tag, body: plan.Lowe
     const args = try s.arena.alloc(plan.ChildArg, tag.attrs.len);
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (tag.attrs, args) |attr, *arg| {
+        if (attr.spread) {
+            arg.* = .{ .prop = .{
+                .name = attr.name,
+                .value = .{ .expr = try script.expression(s, scope, attr.value.expr) },
+                .spread = true,
+            } };
+            continue;
+        }
         const key = attr.name.text(s);
         const at = attr.name.start;
         if ((try seen.getOrPut(s.arena, key)).found_existing)

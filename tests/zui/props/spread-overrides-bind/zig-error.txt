@@ -1,0 +1,1 @@
+tests/zui/props/spread-overrides-bind/input.zui:5:36: error: spread overrides 'bind:selected'
