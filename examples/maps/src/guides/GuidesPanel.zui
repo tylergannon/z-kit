@@ -161,6 +161,7 @@ fn key(self: *Self, id: u32, event: ui.Event) !void {
 }
 </script>
 
+{@const guide = try head.get()}
 <column class="guides" grow>
     {#if try question.get() != .none}
         <column class="guides-ask" gap="6">
@@ -174,7 +175,7 @@ fn key(self: *Self, id: u32, event: ui.Event) !void {
     {#if (try said.get())[0] != 0}
         <label class="guides-notice" wrap="word_char" max_width="80">{std.mem.sliceTo(&(try said.get()), 0)}</label>
     {/if}
-    {#if (try head.get()).id == 0}
+    {#if guide.id == 0}
         <column grow>
             <column a11y_label="Guides">
                 {#each try index.get() as item (item.id)}
@@ -198,15 +199,15 @@ fn key(self: *Self, id: u32, event: ui.Event) !void {
         <row class="guide-title" gap="7">
             <toggle class="guide-look" align="center" tooltip="Choose this guide’s symbol and colour"
                     a11y_label="Symbol and colour" checked={try choosing.get()} onchange={try choosing.set(event.data.toggle)}>
-                <label class={Palette.tint((try head.get()).colour)} class:guide-mark={true}>{palette.symbols[(try head.get()).symbol]}</label>
+                <label class={Palette.tint(guide.colour)} class:guide-mark={true}>{palette.symbols[guide.symbol]}</label>
                 <popover open={try choosing.get()} ontoggle={try choosing.set(event.data.toggle)}>
                     <grid class="guide-sets" columns="6" gap="2" equal>
                         {#each &Palette.shapes as shape, i (shape)}
-                            <button class="guide-pick" class:chosen={(try head.get()).symbol == i}
+                            <button class="guide-pick" class:chosen={guide.symbol == i}
                                     tooltip={shape} a11y_label={shape} onclick={try action.call(.{ .symbol = @intCast(i) })}>{palette.symbols[i]}</button>
                         {/each}
                         {#each &Palette.hues as hue, i (hue)}
-                            <button class="guide-pick" class:chosen={(try head.get()).colour == i}
+                            <button class="guide-pick" class:chosen={guide.colour == i}
                                     tooltip={hue} a11y_label={hue} onclick={try action.call(.{ .colour = @intCast(i) })}>
                                 <label class={Palette.tint(i)} justify="center">●</label>
                             </button>
@@ -218,16 +219,16 @@ fn key(self: *Self, id: u32, event: ui.Event) !void {
                    oninput={rename} onblur={try draft.set(null)} onreject={try rejected.set(0)}
                    class:error={try rejected.get() == 0} tooltip={if (try rejected.get() == 0) rejected_text else (try head.get()).title()} />
         </row>
-        <label class="count" ellipsize="end" max_width="48">{try count((try head.get()).count)}</label>
+        <label class="count" ellipsize="end" max_width="48">{try count(guide.count)}</label>
         <row class="guides-tools" gap="6">
-            <button class="world-tool" disabled={(try head.get()).count == 0} tooltip="Bring every place of this guide into view" onclick={try action.call(.show)}>Show All</button>
-            <button class="world-tool" disabled={(try head.get()).count == 0} tooltip="Make a trip of these places, in this order. The guide stays as it is." onclick={try action.call(.trip)}>Start Trip</button>
+            <button class="world-tool" disabled={guide.count == 0} tooltip="Bring every place of this guide into view" onclick={try action.call(.show)}>Show All</button>
+            <button class="world-tool" disabled={guide.count == 0} tooltip="Make a trip of these places, in this order. The guide stays as it is." onclick={try action.call(.trip)}>Start Trip</button>
             <button class="world-tool" tooltip="Write this guide, and only this guide, to a file. Works with no connection." onclick={try action.call(.export_file)}>Export…</button>
         </row>
         {#if try offline.get()}
             <label class="guides-notice" wrap="word_char" max_width="80">Offline Only is on. The map behind a place may be blank where it was never shown before; every place and note of the guide is here all the same.</label>
         {/if}
-        {#if (try head.get()).count == 0}
+        {#if guide.count == 0}
             <label grow align="start" class="guides-empty" wrap="word_char" max_width="80">Nothing in this guide yet. Open a place or a pin and choose “Add to Guide, Home or Work”.</label>
         {:else}
             <scroll grow>
@@ -247,7 +248,7 @@ fn key(self: *Self, id: u32, event: ui.Event) !void {
                                 </button>
                                 <button class="guide-out" align="center" tooltip="Move up" a11y_label="Move up" disabled={i == 0}
                                         onclick={try action.call(.{ .move = .{ .id = entry.id, .down = false } })}>↑</button>
-                                <button class="guide-out" align="center" tooltip="Move down" a11y_label="Move down" disabled={i + 1 == (try head.get()).count}
+                                <button class="guide-out" align="center" tooltip="Move down" a11y_label="Move down" disabled={i + 1 == guide.count}
                                         onclick={try action.call(.{ .move = .{ .id = entry.id, .down = true } })}>↓</button>
                                 <button class="guide-out" align="center" tooltip="Take it out of this guide" a11y_label="Take out of this guide"
                                         onclick={try action.call(.{ .out = entry.id })}>×</button>
