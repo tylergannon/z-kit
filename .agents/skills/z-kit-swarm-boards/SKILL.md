@@ -48,13 +48,16 @@ S1=$(agent board post --board "$B" --as coordinator --to dev-parse --cc correctn
 agent board wait --board "$B" --as coordinator --reply-to "$S1" --all-of dev-parse --kind done --full --timeout 15m && \
 agent board wait --board "$B" --as coordinator --reply-to "$S2" --all-of dev-runtime --kind done --full --timeout 15m
 
-# 4. Merge verified branches, fast-forward downstream worktrees, then tear down cleanly
+# 4. Merge verified branches into the feature branch, squash-merge via PR to origin/main (auto-deletes branch), sync local main, then tear down cleanly
 git merge --no-ff "board/$B/dev-parse" -m "Merge Lane 1: ..."
 git -C "$WT_PROPS" merge --ff-only "$INTEGRATION_BRANCH"
+gh pr create --base main --head "$INTEGRATION_BRANCH" --title "..." --body "..."
+gh pr merge --squash --delete-branch
+git -C /home/tyler/src/z-kit pull --ff-only origin main
 agent board run --board "$B" --stop --drain --timeout 30s
 agent board leave --board "$B" --as live-qa --close   # reviewers before authors
 agent board leave --board "$B" --as dev-parse --close
-agent board close --board "$B" --reason "Merged and verified"
+agent board close --board "$B" --reason "Squash-merged to origin/main and verified"
 ```
 
 ## Lessons & Gotchas from Production Runs
