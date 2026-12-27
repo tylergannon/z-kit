@@ -1,0 +1,5 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+pub const Props = struct { count: g.RwSignal(f32) };
+</script>
+<number bind:amount={props.count} />

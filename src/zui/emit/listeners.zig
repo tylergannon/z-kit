@@ -133,6 +133,21 @@ fn choiceEvaluator(w: *Writer, site: plan.Site, choice: plan.Expr, defs: plan.Co
     try w.mark(first, choice.span.start, .start);
 }
 
+// Evaluate the target once. Keep the primary error in the generated
+// module so it resolves to the target expression in the template.
+fn checkedTarget(w: *Writer, bind: plan.Binding) src.Error!void {
+    try w.write("        const zui_target = ");
+    try state.expression(w, bind.target);
+    try w.write(";\n");
+    const check = w.pos;
+    if (bind.choice != null) {
+        try w.write("        if (comptime zui_rt.groupTargetHasPointers(@TypeOf(zui_target))) @compileError(\"bind:group requires a value type without pointers\");\n");
+    } else {
+        try w.print("        if (comptime zui_rt.scalarBindError(@TypeOf(zui_target), .{s})) |zui_message| @compileError(zui_message);\n", .{bind.name.text(w.source)});
+    }
+    try w.mark(check, bind.target.span.start, .start);
+}
+
 pub fn binding(w: *Writer, pass: output.Pass, site: plan.Site, bind: plan.Binding) src.Error!void {
     var choices: plan.Constants = .{};
     const captures: []const plan.Reference = if (bind.choice) |choice| blk: {
@@ -161,12 +176,7 @@ pub fn binding(w: *Writer, pass: output.Pass, site: plan.Site, bind: plan.Bindin
         try state.expression(w, bind.target);
         try w.print(" = zui_{s};\n", .{site.name});
     } else if (bind.choice != null) {
-        try w.write("        const zui_target = ");
-        try state.expression(w, bind.target);
-        try w.write(";\n");
-        const check = w.pos;
-        try w.write("        if (comptime zui_rt.groupTargetHasPointers(@TypeOf(zui_target))) @compileError(\"bind:group requires a value type without pointers\");\n");
-        try w.mark(check, bind.target.span.start, .start);
+        try checkedTarget(w, bind);
         try w.print("        const zui_choice_ctx = zui_Choice_{s}{{ .state = zui_state", .{site.name});
         for (captures, 0..) |ref, i| {
             try w.print(", .v{d} = ", .{i});
@@ -175,7 +185,8 @@ pub fn binding(w: *Writer, pass: output.Pass, site: plan.Site, bind: plan.Bindin
         try w.write(" };\n");
         try w.print("        try zui_rt.bindGroup(zui_owner, zui_doc, zui_{s}, zui_target, zui_choice_ctx, zui_choice_{s});\n", .{ site.name, site.name });
     } else {
-        const helper = switch (std.meta.stringToEnum(enum { value, checked, open, position, selected_index, amount }, name).?) {
+        const kind = std.meta.stringToEnum(enum { value, checked, open, position, selected_index, amount }, name).?;
+        const helper = switch (kind) {
             .value => "bindValue",
             .checked => "bindChecked",
             .open => "bindOpen",
@@ -183,8 +194,10 @@ pub fn binding(w: *Writer, pass: output.Pass, site: plan.Site, bind: plan.Bindin
             .selected_index => "bindSelectedIndex",
             .amount => "bindAmount",
         };
+        const scalar = kind != .value and kind != .checked;
+        if (scalar) try checkedTarget(w, bind);
         try w.print("        try zui_rt.{s}(zui_owner, zui_doc, zui_{s}, ", .{ helper, site.name });
-        try state.expression(w, bind.target);
+        if (scalar) try w.write("zui_target") else try state.expression(w, bind.target);
         try w.write(");\n");
     }
     try w.write("    }\n");

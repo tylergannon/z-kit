@@ -1,0 +1,1 @@
+tests/zui/bindings/bind-amount-wrong-type/input.zui:5:22: error: bind:amount needs a f64 target, found f32

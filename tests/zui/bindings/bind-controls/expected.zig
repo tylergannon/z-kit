@@ -31,7 +31,9 @@ pub fn mount(zui_owner: zui_g.Owner, zui_doc: *zui_ui.Document, zui_parent: zui_
         defer zui_pin.deinit();
         const props = zui_pin.get().props;
         _ = &props;
-        try zui_rt.bindPosition(zui_owner, zui_doc, zui_root_split_1, zui_pin.get().props.position);
+        const zui_target = zui_pin.get().props.position;
+        if (comptime zui_rt.scalarBindError(@TypeOf(zui_target), .position)) |zui_message| @compileError(zui_message);
+        try zui_rt.bindPosition(zui_owner, zui_doc, zui_root_split_1, zui_target);
     }
     const zui_root_split_1_select_1 = try zui_doc.createElement(.select);
     try (zui_rt.Mount{ .owner = zui_owner, .doc = zui_doc, .parent = zui_root_split_1, .before = null }).insert(zui_root_split_1_select_1);
@@ -41,7 +43,9 @@ pub fn mount(zui_owner: zui_g.Owner, zui_doc: *zui_ui.Document, zui_parent: zui_
         defer zui_pin.deinit();
         const props = zui_pin.get().props;
         _ = &props;
-        try zui_rt.bindSelectedIndex(zui_owner, zui_doc, zui_root_split_1_select_1, zui_pin.get().props.selected_index);
+        const zui_target = zui_pin.get().props.selected_index;
+        if (comptime zui_rt.scalarBindError(@TypeOf(zui_target), .selected_index)) |zui_message| @compileError(zui_message);
+        try zui_rt.bindSelectedIndex(zui_owner, zui_doc, zui_root_split_1_select_1, zui_target);
     }
     const zui_root_split_1_number_1 = try zui_doc.createElement(.number);
     try (zui_rt.Mount{ .owner = zui_owner, .doc = zui_doc, .parent = zui_root_split_1, .before = null }).insert(zui_root_split_1_number_1);
@@ -51,7 +55,9 @@ pub fn mount(zui_owner: zui_g.Owner, zui_doc: *zui_ui.Document, zui_parent: zui_
         defer zui_pin.deinit();
         const props = zui_pin.get().props;
         _ = &props;
-        try zui_rt.bindAmount(zui_owner, zui_doc, zui_root_split_1_number_1, zui_pin.get().props.amount);
+        const zui_target = zui_pin.get().props.amount;
+        if (comptime zui_rt.scalarBindError(@TypeOf(zui_target), .amount)) |zui_message| @compileError(zui_message);
+        try zui_rt.bindAmount(zui_owner, zui_doc, zui_root_split_1_number_1, zui_target);
     }
     try zui_doc.insert(zui_parent, zui_fragment, zui_before);
 }
