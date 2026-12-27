@@ -48,53 +48,31 @@ pub const Props = struct {
     prefs_open: g.RwSignal(bool),
     prefs: PrefsDialog.Props,
 };
-
-fn toggled(self: *Self, event: native.Event) !void {
-    // Every switch and menu in the window sends its toggles up through here.
-    if (event.target == event.currentTarget) try self.props.open.set(event.data.toggle);
-}
 </script>
 
-<window title="Maps" width="1280" height="800" open={try props.open.get()} class:dark={try props.dark.get()}
-        onkeydown={try props.on_key.call(event)} ontoggle={toggled}>
+<window title="Maps" width="1280" height="800" bind:open class:dark={try props.dark.get()}
+        onkeydown={try props.on_key.call(event)}>
     <header>
-        <AreasButton shown={props.areas.shown} open={props.areas.open} busy={props.areas.busy} panel={props.areas.panel} />
-        <Header width={props.header.width} sidebar={props.header.sidebar} directions={props.header.directions}
-                compare={props.header.compare} overview={props.header.overview} readout={props.header.readout}
-                regions={props.header.regions} map_style={props.header.map_style} theme={props.header.theme}
-                action={props.header.action} />
+        <AreasButton {...props.areas} />
+        <Header {...props.header} />
     </header>
     <!-- The window may be made narrow in one step (a tile, a snap): narrower than the sidebar, map and
          directions ask for together. This lets it go there. The new width then hides the sidebar, and what is left fits. -->
     <scroll min_width="360">
         <column>
             <!-- Above everything else, for as long as it is so: what you save is not being kept. -->
-            <SaveNotice saving={props.notice.saving} path={props.notice.path} offline_forced={props.notice.offline_forced} />
+            <SaveNotice {...props.notice} />
             <row grow>
                 <column class="sidebar" min_width={props.sidebar_width} grow="false" hidden={!try props.header.sidebar.get()}>
-                    <Sidebar spots={props.sidebar.spots} guides={props.sidebar.guides} search={props.sidebar.search}
-                             chips={props.sidebar.chips} header={props.sidebar.header} summary={props.sidebar.summary}
-                             order={props.sidebar.order} places={props.sidebar.places} statuses={props.sidebar.statuses}
-                             origin={props.sidebar.origin} selected={props.sidebar.selected} hovered={props.sidebar.hovered}
-                             hover_place={props.sidebar.hover_place} saved={props.sidebar.saved} jumps={props.sidebar.jumps}
-                             streets={props.sidebar.streets} recent_rows={props.sidebar.recent_rows}
-                             world_status={props.sidebar.world_status} world_rows={props.sidebar.world_rows}
-                             world_saved={props.sidebar.world_saved} world_cursor={props.sidebar.world_cursor}
-                             action={props.sidebar.action} open_place={props.sidebar.open_place}
-                             open_world={props.sidebar.open_world} />
+                    <Sidebar {...props.sidebar} />
                     {#if try props.header.overview.get()}
                         <Overview showing={props.header.overview} />
                     {/if}
                 </column>
-                <split grow position={try props.divider.get()} onchange={try props.divider.set(event.data.change.index)}>
+                <split grow bind:position={divider}>
                     {#each try props.maps.get() as map (map.id)}
                         <overlay>
-                            <PaneChrome surfaces={map.chrome.surfaces} name={map.chrome.name} second={map.chrome.second}
-                                        cursor={map.chrome.cursor} active={map.chrome.active} notice={map.chrome.notice}
-                                        busy={map.chrome.busy} room={map.chrome.room} transit_key={map.chrome.transit_key}
-                                        readout={map.chrome.readout} scale={map.chrome.scale} on_action={map.chrome.on_action}
-                                        menu={map.chrome.menu} address={map.chrome.address}
-                                        on_choose={map.chrome.on_choose} on_dismiss={map.chrome.on_dismiss} />
+                            <PaneChrome {...map.chrome} />
                             {#if map.chrome.second}
                                 <row class="card pane-title" gap="8" justify="start" align="start">
                                     <label>Comparison</label>
@@ -102,52 +80,30 @@ fn toggled(self: *Self, event: native.Event) !void {
                                             onclick={try props.header.compare.set(false)}>✕</button>
                                 </row>
                             {:else}
-                                <PlaceCard keeper={props.place_card.keeper} place={props.place_card.place}
-                                           status={props.place_card.status} saved={props.place_card.saved}
-                                           trip={props.place_card.trip} notice={props.place_card.notice}
-                                           action={props.place_card.action} />
+                                <PlaceCard {...props.place_card} />
                             {/if}
                             {#if try props.world_card_over.get() == map.id}
-                                <WorldCard under_title={map.chrome.second} keeper={props.world_card.keeper}
-                                           place={props.world_card.place} details={props.world_card.details}
-                                           saved={props.world_card.saved} save_text={props.world_card.save_text}
-                                           note={props.world_card.note} on_action={props.world_card.on_action} />
+                                <WorldCard {...props.world_card} under_title={map.chrome.second} />
                             {/if}
                             {#if try props.pin_card_over.get() == map.id}
-                                <PinCard under_title={map.chrome.second} keeper={props.pin_card.keeper}
-                                         pin={props.pin_card.pin} edit={props.pin_card.edit}
-                                         address={props.pin_card.address} action={props.pin_card.action} />
+                                <PinCard {...props.pin_card} under_title={map.chrome.second} />
                             {/if}
                             {#if !map.chrome.second}
-                                <MeasureBar measure={props.measure.measure} action={props.measure.action} />
-                                <Toast notice={props.toast.notice} undo={props.toast.undo} />
+                                <MeasureBar {...props.measure} />
+                                <Toast {...props.toast} />
                                 {#if try props.framing.get()}
-                                    <FrameCard preview={props.frame_card.preview} saving={props.frame_card.saving}
-                                               offline_only={props.frame_card.offline_only} draft={props.frame_card.draft}
-                                               action={props.frame_card.action} width={props.frame_card.width} />
+                                    <FrameCard {...props.frame_card} />
                                 {/if}
                             {/if}
                         </overlay>
                     {/each}
                 </split>
                 {#if try props.header.directions.get()}
-                    <TripPanel name={props.trip.name} travel={props.trip.travel} ends={props.trip.ends}
-                               saved={props.trip.saved} summary={props.trip.summary} busy={props.trip.busy}
-                               choices={props.trip.choices} ids={props.trip.ids} visits={props.trip.visits}
-                               inspected={props.trip.inspected} inspection={props.trip.inspection}
-                               directions={props.trip.directions} lit={props.trip.lit} notice={props.trip.notice}
-                               trail={props.trip.trail} action={props.trip.action}
-                               visit_action={props.trip.visit_action} show_turn={props.trip.show_turn} />
+                    <TripPanel {...props.trip} />
                 {/if}
             </row>
             {#if try props.prefs_open.get()}
-                <PrefsDialog dark={props.prefs.dark} theme={props.prefs.theme} map_style={props.prefs.map_style}
-                             units={props.prefs.units} wheel={props.prefs.wheel}
-                             reduced_motion={props.prefs.reduced_motion} system_calm={props.prefs.system_calm}
-                             offline={props.prefs.offline} cap_mb={props.prefs.cap_mb} min_mb={props.prefs.min_mb}
-                             max_mb={props.prefs.max_mb} has_store={props.prefs.has_store}
-                             availability={props.prefs.availability} storage={props.prefs.storage}
-                             action={props.prefs.action} />
+                <PrefsDialog {...props.prefs} />
             {/if}
         </column>
     </scroll>

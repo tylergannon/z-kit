@@ -179,7 +179,7 @@ fn key(self: *Self, id: u32, event: ui.Event) !void {
         <column grow>
             <column a11y_label="Guides">
                 {#each try index.get() as item (item.id)}
-                    <GuideRow id={item.id} index={index} palette={palette} open={open} />
+                    <GuideRow id={item.id} {index} {palette} {open} />
                 {:else}
                     <label class="guides-empty" wrap="word_char" max_width="80">No guides yet. A guide is a list of places you choose, in your order, each with your own note. Make one here, or from any place or pin with “Add to Guide, Home or Work”.</label>
                 {/each}
@@ -198,9 +198,9 @@ fn key(self: *Self, id: u32, event: ui.Event) !void {
         </row>
         <row class="guide-title" gap="7">
             <toggle class="guide-look" align="center" tooltip="Choose this guide’s symbol and colour"
-                    a11y_label="Symbol and colour" checked={try choosing.get()} onchange={try choosing.set(event.data.toggle)}>
+                    a11y_label="Symbol and colour" bind:checked={choosing}>
                 <label class={Palette.tint(head.colour)} class:guide-mark={true}>{palette.symbols[head.symbol]}</label>
-                <popover open={try choosing.get()} ontoggle={try choosing.set(event.data.toggle)}>
+                <popover bind:open={choosing}>
                     <grid class="guide-sets" columns="6" gap="2" equal>
                         {#each &Palette.shapes as shape, i (shape)}
                             <button class="guide-pick" class:chosen={head.symbol == i}
@@ -217,7 +217,7 @@ fn key(self: *Self, id: u32, event: ui.Event) !void {
             </toggle>
             <field grow id="guide-name" a11y_label="Guide name" max_bytes="80" value={try title()}
                    oninput={rename} onblur={try draft.set(null)} onreject={try rejected.set(0)}
-                   class:error={try rejected.get() == 0} tooltip={if (try rejected.get() == 0) rejected_text else (try props.head.get()).title()} />
+                   class:error={try rejected.get() == 0} tooltip={if (try rejected.get() == 0) rejected_text else head.title()} />
         </row>
         <label class="count" ellipsize="end" max_width="48">{try count(head.count)}</label>
         <row class="guides-tools" gap="6">
