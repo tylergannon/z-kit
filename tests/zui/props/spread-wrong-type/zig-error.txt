@@ -1,0 +1,1 @@
+tests/zui/props/spread-wrong-type/input.zui:4:13: error: expected type 'bool', found 'u8'

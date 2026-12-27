@@ -1,0 +1,1 @@
+tests/zui/props/spread-readonly-bind/input.zui:5:34: error: bind: requires a writable handle

@@ -1,0 +1,4 @@
+<script lang="zig">
+pub const Props = struct { selected: zui_g.RwSignal(bool) };
+</script>
+<checkbox checked={try selected.get()} />
