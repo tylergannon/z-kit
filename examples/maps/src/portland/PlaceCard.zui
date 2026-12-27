@@ -59,61 +59,61 @@ fn tripTip(state: Trip) []const u8 {
 }
 </script>
 
-{@const info = try place.get()}
-{@const bookmark = try saved.get()}
-{@const opening = try status.get()}
-<column class="card details" gap="3" justify="start" align="start" min_width="300" hidden={info.index == null}>
+{@const place = try props.place.get()}
+{@const saved = try props.saved.get()}
+{@const status = try props.status.get()}
+<column class="card details" gap="3" justify="start" align="start" min_width="300" hidden={place.index == null}>
     <scroll class="place-info" max_height="440" grow>
         <column gap="3">
             <row gap="8">
-                <label id="place-title" class="title" wrap="word_char" grow>{info.name}</label>
+                <label id="place-title" class="title" wrap="word_char" grow>{place.name}</label>
                 <button class="close" align="start" tooltip="Close (Esc)" a11y_label="Close details"
                         onclick={try action.call(.close)}>✕</button>
             </row>
-            <label class={info.category} wrap="word_char">{info.kind}</label>
-            {#if info.chips.len != 0}
+            <label class={place.category} wrap="word_char">{place.kind}</label>
+            {#if place.chips.len != 0}
                 <row gap="5" class="amenities">
-                    {#each info.chips as chip (chip)}
+                    {#each place.chips as chip (chip)}
                         <label class="chip">{chip}</label>
                     {/each}
                 </row>
             {/if}
-            {#if info.expects_hours or info.hours.len != 0}
+            {#if place.expects_hours or place.hours.len != 0}
                 <label class="section">HOURS</label>
-                {#if opening.text().len != 0}
-                    <label class="status" class:open={opening.open}
-                           class:closed={!opening.open}>{opening.text()}</label>
+                {#if status.text().len != 0}
+                    <label class="status" class:open={status.open}
+                           class:closed={!status.open}>{status.text()}</label>
                 {/if}
-                <label class="body" class:missing={info.hours.len == 0} selectable wrap="word_char">
-                    {if (info.hours.len == 0) "Hours not listed" else info.hours}
+                <label class="body" class:missing={place.hours.len == 0} selectable wrap="word_char">
+                    {if (place.hours.len == 0) "Hours not listed" else place.hours}
                 </label>
             {/if}
-            {#if info.street.len != 0 or info.city.len != 0}
+            {#if place.street.len != 0 or place.city.len != 0}
                 <label class="section">ADDRESS</label>
                 <label class="body" selectable wrap="word_char">
-                    {info.street}
-                    {if (info.street.len != 0 and info.city.len != 0) "\n" else ""}
-                    {info.city}
+                    {place.street}
+                    {if (place.street.len != 0 and place.city.len != 0) "\n" else ""}
+                    {place.city}
                 </label>
             {/if}
-            {#if info.phone.len != 0 or info.website.len != 0}
+            {#if place.phone.len != 0 or place.website.len != 0}
                 <label class="section">CONTACT</label>
-                {#if info.phone.len != 0}
-                    <label class="body" selectable wrap="word_char">{info.phone}</label>
+                {#if place.phone.len != 0}
+                    <label class="body" selectable wrap="word_char">{place.phone}</label>
                 {/if}
-                {#if info.website.len != 0}
-                    <link class="link" justify="start" uri={info.website} tooltip={info.website}>
-                        <label ellipsize="end">{websiteLabel(info.website)}</label>
+                {#if place.website.len != 0}
+                    <link class="link" justify="start" uri={place.website} tooltip={place.website}>
+                        <label ellipsize="end">{websiteLabel(place.website)}</label>
                     </link>
                 {/if}
             {/if}
         </column>
     </scroll>
     <row equal gap="8" class="actions">
-        <button class="save" class:saved={bookmark.active} grow
-                tooltip={if (bookmark.active) bookmark.tip else "Keep this place in Saved"}
+        <button class="save" class:saved={saved.active} grow
+                tooltip={if (saved.active) saved.tip else "Keep this place in Saved"}
                 onclick={try action.call(.save)}>
-            {if (bookmark.active) bookmark.label else "☆ Save"}
+            {if (saved.active) saved.label else "☆ Save"}
         </button>
         <button tooltip="Bring this place back into view" grow onclick={try action.call(.show)}>
             Show on Map
@@ -130,7 +130,7 @@ fn tripTip(state: Trip) []const u8 {
     <Keeper model={keeper} />
     <!-- Keep both controls in place as the longer caption changes to “Copied”. -->
     <row equal gap="8" class="actions copies" min_width="292">
-        <button grow tooltip="Copy the street address to the clipboard" disabled={info.street.len == 0}
+        <button grow tooltip="Copy the street address to the clipboard" disabled={place.street.len == 0}
                 onclick={try action.call(.copy_address)}>
             {if (try notice.get() == .address) "✓ Copied" else "Copy Address"}
         </button>
@@ -139,5 +139,5 @@ fn tripTip(state: Trip) []const u8 {
             {if (try notice.get() == .coordinates) "✓ Copied" else "Copy Coordinates"}
         </button>
     </row>
-    <label class="osm">{info.osm}</label>
+    <label class="osm">{place.osm}</label>
 </column>
