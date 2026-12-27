@@ -1,0 +1,3 @@
+tests/zui/syntax/shorthand-empty/input.zui:1:9: error: shorthand attribute requires a plain identifier
+<Child {} />
+        ^

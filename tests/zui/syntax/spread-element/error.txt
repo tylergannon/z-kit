@@ -1,0 +1,3 @@
+tests/zui/syntax/spread-element/input.zui:1:10: error: prop spreads require a component
+<column {...props.base} {... .{ .tooltip = "}" }} />
+         ^

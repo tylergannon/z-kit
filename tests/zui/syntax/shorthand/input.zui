@@ -1,0 +1,11 @@
+<script lang="zig">
+const g = @import("reactive_graph");
+const stores = @import("reactive_stores");
+pub const Props = struct {
+    id: []const u8,
+    checked: g.RwSignal(bool),
+    value: stores.Store(stores.Vec(u8, 16)),
+};
+</script>
+<checkbox { id } bind:checked />
+<field bind:value />

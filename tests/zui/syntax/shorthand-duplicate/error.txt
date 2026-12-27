@@ -1,0 +1,3 @@
+tests/zui/syntax/shorthand-duplicate/input.zui:1:26: error: duplicate attribute 'x'
+<Child {x} {...defaults} x="1" />
+                         ^

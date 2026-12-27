@@ -1,0 +1,3 @@
+tests/zui/syntax/bind-invalid-name/input.zui:1:13: error: shorthand attribute requires a plain identifier
+<Child bind:first-name />
+            ^
