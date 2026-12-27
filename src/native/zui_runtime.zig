@@ -754,6 +754,30 @@ pub fn bindAmount(owner: g.Owner, doc: *Document, node: Node, target: anytype) !
     try bindCopy(.amount, owner, doc, node, target, {}, null);
 }
 
+/// Let generated callers report scalar binding errors at the target expression.
+pub fn scalarBindError(comptime Target: type, comptime attr: ui.Attribute) ?[]const u8 {
+    const prefix = "bind:" ++ @tagName(attr);
+    const invalid = prefix ++ " requires a writable handle";
+    const setter = bindingMethod(Target, "set", 2) orelse return invalid;
+    const Handle = targetType(Target);
+    const getters = hasBindingGetters(Handle);
+    const Found = bindingReadValue(Target, if (getters) "get" else "read", getters) orelse return invalid;
+    const Untracked = bindingReadValue(Target, if (getters) "getUntracked" else "readUntracked", getters) orelse return invalid;
+    if (Found != Untracked or setter.param_types[1] != Found or bindingPayload(setter.return_type) != void)
+        return invalid;
+
+    // Read-only and write-only graph handles expose the same declarations.
+    // Their direction is enforced inside the methods.
+    if (Handle == g.ReadSignal(Found) or Handle == g.ArcReadSignal(Found) or
+        Handle == g.Memo(Found) or Handle == g.ArcMemo(Found) or
+        Handle == g.WriteSignal(Found) or Handle == g.ArcWriteSignal(Found) or
+        Handle == g.Trigger or Handle == g.ArcTrigger)
+        return invalid;
+
+    const Expected = ui.AttributeValue(attr);
+    return if (Found == Expected) null else prefix ++ " needs a " ++ @typeName(Expected) ++ " target, found " ++ @typeName(Found);
+}
+
 /// The model selects every option whose live choice equals its value.
 pub fn bindGroup(owner: g.Owner, doc: *Document, node: Node, target: anytype, context: anytype, comptime eval_choice: anytype) !void {
     comptime if (groupTargetHasPointers(@TypeOf(target)))
@@ -793,6 +817,41 @@ fn targetType(comptime T: type) type {
 
 fn hasBindingGetters(comptime Target: type) bool {
     return @hasDecl(Target, "get") and @hasDecl(Target, "getUntracked");
+}
+
+fn bindingMethod(comptime Receiver: type, comptime name: []const u8, comptime arity: usize) ?std.lang.Type.Fn {
+    if (!std.meta.hasMethod(Receiver, name)) return null;
+    const Target = targetType(Receiver);
+    const method = @typeInfo(@TypeOf(@field(Target, name))).@"fn";
+    if (method.is_generic or method.attrs.varargs or method.param_types.len != arity) return null;
+    const Self = method.param_types[0] orelse return null;
+    if (Self != Receiver and Self != Target and Self != *const Target) return null;
+    return method;
+}
+
+fn bindingPayload(comptime Result: ?type) ?type {
+    return switch (@typeInfo(Result orelse return null)) {
+        .error_union => |info| info.payload,
+        else => null,
+    };
+}
+
+fn bindingReadValue(comptime Target: type, comptime name: []const u8, comptime getter: bool) ?type {
+    const method = bindingMethod(Target, name, 1) orelse return null;
+    const Payload = bindingPayload(method.return_type) orelse return null;
+    if (getter) return Payload;
+
+    switch (@typeInfo(Payload)) {
+        .@"struct", .@"union" => {},
+        else => return null,
+    }
+    if (!@hasField(Payload, "value")) return null;
+    const deinit = bindingMethod(*Payload, "deinit", 1) orelse return null;
+    if (deinit.return_type != void) return null;
+    return switch (@typeInfo(@FieldType(Payload, "value"))) {
+        .pointer => |ptr| if (ptr.size == .one) ptr.child else null,
+        else => null,
+    };
 }
 
 fn bindingValue(comptime T: type) type {
@@ -1206,6 +1265,7 @@ fn exerciseScalars(allocator: std.mem.Allocator) !void {
             try self.value.set(@min(observed, 5));
         }
     };
+    try std.testing.expectEqual(null, comptime scalarBindError(*Amount, .amount));
     var amount: Amount = .{ .value = try g.RwSignal(f64).new(f.owner, 5) };
     try bindAmount(f.owner, &f.doc, number, &amount);
     try f.doc.commit();
@@ -1246,6 +1306,17 @@ test "scalar bindings project both ways and restore validated amounts" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseScalars, .{});
 }
 
+test "scalar binding diagnostics distinguish wrong value types and unwritable handles" {
+    const stores = @import("reactive_stores");
+    try std.testing.expectEqualStrings("bind:amount needs a f64 target, found f32", comptime scalarBindError(g.RwSignal(f32), .amount).?);
+    try std.testing.expectEqualStrings("bind:open requires a writable handle", comptime scalarBindError(g.ReadSignal(bool), .open).?);
+    try std.testing.expectEqualStrings("bind:open requires a writable handle", comptime scalarBindError(g.WriteSignal(bool), .open).?);
+    try std.testing.expectEqualStrings("bind:open requires a writable handle", comptime scalarBindError(bool, .open).?);
+    try std.testing.expectEqual(null, comptime scalarBindError(g.RwSignal(u32), .position));
+    try std.testing.expectEqual(null, comptime scalarBindError(Bound(u32), .selected_index));
+    try std.testing.expectEqual(null, comptime scalarBindError(stores.Field(f64), .amount));
+}
+
 test "bindChecked uses complete read guard pairs and releases them before setting" {
     const Guarded = struct {
         signal: g.RwSignal(bool),
@@ -1267,6 +1338,7 @@ test "bindChecked uses complete read guard pairs and releases them before settin
         }
     };
     try std.testing.expect(!comptime groupTargetHasPointers(Guarded));
+    try std.testing.expectEqual(null, comptime scalarBindError(Guarded, .checked));
     var f: BindingFixture = undefined;
     try f.init(std.testing.allocator, .column);
     defer f.deinit();
