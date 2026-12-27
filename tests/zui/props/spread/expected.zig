@@ -157,7 +157,7 @@ fn zui_row_root_each_block_1(zui_ctx: zui_Slot, zui_row: zui_Each_root_each_bloc
         const zui_const_root_each_block_1_row_on_click = defaults.on_click;
         const zui_Props = Child.Props;
         var zui_args: zui_Props = undefined;
-        const zui_spread_0 = (try zui_locals.get("row").get());
+        const zui_spread_0 = (try zui_locals.enclosing(zui_Row_root_each_block_1).get("row").get());
         if (comptime @typeInfo(@TypeOf(zui_spread_0)) != .@"struct") @compileError("spread requires a struct");
         inline for (@typeInfo(@TypeOf(zui_spread_0)).@"struct".field_names) |zui_field| {
             if (!@hasField(zui_Props, zui_field)) @compileError("spread field '" ++ zui_field ++ "' is not a prop of <Child>");

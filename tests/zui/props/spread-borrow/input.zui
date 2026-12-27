@@ -1,0 +1,18 @@
+<script lang="zig">
+const Child = @import("Child.zui");
+pub const Props = struct {
+    data: [4]u8 = "Home".*,
+    address: usize = 0,
+};
+pub fn init(self: *Self, _: zui_g.Owner) !void {
+    self.props.address = @intFromPtr(&self.props.data);
+}
+</script>
+<Child {...props}
+       {... .{ .title = props.data[0..] }}
+       explicit={props.data[0..]}
+       bind:selected={.{ .bytes = &props.data }} />
+<Child {data} {address}
+       title={props.data[0..]}
+       explicit={data[0..]}
+       bind:selected={.{ .bytes = &props.data }} />

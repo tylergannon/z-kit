@@ -11,13 +11,15 @@ pub fn lower(s: *src.Source, scope: plan.Scope, tag: syntax.Tag, body: plan.Lowe
     if (symbol == null or symbol.?.kind != .module)
         return s.fail(tag.name.start, "expected a script declaration for component <{s}>", .{name});
 
+    // Children may retain slices or handles that borrow from props. Resolve
+    // the implicit props name against pinned State in every argument.
     const args = try s.arena.alloc(plan.ChildArg, tag.attrs.len);
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (tag.attrs, args) |attr, *arg| {
         if (attr.spread) {
             arg.* = .{ .prop = .{
                 .name = attr.name,
-                .value = .{ .expr = try script.expression(s, scope, attr.value.expr) },
+                .value = .{ .expr = try script.initializer(s, scope, attr.value.expr) },
                 .spread = true,
             } };
             continue;
@@ -33,13 +35,13 @@ pub fn lower(s: *src.Source, scope: plan.Scope, tag: syntax.Tag, body: plan.Lowe
             .bind => {
                 if (std.mem.eql(u8, key, "this")) return s.fail(at, "bind:this requires a Document element", .{});
                 if (attr.value != .expr) return s.fail(at, "bind:{s} requires a braced writable handle", .{key});
-                arg.* = .{ .bind_prop = .{ .name = attr.name, .target = try script.expression(s, scope, attr.value.expr) } };
+                arg.* = .{ .bind_prop = .{ .name = attr.name, .target = try script.initializer(s, scope, attr.value.expr) } };
             },
             .plain => {
                 const value: plan.Value = switch (attr.value) {
                     .flag => .flag,
                     .literal => |span| .{ .literal = span },
-                    .expr => |span| .{ .expr = try script.expression(s, scope, span) },
+                    .expr => |span| .{ .expr = try script.initializer(s, scope, span) },
                 };
                 if (std.mem.startsWith(u8, key, "on_")) {
                     if (value != .expr) return s.fail(at, "callback prop '{s}' requires a braced expression", .{key});
