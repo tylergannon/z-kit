@@ -37,7 +37,9 @@ fn zui_branch_root_window_1_column_1_if_block_1(zui_ctx: zui_Slot, zui_arm: usiz
         const props = zui_pin.get().props;
         _ = &props;
         const visible = zui_pin.get().props.menu;
-        try zui_rt.bindOpen(zui_owner, zui_doc, zui_root_window_1_column_1_if_block_1_arm_0_popover_1, visible);
+        const zui_target = visible;
+        if (comptime zui_rt.scalarBindError(@TypeOf(zui_target), .open)) |zui_message| @compileError(zui_message);
+        try zui_rt.bindOpen(zui_owner, zui_doc, zui_root_window_1_column_1_if_block_1_arm_0_popover_1, zui_target);
     }
         },
         else => unreachable,
@@ -63,7 +65,9 @@ fn zui_mountWindow(zui_owner: zui_g.Owner, zui_doc: *zui_ui.Document, zui_parent
         defer zui_pin.deinit();
         const props = zui_pin.get().props;
         _ = &props;
-        try zui_rt.bindOpen(zui_owner, zui_doc, zui_root_window_1, zui_pin.get().props.open);
+        const zui_target = zui_pin.get().props.open;
+        if (comptime zui_rt.scalarBindError(@TypeOf(zui_target), .open)) |zui_message| @compileError(zui_message);
+        try zui_rt.bindOpen(zui_owner, zui_doc, zui_root_window_1, zui_target);
     }
     const zui_root_window_1_column_1 = try zui_doc.createElement(.column);
     try (zui_rt.Mount{ .owner = zui_owner, .doc = zui_doc, .parent = zui_root_window_1, .before = null }).insert(zui_root_window_1_column_1);

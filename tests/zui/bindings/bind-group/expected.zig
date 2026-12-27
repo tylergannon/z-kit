@@ -241,7 +241,7 @@ pub fn mount(zui_owner: zui_g.Owner, zui_doc: *zui_ui.Document, zui_parent: zui_
         defer zui_pin.deinit();
         const props = zui_pin.get().props;
         _ = &props;
-        const zui_target = props.theme;
+        const zui_target = zui_pin.get().props.theme;
         if (comptime zui_rt.groupTargetHasPointers(@TypeOf(zui_target))) @compileError("bind:group requires a value type without pointers");
         const zui_choice_ctx = zui_Choice_root_toggle_1{ .state = zui_state };
         try zui_rt.bindGroup(zui_owner, zui_doc, zui_root_toggle_1, zui_target, zui_choice_ctx, zui_choice_root_toggle_1);
@@ -254,7 +254,7 @@ pub fn mount(zui_owner: zui_g.Owner, zui_doc: *zui_ui.Document, zui_parent: zui_
         defer zui_pin.deinit();
         const props = zui_pin.get().props;
         _ = &props;
-        const zui_target = props.theme;
+        const zui_target = zui_pin.get().props.theme;
         if (comptime zui_rt.groupTargetHasPointers(@TypeOf(zui_target))) @compileError("bind:group requires a value type without pointers");
         const zui_choice_ctx = zui_Choice_root_checkbox_1{ .state = zui_state };
         try zui_rt.bindGroup(zui_owner, zui_doc, zui_root_checkbox_1, zui_target, zui_choice_ctx, zui_choice_root_checkbox_1);

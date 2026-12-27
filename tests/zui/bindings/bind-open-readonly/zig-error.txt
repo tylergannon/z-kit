@@ -1,0 +1,1 @@
+tests/zui/bindings/bind-open-readonly/input.zui:5:21: error: bind:open requires a writable handle

@@ -36,7 +36,7 @@ pub fn mount(zui_owner: zui_g.Owner, zui_doc: *zui_ui.Document, zui_parent: zui_
         defer zui_pin.deinit();
         const props = zui_pin.get().props;
         _ = &props;
-        try zui_rt.bindValue(zui_owner, zui_doc, zui_root_field_1, props.query);
+        try zui_rt.bindValue(zui_owner, zui_doc, zui_root_field_1, zui_pin.get().props.query);
     }
     try zui_rt.listen(zui_owner, zui_doc, zui_root_field_1, .edit, zui_state, zui_oninput_root_field_1);
     try zui_doc.insert(zui_parent, zui_fragment, zui_before);
